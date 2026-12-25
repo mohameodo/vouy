@@ -1,6 +1,8 @@
 use skills.rules.skill_rules
 use acp.cell.Cell
-use acp.client.Client
+use acp.client.{Client, Reply}
+use acp.wire.Wire
+use core.conversation.TokenUsage
 use acp.prompt.{ChildPart, Common, Frame, Hall, Job, Seat, Work, drive}
 use acp.gate.{Pool, ask_person}
 use acp.server.{Place, provider_json}
@@ -17,7 +19,7 @@ use agents.reports.role_text
 use agents.team.{Checked, ChildHistory, ChildRunner, Team, TeamWatch, open_chat}
 use config.options.Choice
 use config.settings.Settings
-use core.toolkit.ToolContext
+use core.toolkit.{ToolContext, ToolOutput}
 use hooks.event.Surface
 use json.tree.{quoted, read_tree}
 use permissions.decide.Policy
@@ -51,10 +53,11 @@ pub struct Base {
     pub with_profile: bool
 }
 
-pub fn revive(move session: Session, provider: str, model: str) -> Talk
+pub fn revive(move given: Session, provider: str, model: str) -> Talk
     needs Alloc, Clock, Fs, Io
     fails StoreTrouble
 {
+    var session = move given
     let history = restore(session) catch {
         e => {
             var unread = move session
@@ -62,14 +65,17 @@ pub fn revive(move session: Session, provider: str, model: str) -> Talk
             fail move e
         }
     }
+    talk.name_from_history(mut session, history)
     let shown: Option<String> = match history.summary { Some(saved) => Some(summary_text(saved.text)), None => None }
     let items = talk.with_notes(items_of(history, provider, model, match shown { Some(text) => Some(text.as_str()), None => None }))
     let starts = talk.find_starts(items, history)
     let records = saved_records(session)
+    let measured = talk.measured_in(session.log() else { [] })
     let summary: Option<String> = match history.summary { Some(saved) => Some(saved.text.clone()), None => None }
     let compactions = if history.summary is Some(saved) { saved.count as usize } else { 0 }
     var own = Talk { session: Some(move session), move items, words: talk.saved_words(history, starts), words_gone: talk.words_before(history), move starts, move records, move summary, compactions, title_asked: true }
     talk.recall(mut own, history)
+    own.calls.measured = measured.clone()
     move own
 }
 
@@ -212,10 +218,51 @@ fn written(place: Place, child: str) -> String
     ""
 }
 
+struct ChildClient { wire: view Wire }
+
+impl Client for ChildClient {
+    fn request(self, method: str, params: str) -> Reply
+        needs Alloc, Client
+    {
+        Client.request(method, params)
+    }
+    fn notify(self, method: str, params: str)
+        needs Alloc, Client
+    {
+        Client.notify(method, params)
+    }
+    fn update(self, session: str, update: str)
+        needs Alloc, Io, Client
+    {
+        if self.wire.shows_children() { Client.update(session, update) }
+    }
+    fn wants_notices(self) -> bool
+        needs Client
+    {
+        Client.wants_notices()
+    }
+    fn settled(self, id: str, output: ToolOutput)
+        needs Client
+    {
+        Client.settled(id, output)
+    }
+    fn ruled(self)
+        needs Client
+    {
+        Client.ruled()
+    }
+    fn spent(self, agent: str, session: str, usage: TokenUsage)
+        needs Client
+    {
+        Client.spent(agent, session, usage)
+    }
+}
+
 fn child_turn(hall: Hall, place: Place, turn: ChildTurn) -> ChildEnd
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
     fails Cancelled
 {
+    provide Client = ChildClient { wire: hall.wire }
     let seat = Seat.new()
     defer seat.talk.with(|mut t| talk.close(mut t))
     var bed = put_to_bed(hall, place, seat, turn) catch { why => return ChildEnd { outcome: Failed, text: "", cause: Some(why.to_string()) } }

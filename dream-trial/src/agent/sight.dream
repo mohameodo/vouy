@@ -75,7 +75,7 @@ pub fn told_pictures(text: str, pictures: [Picture], first: usize, sees: bool, m
     var withheld: String = ""
     var kept: Vec<Picture> = []
     for (i, picture) in pictures.iter().enumerate() {
-        let id = first + i
+        let id = if picture.number > 0 { picture.number } else { first + i }
         if !sees {
             withheld.push_str("[Image #{id} was not sent with this request: {NO_WAY}]\n")
             continue

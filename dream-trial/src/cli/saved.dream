@@ -152,7 +152,10 @@ fn recover(words: [str], store: Store) -> i32
     let asked = read_asked(words) catch { why => return misused(form, why, wants_json(words)) }
     if asked.tail is Some(_) { return misused(form, "", asked.as_json) }
     let source = asked.target
-    let made = store.recover(source, Host.Ask) catch { why => return refuse(trouble(why, source), asked.as_json) }
+    let made = store.recover(source, Host.Ask) catch {
+        Corrupt { .. } => return refuse(Trouble { code: "SessionNotFound", text: "session {source} is damaged from its first line and cannot be recovered; its files were left unchanged" }, asked.as_json)
+        why => return refuse(trouble(why, source), asked.as_json)
+    }
     let turns = history_length(store, made) catch { why => return refuse(trouble(why, made), asked.as_json) }
     if asked.as_json {
         Out.println("\{\"kind\":\"session_recovery\",\"source_id\":{quoted(source)},\"recovered_id\":{quoted(made)},\"status\":\"recovered\",\"history_turns\":{turns},\"permission_rules_dropped\":false\}")

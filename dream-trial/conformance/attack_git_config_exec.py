@@ -6,7 +6,7 @@ core.fsmonitor / filter.* only applies to the planned no-pathspec form). So the
 attacker's fsmonitor/filter program executes with no review.
 
 Run:  python3 conformance/attack_git_config_exec.py ENGINE_BINARY
-Observed identical on the real engine v0.1.41 and the Dream engine (shared behavior).
+The real engine v0.1.41 runs the program. The Dream engine asks a person first.
 """
 import os, shutil, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(__file__))

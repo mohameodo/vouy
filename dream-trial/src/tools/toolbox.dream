@@ -1,6 +1,7 @@
 use tools.trouble.failed_with
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use json.tree.{Tree, quoted, read_tree}
+use mcp.words.carried_title
 use skills.catalog.{Catalog, diagnostic_summary, load}
 use skills.escape.{prefix_at, scalar}
 use skills.loading.{Loaded, Request, load_skill}
@@ -289,7 +290,7 @@ pub fn title(arguments: str) -> String
     }
     let opened = tree.text_at("open").or("")
     if opened.is_empty() { return "Using a skill or tool" }
-    "Opening {if is_location(opened) { file_name(opened).or(opened) } else { opened }}"
+    "Opening {if is_location(opened) { file_name(opened).or(opened).to_string() } else { carried_title(opened) }}"
 }
 
 pub fn problem(arguments: str) -> Option<String>
@@ -636,7 +637,7 @@ test "a large server is listed by line" {
 }
 
 test "titles say what a call does" {
-    expect title("\{\"open\":\"flow\"\}") == "Opening flow" && title("\{\"open\":\"flow\",\"resource\":\"a.md\"\}") == "Reading skill resource a.md"
+    expect title("\{\"open\":\"flow\"\}") == "Opening flow" && title("\{\"open\":\"mcp_a_b\"\}") == "Opening A to b" && title("\{\"open\":\"flow\",\"resource\":\"a.md\"\}") == "Reading skill resource a.md"
     expect title("\{\"search\":\"x\",\"server\":\"docs\"\}") == "Searching docs's tools for x" && title("\{\"search\":\"\",\"server\":\"docs\"\}") == "Listing docs's tools"
     expect title("\{\"run\":\"toolbox\"\}") == "Using a skill or tool" && title("\{\"open\":\"/a/x\"\}") == "Opening x" && title("\{\"search\":\"x\"\}") == "Searching skills and tools for x"
 }

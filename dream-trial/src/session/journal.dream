@@ -1,4 +1,4 @@
-use agent.title.local_title
+use agent.title.{NO_TITLE, local_title}
 use core.conversation.{Picture, TokenUsage, ToolCall}
 use core.toolkit.FileChange
 use session.files.{refused, StoreTrouble}
@@ -277,7 +277,7 @@ pub fn begin_turn(mut session: Session, opening: Opening) -> u64
         let hash = session.put_blob(bytes)?
         let path = if i < opening.picture_paths.len { opening.picture_paths[i].as_str() } else { "image" }
         if i > 0 { images.push(',') }
-        images.push_str("\{\"id\":{i + 1},\"path\":{quoted(path)},\"media_type\":{quoted(picture.media_type)},\"blob\":\"{hash}\"\}")
+        images.push_str("\{\"id\":{if picture.number > 0 { picture.number } else { i + 1 }},\"path\":{quoted(path)},\"media_type\":{quoted(picture.media_type)},\"blob\":\"{hash}\"\}")
     }
     images.push(']')
     let user: String = "\{\"text\":{quoted(opening.text)},\"images\":{images},\"work_id\":{text_or_null(opening.work_id)}\}"
@@ -408,6 +408,18 @@ pub fn note_running(mut session: Session, reply: Reply, calls: [ToolCall])
     session.write(records)?
 }
 
+fn whole_output(text: str) -> Option<str> from text {
+    let (_, rest) = text.split_once("\"full_output_handle\":\"")?
+    let (handle, _) = rest.split_once("\"")?
+    handle_hash(handle)
+}
+
+test "the whole output of a command is known from its result" {
+    let hash = "0".repeat(64)
+    expect whole_output("\{\"state\":\"completed\",\"full_output_handle\":\"vouy-command-replay-a2a1862ebdce-{hash}.bin\"\}") == Some(hash)
+    expect whole_output("\{\"state\":\"completed\",\"output_delta\":\"\\\"full_output_handle\\\":\\\"x\\\"\"\}") is None
+}
+
 pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord], next: Option<str> = None, open: Option<ToolCall> = None)
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
@@ -417,6 +429,7 @@ pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord], next: 
     for done in calls {
         results.push(store_result(mut session, done.text)?)
         if done.picture_handle is Some(handle) && handle_hash(handle) is Some(hash) { session.note_blob(hash) }
+        if done.call.name == "shell" && whole_output(done.text) is Some(hash) && session.has_blob(hash) { session.note_blob(hash) }
     }
     if next is Some(mark) { records.push(recovery_item(mut session, Some(mark))?) }
     if !reply.text.is_empty() || reply.replay is Some(_) { records.push(item(mut session, "assistant", assistant_data(reply))?) }
@@ -459,11 +472,12 @@ fn shown_change(done: CallRecord) -> ShownChange
     ShownChange { move shown, rows: if made.truncated { None } else { Some(move rows) } }
 }
 
-pub fn save_steering(mut session: Session, text: str, input: Option<u64> = None)
+pub fn save_steering(mut session: Session, text: str, input: Option<u64> = None, said: str = "")
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
 {
     var records: Vec<Record> = []
+    if !said.is_empty() { records.push(item(mut session, "assistant", assistant_data(Reply { text: said.to_string() }))?) }
     records.push(item(mut session, "steering", "\{\"text\":{quoted(text)}\}")?)
     if input is Some(id) { records.push(Record.InputDelivered { id }) }
     session.write(records)?
@@ -510,13 +524,24 @@ pub fn finish_turn(mut session: Session, reply: Reply, files: [SavedFile], times
     session.write(records)?
 }
 
-pub fn interrupt_turn(mut session: Session, failed: bool, partial: str, files: [SavedFile], times: Option<TurnTimes>)
+@derive(Clone, Debug)
+pub struct KeptOutput {
+    pub handle: String
+    pub size: u64
+}
+
+pub fn interrupt_turn(mut session: Session, failed: bool, partial: str, files: [SavedFile], times: Option<TurnTimes>, output: Option<KeptOutput> = None)
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
 {
+    var place: String = "\"command_replay_ref\":null,\"command_replay_bytes\":null"
+    if output is Some(kept) && handle_hash(kept.handle) is Some(hash) {
+        session.note_blob(hash)
+        place = "\"command_replay_ref\":{quoted(kept.handle)},\"command_replay_bytes\":{kept.size}"
+    }
     let reason = if failed { "failed" } else { "cancelled" }
     let shown: String = if partial.is_empty() { "null" } else { quoted(partial) }
-    let data: String = "\{\"reason\":\"{reason}\",\"partial_text\":{shown},\"command_replay_ref\":null,\"command_replay_bytes\":null,\"command_artifact_ref\":null,\"files\":{files_json(files)},\"turn_summary\":{times_json(times)}\}"
+    let data: String = "\{\"reason\":\"{reason}\",\"partial_text\":{shown},{place},\"command_artifact_ref\":null,\"files\":{files_json(files)},\"turn_summary\":{times_json(times)}\}"
     let end = item(mut session, "interruption", data)?
     session.write([move end, Record.Interrupted(if failed { Reason.Failed } else { Reason.Cancel })])?
 }
@@ -575,7 +600,7 @@ pub fn set_title_from_prompt(mut session: Session, prompt: str, pictures: bool)
 {
     if session.setting("title") is Some(_) { return }
     let title = local_title(prompt, pictures)
-    if !title.is_empty() { session.rename(title)? }
+    if !title.is_empty() && title != NO_TITLE { session.rename(title)? }
 }
 
 pub fn add_usage(mut session: Session, more: TokenUsage)

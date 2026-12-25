@@ -14,7 +14,7 @@ use core.conversation.ToolCall
 use core.toolkit.{Need, ToolContext, ToolFace}
 use json.tree.{Tree, quoted, read_tree}
 use permissions.ask.{Answer, Held, Question, Reason, ask_params, label, denied_text, explain, held_text, read_answer}
-use permissions.decide.{Case, HookWish, Policy, Verdict, decide, is_waved_through, with_command}
+use permissions.decide.{Case, HookWish, Policy, Verdict, decide, git_may_start_programs, is_waved_through, with_command}
 use permissions.levels.{Level, builtin_level, host_level, read_approval}
 use permissions.rules.{Grant, Mode, remember}
 use permissions.safe.safe_text
@@ -27,6 +27,7 @@ use tools.shell.shell.{command_name, is_terminal, runs_plain, typed_into}
 
 const CHECK_ALLOWED: str = "The parent's check allowed this call."
 const CHECK_REFUSED: str = "The parent's check refused this call."
+const GIT_STARTS: str = "This repository's own git settings or hooks can start other programs when git runs here. Allow it only if you trust this repository."
 
 pub struct Doorman {
     pub session: str
@@ -126,7 +127,7 @@ fn ask_client(question: Question) -> Option<Answer>
 {
     match Client.request("session/request_permission", ask_params(question)) {
         Result(text) => Some(read_answer(text))
-        Closed => None
+        Closed | Cancelled => None
         _ => Some(Answer.Reject)
     }
 }
@@ -211,7 +212,8 @@ impl Doorman {
             terminal_name: if need is RunCommand { command, .. } && is_shell && is_terminal(call.arguments) { Some(command_name(call.arguments, command)) } else { None },
             changes_nothing: if change is Some(own) { own.is_same } else { false },
             file_key: if change is Some(own) { Some(own.key.clone()) } else { None },
-            hook: wish.clone()
+            hook: wish.clone(),
+            no_person: !self.has_person && self.agent.is_empty()
         }
     }
     fn facts_of(self, call: ToolCall, case: Case) -> ToolFacts
@@ -264,7 +266,7 @@ impl Gate for Doorman {
         let (grants, why): (Vec<Grant>, Option<String>) = match move decide(case, policy) {
             Allow { command } => return admitted(call, command.clone())
             Deny { reason } => return refuse(denied_text(call.name, reason))
-            Ask { grants } => (move grants, None)
+            Ask { grants } => (move grants, if policy.mode == Mode.Auto && git_may_start_programs(case) { Some(GIT_STARTS.to_string()) } else { None })
             Review { grants } => {
                 if call.name == "shell" && typed_into(call.arguments) is Some(id) && Shells.find(self.session, id) is Some(number) && Shells.is_on_screen(number) && Shells.is_over(number) { return refuse(ended_text(id)) }
                 Reviews.judge(call, subject_of(self.session, call, need, self.facts_of(call, case)))?

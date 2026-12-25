@@ -2,6 +2,7 @@
 pub struct Picture {
     pub media_type: String
     pub base64: String
+    pub number: usize = 0
 }
 
 @derive(Clone, Debug)

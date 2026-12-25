@@ -98,6 +98,7 @@ pub service Book {
     fn retry(retry: Retry)
     fn running(text: str, replay: Option<str>, calls: [ToolCall])
     fn ran(done: DoneCall)
+    fn cut(handle: str, size: u64) {}
     fn step(step: DoneStep)
     fn remark(text: str)
     fn steer() -> bool
@@ -108,6 +109,8 @@ pub service Book {
     fn retries(more: usize) -> usize
     fn served(name: str) -> bool
     fn is_news(text: str) -> bool
+    fn unsaved() -> Option<String>
+        needs Alloc
 }
 
 pub struct Carried {

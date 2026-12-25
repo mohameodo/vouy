@@ -437,6 +437,7 @@ def model_list_is_off(world):
     session = ready(world)
     world.script(Reply(text="Hello there."))
     ended(session.ask(TASK))
+    equal(len(world.provider.requests), 1, "the prompt reaches the model")
     equal(world.provider.model_requests, [], "nobody asks for the list")
 
 

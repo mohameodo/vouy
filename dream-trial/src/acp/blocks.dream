@@ -23,6 +23,7 @@ pub struct Prompt {
     pub text: String = ""
     pub pictures: Vec<Picture> = []
     pub files: Vec<String> = []
+    pub attached: Vec<String> = []
     pub blocks: usize = 0
     pub only_text: bool = true
 }
@@ -95,11 +96,12 @@ pub fn read_prompt(params: Tree, first_picture: usize) -> Prompt
             if data.len / 4 * 3 > MOST_PICTURE_BYTES { fail PictureTooLarge }
             begin_line(mut out.text)
             out.text.push_str("[Image #{first_picture + out.pictures.len}]")
-            out.pictures.push(Picture { media_type: media.to_string(), base64: data.to_string() })
+            out.pictures.push(Picture { media_type: media.to_string(), base64: data.to_string(), number: first_picture + out.pictures.len })
         } else if kind == "resource" {
             let resource = block.get("resource") else { continue }
             let uri = resource.text_at("uri") else { "" }
             if file_of(uri) is Some(path) { out.files.push(move path) }
+            if !uri.is_empty() { out.attached.push(uri.to_string()) }
             if resource.text_at("text") is Some(text) {
                 begin_line(mut out.text)
                 if !uri.is_empty() { out.text.push_str("File: {uri}\n") }

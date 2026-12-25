@@ -23,7 +23,7 @@ pub enum TreeError {
     TooDeep
 }
 
-const MOST_DEPTH: usize = 200
+const MOST_DEPTH: usize = 512
 
 pub fn text_node(text: str) -> Node
     needs Alloc

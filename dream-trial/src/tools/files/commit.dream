@@ -112,6 +112,7 @@ pub fn find_target(context: ToolContext, call: WriteCall) -> Target
         e => fail Refused("file mutation target resolution failed: {e}")
     }
     if is_trust_file(context, target.path) { fail refusal(TRUST_FILE) }
+    if target.path == root && !call.path.starts_with("/") { fail refusal("file mutation target resolution failed: invalid_path") }
     if target.info is Some(info) && info.kind != Regular { fail refusal(NOT_REGULAR) }
     target
 }
@@ -382,7 +383,7 @@ test "links, folders and missing files are refused" {
         }
         expect go(context, edit("none", "x", "y")) == "file mutation target resolution failed: file_not_found"
         expect go(context, write("a/b", "y")) == "file mutation target resolution failed: not_directory"
-        expect go(context, write("", "y")) == "file mutation target resolution failed: invalid_path"
+        for name in ["", ".", "./", "d/.."] { expect go(context, write(name, "y")) == "file mutation target resolution failed: invalid_path" }
         expect go(context, write("~/.vouy/hooks-trust.json", "y")) == TRUST_FILE
         expect Fs.read_text(join(ws, "a"))? == "x"
     })?

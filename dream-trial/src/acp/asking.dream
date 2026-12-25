@@ -39,7 +39,7 @@ use permissions.decide.Policy
 use permissions.saved.{EMPTY_RULES, read_saved}
 use permissions.rules.{Mode, Rule}
 use process.desk.Shells
-use session.files.StoreTrouble
+use session.files.{NOT_SAVED, StoreTrouble, fault_line}
 use session.journal
 use session.replay.restore
 use session.store.{Host, Store}
@@ -460,7 +460,7 @@ pub fn run_ask(asked: AskJob, place: Place) -> AskEnd
     }
     AskWatch.started(id, model, provider)
     let started = hall.seat.talk.with(|mut t| try talk.begin(mut t, ask.prompt, pictures.clone()))
-    if started is Err(e) { return stopped(1, "SessionFailed", "The prompt could not be saved: {e}") }
+    if started is Err(e) { return stopped(1, "SessionFailed", fault_line(NOT_SAVED, e)) }
     let seen: Cell<Seen> = Cell.of(Seen {})
     let last: Cell<Settled> = Cell.of(Settled {})
     let agents: Cell<Vec<AgentUse>> = Cell.of([])
@@ -494,7 +494,7 @@ pub fn run_ask(asked: AskJob, place: Place) -> AskEnd
         id: "", session: id.clone(), text: ask.prompt.clone(), pictures: pictures.clone(), move route, model: model.clone(), effort: effort.clone(), mode,
         instructions: "", client: "", terminal: true, host: [], guarded: ["{root}/hooks-trust.json"], folders: settings.additional_directories.clone(), most_result: settings.max_tool_result_bytes, skills: skill_rules(settings),
         home: place.home.home.clone(), root: root.clone(), workspace: ask.workspace.clone(), percent: settings.auto_compact_percent as u64,
-        titles: ask.save && settings.switch("session_titles"), system: ask.system.clone(), bare: ask.bare, hooks: settings.switch("experimental.hooks"), resumed, profile: true, surface: Surface.Ask, work: Work.Compact
+        titles: false, system: ask.system.clone(), bare: ask.bare, hooks: settings.switch("experimental.hooks"), resumed, profile: true, surface: Surface.Ask, work: Work.Compact
     }
     hall.common.base.with(|mut b| b = Some(Base { session: id.clone(), settings: settings.clone(), choice: Choice { provider: provider.clone(), model: model.clone(), effort: effort.clone(), mode: mode.label().to_string() }, workspace: ask.workspace.clone(), client: "", instructions: "", terminal: true, with_profile: true }))
     provide Pool = ChatPool { policy: hall.seat.policy, lent: hall.lent }
@@ -527,7 +527,11 @@ pub fn run_ask(asked: AskJob, place: Place) -> AskEnd
             end.output_tokens = whole(usage.output)
             end.cache_read_tokens = whole(usage.cached_input)
             end.cache_write_tokens = whole(usage.cache_write)
-            if dropped {
+            if !dropped && hall.seat.talk.look(|t| talk.unsaved(t)) is Some(why) {
+                end.exit_code = 1
+                end.error = why.clone()
+                end.message = why.clone()
+            } else if dropped {
                 end.exit_code = 1
                 let fault = hall.seat.talk.look(|t| t.fault.clone())
                 end.message = updates.plain_failure(fault)

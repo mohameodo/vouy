@@ -1,4 +1,5 @@
 use permissions.lexer.quote_word
+use permissions.reversible.names_helper
 use std.os.{FakeEnv, FileKind}
 use std.path.{is_absolute, join, normalize, parent}
 
@@ -236,15 +237,40 @@ fn repository_at(own: str) -> Option<Repository>
     let pointer = small_text(own_file(own, "commondir"), MOST_POINTER_BYTES, true) catch { _ => return None }
     let common = match pointer {
         Some(text) => {
-            let to = text.trim_end()
+            let to = pointed(text)
             if to == "" { return None }
-            normalize(join(own, to))
+            Fs.real_path(join(own, to)) catch { _ => return None }
         }
         None => own.to_string()
     }
     if !folder(own_file(common, "objects")) || !folder(own_file(common, "refs")) { return None }
     Some(Repository { own: own.to_string(), common: move common })
 }
+
+fn pointed(text: str) -> str from text {
+    var to = text
+    loop {
+        if to.strip_suffix("\n") is Some(rest) { to = rest } else if to.strip_suffix("\r") is Some(rest) { to = rest } else { return to }
+    }
+}
+
+fn is_there(path: str) -> bool
+    needs Fs
+{
+    let _ = Fs.link_info(path) catch {
+        NotFound | NotADirectory => return false
+        _ => return true
+    }
+    true
+}
+
+fn may_be_repository(own: str) -> bool
+    needs Alloc, Fs
+{
+    is_there(own_file(own, "HEAD")) && (is_there(own_file(own, "commondir")) || is_there(own_file(own, "objects")) && is_there(own_file(own, "refs")))
+}
+
+fn has_special_start(path: str) -> bool { path.starts_with("%(") || path.starts_with(":(") }
 
 fn own_file(base: str, name: str) -> String
     needs Alloc
@@ -261,13 +287,15 @@ fn find_repository(start: str) -> Option<Repository>
         let link = join(at, ".git")
         if folder(link) {
             if repository_at(link) is Some(found) { return Some(move found) }
+            if may_be_repository(link) { fail BadRepository }
         } else if Fs.exists(link) {
             let text = small_text(link, MOST_POINTER_BYTES, true)?.ok_or(BadRepository)?
-            let to = text.strip_prefix("gitdir: ").ok_or(BadRepository)?.trim_end()
-            if to == "" { fail BadRepository }
-            return Some(repository_at(normalize(join(at, to))).ok_or(BadRepository)?)
+            let to = text.strip_prefix("gitdir: ").ok_or(BadRepository)?
+            if pointed(to) == "" { fail BadRepository }
+            let real = Fs.real_path(join(at, pointed(to))) catch { _ => fail BadRepository }
+            return Some(repository_at(real).ok_or(BadRepository)?)
         }
-        if repository_at(at) is Some(_) { fail BadRepository }
+        if may_be_repository(at) { fail BadRepository }
         let above = parent(at) else { return None }
         if above == at || above == "" { return None }
         at = above.to_string()
@@ -295,6 +323,7 @@ impl Loader {
         for entry in read_config(text)? {
             if entry.name == "path" && (entry.section == "include" && entry.part == "" || entry.section == "includeif") {
                 if entry.value is Some(value) && value != "" {
+                    if has_special_start(value) { fail BadConfig }
                     let target = if value.strip_prefix("~/") is Some(rest) && self.home != "" { join(self.home, rest) }
                         else if value.starts_with("~") { fail BadConfig }
                         else { join(parent(path) else { "/" }, value) }
@@ -363,11 +392,111 @@ pub fn safe_git(cwd: str, home: str) -> SafeGit
     git
 }
 
+const MOST_INDEX_BYTES: u64 = 67108864
+const PLAIN_SECTIONS: [str; 5] = ["advice", "color", "column", "gitflow", "status"]
+const LARGE_FILES: [str; 4] = ["clean=git-lfs clean -- %f", "smudge=git-lfs smudge -- %f", "process=git-lfs filter-process", "required=true"]
+const PLAIN_SETTINGS: [str] = [
+    "core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode", "core.symlinks",
+    "core.autocrlf", "core.eol", "core.safecrlf", "core.longpaths", "core.quotepath", "core.untrackedcache", "core.sparsecheckout", "core.sparsecheckoutcone",
+    "core.compression", "core.abbrev", "core.hidedotfiles", "core.protectntfs", "core.protecthfs", "core.trustctime", "core.checkstat", "core.preloadindex",
+    "core.commitgraph", "core.multipackindex", "core.fscache", "core.commentchar", "http.postbuffer", "http.version", "http.lowspeedlimit", "http.lowspeedtime",
+    "extensions.objectformat", "extensions.partialclone", "extensions.refstorage", "extensions.worktreeconfig",
+    "remote.url", "remote.pushurl", "remote.fetch", "remote.push", "remote.tagopt", "remote.prune", "remote.prunetags", "remote.mirror", "remote.gh-resolved",
+    "remote.promisor", "remote.partialclonefilter", "remote.skipdefaultupdate", "remote.skipfetchall", "remote.pushdefault",
+    "branch.remote", "branch.pushremote", "branch.merge", "branch.rebase", "branch.description", "branch.autosetuprebase", "branch.autosetupmerge",
+    "branch.vscode-merge-base", "branch.gh-merge-base", "branch.github-pr-owner-number", "branch.sort",
+    "user.name", "user.email", "user.signingkey", "user.useconfigonly", "commit.gpgsign", "tag.gpgsign", "tag.sort",
+    "pull.rebase", "pull.ff", "push.default", "push.autosetupremote", "push.followtags", "fetch.prune", "fetch.prunetags", "fetch.parallel",
+    "init.defaultbranch", "merge.ff", "merge.conflictstyle", "rebase.autostash", "rebase.autosquash", "rerere.enabled", "rerere.autoupdate",
+    "diff.algorithm", "diff.renames", "diff.renamelimit", "diff.colormoved", "diff.noprefix", "diff.mnemonicprefix",
+    "lfs.repositoryformatversion", "lfs.access", "lfs.locksverify",
+]
+const RUNNING_HOOKS: [str; 3] = ["post-index-change", "reference-transaction", "pre-auto-gc"]
+
+fn is_plain_entry(entry: Entry) -> bool
+    needs Alloc
+{
+    if PLAIN_SECTIONS.contains(entry.section) { return true }
+    let value = entry.value.clone().or("")
+    if entry.section == "core" && entry.name == "fsmonitor" { return value.eq_ignore_case("false") }
+    if entry.section == "filter" && entry.part == "lfs" { return LARGE_FILES.contains("{entry.name}={value}") }
+    if !PLAIN_SETTINGS.contains("{entry.section}.{entry.name}") { return false }
+    let names_place = entry.name == "url" || entry.name == "pushurl" || entry.name == "remote" || entry.name == "pushremote" || entry.name == "pushdefault" || entry.name == "partialclone"
+    !names_place || !value.starts_with("-") && !names_helper(value)
+}
+
+fn starts_no_hook(folder: str) -> bool
+    needs Alloc, Fs
+{
+    for hook in RUNNING_HOOKS { if Fs.exists(join(folder, hook)) { return false } }
+    true
+}
+
+fn names_quiet_hooks(entry: Entry, own: str) -> bool
+    needs Alloc, Fs
+{
+    let path = entry.value.clone().or("")
+    if entry.section != "core" || entry.name != "hookspath" || path == "" || path.starts_with("~") || has_special_start(path) { return false }
+    if is_absolute(path) { return starts_no_hook(path) }
+    let root = own.strip_suffix("/.git") else { return false }
+    starts_no_hook(normalize(join(root, path)))
+}
+
+fn is_empty_folder(path: str) -> bool
+    needs Alloc, Fs
+{
+    if !Fs.exists(path) { return true }
+    let names = Fs.list(path) catch { _ => return false }
+    names.is_empty()
+}
+
+fn holds_no_repositories(index: str) -> bool
+    needs Alloc, Fs
+{
+    if !Fs.exists(index) { return true }
+    let info = Fs.info(index) catch { _ => return false }
+    if info.kind != FileKind.Regular || info.size > MOST_INDEX_BYTES { return false }
+    let file = Fs.open(index) catch { _ => return false }
+    defer Fs.close(move file)
+    let bytes = Fs.read_bytes(file) catch { _ => return false }
+    if !bytes.as_slice().starts_with(b"DIRC") { return false }
+    var i = 0usize
+    while i + 4 <= bytes.len {
+        if bytes[i + 2] == 0xe0 && bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 3] == 0 { return false }
+        if bytes[i] == b'l' && bytes[i + 1] == b'i' && bytes[i + 2] == b'n' && bytes[i + 3] == b'k' && i + 28 <= bytes.len && bytes[i + 4] == 0 && bytes[i + 5] == 0 { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn repository_starts_nothing(cwd: str, home: str) -> bool
+    needs Alloc, Fs
+{
+    if !is_absolute(cwd) { return false }
+    let start = Fs.real_path(cwd) catch {
+        NotFound => return true
+        _ => return false
+    }
+    let looked = find_repository(start) catch { _ => return false }
+    let found = looked else { return true }
+    var own = Loader { home: home.to_string() }
+    for path in [join(found.common, "config"), join(found.common, "config.worktree"), join(found.own, "config.worktree")] {
+        own.load(path, false, 0) catch { _ => return false }
+    }
+    for entry in own.entries {
+        let is_include = entry.name == "path" && (entry.section == "include" || entry.section == "includeif")
+        if !is_include && !is_plain_entry(entry) && !names_quiet_hooks(entry, found.own) { return false }
+    }
+    if !starts_no_hook(join(found.common, "hooks")) { return false }
+    for folder in ["modules", "remotes", "branches"] { if !is_empty_folder(join(found.common, folder)) { return false } }
+    holds_no_repositories(join(found.own, "index"))
+}
+
 pub fn git_words(git: SafeGit, action: str) -> Vec<String>
     needs Alloc
 {
     var words: Vec<String> = []
-    for w in [git.program.as_str(), "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"] {
+    for w in [git.program.as_str(), "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false", "-c", "format.pretty=medium"] {
         words.push(w.to_string())
     }
     for name in git.filters {
@@ -457,4 +586,64 @@ test "filters and hooks of a repository are found, also in what it includes" {
     expect try safe_git(root, top) is Err(BadConfig)
     Fs.write_text(join(tree, ".git"), "not a pointer\n")?
     expect try safe_git(tree, top) is Err(BadRepository)
+}
+
+test "only a repository that starts no program of its own is free of a review" {
+    let top = Fs.create_temporary_dir("gitplain")?
+    defer (Fs.remove_all(top) catch { _ => {} })
+    let root = join(top, "repo")
+    expect repository_starts_nothing(top, top)
+    repository(root)?
+    let config = join(root, ".git/config")
+    let plain = "[core]\n\tbare = false\n\tfsmonitor = false\n[remote \"origin\"]\n\turl = https://example.com/a.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n[user]\n\tname = a\n"
+    Fs.write_text(config, plain)?
+    expect repository_starts_nothing(root, top)
+    for line in [
+        "[core]\nfsmonitor = /x", "[core]\nfsmonitor", "[core]\npager = /x", "[core]\nsshCommand = /x", "[core]\ngitProxy = /x", "[core]\naskPass = /x",
+        "[core]\nalternateRefsCommand = /x", "[core]\nworktree = /x", "[filter \"x\"]\nclean = /x", "[filter \"x\"]\nprocess = /x", "[filter \"x\"]\nsmudge = /x",
+        "[diff]\nexternal = /x", "[diff \"x\"]\ntextconv = /x", "[diff \"x\"]\ncommand = /x", "[pager]\nstatus = /x", "[credential]\nhelper = /x", "[credential \"https://a\"]\nhelper = /x",
+        "[remote \"origin\"]\nuploadpack = /x", "[remote \"origin\"]\nvcs = x", "[remote \"o\"]\nurl = ext::sh -c x", "[branch \"main\"]\nremote = ext::x", "[url \"ext::x\"]\ninsteadOf = https://",
+        "[protocol \"ext\"]\nallow = always", "[gc]\nrecentObjectsHook = /x", "[hook \"x\"]\ncommand = /x", "[include]\npath = ../missing-is-fine\n[alias]\nstatus = !x", "[gpg]\nprogram = /x", "[broken",
+        "[lfs \"customtransfer.x\"]\npath = /x",
+    ] {
+        Fs.write_text(config, "{plain}{line}\n")?
+        if repository_starts_nothing(root, top) { expect line == "needs a review" }
+    }
+    Fs.write_text(config, "{plain}[include]\npath = more\n")?
+    expect repository_starts_nothing(root, top)
+    Fs.write_text(join(root, ".git/more"), "[core]\nfsmonitor = /x\n")?
+    expect !repository_starts_nothing(root, top)
+    Fs.write_text(config, plain)?
+    Fs.create_dirs(join(root, ".git/hooks"))?
+    Fs.write_text(join(root, ".git/hooks/pre-commit"), "x")?
+    expect repository_starts_nothing(root, top)
+    Fs.write_text(join(root, ".git/hooks/post-index-change"), "x")?
+    expect !repository_starts_nothing(root, top)
+    Fs.remove(join(root, ".git/hooks/post-index-change"))?
+    Fs.write_text(config, "{plain}[core]\nhooksPath = .husky/_\n[filter \"lfs\"]\nclean = git-lfs clean -- %f\nprocess = git-lfs filter-process\nrequired = true\n")?
+    expect repository_starts_nothing(root, top)
+    Fs.create_dirs(join(root, ".husky/_"))?
+    Fs.write_text(join(root, ".husky/_/reference-transaction"), "x")?
+    expect !repository_starts_nothing(root, top)
+    for line in ["[core]\nhooksPath = ~/x", "[core]\nhooksPath = %(prefix)/x", "[include]\npath = %(prefix)/x", "[include]\npath = :(optional)x"] {
+        Fs.write_text(config, "{plain}{line}\n")?
+        expect !repository_starts_nothing(root, top)
+    }
+    Fs.write_text(config, plain)?
+    let head = join(root, ".git/HEAD")
+    Fs.write_text(head, "ref: refs/heads/main{"\n".repeat(5000)}")?
+    expect !repository_starts_nothing(root, top) && try safe_git(root, top) is Err(BadRepository)
+    Fs.remove(head)?
+    Fs.create_link(head, "refs/heads/main")?
+    expect !repository_starts_nothing(root, top) && try safe_git(root, top) is Err(BadRepository)
+    Fs.remove(head)?
+    Fs.write_text(head, "ref: refs/heads/main\n")?
+    Fs.write_text(config, plain)?
+    Fs.replace(join(root, ".git/index"), b"DIRC\x00\x00\x00\x02\x00\x00\x81\xa4")?
+    expect repository_starts_nothing(root, top)
+    Fs.replace(join(root, ".git/index"), b"DIRC\x00\x00\x00\x02\x00\x00\xe0\x00")?
+    expect !repository_starts_nothing(root, top)
+    Fs.remove(join(root, ".git/index"))?
+    Fs.create_dirs(join(root, ".git/modules/x"))?
+    expect !repository_starts_nothing(root, top)
 }

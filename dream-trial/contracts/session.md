@@ -159,10 +159,10 @@ What the turn loop calls, in this order: begin_turn, note_model_call after each 
     pub fn name_after_turn(mut session: Session, prompt: str, pictures: bool) needs Alloc, Fs, Io, Clock fails StoreTrouble
     pub fn note_running(mut session: Session, reply: Reply, calls: [ToolCall]) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord], next: Option<str> = None, open: Option<ToolCall> = None) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
-    pub fn save_steering(mut session: Session, text: str, input: Option<u64> = None) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn save_steering(mut session: Session, text: str, input: Option<u64> = None, said: str = "") needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn cancelling(mut session: Session) needs Alloc, Fs, Io, Clock fails StoreTrouble
     pub fn finish_turn(mut session: Session, reply: Reply, files: [SavedFile], times: Option<TurnTimes>, answered: bool = true) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
-    pub fn interrupt_turn(mut session: Session, failed: bool, partial: str, files: [SavedFile], times: Option<TurnTimes>) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn interrupt_turn(mut session: Session, failed: bool, partial: str, files: [SavedFile], times: Option<TurnTimes>, output: Option<KeptOutput> = None) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn drop_turn(mut session: Session) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn save_compaction(mut session: Session, made: Compaction) needs Alloc, Fs, Io, Clock fails StoreTrouble
     pub fn set_prefs(mut session: Session, provider: str, model: str, effort: str, fast: bool) needs Alloc, Fs, Io, Clock fails StoreTrouble

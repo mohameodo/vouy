@@ -46,7 +46,7 @@ const MOST_QUERY_SHOWN: usize = 60
 pub fn title(arguments: str) -> String
     needs Alloc
 {
-    let wish = (try read_wish(arguments)) else { return "Reading" }
+    let wish = (try read_wish(arguments)) else { return "Reading saved output" }
     match wish {
         Search(_) => "Searching earlier conversation"
         Pictures(_) => "Reloading saved images"

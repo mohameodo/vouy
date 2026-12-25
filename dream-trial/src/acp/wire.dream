@@ -32,6 +32,7 @@ pub struct Wire {
     desk: Cell<Desk>
     slots: Vec<Channel<Reply>>
     notices: Cell<bool>
+    children: Cell<bool>
     asks: Cell<String>
 }
 
@@ -100,7 +101,7 @@ impl Wire {
     {
         var slots: Vec<Channel<Reply>> = []
         for _ in 0..MOST_REQUESTS { slots.push(Channel.new(2)) }
-        Wire { out: Channel.new(1024), desk: Cell.of(Desk {}), move slots, notices: Cell.of(false), asks: Cell.of("".to_string()) }
+        Wire { out: Channel.new(1024), desk: Cell.of(Desk {}), move slots, notices: Cell.of(false), children: Cell.of(false), asks: Cell.of("".to_string()) }
     }
     pub fn lines(self) -> view Channel<String> { self.out }
     pub fn take_asks(self, move modes: String)
@@ -117,6 +118,16 @@ impl Wire {
         needs Io
     {
         self.notices.with(|mut n| n = wanted)
+    }
+    pub fn show_children(self)
+        needs Io
+    {
+        self.children.with(|mut c| c = true)
+    }
+    pub fn shows_children(self) -> bool
+        needs Io
+    {
+        self.children.look(|c| c)
     }
     pub fn answered(self, id: i64, move reply: Reply)
         needs Alloc, Io

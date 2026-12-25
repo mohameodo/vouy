@@ -455,11 +455,12 @@ impl State {
         let was: Option<Work> = self.kids[at].work.clone()
         self.kids[at].work = None
         self.kids[at].last = Some(outcome)
-        if facts.owes != Some(true) { return }
+        let by = if facts.by is Some(by) { by } else if was is Some(work) { work.by } else { Parent }
+        let owes = facts.owes.or((outcome == Interrupted || outcome == Lost) && reportable(self.kids[at].rule, by, outcome, false))
+        if !owes { return }
         for work in root.delivered { if work == record.work { return } }
         let failure: Option<str> = if facts.failure is Some(why) { Some(why.as_str()) } else { None }
         let text = text_of(last_text, record.child)
-        let by = if facts.by is Some(by) { by } else if was is Some(work) { work.by } else { Parent }
         let report = Report {
             agent: self.kids[at].agent.clone(), child: record.child.clone(), work: record.work.clone(), outcome,
             output: output_of(outcome, text, failure, facts.cause, []), by, cause: facts.cause, idle: true

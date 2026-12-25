@@ -2,6 +2,7 @@ use acp.updates
 use acp.updates.Card
 use core.conversation.{Picture, ToolCall}
 use json.tree.{read_tree, Tree}
+use mcp.words
 use session.files.StoreTrouble
 use session.fold.{Reason, Record}
 use session.journal.{begin_turn, CallRecord, finish_turn, interrupt_turn, note_running, Opening, Reply, save_steering, save_step}
@@ -172,11 +173,27 @@ pub fn result_text(name: str, result: SavedResult) -> String
     first_bytes(text, MOST_SHOWN_BYTES).to_string()
 }
 
+fn person_text(name: str, shown_name: str, result: SavedResult) -> String
+    needs Alloc
+{
+    if result.failed && result.text.starts_with("Unsupported tool: {name}") && words.missing(name) is Some(text) { return move text }
+    if result.failed && name == "toolbox" && shown_name != name && result.text.starts_with("No tool named {shown_name} is in the toolbox") { return words.missing_carried(shown_name) }
+    result_text(name, result)
+}
+
+test "a tool that nobody has is told in the words of the person" {
+    expect person_text("mcp_a_b", "mcp_a_b", SavedResult { call_id: "c", name: "x", shown: "", failed: true, text: "Unsupported tool: mcp_a_b" }) == "vouy can't find A to b."
+    expect person_text("nope", "nope", SavedResult { call_id: "c", name: "x", shown: "", failed: true, text: "Unsupported tool: nope" }) == "Unsupported tool: nope"
+    expect person_text("toolbox", "nosuch", SavedResult { call_id: "c", name: "x", shown: "", failed: true, text: "No tool named nosuch is in the toolbox. Use toolbox search to find it." }) == "vouy has no tool named nosuch."
+}
+
 fn show_call(mut sheet: Sheet, call: ToolCall, result: Option<SavedResult>)
     needs Alloc, CallFaces
 {
-    sheet.plain(updates.tool_started(CallFaces.card(call.id, call.name, call.arguments)))
-    if result is Some(done) { sheet.plain(updates.tool_ended(call.id, done.failed, result_text(call.name, done))) }
+    let card = CallFaces.card(call.id, call.name, call.arguments)
+    let text = if result is Some(done) { person_text(call.name, card.name, done) } else { "" }
+    sheet.plain(updates.tool_started(card))
+    if result is Some(done) { sheet.plain(updates.tool_ended(call.id, done.failed, text, "", call.name == "shell")) }
 }
 
 fn show_steering(mut sheet: Sheet, one: Steering, agent: bool)
@@ -263,12 +280,12 @@ fn region_of(folder: str, bytes: [u8], from: u64, stop: u64, agent: bool) -> Reg
     needs Alloc, Fs, CallFaces
 {
     let end = if stop as usize > bytes.len { bytes.len } else { stop as usize }
-    let read = passage(folder, bytes, from as usize, end)
+    var read = passage(folder, bytes, from as usize, end)
     var shown: Vec<Shown> = []
-    for turn in read.turns {
+    for turn in replace(mut read.turns, []) {
         var sheet = Sheet { base: "{folder}:{turn.number}" }
         show_turn(mut sheet, turn, agent)
-        for one in sheet.all { shown.push(one.clone()) }
+        for one in move sheet.all { shown.push(move one) }
     }
     for at in 1..shown.len {
         if !shown[at].message.is_empty() && shown[at - 1].message == shown[at].message { shown[at - 1].joins = true }
@@ -330,7 +347,7 @@ fn gather(folder: str, bytes: [u8], end: Place, from: Option<PageCursor>, limit:
         start = Place { offset: cursor.offset, seq: cursor.seq }
         if cursor.part > 0 {
             let region = region_of(folder, bytes, cursor.offset, stop, agent)
-            var shown = region.shown.clone()
+            var shown = move region.shown
             if (shown.len as u64) < cursor.part { return Page { damaged: true } }
             shown.truncate(cursor.part as usize)
             total = shown.len
@@ -358,17 +375,17 @@ fn gather(folder: str, bytes: [u8], end: Place, from: Option<PageCursor>, limit:
             break
         }
         total += region.shown.len
-        regions.push(region.shown.clone())
+        regions.push(move region.shown)
         stop = start.offset
     }
     var all: Vec<Shown> = []
-    while regions.pop() is Some(shown) { for one in shown { all.push(one.clone()) } }
+    while regions.pop() is Some(shown) { for one in move shown { all.push(move one) } }
     let cut = all.len -| limit
     if cut > 0 || (!page.damaged && !top) {
         page.above = Some(PageCursor { offset: start.offset, seq: start.seq, part: cut as u64, end: end.offset, end_seq: end.seq })
     }
     if all.len > cut && all.last() is Some(one) { page.continues = one.joins }
-    for one in all.iter().skip(cut) { page.updates.push(one.json.clone()) }
+    for (at, one) in (move all).into_iter().enumerate() { if at >= cut { page.updates.push(move one.json) } }
     page
 }
 

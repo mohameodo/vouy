@@ -131,6 +131,7 @@ def nothing_is_written_to_the_workspace(world):
     session = world.session()
     world.script(Reply(text="One answer."))
     ended(session.ask(TASK))
+    equal(len(world.provider.requests), 1, "the prompt reaches the model")
     session.engine.close()
     equal(list(world.workspace.iterdir()), [], "files in the workspace")
 

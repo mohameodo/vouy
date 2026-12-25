@@ -2,7 +2,8 @@ use auth.web.{RealWeb, Web}
 use cli.arguments.{asks_help, closest, shown}
 use cli.choose.Chooser
 use cli.desks.ProviderDesk
-use cli.health.{Seat, run_doctor, run_models, run_status, run_usage}
+use cli.health.{Seat, run_doctor, run_models, run_permissions, run_status, run_usage}
+use cli.launch.tells_wrong_flag
 use cli.login.{run_login, run_logout}
 use cli.saved.{run_session, run_sessions}
 use config.command.run_config
@@ -18,11 +19,23 @@ const HELP: str = file_text! { "assets/help/main.txt" }
 const NOT_HERE: str = "this command is not in this engine yet"
 const HELPS: [(str, str)] = [
     ("acp", file_text! { "assets/help/acp.txt" }), ("hook", file_text! { "assets/help/hook.txt" }), ("config", file_text! { "assets/help/config.txt" }), ("status", file_text! { "assets/help/status.txt" }),
-    ("doctor", file_text! { "assets/help/doctor.txt" }), ("usage", file_text! { "assets/help/usage.txt" }), ("models", file_text! { "assets/help/models.txt" }), ("theme", file_text! { "assets/help/theme.txt" }),
+    ("doctor", file_text! { "assets/help/doctor.txt" }), ("usage", file_text! { "assets/help/usage.txt" }), ("models", file_text! { "assets/help/models.txt" }), ("theme", file_text! { "assets/help/theme.txt" }), ("permissions", file_text! { "assets/help/permissions.txt" }),
     ("workspace", file_text! { "assets/help/workspace.txt" }), ("provider", file_text! { "assets/help/provider.txt" }), ("upgrade", file_text! { "assets/help/upgrade.txt" })
 ]
-pub const KNOWN: [str] = ["--help", "--version", "ask", "acp", "sessions", "session", "login", "logout", "mcp", "hook", "config", "status", "doctor", "usage", "models", "help"]
-pub const ELSEWHERE: [str] = ["pr", "issue", "provider", "teams", "credits", "balance", "slack", "permissions", "workspace", "theme", "upgrade", "update", "completion", "mod"]
+pub const KNOWN: [str] = ["--help", "--version", "ask", "acp", "sessions", "session", "login", "logout", "mcp", "hook", "config", "status", "doctor", "usage", "models", "permissions", "help"]
+pub const ELSEWHERE: [str] = ["pr", "issue", "provider", "teams", "credits", "balance", "slack", "workspace", "theme", "upgrade", "update", "completion", "mod", "crew"]
+
+const REMOVED: [(str, str)] = [("resume", "vouy --resume [last|<id>] or vouy session resume [last|<id>]"), ("setup", "vouy login woozlit --api-key")]
+
+fn meant(name: str) -> Option<str>
+    needs Alloc
+{
+    if name == "fork" { return None }
+    if name == "version" { return Some("--version") }
+    var names: Vec<str> = []
+    for list in [KNOWN, ELSEWHERE] { for one in list { if !one.starts_with("-") && one != "mod" && one != "crew" { names.push(one) } } }
+    closest(name, names, if name.len <= 4 { 1 } else { 2 })
+}
 
 pub fn run_command(arguments: [str], workspace: str) -> i32
     needs Alloc, Web, Env, Fs, Io, Clock, Rand, Proc, Net, Out, Err, ServerTrust
@@ -40,7 +53,14 @@ pub fn run_command(arguments: [str], workspace: str) -> i32
     if name == "help" || name == "--help" || name == "-h" { Out.print(HELP); return 0 }
     if asks_help(rest) { for (command, text) in HELPS { if command == name { Out.print(text); return 0 } } }
     if name.trim().is_empty() { Err.println("vouy: the prompt is empty"); return 2 }
-    if rest.len > 0 && !KNOWN.contains(name) && !ELSEWHERE.contains(name) && !name.starts_with("-") {
+    for (gone, instead) in REMOVED { if name == gone { Err.println("vouy: vouy {gone} was removed; use {instead}"); return 2 } }
+    let is_command = KNOWN.contains(name) || ELSEWHERE.contains(name) || name.starts_with("-")
+    if !is_command && meant(name) is Some(near) {
+        Err.println("vouy: unknown command {shown(name)} (did you mean {near}?)")
+        return 2
+    }
+    if !is_command && rest.len > 0 && tells_wrong_flag(rest[0]) { return 2 }
+    if !is_command && rest.len > 0 {
         Err.println("vouy: put the prompt in quotes: vouy \"{shown(arguments.join(" "))}\"")
         return 2
     }
@@ -72,19 +92,21 @@ pub fn run_command(arguments: [str], workspace: str) -> i32
         "status" => run_status(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
         "doctor" => run_doctor(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
         "models" => run_models(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
+        "permissions" => run_permissions(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
         "usage" => run_usage(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
         _ => {
             for other in ELSEWHERE {
                 if other == name { Err.println("vouy {name}: {NOT_HERE}"); return 1 }
             }
-            if closest(name, KNOWN) is Some(near) {
-                Err.println("vouy: unknown command {shown(name)} (did you mean {near}?)")
-                return 2
-            }
             Err.println("vouy requires an interactive terminal (TTY).")
             1
         }
     }
+}
+
+test "a mistyped command gets a hint and a short prompt does not" {
+    expect meant("team") == Some("teams") && meant("statsu") == Some("status") && meant("version") == Some("--version")
+    expect meant("fork") is None && meant("mode") is None && meant("skills") is None && meant("fix") is None
 }
 
 test "version, help, moved and unknown commands" {

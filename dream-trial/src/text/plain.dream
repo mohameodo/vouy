@@ -1,0 +1,109 @@
+fn is_between(byte: u8) -> bool { byte >= 0x20 && byte <= 0x2f }
+
+fn code_end(text: [u8], from: usize) -> usize {
+    if from + 1 >= text.len { return text.len }
+    let kind = text[from + 1]
+    var i = from + 2
+    if is_between(kind) {
+        while i < text.len && is_between(text[i]) { i += 1 }
+        return if i < text.len && text[i] >= 0x30 && text[i] <= 0x7e { i + 1 } else { i }
+    }
+    if kind == b'[' {
+        while i < text.len {
+            if text[i] >= b'@' && text[i] <= b'~' { return i + 1 }
+            i += 1
+        }
+        return text.len
+    }
+    if kind == b']' {
+        while i < text.len {
+            if text[i] == 0x07 { return i + 1 }
+            if text[i] == 0x1b && i + 1 < text.len && text[i + 1] == b'\\' { return i + 2 }
+            i += 1
+        }
+        return text.len
+    }
+    if kind < 0x80 { min(i, text.len) } else { from + 1 }
+}
+
+fn link_target(code: str) -> Option<str> {
+    let body = code.strip_prefix("\x1b]8;")?
+    let inner = if body.strip_suffix("\x07") is Some(rest) { rest } else { body.strip_suffix("\x1b\\").or(body) }
+    let (_, target) = inner.split_once(';')?
+    Some(target)
+}
+
+pub fn without_codes(text: str) -> String
+    needs Alloc
+{
+    let bytes = text.bytes()
+    var out: String = ""
+    var open: str = ""
+    var from = 0usize
+    var i = 0usize
+    while i < bytes.len {
+        if bytes[i] != 0x1b { i += 1; continue }
+        out.push_str(text[from..i])
+        let end = code_end(bytes, i)
+        if link_target(text[i..end]) is Some(target) {
+            if target.is_empty() {
+                if !open.is_empty() { out.push_str("]({open})") }
+                open = ""
+            } else if open.is_empty() {
+                out.push('[')
+                open = target
+            }
+        }
+        i = end
+        from = end
+    }
+    out.push_str(text[from..])
+    if !open.is_empty() { out.push_str("]({open})") }
+    out
+}
+
+pub fn unfinished_tail(bytes: [u8]) -> usize {
+    var back = 1usize
+    while back <= 3 && back <= bytes.len {
+        let byte = bytes[bytes.len - back]
+        if byte & 0xc0 == 0x80 { back += 1; continue }
+        let wanted = if byte >= 0xc0 && byte < 0xe0 { 2 } else if byte >= 0xe0 && byte < 0xf0 { 3 } else if byte >= 0xf0 && byte < 0xf8 { 4 } else { 1 }
+        return if wanted > back { back } else { 0 }
+    }
+    0
+}
+
+pub fn letters_and_escapes(bytes: [u8]) -> String
+    needs Alloc
+{
+    if str.from_utf8(bytes) is Some(text) { return text.to_string() }
+    var out: String = ""
+    var from = 0usize
+    while from < bytes.len {
+        let good = str.from_utf8_prefix(bytes[from..])
+        out.push_str(good)
+        from += good.len
+        if from < bytes.len {
+            out.push_str("\\x{bytes[from]:02x}")
+            from += 1
+        }
+    }
+    out
+}
+
+test "codes leave and links stay as text" {
+    expect without_codes("plain é") == "plain é"
+    expect without_codes("\x1b[31mred\x1b[0m and \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\") == "red and [link](https://example.com)"
+    expect without_codes("Build failed\x1b(B\x1b[m\n") == "Build failed\n"
+    expect without_codes("\x1b]8;id=v-1;https://a.b/c/\x1b\\Zig\x1b]8;;\x1b\\ ready") == "[Zig](https://a.b/c/) ready"
+    expect without_codes("\x1b]8;;https://example.com\x07docs\x1b]8;;\x07") == "[docs](https://example.com)"
+    expect without_codes("\x1b]8;;https://example.com\x1b\\split chunk") == "[split chunk](https://example.com)"
+    expect without_codes("a\x1b") == "a" && without_codes("a\x1bé") == "aé" && without_codes("a\x1b[12") == "a" && without_codes("\x1b]0;title") == ""
+}
+
+test "bytes that are no letters are written as codes" {
+    expect letters_and_escapes([0xff, 0xfe, 0x7a]) == "\\xff\\xfez"
+    expect letters_and_escapes([0x61, 0xd0, 0xaf, 0x62, 0xd0]) == "aЯb\\xd0"
+    expect unfinished_tail([0x61, 0xd0]) == 1 && unfinished_tail([0xf0, 0x9f, 0x98]) == 3
+    expect unfinished_tail([0xc3, 0xa9]) == 0 && unfinished_tail([0xff]) == 0 && unfinished_tail([]) == 0 && unfinished_tail([0x80, 0x80, 0x80, 0x80]) == 0
+}

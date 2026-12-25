@@ -1,4 +1,4 @@
-use permissions.lexer.{Token, is_control_operator, is_redirect, tokens}
+use permissions.lexer.{Token, is_control_operator, tokens}
 
 enum Danger { Discards, Removes }
 
@@ -64,13 +64,26 @@ fn is_assignment(word: str) -> bool {
     true
 }
 
+fn after_starters(all: [Token], from: usize) -> usize {
+    var i = from
+    while i < all.len {
+        let word = all[i].value.as_str()
+        if word != "time" && word != "nohup" && word != "nice" && word != "command" && word != "env" { break }
+        i += 1
+        while i < all.len && (all[i].value.starts_with("-") || word == "env" && is_assignment(all[i].value)) { i += if word == "nice" && all[i].value == "-n" || word == "env" && all[i].value == "-u" { 2 } else { 1 } }
+    }
+    i.min(all.len)
+}
+
 fn danger(all: [Token]) -> Option<Danger> {
     var i = 0usize
     while i < all.len && is_assignment(all[i].value) { i += 1 }
+    i = after_starters(all, i)
     while i < all.len && (all[i].value == "sudo" || all[i].value == "doas") {
         i += 1
         while i < all.len && all[i].value.starts_with("-") { i += if all[i].value == "-u" || all[i].value == "-g" { 2 } else { 1 } }
     }
+    i = after_starters(all, i)
     let name = all.at(i).map(|t| base(t.value))?
     let rest = all[i + 1..]
     if name == "git" { return git_danger(rest) }
@@ -89,11 +102,11 @@ pub fn risk_suffix(command: str) -> String
     if command.contains("$") || command.contains("`") { return String.new() }
     let all = tokens(command) catch { _ => return String.new() }
     var from = 0usize
-    var plain = !command.contains("\n")
+    var plain = true
+    for b in command.bytes() { if b";&|<>\n".contains(b) { plain = false } }
     var i = 0usize
     while i <= all.len {
         let ends = i == all.len || !all[i].quoted && is_control_operator(all[i].value)
-        if i < all.len && !all[i].quoted && (is_redirect(all[i].value) || is_control_operator(all[i].value)) { plain = false }
         if ends {
             match danger(all[from..i]) {
                 Some(Discards) => return " (risk: command may discard version-control state; safer: inspect git status first and revert only the intended files)".to_string()
@@ -105,7 +118,7 @@ pub fn risk_suffix(command: str) -> String
         i += 1
     }
     if !plain || all.len == 0 { return String.new() }
-    let advice = match all[0].value.as_str() {
+    let advice = match all[after_starters(all, 0).min(all.len - 1)].raw.as_str() {
         "cat" | "less" | "more" => " (safer: use read_file for file inspection)"
         "ls" | "find" => " (safer: use glob_files for discovery)"
         "grep" | "egrep" | "fgrep" | "rg" => " (safer: use grep_files for exact local search)"
@@ -127,6 +140,13 @@ test "what a person is told about a risky command" {
         if risk_suffix(command) != "" { expect command == "has no note" }
     }
     expect risk_suffix("cat a") == " (safer: use read_file for file inspection)" && risk_suffix("rg needle src") == " (safer: use grep_files for exact local search)"
+}
+
+test "advice looks at the first word as it is written" {
+    for command in ["'ls'", "\\ls", "\"cat\" a", "'l's", "ls > a", "ls 'a;b'", "time", "ls a && ls b"] { if risk_suffix(command) != "" { expect command == "has no advice" } }
+    for command in ["time ls", "nohup ls", "env A=1 ls", "ls \{a,b\}", "ls"] { if risk_suffix(command) != " (safer: use glob_files for discovery)" { expect command == "has advice" } }
+    for command in ["time rm x", "nohup rm x", "nice -n 5 rm x", "env -u A B=1 rm x", "CI=1 time rm x", "sudo nice rm x", "command rm x"] { if !risk_suffix(command).contains("remove files forcefully") { expect command == "has a note" } }
+    expect risk_suffix("'rm' -rf x").contains("remove files forcefully") && risk_suffix("rm q1; echo x > z").contains("remove files forcefully")
 }
 
 test "notes never panic"(text: str) { let _ = risk_suffix(text) }

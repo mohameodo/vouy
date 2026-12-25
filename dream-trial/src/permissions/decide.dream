@@ -2,11 +2,11 @@ use windows.place.{is_here, reads_the_same_in_powershell}
 use core.toolkit.Need
 use json.tree.{Member, Tree}
 use permissions.ask.Reason
-use permissions.gitsafe.{SafeGit, safe_git}
+use permissions.gitsafe.{SafeGit, repository_starts_nothing, safe_git}
 use permissions.levels.Level
 use permissions.paths.{drafts, is_absent, is_folder, is_guarded, is_inside, is_sensitive, resolved, shown_path}
 use permissions.planner.{hardened, plan}
-use permissions.reversible.is_reversible
+use permissions.reversible.{is_reversible, runs_git}
 use permissions.rules.{Action, Grant, Mode, Rule, domain_of, granted, hides, path_grants, rule, rule_among, rule_for, server_hides, server_rule}
 use permissions.saved.{RuleKind, SavedRule, command_key, saved_answer, tool_key}
 use permissions.strict.strict_tree
@@ -38,6 +38,7 @@ pub struct Case {
     pub terminal_name: Option<String> = None
     pub file_key: Option<Vec<u8>> = None
     pub changes_nothing: bool = false
+    pub no_person: bool = false
 }
 
 @derive(Clone, Debug)
@@ -195,6 +196,12 @@ fn is_plain_run(arguments: str) -> bool
     true
 }
 
+pub fn git_may_start_programs(case: Case) -> bool
+    needs Alloc, Fs
+{
+    if case.need is RunCommand { command, folder } { runs_git(command) && !repository_starts_nothing(folder, case.home) } else { false }
+}
+
 fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdict
     needs Alloc, Fs, Env
 {
@@ -218,7 +225,11 @@ fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdi
         }
     }
     if policy.mode != Mode.Auto { return asking(policy, move grants) }
-    if plain && case.names_clear && (!is_here() || reads_the_same_in_powershell(command)) && is_reversible(command, case.background) { return yes() }
+    if plain && case.names_clear && (!is_here() || reads_the_same_in_powershell(command)) && is_reversible(command, case.background) {
+        if !git_may_start_programs(case) { return yes() }
+        return if policy.can_ask { asking(policy, move grants) } else { no(UnsafeGit) }
+    }
+    if policy.can_ask && !case.no_person && git_may_start_programs(case) { return asking(policy, move grants) }
     Verdict.Review { move grants }
 }
 
@@ -458,6 +469,38 @@ test "commands in each mode" {
     expect decide(danger, alone) == no(NobodyToAsk)
     alone.mode = Mode.Auto
     expect decide(danger, alone) is Review { grants: _ }
+}
+
+test "git asks first where the repository could start a program" {
+    provide Env = FakeEnv { entries: [] }
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        for folder in ["objects", "refs"] { Fs.create_dirs("{root}/.git/{folder}")? }
+        Fs.write_text("{root}/.git/HEAD", "ref: refs/heads/main\n")?
+        fn there(root: str, command: str) -> Case
+            needs Alloc
+        {
+            var case = run_case(command)
+            case.need = Need.RunCommand { command: command.to_string(), folder: root.to_string() }
+            case
+        }
+        var alone = policy_of(Auto, [])
+        alone.can_ask = false
+        let free: [str; 6] = ["git status -- a", "git status 2>&1", "git fetch origin", "git remote -v", "git worktree list", "g'i't status -v && git fetch"]
+        for command in free { expect decide(there(root, command), policy_of(Auto, [])) == yes() }
+        expect decide(there(root, "git add a"), policy_of(Auto, [])) is Review { .. }
+        Fs.write_text("{root}/.git/config", "[core]\nfsmonitor = /x\n")?
+        for command in free {
+            expect decide(there(root, command), policy_of(Auto, [])) is Ask { .. }
+            expect decide(there(root, command), alone) == no(UnsafeGit)
+        }
+        for command in ["git add a", "git diff a", "/usr/bin/git show"] { expect decide(there(root, command), policy_of(Auto, [])) is Ask { .. } }
+        expect decide(there(root, "git status"), policy_of(Auto, [])) is Allow { command: Some(_) }
+        expect decide(there(root, "npm test"), policy_of(Auto, [])) == yes()
+        var headless = there(root, "git add a")
+        headless.no_person = true
+        expect decide(headless, policy_of(Auto, [])) is Review { .. }
+    })?
 }
 
 test "rules and grants for commands" {

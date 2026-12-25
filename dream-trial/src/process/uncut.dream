@@ -1,0 +1,29 @@
+@trusted
+
+use std.task.{hold_cancelling, resume_cancelling}
+use std.time.millis
+
+pub fn uncut<T>(body: fn() -> T) -> T {
+    let cut = hold_cancelling()
+    let result = body()
+    resume_cancelling(cut)
+    move result
+}
+
+fn end_slowly(mut done: bool)
+    needs Io
+    fails Cancelled
+{
+    Io.sleep(millis(500)) else {}
+    uncut(|| {
+        Io.sleep(millis(5)) else { return }
+        done = true
+    })
+    Io.sleep(millis(1))?
+}
+
+test "a stopped task can wait for its last work, and then knows of the stop" {
+    var done = false
+    let end = Io.within(millis(5)) || { end_slowly(mut done)? }?
+    expect done && end is None
+}

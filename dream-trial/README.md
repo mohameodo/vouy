@@ -68,7 +68,7 @@ The second command needs the unpacked app program. It checks that keys come from
 - There is no terminal interface. Without a command, the launcher opens the app.
 - `vouy mcp call` and some commands for the terminal are not there. They say so.
 - `vouy crew` is not there and does not say so clearly. It asks for a terminal. The Crew page of the app works.
-- A command that you stop keeps the output on screen, but the output is not saved with the chat.
+- The output of a command that you stop is saved, and the model can read it. The card of that command is not shown again when the chat is opened later, as in the Zig engine.
 - Dream has no compiler target for Macs with Intel processors.
 - Windows was tried only in Wine, never on a real Windows computer. Interactive terminal sessions were not tried there. See `package/windows/README.txt`.
 - Real providers were not called. All checks use a made-up provider on the same computer.

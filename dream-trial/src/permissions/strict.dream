@@ -1,6 +1,6 @@
 use json.tree.{Tree, read_tree}
 
-fn repeats(tree: Tree) -> bool
+pub fn repeats(tree: Tree) -> bool
     needs Alloc
 {
     match tree {

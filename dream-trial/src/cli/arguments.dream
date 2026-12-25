@@ -27,9 +27,9 @@ fn distance(a: str, b: str) -> Option<usize> {
     Some(before[b.len])
 }
 
-pub fn closest(word: str, names: [str]) -> Option<str> {
+pub fn closest(word: str, names: [str], most: usize = MOST_EDITS) -> Option<str> {
     var best: Option<str> = None
-    var least = MOST_EDITS + 1
+    var least = most + 1
     for name in names {
         let far = distance(word, name) else { continue }
         if far < least {

@@ -4,15 +4,19 @@ use core.toolkit.{Need, Progress, ToolContext, ToolFace, ToolOutput, done, refus
 use json.tree.read_tree
 use process.desk.{Order, Seen, Shells}
 use process.startup.chosen_shell
+use process.uncut.uncut
 use std.alloc.Arena
 use std.os.IoError
 use std.task.Cancelled
 use std.time.{Duration, Instant, millis}
 use std.users.Users
+use text.plain.{letters_and_escapes, unfinished_tail}
 use tools.shell.arguments.{Action, Profile, ShellCall, mend_call, read_call}
 use skills.install
 use tools.shell.report.{Extra, command_result, escaped, has_failed, report}
 
+const LONGEST_SETTLE: Duration = millis(1200)
+const SETTLE_STEP: Duration = millis(5)
 const DESCRIPTION: str = file_text! { "src/tools/shell/description.txt" }
 const DESCRIPTION_ON_WINDOWS: str = file_text! { "src/windows/description.txt" }
 const SCHEMA: str = file_text! { "src/tools/shell/schema.json" }
@@ -207,9 +211,7 @@ fn pass_on(number: u32, mut held: Vec<u8>, is_last: bool)
     if held.is_empty() { return }
     var end = held.len
     if !is_last {
-        var back = 0usize
-        while back < 3 && end > 0 && held[end - 1] & 0xc0 == 0x80 { end -= 1; back += 1 }
-        if end > 0 && held[end - 1] >= 0xc0 { end -= 1 } else { end = held.len }
+        end -= unfinished_tail(held)
         if end == 0 { return }
     }
     var from = 0usize
@@ -218,7 +220,7 @@ fn pass_on(number: u32, mut held: Vec<u8>, is_last: bool)
         while to < end && to > from + 1 && held[to] & 0xc0 == 0x80 { to -= 1 }
         {
             provide Alloc = Arena.new(MOST_UPDATE_BYTES)
-            Progress.output(str.from_utf8_lossy(held[from..to]))
+            Progress.output(letters_and_escapes(held[from..to]))
         }
         from = to
     }
@@ -249,6 +251,19 @@ fn answer(seen: Seen, extra: Extra, is_stop: bool) -> ToolOutput
     ToolOutput { move text, failed: has_failed(seen, is_stop), command_result: command_result(seen) }
 }
 
+fn keep_output(number: u32, session_folder: str)
+    needs Alloc, Io, Fs, Progress, Shells
+{
+    Shells.stop(number, false)
+    let end = Io.now().after(LONGEST_SETTLE)
+    while !Shells.is_over(number) && Io.now() < end { Io.sleep(SETTLE_STEP) else { return } }
+    if !Shells.is_over(number) { return }
+    let seen = Shells.observe(number)
+    var size = 0u64
+    if seen.handle.rsplit_once("-") is Some((_, file)) && file.strip_suffix(".bin") is Some(hash) && try Fs.info("{session_folder}/blobs/{hash}") is Ok(info) { size = info.size }
+    Progress.stopped(if size == 0 { "" } else { seen.handle }, size, command_result(seen).or(""))
+}
+
 fn run_command(context: ToolContext, call: ShellCall) -> ToolOutput
     needs Alloc, Io, Fs, Progress, Shells
     fails Cancelled
@@ -272,6 +287,7 @@ fn run_command(context: ToolContext, call: ShellCall) -> ToolOutput
         Refused(code) => return trouble(code)
     }
     wait_for(number, min(call.wait, LONGEST_RUN_WAIT)) else {
+        uncut(|| keep_output(number, context.session_folder))
         Shells.abandon(number)
         fail Cancelled
     }

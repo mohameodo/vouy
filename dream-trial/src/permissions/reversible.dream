@@ -27,7 +27,7 @@ fn is_version(words: [Token]) -> bool {
     words.len == 1 && (words[0].value == "-v" || words[0].value == "--version")
 }
 
-fn names_helper(value: str) -> bool {
+pub fn names_helper(value: str) -> bool {
     var end = 0usize
     for b in value.bytes() {
         let special = b == b'+' || b == b'-' || b == b'.'
@@ -136,6 +136,13 @@ fn harmless_stage(raw: [Token]) -> bool {
         "vouy" => reads_own_session(words)
         _ => false
     }
+}
+
+pub fn runs_git(command: str) -> bool
+    needs Alloc
+{
+    let all = tokens(command) catch { _ => return true }
+    all.iter().any(|t| t.value == "git" || t.value.ends_with("/git"))
 }
 
 pub fn is_reversible(command: str, background: bool) -> bool

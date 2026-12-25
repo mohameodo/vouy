@@ -1,3 +1,4 @@
+use acp.hidden.shown_input
 use core.conversation.{Picture, TokenUsage, ToolCall}
 use json.tree.{read_tree, quoted}
 use std.json.Writer
@@ -44,18 +45,11 @@ pub struct Card {
     pub tool: String = ""
 }
 
-pub fn raw_input(arguments: str) -> String
-    needs Alloc
-{
-    let tree = read_tree(arguments) else { return "\{\}" }
-    tree.compact()
-}
-
 pub fn tool_started(card: Card) -> String
     needs Alloc
 {
     let origin: String = if card.server.is_empty() { "" } else { ",\"mcp\":\{\"server\":{quoted(card.server)},\"tool\":{quoted(card.tool)}\}" }
-    "\{\"sessionUpdate\":\"tool_call\",\"toolCallId\":{quoted(card.id)},\"name\":{quoted(card.name)},\"title\":{quoted(card.title)},\"kind\":{quoted(card.kind)},\"status\":\"pending\",\"rawInput\":{raw_input(card.input)},\"_meta\":\{\"vouy\":\{\"toolCall\":\{\"internal\":{card.internal}{origin}\}\}\}\}"
+    "\{\"sessionUpdate\":\"tool_call\",\"toolCallId\":{quoted(card.id)},\"name\":{quoted(card.name)},\"title\":{quoted(card.title)},\"kind\":{quoted(card.kind)},\"status\":\"pending\",\"rawInput\":{shown_input(card.name, card.input)},\"_meta\":\{\"vouy\":\{\"toolCall\":\{\"internal\":{card.internal}{origin}\}\}\}\}"
 }
 
 fn text_content(text: str) -> String
@@ -76,18 +70,18 @@ pub fn tool_output(id: str, text: str) -> String
     "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"content\":[{text_content(text)}]\}"
 }
 
-pub fn tool_ended(id: str, failed: bool, text: str, extra: str = "") -> String
+pub fn tool_ended(id: str, failed: bool, text: str, extra: str = "", keeps_empty: bool = false) -> String
     needs Alloc
 {
     let status = if failed { "failed" } else { "completed" }
-    let content: String = if text.is_empty() { "" } else { ",\"content\":[{text_content(text)}]" }
+    let content: String = if text.is_empty() && !keeps_empty { "" } else { ",\"content\":[{text_content(text)}]" }
     "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"status\":\"{status}\"{content}{extra}\}"
 }
 
-pub fn tool_stopped(id: str, text: str) -> String
+pub fn tool_stopped(id: str, text: str, extra: str = "") -> String
     needs Alloc
 {
-    "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"status\":\"failed\",\"content\":[{text_content(text)}]\}"
+    "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"status\":\"failed\",\"content\":[{text_content(text)}]{extra}\}"
 }
 
 pub fn session_info(title: str, updated_at: str) -> String
@@ -173,7 +167,6 @@ test "updates are the shapes of the real engine" {
     expect agent_text("m", "é\"") == "\{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":\{\"type\":\"text\",\"text\":\"é\\\"\"\}\}"
     expect prompt_result("end_turn", TokenUsage {}) == "\{\"stopReason\":\"end_turn\",\"usage\":\{\}\}"
     expect prompt_result("cancelled", TokenUsage { input: Some(3), reasoning: Some(1) }) == "\{\"stopReason\":\"cancelled\",\"usage\":\{\"inputTokens\":3,\"reasoningTokens\":1\}\}"
-    expect raw_input("nope") == "\{\}"
     expect tool_ended("a", false, "ok") == "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"a\",\"status\":\"completed\",\"content\":[\{\"type\":\"content\",\"content\":\{\"type\":\"text\",\"text\":\"ok\"\}\}]\}"
 }
 

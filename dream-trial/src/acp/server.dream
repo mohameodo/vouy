@@ -12,6 +12,7 @@ use acp.updates
 use agents.team.{ChildRunner, Team, TeamWatch, app_request, new_team, serve_team}
 use acp.wire.{Post, ToApp, ToWire, Wire, refuse_text, respond_text}
 use agent.compaction.summary_text
+use agent.call_log.Measure
 use agent.compaction_checkpoint.saved_runtime_context
 use agent.context
 use agent.context.RuntimeState
@@ -25,7 +26,7 @@ use agent.talk
 use agent.talk.{InTalk, Steer, Talk}
 use agent.route.{OnRoute, Route, open_route}
 use agent.title.local_title
-use agent.turn.{TurnEnd, TurnJob, run_turn, stop_name}
+use agent.turn.{TurnEnd, TurnJob, message_id, run_turn, stop_name}
 use core.conversation.{Item, ModelRequest, ToolCall, ToolDefinition, TokenUsage}
 use core.toolkit.{Need, ToolContext, ToolFace}
 use config.home.Home
@@ -41,11 +42,12 @@ use monitor.tides
 use monitor.tides.read_request
 use json.tree.{Tree, TreeError, quoted, read_tree}
 use permissions.decide.Policy
+use permissions.strict.repeats
 use permissions.saved.{EMPTY_RULES, read_saved}
 use permissions.rules.{Mode, Rule, read_rules}
 use skills.rules.skill_rules
 use session.catalog.{Cursor, list}
-use session.files.StoreTrouble
+use session.files.{NOT_SAVED, StoreTrouble, fault_line, is_on_read_only_disk, valid_id}
 use session.journal
 use session.pages
 use session.pages.CallFaces
@@ -132,7 +134,7 @@ fn read_lines(input: File, events: Channel<Event>)
                 dropping = false
             } else {
                 let line = str.from_utf8(held[..end]).or("not text").to_string()
-                if !line.trim().is_empty() { events.send(Line(move line)) else {} }
+                if !line.is_empty() && line != "\r" { events.send(Line(move line)) else {} }
             }
             held.drain_front(end + 1)
         }
@@ -184,9 +186,9 @@ fn stop_prompt(hall: Hall from Alloc, app: App, place: Place, move running: Runn
     if app.open is Some(open) { hall.common.calls.stop(open.id) }
     Io.cancel(work)
     if try Io.wait(move work) is Ok(_) { return }
-    hall.seat.talk.with(|mut t| talk.stop_turn(mut t))
+    hall.seat.talk.with(|mut t| if answer { talk.stop_turn(mut t) } else { talk.leave_turn(mut t) })
     if app.open is Some(open) { Team.prompt_cancelled(open.id) }
-    end_steering(hall)
+    end_steering(hall, answer)
     if !answer { return }
     if app.open is Some(open) {
         let hooks = open_hooks(hall, place, open)
@@ -215,7 +217,6 @@ fn check_target(app: App, params: Tree)
     fails Refusal
 {
     if params.is_nothing() { fail bad("Missing params") }
-    if !params.is_object() { fail bad("Invalid params") }
     let own: str = if app.open is Some(open) { open.id } else { fail bad("No active session") }
     let id = params.text_at("sessionId") else { fail bad("Missing sessionId") }
     if id != own { fail bad("Session is not active") }
@@ -382,8 +383,14 @@ fn store_refusal(trouble: StoreTrouble) -> Refusal
             refusal(INTERNAL, "Session is busy", holder)
         }
         Corrupt { .. } => refusal(INTERNAL, "Session could not be loaded")
-        _ => refusal(INTERNAL, "Session could not be loaded: {trouble}")
+        _ => refusal(INTERNAL, fault_line("Session could not be loaded", trouble))
     }
+}
+
+fn with_disk(trouble: StoreTrouble, path: str) -> StoreTrouble
+    needs Alloc, Fs
+{
+    if trouble is Failed { .. } && is_on_read_only_disk(path) { StoreTrouble.Failed { why: "the disk is read-only" } } else { trouble.clone() }
 }
 
 fn save_choice(mut t: Talk, settings: Settings, choice: Choice)
@@ -451,15 +458,31 @@ fn client_words(params: Tree) -> String
     words.or("")
 }
 
-fn connect_servers(hall: Hall, place: Place, id: str, folder: str, params: Tree)
-    needs Alloc, Io, Fs, Env
-    fails Refusal
+fn server_setup(hall: Hall, place: Place, id: str, folder: str, params: Tree) -> SessionSetup
+    needs Alloc, Io
 {
     var reserved: Vec<String> = []
     for name in front_names() { reserved.push(name.to_string()) }
     for name in behind_names() { reserved.push(name.to_string()) }
     let given: String = if params.get("mcpServers") is Some(list) && !list.is_nothing() { list.compact() } else { "" }
-    hub.open_session(hall.common.hub, SessionSetup { session: id.to_string(), workspace: folder.to_string(), home: place.home.root.clone(), user_home: place.home.home.clone(), servers: move given, asks: hall.wire.asked_modes(), move reserved }) catch {
+    SessionSetup { session: id.to_string(), workspace: folder.to_string(), home: place.home.root.clone(), user_home: place.home.home.clone(), servers: move given, asks: hall.wire.asked_modes(), move reserved }
+}
+
+fn check_servers(setup: SessionSetup)
+    needs Alloc, Fs, Env
+    fails Refusal
+{
+    let _ = hub.read_servers(setup) catch {
+        Params(text) => fail bad(text)
+        Stopped => fail refusal(INTERNAL, "The MCP servers could not be started")
+    }
+}
+
+fn connect_servers(hall: Hall, place: Place, id: str, folder: str, params: Tree)
+    needs Alloc, Io, Fs, Env
+    fails Refusal
+{
+    hub.open_session(hall.common.hub, server_setup(hall, place, id, folder, params)) catch {
         Params(text) => fail bad(text)
         Stopped => fail refusal(INTERNAL, "The MCP servers could not be started")
     }
@@ -469,6 +492,7 @@ fn open_new(hall: Hall, place: Place, params: Tree) -> Open
     needs Alloc, Io, Fs, Env, Clock, Rand
     fails Refusal
 {
+    if params.is_nothing() { fail bad("Missing params") }
     let client = client_words(params)?
     let folder = folder_of(params, place.launch)?
     let settings = read_settings(place, folder)?
@@ -519,6 +543,28 @@ struct Reopened {
     paged: bool = false
 }
 
+fn undelivered_text(waiting: [(u64, String)]) -> String
+    needs Alloc
+{
+    var out: String = if waiting.len == 1 { "1 prompt you sent before vouy stopped was not delivered:" } else { "{waiting.len} prompts you sent before vouy stopped were not delivered:" }
+    for one in waiting {
+        out.push_str("\n\n")
+        out.push_str(one.1)
+    }
+    out
+}
+
+test "prompts that never reached the model come back in words" {
+    expect undelivered_text([(3, "first")]) == "1 prompt you sent before vouy stopped was not delivered:\n\nfirst"
+    expect undelivered_text([(3, "a"), (4, "b")]) == "2 prompts you sent before vouy stopped were not delivered:\n\na\n\nb"
+}
+
+fn facts_in(log: [u8]) -> (Vec<String>, Option<Measure>)
+    needs Alloc
+{
+    (delivered_works(log), talk.measured_in(log))
+}
+
 fn open_saved(hall: Hall, place: Place, params: Tree, shows: bool, paged: bool) -> Reopened
     needs Alloc, Io, Fs, Env, Clock, Rand
     fails Refusal
@@ -537,13 +583,16 @@ fn open_saved(hall: Hall, place: Place, params: Tree, shows: bool, paged: bool) 
     let client = client_words(params)?
     let store = Store.at(place.home.home, place.pid)
     if !store.exists(id) { fail bad("Session not found") }
-    let session = store.open(id, Host.Acp) catch { e => fail store_refusal(e) }
+    check_servers(server_setup(hall, place, id, folder, params))?
+    hall.seat.talk.with(|mut t| if t.session is Some(own) && own.id == id { talk.close(mut t) })
+    var session = store.open(id, Host.Acp) catch { e => fail store_refusal(with_disk(e, store.folder(id))) }
     let problem: Option<String> = if chosen_before(session, settings) is Some(old) && binding_problem(settings, old.provider, binding_of(session)) is Some(text) { Some(text.to_string()) } else { None }
     if problem is Some(text) {
         var unread = move session
         unread.close() else {}
         fail refusal(INVALID_REQUEST, text)
     }
+    let (delivered, measured) = facts_in(session.log() else { [] })
     let history = restore(session) catch {
         e => {
             var unread = move session
@@ -566,22 +615,29 @@ fn open_saved(hall: Hall, place: Place, params: Tree, shows: bool, paged: bool) 
     var damaged = false
     if shows {
         provide CallFaces = SavedCards {}
-        let page = pages.newest(session, if paged { pages.PAGE_UPDATES } else { usize.MAX }) catch {
+        var page = pages.newest(session, if paged { pages.PAGE_UPDATES } else { usize.MAX }) catch {
             e => {
                 var unread = move session
                 unread.close() else {}
                 fail store_refusal(e)
             }
         }
-        out = page.updates.clone()
+        out = replace(mut page.updates, [])
         if paged {
             above = if page.above is Some(cursor) { Some(cursor.json()) } else { None }
             damaged = page.damaged
         }
     }
-    connect_servers(hall, place, id, folder, params)?
-    if gone { news.push(updates.notice("warning", "The folder of this chat does not exist any more. It is open in {folder}.")) }
-    if session.title() is Some(title) { news.push(updates.session_info(title, stamp(Clock.time()))) }
+    if try connect_servers(hall, place, id, folder, params) is Err(no) {
+        var unread = move session
+        unread.close() else {}
+        fail move no
+    }
+    talk.name_from_history(mut session, history)
+    if gone { news.push(updates.agent_text(message_id(), "{params.text_at("cwd").or("The folder of this chat")} no longer exists · this session now works in {folder}")) }
+    if session.title() is Some(title) { news.push(updates.session_info(title, stamp(if session.updated > 0 { Time { seconds: (session.updated / 1000) as i64, nanos: 0 } } else { Clock.time() }))) }
+    let waiting = session.waiting_inputs()
+    if !waiting.is_empty() { news.push(updates.agent_text(message_id(), undelivered_text(waiting))) }
     let provider = provider_json(settings, choice.provider)
     let summary: Option<String> = match history.summary { Some(saved) => Some(saved.text.clone()), None => None }
     let compactions = if history.summary is Some(saved) { saved.count as usize } else { 0 }
@@ -589,11 +645,12 @@ fn open_saved(hall: Hall, place: Place, params: Tree, shows: bool, paged: bool) 
     let items = talk.with_notes(items_of(history, provider, choice.model, match shown { Some(text) => Some(text.as_str()), None => None }))
     let starts = talk.find_starts(items, history)
     let records = saved_records(session)
-    let delivered = delivered_works(session.log() else { [] })
     hall.seat.talk.with(|mut t| {
         talk.close(mut t)
         t = Talk { session: Some(move session), move items, words: talk.saved_words(history, starts), words_gone: talk.words_before(history), move starts, move summary, compactions, move records, move delivered, title_asked: true, move provider, connection: choice.provider.clone(), model: choice.model.clone() }
         talk.recall(mut t, history)
+        t.calls.measured = measured.clone()
+        if !waiting.is_empty() { talk.withdraw(mut t, waiting.iter().map(|one| one.0).collect()) }
     })
     hall.seat.chat.with(|mut c| c = Chat {})
     hall.lent.with(|mut all| all.clear())
@@ -606,18 +663,21 @@ fn list_text(place: Place, params: Tree) -> String
     needs Alloc, Io, Fs, Clock
     fails Refusal
 {
+    if !params.is_object() && !params.is_nothing() { fail bad("Invalid params") }
     var place_asked: String = ""
     var folder: Option<str> = None
     if params.get("cwd") is Some(value) && !value.is_nothing() {
-        place_asked = forward(value.text() else { fail bad("cwd must be a string") })
-        if !is_rooted(place_asked) { fail bad("cwd must be an absolute path") }
+        place_asked = forward(value.text() else { fail bad("Invalid params") })
+        if !is_rooted(place_asked) { fail bad("Invalid params") }
         folder = Some(place_asked)
     }
     var after: Option<Cursor> = None
     if params.get("cursor") is Some(value) && !value.is_nothing() {
-        let text = value.text() else { fail bad("Invalid cursor") }
-        let (time, id) = text.split_once(':') else { fail bad("Invalid cursor") }
-        let updated = time.to_u64() else { fail bad("Invalid cursor") }
+        let text = value.text() else { fail bad("Invalid params") }
+        let place = text.strip_prefix("v1:") else { fail bad("Invalid params") }
+        let (time, id) = place.split_once(':') else { fail bad("Invalid params") }
+        let updated = time.to_u64() else { fail bad("Invalid params") }
+        if !valid_id(id) { fail bad("Invalid params") }
         after = Some(Cursor { updated, id: id.to_string() })
     }
     let store = Store.at(place.home.home, place.pid)
@@ -627,7 +687,7 @@ fn list_text(place: Place, params: Tree) -> String
         let title: String = if row.title is Some(text) { ",\"title\":{quoted(text)}" } else { "" }
         rows.push("\{\"sessionId\":{quoted(row.id)},\"cwd\":{quoted(as_known_here(row.workspace))}{title},\"updatedAt\":\"{stamp(Time { seconds: (row.updated / 1000) as i64, nanos: 0 })}\"\}")
     }
-    let next: String = if listing.next is Some(cursor) { ",\"nextCursor\":{quoted("{cursor.updated}:{cursor.id}")}" } else { "" }
+    let next: String = if listing.next is Some(cursor) { ",\"nextCursor\":{quoted("v1:{cursor.updated}:{cursor.id}")}" } else { "" }
     "\{\"sessions\":[{rows.join(",")}]{next}\}"
 }
 
@@ -635,7 +695,7 @@ fn set_option(hall: Hall, place: Place, shelf: Shelf, mut app: App, params: Tree
     needs Alloc, Keys, Client, Io, Fs, Env, Clock, Rand, Net, Proc
     fails Refusal
 {
-    if !params.is_object() { fail bad("Params must be object") }
+    if !params.is_object() && !params.is_nothing() { fail bad("Params must be object") }
     check_target(app, params)?
     let id = params.text_at("configId") else { fail bad("Missing configId") }
     let given = params.get("value") else { fail bad("Missing value") }
@@ -667,10 +727,20 @@ fn set_option(hall: Hall, place: Place, shelf: Shelf, mut app: App, params: Tree
             show(open.id, shown)
             if context is Some(text) { hall.seat.talk.with(|mut t| t.items.push(User { text: text.clone(), pictures: [] })) }
         }
-        if id == "mode" { keep_mode(place, open.choice.mode) } else { hall.seat.talk.with(|mut t| save_choice(mut t, open.settings, open.choice)) }
+        if id == "mode" {
+            live_mode(hall, open.choice.mode)
+            keep_mode(place, open.choice.mode)
+        } else { hall.seat.talk.with(|mut t| save_choice(mut t, open.settings, open.choice)) }
         return "\{\"configOptions\":{write_options(open.settings, open.offers, open.choice)}\}"
     }
     fail bad("No active session")
+}
+
+fn live_mode(hall: Hall, mode: str)
+    needs Io
+{
+    let now = Mode.read(mode) else { return }
+    hall.seat.policy.with(|mut p| p.mode = now)
 }
 
 fn keep_mode(place: Place, mode: str)
@@ -755,12 +825,13 @@ enum Read {
 fn read_line(wire: Wire, line: str) -> Read
     needs Alloc, Io
 {
-    let invalid = Read.Wrong { id: "null", code: INVALID_REQUEST, message: "Invalid request" }
+    let invalid = Read.Wrong { id: "null", code: INVALID_REQUEST, message: "Parse error" }
     let message = read_tree(line) catch {
         TooDeep => return Wrong { id: "null", code: INVALID_REQUEST, message: "Frame nests too deeply" }
         Bad { .. } => return Wrong { id: "null", code: PARSE_ERROR, message: "Parse error" }
     }
     if !message.is_object() { return move invalid }
+    if repeats(message) { return Wrong { id: "null", code: PARSE_ERROR, message: "Parse error" } }
     let id = read_id(message) else { return move invalid }
     let result = message.get("result")
     let trouble = message.get("error")
@@ -863,7 +934,7 @@ fn make_job(hall: Hall, app: App, place: Place, id: str, params: Tree) -> Job
     fails Refusal
 {
     check_target(app, params)?
-    let prompt = blocks.read_prompt(params, 1) catch { e => fail bad("{e}") }
+    let prompt = blocks.read_prompt(params, hall.seat.talk.look(|t| talk.next_picture(t))) catch { e => fail bad("{e}") }
     if prompt.text.is_empty() && prompt.pictures.is_empty() { fail bad("Empty prompt") }
     if app.open is Some(open) {
         let choice = open.choice
@@ -887,7 +958,7 @@ fn make_job(hall: Hall, app: App, place: Place, id: str, params: Tree) -> Job
             if t.session is Some(session) && binding_problem(open.settings, choice.provider, binding_of(session)) is Some(text) { return Some(text.to_string()) }
             match try talk.begin(mut t, prompt.text, prompt.pictures.clone()) {
                 Ok(_) => None
-                Err(e) => Some("The prompt could not be saved: {e}")
+                Err(e) => Some(fault_line(NOT_SAVED, with_disk(e, place.home.root)))
             }
         })
         if problem is Some(text) { fail refusal(INTERNAL, text) }
@@ -897,6 +968,7 @@ fn make_job(hall: Hall, app: App, place: Place, id: str, params: Tree) -> Job
             session: open.id.clone(),
             text: prompt.text.clone(),
             pictures: prompt.pictures.clone(),
+            attached: prompt.attached.clone(),
             move route,
             model: choice.model.clone(),
             effort: choice.effort.clone(),
@@ -1002,7 +1074,7 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                 if current.iter().position(|r| r.number == number) is Some(at) {
                     let Running { work, .. } = current.remove(at)
                     Io.wait(move work) else {}
-                    end_steering(hall)
+                    end_steering(hall, true)
                 }
                 continue
             }
@@ -1065,7 +1137,7 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                             let _ = Io.within(millis(100), || Keys.prepare(one, place.home.root, wanted_source(open.settings), trust_text(place), false)?) else { None }
                         }
                         open.offers = offers_of(place, open.settings, open.choice, open.offers)
-                        for update in history { Client.update(open.id, update) }
+                        for update in move history { Client.update(open.id, update) }
                         if paged { Client.notify("session/update", "\{\"sessionId\":{quoted(open.id)},\"update\":\{\"sessionUpdate\":\"session_info_update\"\},\"_meta\":\{\"vouy\":\{\"historyNewestEnd\":true\}\}\}") }
                         for update in news { Client.update(open.id, update) }
                         if named {
@@ -1093,7 +1165,13 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                         app.open = Some(move open)
                         keep_base(hall, app)
                     }
-                    Err(no) => put_refusal(id, no)
+                    Err(no) => {
+                        if hall.seat.talk.look(|t| t.session is None) {
+                            leave(hall, app)
+                            app.open = None
+                        }
+                        put_refusal(id, no)
+                    }
                 }
             }
             "session/prompt" => match try make_job(hall, app, place, id, params) {
@@ -1115,15 +1193,7 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                     continue
                 }
                 tell_end(hall, app, place, false)
-                if app.open is Some(open) {
-                    Team.close_root(open.id) else {}
-                    Shells.close_owner(open.id)
-                    hub.close_session(hall.common.hub, open.id)
-                }
-                hall.seat.talk.with(|mut t| {
-                    talk.close(mut t)
-                    t = Talk {}
-                })
+                leave(hall, app)
                 app.open = None
                 Post.put(respond_text(id, "\{\}"))
             }
@@ -1151,6 +1221,7 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                     open.choice.mode = mode.to_string()
                 }
                 keep_base(hall, app)
+                live_mode(hall, mode)
                 keep_mode(place, mode)
                 Post.put(respond_text(id, "null"))
             }
@@ -1177,7 +1248,10 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                 None => Post.put(refuse_text(id, INVALID_PARAMS, "Invalid Tides request"))
             }
             "_vouy/subagent" => match app_request(params.compact()) {
-                Result(text) => Post.put(respond_text(id, text))
+                Result(text) => {
+                    hall.wire.show_children()
+                    Post.put(respond_text(id, text))
+                }
                 Refused(why) => Post.put(refuse_text(id, INVALID_PARAMS, why))
             }
             "session/list" => match try list_text(place, params) {
@@ -1187,6 +1261,20 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
             _ => Post.put(refuse_text(id, NOT_FOUND, "Method not found"))
         }
     }
+}
+
+fn leave(hall: Hall, app: App)
+    needs Alloc, Io, Fs, Clock, Shells, Team
+{
+    if app.open is Some(open) {
+        Team.close_root(open.id) else {}
+        Shells.close_owner(open.id)
+        hub.close_session(hall.common.hub, open.id)
+    }
+    hall.seat.talk.with(|mut t| {
+        talk.close(mut t)
+        t = Talk {}
+    })
 }
 
 fn open_hooks(hall: Hall, place: Place, open: Open) -> HookTurn
@@ -1242,10 +1330,15 @@ fn binding_of(session: Session) -> String
     provider.text_at("binding").or("").to_string()
 }
 
-fn end_steering(hall: Hall)
-    needs Alloc, Io, Post
+fn end_steering(hall: Hall, is_told: bool)
+    needs Alloc, Fs, Io, Clock, Post
 {
-    let (taken, left) = hall.seat.talk.with(|mut t| (replace(mut t.taken, []), replace(mut t.steers, [])))
+    let (taken, left) = hall.seat.talk.with(|mut t| {
+        var ids: Vec<u64> = []
+        if is_told { for steer in t.steers { if steer.input is Some(id) { ids.push(id) } } }
+        if !ids.is_empty() { talk.withdraw(mut t, ids) }
+        (replace(mut t.taken, []), replace(mut t.steers, []))
+    })
     for steer in taken { Post.put(respond_text(steer.id, "\{\"stopReason\":\"end_turn\",\"_meta\":\{\"vouy\":\{\"steering\":\"absorbed\"\}\}\}")) }
     for steer in left { Post.put(refuse_text(steer.id, INVALID_REQUEST, "Steering prompt was not delivered because the turn ended first; send it as a new prompt")) }
 }

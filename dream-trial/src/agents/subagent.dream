@@ -1,3 +1,4 @@
+use acp.hidden.masked
 use agents.request.read_request
 use agents.team.{Team, call_subagent}
 use agents.words.encode
@@ -96,11 +97,11 @@ pub fn title(arguments: str) -> String
 {
     let whole = (try read_tree(arguments)) else { return "Managing" }
     let tree = if whole.get("request") is Some(inner) && inner.is_object() { inner.clone() } else { move whole }
-    let named = target(tree)
+    let named: Option<String> = if target(tree) is Some(name) { Some(masked(name)) } else { None }
     match tree.text_at("action") {
         Some("message") => {
             let agent = named else { return "Managing" }
-            let words = preview(tree.text_at("message") else { return "Managing" })
+            let words = preview(masked(tree.text_at("message") else { return "Managing" }))
             if words.is_empty() { move agent } else { "{agent} · {words}" }
         }
         Some("wait") => "waited for subagents"
@@ -119,6 +120,8 @@ test "the face is the schema of the real engine" {
 
 test "titles are those of the real engine" {
     expect title(r#"{"action":"message","agent":"tester","message":"CHILD-TASK review a.txt.\nSecond line."}"#) == "tester · CHILD-TASK review a.txt. Second line."
+    expect title(r#"{"action":"message","agent":"kid","message":"use TOKEN=abcd now"}"#) == "kid · use TOKEN=[redacted] now"
+    expect title(r#"{"action":"stop","agent":"TOKEN=abcd"}"#) == "stopped TOKEN=[redacted]"
     expect title(r#"{"action":"status"}"#) == "checked subagents"
     expect title(r#"{"action":"wait","agent":"a"}"#) == "waited for subagents"
     expect title(r#"{"action":"close","agent":"tester"}"#) == "closed tester"

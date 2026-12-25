@@ -37,6 +37,7 @@ pub fn squeezer(talk: view Cell<Talk>, route: view Route, model: str, session: s
 struct ByModel {
     route: view Route
     used: mut TokenUsage
+    conversation: Option<view ModelRequest>
 }
 
 impl NoteWriter for ByModel {
@@ -44,11 +45,17 @@ impl NoteWriter for ByModel {
         needs Alloc, Keys, Net, Io, Env
         fails Cancelled
     {
-        let request = ModelRequest {
+        var request = ModelRequest {
             model: prompt.model.clone(),
             items: [Item.System { text: prompt.system.clone() }, Item.User { text: prompt.user.clone(), pictures: [] }],
             tools: [],
             max_output_tokens: self.route.max_output
+        }
+        if prompt.after_conversation {
+            let Some(sent) = self.conversation else { return Failed }
+            request = sent.clone()
+            request.most_input = None
+            request.items.push(Item.User { text: prompt.user.clone(), pictures: [] })
         }
         let said = ask_text(self.route, request, NOTES_SECONDS)?
         self.used = total_usage(self.used, said.usage)
@@ -87,14 +94,14 @@ fn scaled(tokens: u64, correction: Option<Correction>) -> u64 {
 }
 
 impl Squeeze {
-    fn run(self, size: Size, running: bool)
+    fn run(self, size: Size, running: bool, conversation: Option<view ModelRequest>)
         needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env, Hooks
         fails CompactTrouble
     {
-        let (turns, summary, count) = self.talk.look(|t| (talk.past_turns(t), t.summary.clone(), t.compactions))
+        let (turns, summary, count, runtime) = self.talk.look(|t| (talk.past_turns(t), t.summary.clone(), t.compactions, t.runtime.clone()))
         var spent = TokenUsage {}
         let made = {
-            provide NoteWriter = ByModel { route: self.route, used: mut spent }
+            provide NoteWriter = ByModel { route: self.route, used: mut spent, conversation }
             provide RecordShelf = TalkShelf { talk: self.talk }
             provide Records = TalkRecords { talk: self.talk }
             compact(CompactRequest {
@@ -105,6 +112,8 @@ impl Squeeze {
                 size: size.clone(),
                 model: self.model.to_string(),
                 keeps_none: self.route.built is Some(Gateway) && provider_compacts(self.model),
+                after_conversation: conversation is Some(_),
+                runtime_context: if running { move runtime } else { [] },
                 binds_thinking: binds_thinking(self.model),
                 toolbox: Some("toolbox"),
                 toolbox_menu: if self.menu.is_empty() { None } else { Some(ToolboxMenu { text: self.menu.to_string(), entries_hash: self.hash }) }
@@ -138,7 +147,7 @@ impl Squeeze {
             size.fixed = t.fixed
             size.correction = t.correction.clone()
         })
-        self.run(size, false)?
+        self.run(size, false, None)?
     }
 }
 
@@ -160,17 +169,26 @@ impl Room for Squeeze {
         size.correction = correction.clone()
         size.overflow = overflow
         if !overflow && !size.due() && !size.too_large() { return Fine }
-        let turns = self.talk.look(|t| talk.past_turns(t))
-        let old = match try choose(turns, true, size) { Ok(Some(_)) => true, _ => false }
+        if !overflow && !size.too_large() && self.talk.look(|t| t.squeeze_failed_at) is Some(failed) && all < failed +| failed / 20 { return Fine }
+        let old = {
+            let turns = self.talk.look(|t| talk.past_turns(t))
+            match try choose(turns, true, size) { Ok(Some(_)) => true, _ => false }
+        }
         match compact_choice(CompactSigns { size: size.clone(), something_old: old, overflow_pending: overflow }) {
             Leave => Fit.Fine
             CannotFit => Fit.Stuck(CompactTrouble.NoRoom)
             Compact if !Hooks.compacting("auto")? => if overflow || size.too_large() { Fit.Stuck(CompactTrouble.NoRoom) } else { Fit.Fine }
-            Compact => match try self.run(size, true) {
-                Ok(_) => Rebuilt
+            Compact => match try self.run(size, true, if overflow { None } else { Some(request) }) {
+                Ok(_) => {
+                    self.talk.with(|mut t| t.squeeze_failed_at = None)
+                    Rebuilt
+                }
                 Err(Stopped) => fail Cancelled {}
                 Err(NothingOld) => Fine
-                Err(trouble) => if overflow || size.too_large() { Stuck(trouble) } else { Fine }
+                Err(trouble) => {
+                    self.talk.with(|mut t| t.squeeze_failed_at = Some(all))
+                    if overflow || size.too_large() { Stuck(trouble) } else { Fine }
+                }
             }
         }
     }

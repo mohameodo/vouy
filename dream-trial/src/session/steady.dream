@@ -1,0 +1,59 @@
+@trusted
+
+use std.os.{File, IoError}
+use std.task.{hold_cancelling, resume_cancelling}
+use std.time.millis
+
+const MOST_STOPS: usize = 50
+
+pub fn to_the_end<T>(body: fn() -> T fails IoError) -> T
+    fails IoError
+{
+    var cut = hold_cancelling()
+    var stops = 0usize
+    loop {
+        let result = try body()
+        if result is Err(Cancelled) && stops < MOST_STOPS {
+            stops += 1
+            cut = min(cut, hold_cancelling())
+            continue
+        }
+        resume_cancelling(cut)
+        return (move result)?
+    }
+}
+
+pub fn open_to_the_end(path: str) -> File
+    needs Fs
+    fails IoError
+{
+    let number = to_the_end(|| Fs.open(path, ReadWrite)?.into_number())?
+    File.of_number(number)
+}
+
+fn note(path: str, text: str)
+    needs Fs, Io
+    fails IoError
+{
+    Io.sleep(millis(30)) else {}
+    to_the_end(|| {
+        let file = Fs.open_with(path, Write, 0o600)?
+        defer Fs.close(move file)
+        Fs.write_all(file, text.bytes())?
+        Fs.sync(file)?
+    })?
+    Io.sleep(millis(1))?
+    Fs.remove(path)?
+}
+
+test "a stopped task still ends its write, and then knows of the stop" {
+    let folder = Fs.create_temporary_dir()?
+    defer Fs.remove_all(folder) else {}
+    let path: String = "{folder}/note"
+    let task = Io.spawn(|| note(path, "saved")?)
+    Io.sleep(millis(1))?
+    Io.cancel(task)
+    let end = try Io.wait(move task)
+    expect end is Err(IoError.Cancelled)
+    expect Fs.read_text(path)? == "saved"
+}

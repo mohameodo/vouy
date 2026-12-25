@@ -699,7 +699,7 @@ fn random_name() -> String
     "{Rand.next():016x}{Rand.next():016x}"
 }
 
-fn replace_private(folder: str, name: str, text: str)
+fn replace_private(folder: str, name: str, bytes: [u8])
     needs Alloc, Fs, Rand
     fails StoreError
 {
@@ -708,7 +708,7 @@ fn replace_private(folder: str, name: str, text: str)
     let waiting = join(folder, ".{name}.tmp.{random_name()}")
     let file = Fs.open_with(waiting, CreateNew, 0o600) else { fail CommitFailed }
     var failed = (try Fs.set_mode_of(file, 0o600)) is Err(_)
-    if !failed { failed = (try Fs.write_all(file, text.bytes())) is Err(_) }
+    if !failed { failed = (try Fs.write_all(file, bytes)) is Err(_) }
     if !failed { failed = (try Fs.sync(file)) is Err(_) }
     Fs.close(move file)
     if !failed { failed = (try Fs.rename(waiting, target)) is Err(_) }
@@ -766,7 +766,7 @@ fn copies(folder: str, kind: str) -> Vec<String>
     names
 }
 
-fn save_copy(root: str, kind: str, text: str, kept: usize)
+fn save_copy(root: str, kind: str, bytes: [u8], kept: usize)
     needs Alloc, Fs, Rand, Clock
     fails StoreError
 {
@@ -774,12 +774,12 @@ fn save_copy(root: str, kind: str, text: str, kept: usize)
     private_folder(folder)?
     let before = copies(folder, kind)?
     if kind == "corrupt" {
-        for name in before.iter() { if try Fs.read_text(join(folder, name)) is Ok(old) { if old == text { return } } }
+        for name in before.iter() { if try Fs.load(join(folder, name)) is Ok(old) { if old == bytes { return } } }
     }
     var last = 0u64
     for name in Fs.list(folder)?.iter() { if copy_sequence(name) is Some(n) && n > last { last = n } }
     let sequence = last +| 1
-    replace_private(folder, "settings.json.{kind}.{milliseconds()}-{sequence:016x}-{random_name()}", text)?
+    replace_private(folder, "settings.json.{kind}.{milliseconds()}-{sequence:016x}-{random_name()}", bytes)?
     let all = copies(folder, kind)?
     if all.len > kept { for name in all[kept..] { let _ = try Fs.remove(join(folder, name)) } }
 }
@@ -803,17 +803,22 @@ fn commit(home: Home, changes: [Change], by_command: bool) -> bool
 {
     let path = home.path("settings.json")
     for _ in 0..3 {
-        let existing = read_primary(path)?
+        let existing = read_primary(path) catch {
+            e => {
+                if e is NotJson && try Fs.load(path) is Ok(bytes) { let _ = try save_copy(home.root, "corrupt", bytes, KEPT_CORRUPT) }
+                fail move e
+            }
+        }
         var root = if existing is Some(text) {
             read_tree(text) else {
-                let _ = try save_copy(home.root, "corrupt", text, KEPT_CORRUPT)
+                let _ = try save_copy(home.root, "corrupt", text.bytes(), KEPT_CORRUPT)
                 fail NotJson
             }
         } else {
             empty_group()
         }
         if !root.is_group() {
-            if existing is Some(text) { let _ = try save_copy(home.root, "corrupt", text, KEPT_CORRUPT) }
+            if existing is Some(text) { let _ = try save_copy(home.root, "corrupt", text.bytes(), KEPT_CORRUPT) }
             fail NotJson
         }
         let outcome = apply(mut root, changes, by_command)?
@@ -825,13 +830,13 @@ fn commit(home: Home, changes: [Change], by_command: bool) -> bool
             for field in outcome.snapshots.iter() {
                 let folder = home.path("backups")
                 private_folder(folder) else { fail SnapshotFailed }
-                replace_private(folder, "settings.json.preference-migration.{field}.json", old) else { fail SnapshotFailed }
+                replace_private(folder, "settings.json.preference-migration.{field}.json", old.bytes()) else { fail SnapshotFailed }
             }
         }
         if !same_bytes(existing, read_primary(path)?) { continue }
-        if existing is Some(old) { let _ = try save_copy(home.root, "backup", old, KEPT_BACKUPS) }
+        if existing is Some(old) { let _ = try save_copy(home.root, "backup", old.bytes(), KEPT_BACKUPS) }
         if !same_bytes(existing, read_primary(path)?) { continue }
-        replace_private(home.root, "settings.json", text)?
+        replace_private(home.root, "settings.json", text.bytes())?
         return true
     }
     fail ChangedMeanwhile

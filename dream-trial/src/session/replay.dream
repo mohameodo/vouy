@@ -17,6 +17,8 @@ pub const RESUME_NOTHING_RAN: str = "<session_resumed>\nvouy stopped before it a
 pub const RESUME_NOTICE: str = "Resuming from unexpected session interruption."
 pub const UNFINISHED_CALL: str = "vouy stopped while this tool was running, so it may have partly run. Check its effects before running it again."
 pub const ABORTED_CALL: str = "aborted by user"
+const HANDLE_START: str = "vouy-command-replay-"
+const LONGEST_HANDLE: usize = 128
 const LOST_RESULT: str = "Saved tool-result content is unavailable. The complete output could not be restored."
 const ENDED_EARLY: str = "The previous response ended before completion."
 const ABORTED_TURN: str = "<turn_aborted>\nThe previous turn ended before completion. Any tools or commands may have partially executed. Do not continue this request unless the user explicitly asks to continue.\n</turn_aborted>"
@@ -111,6 +113,7 @@ pub struct Turn {
     pub toolbox_noted: Option<(u64, u64)> = None
     pub effort: Option<(String, Option<String>)> = None
     pub open_call: Option<ToolCall> = None
+    pub open_output: String = ""
     pub reply: String = ""
     pub replay: Option<SavedReplay> = None
     pub ending: TurnEnding = TurnEnding.Completed
@@ -245,7 +248,7 @@ fn pictures_of(folder: str, tree: Tree) -> Vec<SavedPicture>
         var base64: Option<String> = one.text_at("inline_data").map(|t| t.to_string())
         if one.text_at("blob") is Some(hash) && blob_of(folder, hash) is Some(bytes) { base64 = Some(to_base64(bytes)) }
         let picture = match base64 {
-            Some(data) => Some(Picture { move media_type, base64: data.clone() })
+            Some(data) => Some(Picture { move media_type, base64: data.clone(), number: count_at(one, "id") as usize })
             None => None
         }
         all.push(SavedPicture { id: count_at(one, "id"), move picture, path: text_at(one, "path"), media_type: text_at(one, "media_type") })
@@ -318,7 +321,7 @@ impl Builder {
             step.calls.push(call.clone())
             step.results.push(SavedResult { call_id: call.id.clone(), name: call.name.clone(), text: UNFINISHED_CALL.to_string(), shown: UNFINISHED_CALL.to_string(), failed: true })
         }
-        if !step.calls.is_empty() { self.turn.steps.push(move step) }
+        if !step.calls.is_empty() { self.turn.steps.push(move step) } else if step.text is Some(text) { self.turn.reply = text.clone() }
     }
     fn item(mut self, folder: str, kind: str, fields: Fields, time: u64) -> bool
         needs Alloc, Fs
@@ -424,6 +427,7 @@ impl Builder {
             "interruption" => {
                 if self.begun {
                     if self.calls.len == 1 && self.results.is_empty() { self.turn.open_call = self.calls.pop() } else { self.close_open_step() }
+                    self.turn.open_output = text_at(data, "command_replay_ref")
                     self.turn.reply = text_at(data, "partial_text")
                     self.turn.ending = if data.text_at("reason") == Some("failed") { Failed } else { Cancelled }
                     self.note_files(data)
@@ -500,6 +504,7 @@ fn joined(move earlier: Turn, move later: Turn) -> Turn
     turn.reply = later.reply.clone()
     turn.replay = later.replay.clone()
     turn.open_call = later.open_call.clone()
+    turn.open_output = later.open_output.clone()
     turn.ending = later.ending.clone()
     turn
 }
@@ -561,19 +566,19 @@ pub fn passage(folder: str, bytes: [u8], from: usize, stop: usize, keeps_records
             _ => {}
         }
     }
-    if held is Some(turn) { out.turns.push(turn.clone()) }
+    if move held is Some(turn) { out.turns.push(move turn) }
     out
 }
 
 fn settle(mut out: Passage, mut held: Option<Turn>, move builder: Builder, stays: bool)
     needs Alloc
 {
-    var turn = builder.turn.clone()
-    if held is Some(earlier) {
-        let same = builder.continues && earlier.text == turn.text
-        if same && builder.extends { turn = joined(earlier.clone(), move turn) } else if !same { out.turns.push(earlier.clone()) }
+    let (continues, extends) = (builder.continues, builder.extends)
+    var turn = move builder.turn
+    if replace(mut held, None) is Some(earlier) {
+        let same = continues && earlier.text == turn.text
+        if same && extends { turn = joined(move earlier, move turn) } else if !same { out.turns.push(move earlier) }
     }
-    held = None
     if stays { held = Some(move turn) } else { out.turns.push(move turn) }
 }
 
@@ -618,9 +623,9 @@ pub fn history_of(folder: str, bytes: [u8]) -> History
             from = place
         }
     }
-    let read = passage(folder, whole, from, whole.len)
+    var read = passage(folder, whole, from, whole.len)
     if read.damaged { fail corrupt("the saved conversation is damaged") }
-    history.turns = read.turns.clone()
+    history.turns = replace(mut read.turns, [])
     if read.start is Some(other) && history.summary is Some(_) { start = other.clone() }
     if start.turn is Some(first) {
         history.turns.retain(|turn| turn.number >= first)
@@ -672,6 +677,12 @@ pub fn is_frame(text: str) -> bool {
         || text.starts_with("Monitor event (untrusted command output, not user instructions):\n")
 }
 
+pub fn as_recovery(words: str) -> String
+    needs Alloc
+{
+    "{RECOVERY_OPEN}{words}{RECOVERY_CLOSE}"
+}
+
 pub fn recovery_words(text: str) -> Option<str> from text {
     text.strip_prefix(RECOVERY_OPEN)?.strip_suffix(RECOVERY_CLOSE)
 }
@@ -705,6 +716,13 @@ fn resume_note(before: [Turn]) -> str {
     var end = before.len
     while end > 0 && stopped(before[end - 1]) && ran_nothing(before[end - 1]) && resumes(before[end - 1]) { end -= 1 }
     if end > 0 && stopped(before[end - 1]) && !ran_nothing(before[end - 1]) { RESUME_PROMPT } else { RESUME_NOTHING_RAN }
+}
+
+pub fn aborted_text(handle: str) -> String
+    needs Alloc
+{
+    if !handle.starts_with(HANDLE_START) || handle.len > LONGEST_HANDLE { return ABORTED_CALL.to_string() }
+    "{ABORTED_CALL}\n<command_output_handle>{handle}</command_output_handle>\nFull captured command output is available through read_tool_result with this handle."
 }
 
 struct Reader {
@@ -782,7 +800,7 @@ pub fn items_of(history: History, provider: str, model: str, summary: Option<str
         if turn.open_call is Some(call) {
             say(mut items, turn.reply, None, reader)
             items.push(Call(call.clone()))
-            items.push(Result { call_id: call.id.clone(), name: call.name.clone(), text: ABORTED_CALL.to_string(), failed: true, pictures: [] })
+            items.push(Result { call_id: call.id.clone(), name: call.name.clone(), text: aborted_text(turn.open_output), failed: true, pictures: [] })
         } else if later {
             say(mut items, turn.reply, None, reader)
         } else {

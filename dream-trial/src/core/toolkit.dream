@@ -67,6 +67,7 @@ pub struct ToolFace {
 
 pub service Progress {
     fn output(text: str)
+    fn stopped(handle: str, size: u64, result: str) {}
 }
 
 pub struct Silent {}

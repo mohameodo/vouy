@@ -675,6 +675,7 @@ pub fn ask_text(route: Route, request: ModelRequest, limit_seconds: i64) -> Told
         Io.within(seconds(limit_seconds), || send(route, request, Side, Some(limit_seconds * 1000), each, tell, |_cost| None)?)?
     }
     match sent {
+        Some(Done) if !asked.calls.is_empty() => Told { failed: true, usage: asked.usage.clone() }
         Some(Done) => Told { cut: asked.cut, text: Some(asked.text.clone()), usage: asked.usage.clone() }
         Some(Failed(failure)) => Told { overflow: failure.context_overflow() }
         _ => Told { failed: true }

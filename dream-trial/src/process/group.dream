@@ -1,10 +1,13 @@
 @trusted
 
 use windows.process.{end_family, end_process, family_lives, process_lives, effort_on_windows}
+use std.alloc.Arena
 use std.intrinsics.on_windows
 use core.system.{is_mac, mac_seats, mac_spent}
 use std.os.File
 use std.sys
+use std.process.Proc
+use process.uncut.uncut
 
 pub const KILL: i32 = 9
 pub const TERMINATE: i32 = 15
@@ -44,6 +47,7 @@ pub struct Running {
     pub group: u32
     pub session: u32
     pub ticks: u64
+    pub is_over: bool = false
 }
 
 fn running_in(line: str) -> Running? {
@@ -52,6 +56,7 @@ fn running_in(line: str) -> Running? {
     var found = Running { id, parent: 0, group: 0, session: 0, ticks: 0 }
     for (i, word) in tail.trim().split(' ').enumerate() {
         match i {
+            0 => found.is_over = word == "Z" || word == "X"
             1 => found.parent = word.to_u32()?
             2 => found.group = word.to_u32()?
             3 => found.session = word.to_u32()?
@@ -77,6 +82,15 @@ pub fn all_running() -> Vec<Running>
         if running_in(line) is Some(found) { all.push(found) }
     }
     all
+}
+
+pub fn group_works(leader: u32) -> bool
+    needs Alloc, Fs
+{
+    if !group_lives(leader) { return false }
+    if on_windows() || is_mac() { return true }
+    let all = all_running()
+    all.is_empty() || all.iter().any(|one| one.group == leader && !one.is_over)
 }
 
 pub fn family_of(leader: u32) -> Vec<Running>
@@ -140,15 +154,49 @@ pub fn signal_family(leader: u32, signal: i32)
         signal_group(leader, signal)
         return
     }
-    let family = family_of(leader)
+    let family = uncut(|| family_of(leader))
     signal_group(leader, signal)
     for one in family { if one.group != leader { signal_process(one.id, signal) } }
+}
+
+pub const MARK: str = "VOUY_COMMAND_ID"
+const MARK_ROUNDS: usize = 5
+
+fn marked_with(line: str) -> Vec<u32>
+    needs Alloc, Fs, Proc
+{
+    var found: Vec<u32> = []
+    let own = Proc.id()
+    let names = Fs.list("/proc") else { return found }
+    for name in names {
+        let id = name.to_u32() else { continue }
+        if id == own { continue }
+        let bytes = Fs.load("/proc/{id}/environ") else { continue }
+        if bytes.find_bytes(line.bytes()) is Some(_) { found.push(id) }
+    }
+    found
+}
+
+pub fn kill_marked(mark: str)
+    needs Alloc, Fs, Proc
+{
+    if mark.is_empty() || on_windows() || is_mac() { return }
+    let line: String = "{MARK}={mark}"
+    uncut(|| {
+        for _ in 0..MARK_ROUNDS {
+            provide Alloc = Arena.new(65536)
+            let found = marked_with(line)
+            if found.is_empty() { return }
+            for id in found { signal_process(id, KILL) }
+        }
+    })
 }
 
 test "a process line with spaces and brackets in the name is read" {
     let found = running_in("77 (a ) b) S 5 6 7 0 -1 4194304 1 2 3 4 11 22 0 0") else { panic("not read") }
     expect found.id == 77 && found.parent == 5 && found.group == 6 && found.session == 7 && found.ticks == 33
-    expect running_in("nonsense") is None
+    expect running_in("nonsense") is None && !found.is_over
+    expect running_in("77 (sleep) Z 1 6 7") is Some(over) && over.is_over
     expect written_in("rchar: 5\nwrite_bytes: 4096\ncancelled_write_bytes: 7\n") == 4096 && written_in("rchar: 5") == 0
 }
 

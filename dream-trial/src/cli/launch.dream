@@ -95,6 +95,14 @@ pub fn read_front(all: [str]) -> Front from (all, Alloc)
         let cut = word.find("=")
         let name = if cut is Some(end) { word[..end] } else { word }
         let flag = flag_of(name) else {
+            if cut is None && (name == "-c" || name == "-r" || name == "--continue" || name == "--resume") {
+                Err.println("vouy requires an interactive terminal (TTY).")
+                return Front.Stop(1)
+            }
+            if name == "-p" || name == "--print" {
+                let wish = if cut is Some(end) { word[end + 1..] } else { words.at(i + 1).or("") }
+                return refuse("{name} isn't an vouy flag; to run one request and exit, use vouy ask \"{if wish.is_empty() || cut is None && wish.starts_with("-") { "<prompt>".to_string() } else { shown(wish) }}\"")
+            }
             var names: Vec<str> = []
             for one in LAUNCH { names.push(one.name) }
             let hint: String = if closest(name, names) is Some(near) { " (did you mean {near}?)" } else { "" }
@@ -142,6 +150,16 @@ pub fn read_front(all: [str]) -> Front from (all, Alloc)
         return Front.Stop(1)
     }
     Go(move rest)
+}
+
+pub fn tells_wrong_flag(word: str) -> bool
+    needs Alloc, Err
+{
+    if word.len < 2 || !word.starts_with("-") || word == "--" { return false }
+    let name = if word.find("=") is Some(end) { word[..end] } else { word }
+    if flag_of(name) is Some(_) { return false }
+    let _ = refuse_with_usage("unknown flag {shown(name)}")
+    true
 }
 
 fn acp_wrong(text: str) -> AcpStart
@@ -226,5 +244,7 @@ test "words before the command" {
     expect front_of(["--yolo", "status"]).contains("--permission-mode")
     expect front_of(["--model", "m", "ask", "x"]) == "2 vouy: put agent-run flags after the command, as in vouy ask --model <id>"
     expect front_of(["--no-additional-dirs", "ask", "x"]) == "1 vouy: --no-additional-dirs is not in this engine yet"
+    expect front_of(["-p", "hi"]) == "2 vouy: -p isn't an vouy flag; to run one request and exit, use vouy ask \"hi\""
+    expect front_of(["--print"]).ends_with("use vouy ask \"<prompt>\"") && front_of(["--print=hi"]).ends_with("use vouy ask \"hi\"") && front_of(["-p", "--json"]).ends_with("\"<prompt>\"")
     expect front_of(["--model"]) == "2 vouy: --model needs a value"
 }

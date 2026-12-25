@@ -16,8 +16,8 @@ const NOTICE: str = "shell snapshot unavailable "
 const BEFORE_ZSH: str = "(( $\{+functions[builtin]\} )) && \\unfunction builtin; \\builtin unsetopt equals; "
 const BASH_PLACES: [str; 3] = ["/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash"]
 const ZSH_PLACES: [str; 3] = ["/bin/zsh", "/usr/bin/zsh", "/run/current-system/sw/bin/zsh"]
-const REMOVED: [str; 5] = [
-    "VOUY_PARENT_PID", "VOUY_AGENT", "VOUY_PARENT_SESSION_ID", "VOUY_MCP_CALL_SOCKET", "VOUY_MCP_CALL_TOKEN"
+const REMOVED: [str; 6] = [
+    "VOUY_PARENT_PID", "VOUY_AGENT", "VOUY_PARENT_SESSION_ID", "VOUY_MCP_CALL_SOCKET", "VOUY_MCP_CALL_TOKEN", "VOUY_COMMAND_ID"
 ]
 const OWN: [str; 3] = ["AI_AGENT", "VOUY_SESSION_ID", "VOUY_BIN"]
 const NOT_CAPTURED: [str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"]

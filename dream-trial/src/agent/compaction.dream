@@ -101,10 +101,11 @@ pub fn earlier_of(summary: str, records: bool) -> Payload
     out
 }
 
-pub fn compact(request: CompactRequest) -> Compacted
+pub fn compact(move request: CompactRequest) -> Compacted
     needs Alloc, Records, NoteWriter
     fails CompactTrouble
 {
+    var request = move request
     var window: Option<Window> = None
     if request.keeps_turns {
         match try choose(request.turns, request.running, request.size) {
@@ -115,14 +116,16 @@ pub fn compact(request: CompactRequest) -> Compacted
     } else {
         window = choose_everything(request.turns, request.running, request.size)
     }
-    let chosen = (move window) else { fail NothingOld }
+    var chosen = (move window) else { fail NothingOld }
+    request.turns = []
+    let splits = chosen.splits_last_turn()
     let earlier: Option<Payload> = if request.summary is Some(text) { Some(earlier_of(text, request.records)?) } else { None }
     var payload = write_summary(NotesRequest {
         model: request.model.clone()
         fallback: request.fallback.clone()
         move earlier
-        turns: chosen.older.clone()
-        running: chosen.splits_last_turn()
+        turns: replace(mut chosen.older, [])
+        running: splits
         kept: chosen.kept.clone()
         most_prompt: request.size.notes_request_tokens()
         conversation_room: if request.after_conversation { request.size.room_after_conversation() } else { None }

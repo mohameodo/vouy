@@ -1,12 +1,20 @@
 trap '' HUP INT TERM
 all=' '
-while read -r sign id; do
+while read -r sign id mark; do
   if [ "$sign" = + ]; then
-    all="$all$id "
+    all="$all$id:$mark "
   else
     next=' '
-    for one in $all; do [ "$one" = "$id" ] || next="$next$one "; done
+    for one in $all; do case "$one" in "$id":*) ;; *) next="$next$one " ;; esac; done
     all=$next
   fi
 done
-for one in $all; do kill -s KILL -- "-$one" 2>/dev/null; done
+for one in $all; do kill -s KILL -- "-${one%%:*}" 2>/dev/null; done
+for one in $all; do
+  mark=${one#*:}
+  [ -n "$mark" ] || continue
+  for place in $(grep -lsF -- "VOUY_COMMAND_ID=$mark" /proc/[0-9]*/environ); do
+    place=${place#/proc/}
+    kill -s KILL "${place%/environ}" 2>/dev/null
+  done
+done

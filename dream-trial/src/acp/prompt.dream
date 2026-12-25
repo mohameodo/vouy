@@ -20,7 +20,8 @@ use agent.compaction.{failure_text, thinking_note}
 use agent.compaction_checkpoint.saved_runtime_context
 use agent.context
 use agent.context.RuntimeState
-use agent.context_rules.{ProjectRules, RuleGate, RuleQuery, RuleTarget, WorkspaceOnly, gather_rules, rules_for_targets}
+use acp.blocks.file_of
+use agent.context_rules.{Omission, OmitReason, ProjectRules, RuleGate, RuleQuery, RuleTarget, WorkspaceOnly, gather_rules, rules_for_targets}
 use acp.servers.{Shelf}
 use agent.hooking.{Chat, Hooks, TurnHooks, show, start_prompt}
 use hooks.event.{Scope, Surface}
@@ -51,6 +52,7 @@ use skills.commands.CommandHost
 use skills.mentions.explicit_section
 use skills.rules.SkillRules
 use skills.menu.{all_entries, change_note, entries_hash, menu_message}
+use session.files.{NOT_SAVED, fault_line}
 use session.replay.NoteSource
 use std.task.{Cancelled, Channel, Task}
 use std.time.{Time, seconds}
@@ -74,7 +76,7 @@ pub enum Event {
 }
 
 @derive(Clone)
-pub struct Facts { workspace: String, model: String, mode: Mode, home: String, root: String }
+pub struct Facts { workspace: String, model: String, interactive: bool, is_child: bool, home: String, root: String }
 
 const REPLACED_RULES: str = "The rules below replace the earlier copy from the same file.\n\n"
 
@@ -191,6 +193,7 @@ pub struct Job {
     pub child: Option<ChildPart> = None
     pub folders: Vec<String> = []
     pub skills: SkillRules = SkillRules {}
+    pub attached: Vec<String> = []
 }
 
 impl Job {
@@ -300,23 +303,23 @@ impl Outline for Plain {
 }
 
 service Runtime {
-    fn lines(facts: Facts, subagents: Option<String>) -> Vec<String>
+    fn lines(facts: Facts, mode: Mode, subagents: Option<String>) -> Vec<String>
         needs Alloc
 }
 
 struct Measured {}
 
 impl Runtime for Measured {
-    fn lines(self, facts: Facts, subagents: Option<String>) -> Vec<String>
+    fn lines(self, facts: Facts, mode: Mode, subagents: Option<String>) -> Vec<String>
         needs Alloc, Fs, Env, Clock, Io
     {
         var own: Vec<String> = []
-        for text in context.runtime_messages(context.TurnFacts { workspace: facts.workspace.clone(), model: facts.model.clone(), permission: shown_mode(facts.mode), subagents: subagents.clone() }) { own.push(text.clone()) }
+        for text in context.runtime_messages(context.TurnFacts { workspace: facts.workspace.clone(), model: facts.model.clone(), permission: shown_mode(mode), interactive: facts.interactive, subagents: subagents.clone() }) { own.push(text.clone()) }
         move own
     }
 }
 
-struct Newsman { frame: view Cell<Frame>, talk: view Cell<Talk> }
+struct Newsman { frame: view Cell<Frame>, talk: view Cell<Talk>, policy: view Cell<Policy> }
 
 fn reached_path(workspace: str, call: ToolCall) -> Option<RuleTarget>
     needs Alloc, Fs
@@ -353,6 +356,15 @@ fn normal_path(path: str) -> String
 
 test "a path without dots" {
     expect normal_path("/a/./b/../c//d") == "/a/c/d" && normal_path("/../..") == "/"
+}
+
+fn forget_lost_update(frame: view Cell<Frame>, talk: view Cell<Talk>)
+    needs Alloc, Io
+{
+    let known: Option<String> = frame.look(|f| f.runtime.known_update.clone())
+    let told = known else { return }
+    let is_there = talk.look(|t| t.compactions == 0 || t.items.iter().any(|item| item is User { text, .. } && text.contains(told) || item is Result { text, .. } && text.contains(told)))
+    if !is_there { frame.with(|mut f| f.runtime.known_update = None) }
 }
 
 impl News for Newsman {
@@ -425,10 +437,13 @@ impl News for Newsman {
         needs Alloc, Clock, Fs, Io, Runtime, Team
     {
         let facts = self.frame.look(|f| f.facts.clone()) else { return }
-        let subagents: Option<String> = if self.talk.look(|t| if t.session is Some(session) { Some(session.id.clone()) } else { None }) is Some(id) { Team.note(id) } else { None }
-        let runtime = Runtime.lines(facts, subagents)
+        let session = self.talk.look(|t| if t.session is Some(session) { Some(session.id.clone()) } else { None })
+        let subagents: Option<String> = if !facts.is_child && session is Some(id) { Team.note(id) } else { None }
+        let runtime = Runtime.lines(facts, self.policy.look(|p| p.mode), subagents)
+        Io.yield() else { return }
         var own: Vec<String> = []
         for text in runtime { own.push(text.clone()) }
+        forget_lost_update(self.frame, self.talk)
         let note = self.frame.with(|mut f| f.runtime.refresh(own)) else { return }
         self.talk.with(|mut t| {
             talk.add_to_result(mut t, note)
@@ -477,6 +492,56 @@ fn prepare_bare(seat: Seat, job: Job)
     let _ = seat.frame.with(|mut f| f.runtime.refresh(runtime))
 }
 
+fn read_project(seat: Seat, job: Job, mut end: TextEnd)
+    needs Alloc, Io, Fs, Rand, Client
+{
+    provide RuleGate = WorkspaceOnly {}
+    let rules = gather_rules(RuleQuery { workspace: job.workspace.clone(), home: Some(job.home.clone()), vouy_home: Some(job.root.clone()) })
+    for notice in rules.notices { tell_once(seat.talk, job.session, notice, mut end) }
+    seat.frame.with(|mut f| {
+        f.project = rules.content.clone()
+        f.delivered = rules.delivered.clone()
+        f.evaluated = rules.evaluated.clone()
+    })
+}
+
+fn tell_attached_rules(seat: Seat, job: Job, mut end: TextEnd)
+    needs Alloc, Io, Fs, Clock, Rand, Client
+{
+    var targets: Vec<RuleTarget> = []
+    var omitted: Vec<Omission> = []
+    for uri in job.attached {
+        if file_of(uri) is Some(path) && try Fs.real_path(path) is Ok(real) {
+            targets.push(RuleTarget { path: real.clone() })
+        } else {
+            omitted.push(Omission { source: uri.clone(), reason: UnsafeTarget })
+        }
+    }
+    let (delivered, evaluated, remind, replaced) = seat.frame.look(|f| (f.known(), f.passed.clone(), f.remind.clone(), f.replaced.clone()))
+    provide RuleGate = WorkspaceOnly {}
+    let rules = rules_for_targets(RuleQuery { workspace: job.workspace.clone(), home: Some(job.home.clone()), vouy_home: Some(job.root.clone()), move targets, move delivered, move evaluated, move remind, move omitted })
+    for notice in rules.notices { tell_once(seat.talk, job.session, notice, mut end) }
+    seat.frame.with(|mut f| {
+        f.replaced.retain(|one| !rules.delivered.contains(one))
+        for one in rules.delivered { if !f.known().contains(one) { f.late.push(one.clone()) } }
+        for one in rules.evaluated { if !f.passed.contains(one) { f.passed.push(one.clone()) } }
+        f.remind.retain(|one| !rules.reminded.contains(one))
+    })
+    let replaces = rules.delivered.iter().any(|one| replaced.contains(one))
+    let content: String = if replaces { "{REPLACED_RULES}{rules.content}" } else { rules.content.clone() }
+    let sources = stamped(rules.delivered)
+    seat.talk.with(|mut t| {
+        if !rules.content.is_empty() {
+            talk.add_to_prompt(mut t, content)
+            talk.save_context_note(mut t, content, sources)
+        }
+        if !rules.reminders.is_empty() {
+            talk.add_to_prompt(mut t, rules.reminders)
+            talk.save_context_note(mut t, rules.reminders)
+        }
+    })
+}
+
 fn prepare(seat: Seat, common: Common, job: Job, text: str)
     needs Alloc, Io, Fs, Env, Clock, Rand, Client, Team
     fails Cancelled
@@ -492,6 +557,7 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
     let fresh = !seat.frame.look(|f| f.ready)
     var notes: Vec<String> = []
     var end = TextEnd.Empty
+    if fresh || !text.is_empty() { read_project(seat, job, mut end) }
     if fresh {
         var menu_notes: Vec<String> = []
         let kept = seat.talk.look(|t| t.menu.clone())
@@ -507,9 +573,6 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
             talk.keep_menu(mut t, menu, hash)
         }) }
         let (frozen, known_update) = seat.talk.look(|t| (t.runtime.clone(), t.runtime_update.clone()))
-        provide RuleGate = WorkspaceOnly {}
-        let rules = gather_rules(RuleQuery { workspace: job.workspace.clone(), home: Some(job.home.clone()), vouy_home: Some(job.root.clone()) })
-        for notice in rules.notices { tell_once(seat.talk, job.session, notice, mut end) }
         tell_once(seat.talk, job.session, catalog.diagnostic_summary(known.diagnostics), mut end)
         for notice in menu_notes { tell_once(seat.talk, job.session, notice, mut end) }
         seat.frame.with(|mut f| {
@@ -518,10 +581,7 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
             f.skills = Some(known.skills.iter().map(|skill| skill.path.clone()).collect())
             f.hash = told
             f.menu_hash = menu_hash
-            if !frozen.is_empty() { f.runtime = RuntimeState { frozen: Some(frozen.clone()), known_update: known_update.clone() } }
-            f.project = rules.content.clone()
-            f.delivered = rules.delivered.clone()
-            f.evaluated = rules.evaluated.clone()
+            f.runtime = RuntimeState { frozen: if frozen.is_empty() { None } else { Some(frozen.clone()) }, known_update: known_update.clone() }
         })
     }
     let compactions = seat.talk.look(|t| t.compactions)
@@ -531,7 +591,8 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
         seat.frame.with(|mut f| f.hash = hash)
         seat.talk.with(|mut t| talk.keep_noted(mut t, hash))
     }
-    let runtime = context.runtime_messages(context.TurnFacts { workspace: job.workspace.clone(), model: job.model.clone(), permission: shown_mode(job.mode), interactive: job.child is None, subagents: if job.child is None { Team.note(job.session) } else { None } })
+    let runtime = context.runtime_messages(context.TurnFacts { workspace: job.workspace.clone(), model: job.model.clone(), permission: shown_mode(seat.policy.look(|p| p.mode)), interactive: job.child is None && job.surface != Surface.Ask, subagents: if job.child is None { Team.note(job.session) } else { None } })
+    forget_lost_update(seat.frame, seat.talk)
     if seat.frame.with(|mut f| f.runtime.refresh(runtime)) is Some(note) { notes.push(note.clone()) }
     if seat.talk.look(|t| t.runtime.is_empty()) {
         let first: Vec<String> = seat.frame.look(|f| if f.runtime.frozen is Some(list) { list.clone() } else { [] })
@@ -542,7 +603,7 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
     }
     let (standing, replaced) = seat.talk.look(|t| talk.standing_rules(t))
     seat.frame.with(|mut f| {
-        f.facts = Some(Facts { workspace: job.workspace.clone(), model: job.model.clone(), mode: job.mode, home: job.home.clone(), root: job.root.clone() })
+        f.facts = Some(Facts { workspace: job.workspace.clone(), model: job.model.clone(), interactive: job.child is None && job.surface != Surface.Ask, is_child: job.child is Some(_), home: job.home.clone(), root: job.root.clone() })
         f.compactions = compactions
         f.late = standing.clone()
         f.replaced = replaced.clone()
@@ -554,6 +615,7 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
         tell_once(seat.talk, job.session, section.notice.trim(), mut end)
         tell_once(seat.talk, job.session, section.diagnostic.trim(), mut end)
     }
+    if !text.is_empty() && !job.attached.is_empty() { tell_attached_rules(seat, job, mut end) }
     if !notes.is_empty() { seat.talk.with(|mut t| {
         talk.add_to_prompt(mut t, notes.join("\n\n"))
         for note in notes { talk.save_context_note(mut t, note) }
@@ -696,6 +758,10 @@ fn run_turn_job(hall: Hall, job: Job, turn: TurnJob)
             if dropped && !said.is_empty() { Client.update(job.session, updates.agent_text(message_id(), said)) }
             let is_kept = hall.seat.talk.look(|t| talk.kept_after_failure(t))
             hall.seat.talk.with(|mut t| if dropped { talk.drop_turn(mut t) } else { talk.finish(mut t, usage) })
+            if !dropped && hall.seat.talk.look(|t| talk.unsaved(t)) is Some(why) {
+                Post.put(refuse_text(job.id, INTERNAL, why))
+                return
+            }
             tell_trouble(hall, job.session)
             Client.update(job.session, title_text(hall, if dropped && !is_kept { "" } else { job.text }, !job.pictures.is_empty()))
             let used = hall.seat.talk.look(|t| t.context_used)
@@ -775,9 +841,13 @@ pub fn settle_job(mut job: Job)
 fn learn_pictures(seat: Seat)
     needs Alloc, Io
 {
-    let items = seat.talk.look(|t| t.items.clone())
+    let items: Vec<Vec<Picture>> = seat.talk.look(|t| {
+        var all: Vec<Vec<Picture>> = []
+        for item in t.items { if item is User { pictures, .. } && !pictures.is_empty() { all.push(pictures.clone()) } }
+        all
+    })
     var seen = seat.frame.look(|f| f.pictures.clone())
-    for item in items { if item is User { pictures, .. } { learn(mut seen, pictures) } }
+    for pictures in items { learn(mut seen, pictures) }
     seat.frame.with(|mut f| f.pictures = seen.clone())
 }
 
@@ -838,7 +908,7 @@ pub fn drive(seat: Seat, common: Common, job: Job, asked: TurnJob) -> TurnEnd
     if job.route.pictures { learn_pictures(seat) }
     provide Outline = Plain { model: job.model, effort: job.effort, most: job.route.max_output, terminal: job.terminal, instructions: job.instructions, client: job.client, frame: seat.frame, system: job.system.clone(), bare: job.bare, start_context: seat.chat.look(|c| c.context.clone()), pictures: job.route.pictures, folder: turn.context.session_folder.clone(), child: job.child, search: may_search(seat, job), talk: seat.talk, efforts: if sends_efforts(job) { Some(job.route.efforts) } else { None } }
     provide Runtime = Measured {}
-    provide News = Newsman { frame: seat.frame, talk: seat.talk }
+    provide News = Newsman { frame: seat.frame, talk: seat.talk, policy: seat.policy }
     provide Model = OnRoute { route: job.route, session: job.session }
     let (menu, hash) = seat.frame.look(|f| (f.menu.clone(), f.hash))
     provide Room = squeezer(seat.talk, job.route, job.model, job.session, job.percent, menu, hash)
@@ -871,7 +941,7 @@ pub fn drive(seat: Seat, common: Common, job: Job, asked: TurnJob) -> TurnEnd
         if mail.call is Some(call) { Client.update(job.session, updates.tool_ended(call, false, mail.text)) }
         let begun = seat.talk.with(|mut t| try talk.begin_mail(mut t, mail.text, mail.child, mail.work))
         if begun is Err(e) {
-            Book.fault("The report could not be saved: {e}")
+            Book.fault(fault_line(NOT_SAVED, e))
             return TurnEnd.Failed
         }
         prepare(seat, common, job, "")?

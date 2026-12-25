@@ -1,5 +1,8 @@
 use acp.client.Client
 use acp.updates
+use acp.updates.Card
+use mcp.words
+use text.plain.without_codes
 use acp.updates.TextEnd
 use agent.compaction.failure_text
 use agent.estimate.{RequestCost, text_tokens}
@@ -292,7 +295,7 @@ fn own_ids(items: [Item], heard: [Building]) -> Vec<ToolCall>
     move calls
 }
 
-struct Said { bytes: [u8; 4000] = [0u8; 4000], len: usize = 0, over: bool = false }
+struct Said { bytes: [u8; 4000] = [0u8; 4000], len: usize = 0, over: bool = false, is_told: bool = false }
 
 struct ToCard { session: str, id: str, said: Ref<Said> }
 
@@ -320,10 +323,21 @@ impl Progress for ToCard {
     fn output(self, text: str)
         needs Alloc, Client
     {
-        keep_said(self.said, text)
-        if text.is_empty() { return }
         provide Alloc = Arena.new(text.len + 4096)
-        Client.update(self.session, updates.tool_output(self.id, text))
+        let plain = without_codes(text)
+        keep_said(self.said, plain)
+        if plain.is_empty() { return }
+        Client.update(self.session, updates.tool_output(self.id, plain))
+    }
+    fn stopped(self, handle: str, size: u64, result: str)
+        needs Alloc, Client, Book
+    {
+        if !handle.is_empty() { Book.cut(handle, size) }
+        let extra: String = if result.is_empty() { "" } else { ",\"command_result\":{result}" }
+        Client.update(self.session, updates.tool_stopped(self.id, stopped_text(self.said), extra))
+        var said = self.said.get()
+        said.is_told = true
+        self.said.set(said)
     }
 }
 
@@ -345,7 +359,8 @@ fn end_card(session: str, id: str, name: str, output: ToolOutput)
         let gap = if cut && !short.is_empty() && !short.ends_with("\n") { "\n" } else { "" }
         let mark = if cut { "... output truncated ..." } else { "" }
         let extra: String = if output.command_result is Some(json) { ",\"command_result\":{json}" } else { "" }
-        Client.update(session, updates.tool_ended(id, output.failed, "{note}{short}{gap}{mark}", extra))
+        let shown: String = "{note}{short}{gap}{mark}"
+        Client.update(session, updates.tool_ended(id, output.failed, shown, extra, true))
         return
     }
     Client.update(session, updates.tool_ended(id, output.failed, shown_text(output)))
@@ -452,13 +467,37 @@ fn carried_again(outer: str, inner: str) -> String
     Tree.Members(move members).compact()
 }
 
-fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
+fn card_for(plan: Plan) -> Card
+    needs Alloc, Bench
+{
+    let call = plan.call
+    var card = Bench.card(call.id, call.name, if argument_trouble(call.name, call.arguments) is Some(_) { "\{\}" } else { call.arguments })
+    if plan.carried && card.title == call.name { card.title = words.carried_title(call.name) }
+    move card
+}
+
+fn only_reads(plan: Plan) -> bool
+    needs Alloc
+{
+    let call = plan.call
+    (call.name == "read_file" || call.name == "glob_files" || call.name == "grep_files") && !plan.is_held && plan.trouble is None && argument_trouble(call.name, call.arguments) is None
+}
+
+fn not_found(name: str, text: str) -> ToolOutput
+    needs Alloc
+{
+    var output = refused(text)
+    output.shown = words.missing(name)
+    move output
+}
+
+fn run_call(job: TurnJob, plan: Plan, is_shown: bool, mut aside: Aside) -> ToolOutput
     needs Alloc, Io, Client, Bench, Book, Gate, Hooks
     fails Cancelled
 {
     let call = plan.call
     let trouble = argument_trouble(call.name, call.arguments)
-    Client.update(job.session, updates.tool_started(Bench.card(call.id, call.name, if trouble is Some(_) { "\{\}" } else { call.arguments })))
+    if !is_shown { Client.update(job.session, updates.tool_started(card_for(plan))) }
     if plan.trouble is Some(text) {
         let output = refused(text)
         end_card(job.session, call.id, call.name, output)
@@ -474,9 +513,13 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
             refused(text)
         } else if plan.carried {
             provide Progress = Silent {}
-            Bench.run(job.context, "toolbox", plan.given.arguments)?
+            Client.update(job.session, updates.tool_running(call.id))
+            var told = Bench.run(job.context, "toolbox", plan.given.arguments)?
+            if told.shown is None && told.text.starts_with("No tool named ") { told.shown = Some(words.missing_carried(call.name)) }
+            told.clone()
         } else {
-            refused("Unsupported tool: {call.name}")
+            let hint = if call.name == "bash" && Bench.face("shell") is Some(_) { ". Use shell instead." } else { "" }
+            not_found(call.name, "Unsupported tool: {call.name}{hint}")
         }
         end_card(job.session, call.id, call.name, output)
         return move output
@@ -492,6 +535,7 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
     }
     if Bench.check(context, call.name, call.arguments) is Some(found) {
         var output = found.clone()
+        if output.text.starts_with("edit_file failed: old_string ") && Gate.waves(call, Bench.need(context, call.name, call.arguments), plan.wish) { Client.update(job.session, updates.tool_running(call.id)) }
         end_card(job.session, call.id, call.name, output)
         count_failure(call, mut output)
         return move output
@@ -519,7 +563,7 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
     provide Progress = ToCard { session: job.session, id: call.id, said }
     if call.name == "ask_user_question" { Hooks.waiting("question", "vouy has a question for you")? }
     var output = Bench.run(context, call.name, arguments) else {
-        Client.update(job.session, if call.name == "shell" { updates.tool_stopped(call.id, stopped_text(said)) } else { updates.tool_ended(call.id, true, "Cancelled") })
+        if !said.get().is_told { Client.update(job.session, if call.name == "shell" { updates.tool_stopped(call.id, stopped_text(said)) } else { updates.tool_ended(call.id, true, "Cancelled") }) }
         fail Cancelled
     }
     end_card(job.session, call.id, call.name, output)
@@ -535,6 +579,13 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
     if told.context is Some(text) { aside.notes.push(text.clone()) }
     if told.stop is Some(why) && aside.stop is None { aside.stop = Some(why.clone()) }
     move output
+}
+
+fn show_unstarted(session: str, plan: Plan, is_shown: bool)
+    needs Alloc, Client, Bench
+{
+    if !is_shown { Client.update(session, updates.tool_started(card_for(plan))) }
+    Client.update(session, updates.tool_ended(plan.call.id, true, "Cancelled"))
 }
 
 struct Silent {}
@@ -633,6 +684,10 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, News, Outline, Room, Net, Env
     fails Cancelled
 {
+    if Book.unsaved() is Some(why) {
+        Book.fault(why)
+        return Broke
+    }
     var items = Book.items()
     let faces: Vec<ToolFace> = if job.greeting { [] } else { Bench.faces() }
     var request = Outline.request(job.greeting, items, faces)
@@ -776,6 +831,10 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     }
     for i in 0..kept.len { if argument_trouble(kept[i].name, kept[i].arguments) is Some(_) { kept[i].arguments = "\{\}" } }
     Book.running(heard.text, replay, kept)
+    if Book.unsaved() is Some(why) {
+        Book.fault(why)
+        return Broke
+    }
     var done: Vec<DoneCall> = []
     var reached: Vec<ToolCall> = []
     for plan in plans {
@@ -786,15 +845,26 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     News.reach(reached)
     let reach = News.reached()
     for i in reach.held { if i < plans.len { plans[i].is_held = true } }
+    var shown = 0usize
     for i in 0..calls.len {
-        let output = run_call(job, plans[i], mut aside)?
+        if shown <= i && only_reads(plans[i]) {
+            shown = i
+            while shown < plans.len && only_reads(plans[shown]) {
+                Client.update(job.session, updates.tool_started(card_for(plans[shown])))
+                shown += 1
+            }
+        }
+        let output = run_call(job, plans[i], i < shown, mut aside) else {
+            for later in i + 1..plans.len { show_unstarted(job.session, plans[later], later < shown) }
+            fail Cancelled
+        }
         done.push(DoneCall { call: kept[i].clone(), move output })
         Book.ran(done[i])
     }
     let ran = done.len
     Book.step(DoneStep { text: heard.text.clone(), reasoning: heard.reasoning.clone(), replay: heard.replay.clone(), calls: move done })
     News.settle(reach.rules, reach.reminder)
-    if plans.iter().any(|p| p.call.name == "subagent") { News.news() }
+    News.news()
     var moments: Vec<ToolMoment> = []
     for plan in plans { moments.push(plan.moment.clone()) }
     let told = Hooks.batch(moments)?

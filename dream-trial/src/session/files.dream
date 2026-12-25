@@ -38,8 +38,57 @@ pub fn failed(e: IoError) -> StoreTrouble
     match e {
         IoError.NotFound => StoreTrouble.NotFound
         IoError.Cancelled => StoreTrouble.Cancelled
-        _ => Failed { why: "{e}" }
+        _ => Failed { why: cause_text(e) }
     }
+}
+
+pub fn cause_text(e: IoError) -> String
+    needs Alloc
+{
+    match e {
+        NoSpace => "the disk is full"
+        FileTooLarge => "a file-size limit was reached"
+        PermissionDenied => "permission denied"
+        _ => "{e}"
+    }
+}
+
+pub const NOT_SAVED: str = "Session could not be saved"
+
+pub fn fault_line(what: str, trouble: StoreTrouble) -> String
+    needs Alloc
+{
+    if trouble is Failed { why } { "{what}: {why}" } else { "{what}: {trouble}" }
+}
+
+pub fn is_on_read_only_disk(path: str) -> bool
+    needs Alloc, Fs
+{
+    let bytes = Fs.load("/proc/self/mounts") else { return false }
+    is_mounted_read_only(str.from_utf8(bytes).or(""), path)
+}
+
+fn is_mounted_read_only(mounts: str, path: str) -> bool
+    needs Alloc
+{
+    var best = 0usize
+    var answer = false
+    for line in mounts.lines() {
+        let words: Vec<str> = line.split(" ").collect()
+        if words.len < 4 { continue }
+        let place = if words[1] == "/" { "" } else { words[1] }
+        let inside = path.strip_prefix(place) is Some(rest) && (rest.is_empty() || rest.starts_with("/"))
+        if !inside || place.len < best { continue }
+        best = place.len
+        answer = words[3].split(",").any(|word| word == "ro")
+    }
+    answer
+}
+
+test "the disk of a folder is the last mount that holds it" {
+    let mounts = "root / ext4 rw,relatime 0 0\nhome /home ext4 ro,relatime 0 0\nx /home/a/b tmpfs rw 0 0\n"
+    expect is_mounted_read_only(mounts, "/home/a/.vouy") && !is_mounted_read_only(mounts, "/homely") && !is_mounted_read_only(mounts, "/home/a/b/c")
+    expect fault_line(NOT_SAVED, failed(NoSpace)) == "Session could not be saved: the disk is full"
 }
 
 pub fn corrupt(why: str) -> StoreTrouble

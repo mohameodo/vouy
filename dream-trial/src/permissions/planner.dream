@@ -398,7 +398,7 @@ test "what runs directly is spelled out" {
         expect line == "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C LANG=C {wanted}"
     }
     let stage = plan("git diff --name-only -- src", false, plain_git())?
-    expect stage[0].git && stage[0].words.join(" ") == "/usr/bin/git --no-pager --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false diff --no-ext-diff --no-textconv --ignore-submodules=all --color=never --name-only -- src"
+    expect stage[0].git && stage[0].words.join(" ") == "/usr/bin/git --no-pager --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false -c format.pretty=medium diff --no-ext-diff --no-textconv --ignore-submodules=all --color=never --name-only -- src"
     let filtered = hardened(plan("git status -s | wc -l", false, git)?, git)
     expect filtered.contains("-c 'filter.evil.clean=' -c 'filter.evil.smudge=' -c 'filter.evil.process=' status '--ignore-submodules=all' --short | /usr/bin/env -i ")
     for command in ["git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l"] {

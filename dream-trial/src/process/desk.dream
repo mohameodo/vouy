@@ -1,7 +1,7 @@
 use std.rand.system_random
 use windows.place.is_here
 use acp.cell.Cell
-use process.group.{Effort, KILL, TERMINATE, effort_of, file_of, group_lives, ignore_broken_pipes, number_of, signal_family, signal_group}
+use process.group.{Effort, KILL, MARK, TERMINATE, effort_of, file_of, group_lives, group_works, ignore_broken_pipes, kill_marked, number_of, signal_family, signal_group}
 use process.replay.{Spool, random_hex}
 use process.screen.Screen
 use process.startup.{
@@ -20,6 +20,7 @@ use std.users.Users
 pub const MOST_LIVE: usize = 64
 pub const MOST_ENDED: usize = 32
 const MOST_WAITING_BYTES: usize = 65536
+const MOST_WHOLE_BYTES: u64 = 32768
 const MOST_FRESH_BYTES: usize = 1024 * 1024
 const STOP_GRACE: Duration = millis(700)
 const SCREEN_GRACE: Duration = seconds(2)
@@ -27,6 +28,7 @@ const SETTLE_LIMIT: Duration = seconds(5)
 const DRAIN_LIMIT: Duration = seconds(1)
 const LEAVE_TIME: Duration = millis(40)
 const STEP: Duration = millis(15)
+const LOOK_STEP: Duration = millis(8)
 const QUIET_LIMIT: u64 = 120000
 const DOOR_STEPS: u32 = 500
 const SHORTEST_QUIET_LIMIT: u64 = 100
@@ -215,6 +217,7 @@ impl Entry {
         self.waiting.clear()
         self.dropped = 0
         self.gap = 0
+        self.was_cut = false
     }
 }
 
@@ -248,6 +251,7 @@ struct Book {
 
 struct Guarded {
     id: u32
+    mark: String = ""
     is_new: bool
 }
 
@@ -376,7 +380,7 @@ impl Shells for Desk {
             seen.folder.push_str(book.entries[i].folder)
             seen.total = total
             seen.incomplete = book.entries[i].is_incomplete
-            seen.truncated = book.entries[i].was_cut
+            seen.truncated = book.entries[i].was_cut || seen.phase != Running && total > MOST_WHOLE_BYTES
             if book.entries[i].screen is Some(screen) && book.entries[i].waiting.contains(27) {
                 screen.put_text(mut seen.output)
             } else {
@@ -568,9 +572,9 @@ fn stand_guard(desk: view Desk)
             defer Proc.leave(move child)
             let input = child.take_input()
             defer Fs.close(move input)
-            var next = Some(first)
+            var next = Some(move first)
             while next is Some(one) {
-                let line: String = "{if one.is_new { "+" } else { "-" }} {one.id}\n"
+                let line: String = "{if one.is_new { "+" } else { "-" }} {one.id} {one.mark}\n"
                 Fs.write_all(input, line.bytes()) else {}
                 next = desk.guarded.receive()?
             }
@@ -800,7 +804,9 @@ fn run_child(desk: view Desk, number: u32, job: Job, plan: Plan) -> bool
     fails Cancelled
 {
     let words: Vec<str> = plan.words.iter().map(|w| w.as_str()).collect()
-    let pairs: Vec<(str, str)> = plan.variables.iter().map(|v| (v.0.as_str(), v.1.as_str())).collect()
+    let mark = random_hex(16)
+    var pairs: Vec<(str, str)> = plan.variables.iter().filter(|v| v.0 != MARK).map(|v| (v.0.as_str(), v.1.as_str())).collect()
+    if !is_here() { pairs.push((MARK, mark.as_str())) }
     let started = if job.on_screen {
         try Proc.start_on_screen(words, folder: job.folder, environment: Only(pairs))
     } else {
@@ -812,7 +818,7 @@ fn run_child(desk: view Desk, number: u32, job: Job, plan: Plan) -> bool
         Err(_) => { end_entry(desk, number, NotStarted, None, "CommandStartFailed", ""); return false }
     }
     let id = child.id()
-    desk.guarded.send(Guarded { id, is_new: true }) else {}
+    desk.guarded.send(Guarded { id, mark: mark.clone(), is_new: true }) else {}
     let begun = Io.now()
     var spool = Spool.new(job.session_folder)
     var outcome = Outcome {}
@@ -822,6 +828,8 @@ fn run_child(desk: view Desk, number: u32, job: Job, plan: Plan) -> bool
     } else {
         outcome = tend(desk, number, job, mut child, mut spool, begun)
     }
+    let must_clear = desk.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].wants_stop || book.entries[i].wants_kill } else { true })
+    if must_clear || outcome.timed_out || outcome.is_lost || outcome.is_cancelled { kill_marked(mark) }
     if outcome.is_lost { Proc.leave(move child) } else { let _ = Proc.stop(move child, grace: Duration.ZERO) }
     if outcome.is_cancelled {
         spool.throw_away()
@@ -928,13 +936,14 @@ fn tend(desk: view Desk, number: u32, job: Job, mut child: Child, mut spool: Spo
                 outcome.ending = Some(ending)
                 if job.on_screen { signal_family(id, KILL) }
                 drain_until = now.after(DRAIN_LIMIT)
-                clear_at = now.after(LEAVE_TIME)
+                clear_at = if asked_at is Some(asked) && killed_at is None && !job.on_screen { max(now.after(LEAVE_TIME), asked.after(STOP_GRACE)) } else { now.after(LEAVE_TIME) }
             }
         }
         if outcome.ending is Some(_) {
-            let is_left = group_lives(id)
+            let is_left = if is_closed { group_works(id) } else { group_lives(id) }
+            if is_closed && is_left { Io.sleep(LOOK_STEP) else {} }
             if is_left && now >= clear_at { signal_group(id, KILL) }
-            if is_closed && !is_left { return outcome }
+            if is_closed && (!is_left || (killed_at is Some(_) && now >= clear_at)) { return outcome }
             if is_behind { drain_until = now.after(DRAIN_LIMIT) }
             if now >= drain_until { outcome.is_incomplete = false; return outcome }
             continue

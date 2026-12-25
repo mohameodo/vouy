@@ -6,10 +6,12 @@ use config.access.has_key
 use config.connections.Auth
 use config.home.Home
 use config.keys.{describe_unknown, unknown_part}
-use config.tree.read_tree
+use config.tree.{read_tree, write_tree}
 use config.settings.{Origin, Settings, load_settings, no_model_message, plain_settings}
 use hooks.loader.{HookHome, load_hooks}
+use json.tree
 use json.tree.quoted
+use permissions.rules.{Action, Rule, read_rules}
 use mcp.config.load_files
 use provider.built_in.{Source, built_in, found_source, wanted_source}
 use provider.catalog.declared_models
@@ -21,6 +23,7 @@ use skills.catalog.{Diagnostic, load}
 use std.path.{is_absolute, join, parent}
 
 const STATUS_USAGE: str = "usage: vouy status [--json]"
+const PERMISSIONS_USAGE: str = "usage: vouy permissions [--json]"
 const MODELS_USAGE: str = "usage: vouy models [ls] [--json]"
 const USAGE_USAGE: str = "usage: vouy usage [--period <today|7d|month>] [--json]"
 const DOCTOR_USAGE: str = "usage: vouy doctor <area...|--all> [--json] [--fix] [--deep]"
@@ -246,6 +249,42 @@ fn tell_notes(settings: Settings)
 {
     for note in settings.notes { Err.println("vouy: {note}") }
 }
+
+fn rules_in(settings: Settings) -> Vec<Rule>
+    needs Alloc
+    fails String
+{
+    var rules: Vec<Rule> = []
+    for part in [settings.user_rules.clone(), settings.folder_rules.clone()] {
+        let node = part.clone() else { continue }
+        let whole = tree.read_tree(write_tree(node)) else { fail "The permission rules could not be read" }
+        let more = read_rules(whole) catch { e => fail "The permission rules could not be read: {e}" }
+        for rule in more { rules.push(rule.clone()) }
+    }
+    rules
+}
+
+pub fn run_permissions(words: [str], seat: Seat) -> i32
+    needs Alloc, Env, Fs, Out, Err
+{
+    if plain_call("permissions", PERMISSIONS_USAGE, words) is Some(code) { return code }
+    let settings = load_settings(seat.home, seat.workspace) catch { e => { Err.println("vouy permissions: {e}"); return 1 } }
+    tell_notes(settings)
+    let rules = rules_in(settings) catch { why => { Err.println("vouy permissions: {why}"); return 1 } }
+    if wants_json(words) {
+        var rows: Vec<String> = []
+        for rule in rules { rows.push("\{\"permission\":{quoted(rule.permission)},\"pattern\":{quoted(rule.pattern)},\"action\":\"{action_name(rule.action)}\"\}") }
+        Out.println("\{\"kind\":\"permissions\",\"mode\":{quoted(settings.permission_mode)},\"grant_count\":0,\"grant_scope\":\"session\",\"runtime_grants_available\":false,\"rules_scope\":\"persistent_config\",\"rules\":[{rows.join(",")}],\"grants\":[]\}")
+        return 0
+    }
+    Out.println("[permissions] mode={mode_shown(settings.permission_mode)}")
+    Out.println(if rules.is_empty() { "[permissions] configured rules: (none)" } else { "[permissions] configured rules:" })
+    for rule in rules { Out.println(" - {action_name(rule.action)} {shown(rule.permission)} -> {shown(rule.pattern)}") }
+    Out.println("[permissions] session grants: (none)")
+    0
+}
+
+fn action_name(action: Action) -> str { match action { Allow => "allow", Ask => "ask", Deny => "deny" } }
 
 pub fn run_status(words: [str], seat: Seat) -> i32
     needs Alloc, Env, Fs, Out, Err

@@ -1,0 +1,277 @@
+use json.tree.{Member, Tree, quoted, read_tree}
+use tools.web.shown_url.shown
+use tools.web.words.{is_digit, is_letter, is_secret_key, is_space, is_word, login_in_address, token_end}
+
+const HIDDEN: str = "[redacted]"
+const HIDDEN_FIELD: str = "[REDACTED]"
+const HIDDEN_URL: str = "[redacted URL]"
+const MOST_LINE: usize = 4096
+const LEAST_BARE: usize = 4
+const SECRET_FIELDS: [str; 28] = [
+    "password", "passwd", "token", "api_key", "apikey", "secret", "secret_key", "secretkey", "client_secret", "clientsecret", "access_token", "accesstoken",
+    "refresh_token", "refreshtoken", "auth_token", "authtoken", "id_token", "idtoken", "private_key", "privatekey", "access_key", "accesskey", "authorization",
+    "cookie", "set_cookie", "setcookie", "credential", "credentials",
+]
+const TYPE_WORDS: [str; 12] = ["str", "string", "bool", "boolean", "int", "number", "bytes", "any", "null", "none", "true", "false"]
+
+fn is_name(b: u8) -> bool { is_word(b) || b == b'_' }
+
+fn is_line_space(b: u8) -> bool { b == b' ' || b == b'\t' }
+
+fn is_quote(b: u8) -> bool { b == b'"' || b == b'\'' }
+
+fn ends_line(b: u8) -> bool { b == b'\n' || b == b'\r' }
+
+fn skip_spaces(text: [u8], from: usize) -> usize {
+    var at = from
+    while at < text.len && is_line_space(text[at]) { at += 1 }
+    at
+}
+
+fn line_start(text: [u8], at: usize) -> usize {
+    var from = at
+    while from > 0 && !ends_line(text[from - 1]) && at - from < MOST_LINE { from -= 1 }
+    from
+}
+
+fn is_variable(value: [u8]) -> bool {
+    if value.len < 2 || value[0] != b'$' { return false }
+    var name = value[1..]
+    if name[0] == b'\{' {
+        if name.len < 3 || name[name.len - 1] != b'\}' { return false }
+        name = name[1..name.len - 1]
+    }
+    !is_digit(name[0]) && name.iter().all(|b| is_name(b))
+}
+
+fn quoted_value(text: [u8], at: usize) -> Option<(usize, usize)> {
+    var from = at
+    while from < text.len && text[from] == b'\\' { from += 1 }
+    if from >= text.len || !is_quote(text[from]) { return None }
+    let slashes = from - at
+    let closer = text[from]
+    from += 1
+    var end = from
+    var run = 0usize
+    while end < text.len && !ends_line(text[end]) {
+        if text[end] == b'\\' { run += 1 } else {
+            if text[end] == closer && (run == slashes || slashes == 0 && (closer == b'\'' || run % 2 == 0)) {
+                end -= slashes
+                break
+            }
+            run = 0
+        }
+        end += 1
+    }
+    if end <= from { None } else { Some((from, end)) }
+}
+
+fn word_value(text: [u8], at: usize) -> Option<(usize, usize)> {
+    if quoted_value(text, at) is Some(found) { return Some(found) }
+    var end = at
+    while end < text.len && !is_space(text[end]) && !is_quote(text[end]) { end += 1 }
+    if end == at { None } else { Some((at, end)) }
+}
+
+fn assigned(text: str, at: usize) -> Option<(usize, usize)>
+    needs Alloc
+{
+    let bytes = text.bytes()
+    if !is_name(bytes[at]) || at > 0 && is_name(bytes[at - 1]) { return None }
+    var equals = at
+    while equals < bytes.len && is_name(bytes[equals]) { equals += 1 }
+    if equals >= bytes.len || bytes[equals] != b'=' || !is_secret_key(text[at..equals].to_lower()) { return None }
+    var from = equals + 1
+    var end = from
+    if from < bytes.len && is_quote(bytes[from]) {
+        let closer = bytes[from]
+        from += 1
+        end = from
+        while end < bytes.len && bytes[end] != closer && !ends_line(bytes[end]) { end += 1 }
+        if closer == b'\'' { return if end == from { None } else { Some((from, end)) } }
+    } else if at > 0 && bytes[at - 1] == b'"' {
+        while end < bytes.len && bytes[end] != b'"' && !ends_line(bytes[end]) { end += 1 }
+    } else {
+        while end < bytes.len && !is_space(bytes[end]) && !is_quote(bytes[end]) { end += 1 }
+    }
+    if end == from || is_variable(bytes[from..end]) { None } else { Some((from, end)) }
+}
+
+fn flag_value(text: [u8], at: usize) -> Option<(usize, usize)> {
+    if text[at] != b'-' || at > 0 && !is_space(text[at - 1]) && !is_quote(text[at - 1]) { return None }
+    let rest = text[at..]
+    let size = if rest.starts_with(b"--password") { 10 } else if rest.starts_with(b"--passwd") { 8 } else { 0 }
+    if size > 0 {
+        let from = skip_spaces(text, at + size)
+        if from == at + size || from >= text.len || text[from] == b'-' { return None }
+        return word_value(text, from)
+    }
+    if !rest.starts_with(b"-p") || rest.len < 3 || is_space(rest[2]) || at == 0 { return None }
+    let before = text[line_start(text, at)..at]
+    if before.find_bytes(b"mysql") is None && before.find_bytes(b"mariadb") is None { return None }
+    word_value(text, at + 2)
+}
+
+fn holds(text: [u8], part: [u8]) -> bool {
+    if part.len > text.len { return false }
+    for at in 0..text.len - part.len + 1 { if text[at..at + part.len].eq_ignore_case(part) { return true } }
+    false
+}
+
+fn is_type_word(value: [u8]) -> bool {
+    for word in TYPE_WORDS { if value.eq_ignore_case(word.bytes()) { return true } }
+    false
+}
+
+fn password_field(text: [u8], at: usize) -> Option<(usize, usize)> {
+    if !is_name(text[at]) || at > 0 && is_name(text[at - 1]) { return None }
+    var end = at
+    while end < text.len && is_name(text[end]) { end += 1 }
+    if end >= text.len || !holds(text[at..end], b"password") { return None }
+    if text[end] != b':' {
+        var after = end
+        while after < text.len && text[after] == b'\\' { after += 1 }
+        if after >= text.len || !is_quote(text[after]) || at == 0 || text[at - 1] != text[after] { return netrc_value(text, at, end) }
+        after += 1
+        if after >= text.len || text[after] != b':' { return None }
+        return quoted_value(text, skip_spaces(text, after + 1))
+    }
+    for b in text[line_start(text, at)..at] { if !is_line_space(b) && !is_quote(b) && b != b'-' { return None } }
+    let from = skip_spaces(text, end + 1)
+    if from == end + 1 { return None }
+    if quoted_value(text, from) is Some(found) { return Some(found) }
+    let (start, stop) = word_value(text, from)?
+    let next = skip_spaces(text, stop)
+    if next < text.len && !ends_line(text[next]) && !is_quote(text[next]) { return None }
+    let value = text[start..stop]
+    if value.len < LEAST_BARE || b"\{$%<([".contains(value[0]) || b",;\{([".contains(value[value.len - 1]) || is_type_word(value) { return None }
+    Some((start, stop))
+}
+
+fn netrc_value(text: [u8], at: usize, end: usize) -> Option<(usize, usize)> {
+    if text[at..end] != b"password" || !is_line_space(text[end]) { return None }
+    let before = text[line_start(text, at)..at]
+    if before.find_bytes(b" login ") is None || before.find_bytes(b"machine ") is None && before.find_bytes(b"default ") is None { return None }
+    word_value(text, skip_spaces(text, end))
+}
+
+fn cookie_header(text: [u8], at: usize) -> Option<(usize, usize)> {
+    if at + 6 >= text.len || at > 0 && is_word(text[at - 1]) || !text[at..at + 6].eq_ignore_case(b"cookie") { return None }
+    var next = at + 6
+    if text[next] == b'"' { next += 1 }
+    if next >= text.len || text[next] != b':' { return None }
+    var from = skip_spaces(text, next + 1)
+    var closer: Option<u8> = None
+    if from < text.len && text[from] == b'"' {
+        closer = Some(b'"')
+        from += 1
+    } else {
+        for b in text[line_start(text, at)..at] {
+            if is_quote(b) { if closer is None { closer = Some(b) } else if closer == Some(b) { closer = None } }
+        }
+    }
+    var equals = from
+    while equals < text.len && (is_word(text[equals]) || b"-_.%".contains(text[equals])) { equals += 1 }
+    if equals == from || equals >= text.len || text[equals] != b'=' { return None }
+    var end = equals
+    while end < text.len && !ends_line(text[end]) && Some(text[end]) != closer { end += 1 }
+    Some((from, end))
+}
+
+fn secret_at(text: str, at: usize) -> Option<(usize, usize)>
+    needs Alloc
+{
+    let bytes = text.bytes()
+    let b = bytes[at]
+    if b == b'h' && login_in_address(bytes, at) is Some(found) { return Some(found) }
+    if token_end(bytes, at) is Some(end) { return Some((at, end)) }
+    if assigned(text, at) is Some(found) { return Some(found) }
+    if b == b'-' { return flag_value(bytes, at) }
+    if (b == b'c' || b == b'C') && cookie_header(bytes, at) is Some(found) { return Some(found) }
+    password_field(bytes, at)
+}
+
+pub fn masked(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var kept = 0usize
+    var at = 0usize
+    while at < text.len {
+        let found = secret_at(text, at)
+        if found is Some((from, end)) {
+            out.push_str(text[kept..from])
+            out.push_str(HIDDEN)
+            kept = end
+            at = end
+        } else { at += 1 }
+    }
+    out.push_str(text[kept..])
+    out
+}
+
+fn is_secret_field(name: str) -> bool {
+    for secret in SECRET_FIELDS { if name.eq_ignore_case(secret) { return true } }
+    false
+}
+
+fn hidden_tree(tree: Tree, is_fetch: bool) -> Tree
+    needs Alloc
+{
+    match tree {
+        Text(text) => Tree.Text(masked(text))
+        Items(all) => {
+            var items: Vec<Tree> = []
+            for one in all { items.push(hidden_tree(one, is_fetch)) }
+            Tree.Items(move items)
+        }
+        Members(all) => {
+            var members: Vec<Member> = []
+            for one in all {
+                let value = if is_fetch && one.name == "url" { Tree.Text(if one.value.text() is Some(url) { shown(url) } else { HIDDEN_URL.to_string() }) }
+                    else if is_secret_field(one.name) { Tree.Text(HIDDEN_FIELD.to_string()) }
+                    else { hidden_tree(one.value, is_fetch) }
+                members.push(Member { name: one.name.clone(), move value })
+            }
+            Tree.Members(move members)
+        }
+        _ => tree.clone()
+    }
+}
+
+pub fn shown_input(tool: str, arguments: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "\{\}" }
+    if tool == "web_fetch" && !tree.is_object() { return quoted(HIDDEN_URL) }
+    hidden_tree(tree, tool == "web_fetch").compact()
+}
+
+test "fields with names of secrets are hidden at any depth" {
+    expect shown_input("mcp_a_b", r#"{"apiKey":"S","Token":["S"],"n":{"password":{"a":"S"},"text":"hi","count":3,"keep":null},"l":[{"cookie":7}],"tokens":5,"tokenizer":"x"}"#)
+        == r#"{"apiKey":"[REDACTED]","Token":"[REDACTED]","n":{"password":"[REDACTED]","text":"hi","count":3,"keep":null},"l":[{"cookie":"[REDACTED]"}],"tokens":5,"tokenizer":"x"}"#
+    expect shown_input("read_file", "nope") == "\{\}" && shown_input("read_file", r#"{"path":"a.txt"}"#) == r#"{"path":"a.txt"}"#
+    expect shown_input("web_fetch", r#"{"url":"http://user:pw@example.invalid/?token=abc"}"#) == r#"{"url":"http://[redacted]@example.invalid/?token=[redacted]"}"#
+    expect shown_input("web_fetch", r#"{"url":["http://user:pw@a.b"]}"#) == r#"{"url":"[redacted URL]"}"# && shown_input("web_fetch", "\"http://u:p@a.b\"") == "\"[redacted URL]\""
+}
+
+test "secrets in a text are hidden and the rest stays" {
+    let cases: Vec<(str, str)> = [
+        ("API_KEY=abc123 true", "API_KEY=[redacted] true"), ("password=hunter2\n", "password=[redacted]\n"), ("X_TOKEN='a b' go", "X_TOKEN='[redacted]' go"),
+        ("env \"TOKEN=a b\" go", "env \"TOKEN=[redacted]\" go"), ("TOKEN=$HOME go", "TOKEN=$HOME go"), ("TOKEN=\"$\{A\}\" go", "TOKEN=\"$\{A\}\" go"), ("TOKEN=$(x) go", "TOKEN=[redacted] go"),
+        ("psql --password hunter2 -d x", "psql --password [redacted] -d x"), ("x --password --other", "x --password --other"), ("x --password 'a b' c", "x --password '[redacted]' c"),
+        ("mysql -u r -phunter2 db", "mysql -u r -p[redacted] db"), ("mkdir -p a -pb", "mkdir -p a -pb"),
+        ("\{\"db_password\": \"a\\\"b\", \"x\": 1\}", "\{\"db_password\": \"[redacted]\", \"x\": 1\}"), ("\{\\\"password\\\":\\\"x\\\"\}", "\{\\\"password\\\":\\\"[redacted]\\\"\}"),
+        ("a: 1\npassword: hunter2\nb: 2", "a: 1\npassword: [redacted]\nb: 2"), ("password: str", "password: str"), ("  password: []const u8,", "  password: []const u8,"),
+        ("Your password: must have 8", "Your password: must have 8"), ("curl -H 'Cookie: sid=abc; b=c' u", "curl -H 'Cookie: [redacted]' u"), ("Cookie: chocolate chip", "Cookie: chocolate chip"),
+        ("Set-Cookie: sid=a\nx", "Set-Cookie: [redacted]\nx"), ("echo 'machine h login u password pw' >> n", "echo 'machine h login u password [redacted]' >> n"),
+        ("curl https://u:p@h.x/a", "curl https://[redacted]@h.x/a"), ("curl -H 'Authorization: Bearer abcdefghijklmnop'", "curl -H 'Authorization: [redacted]'"),
+        ("ls -la src", "ls -la src"), ("", ""), ("Grüße password=ß", "Grüße password=[redacted]"),
+    ]
+    for (text, wanted) in cases { if masked(text) != wanted { expect masked(text) == wanted } }
+}
+
+test "hiding never panics"(text: str) {
+    let _ = masked(text)
+    let _ = shown_input("web_fetch", text)
+}

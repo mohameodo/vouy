@@ -1,0 +1,73 @@
+use mcp.names.{MOST_NAME, is_hashed}
+use tools.web.words.terminal_safe
+
+pub const UNNAMED: str = "an MCP tool"
+
+fn is_big(b: u8) -> bool { b >= b'A' && b <= b'Z' }
+fn is_small(b: u8) -> bool { b >= b'a' && b <= b'z' }
+
+fn name_words(name: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    let bytes = name.bytes()
+    var i = 0usize
+    for letter in name.chars() {
+        let starts = i > 0 && is_big(bytes[i]) && (is_small(bytes[i - 1]) || (bytes[i - 1] >= b'0' && bytes[i - 1] <= b'9') || (is_big(bytes[i - 1]) && i + 1 < bytes.len && is_small(bytes[i + 1])))
+        if (letter == '_' || starts) && !out.is_empty() && !out.ends_with(" ") { out.push(' ') }
+        if letter != '_' { out.push(letter.to_ascii_lower()) }
+        i += "{letter}".len
+    }
+    out.trim_end().to_string()
+}
+
+pub fn guess(alias: str) -> Option<String>
+    needs Alloc
+{
+    let rest = alias.strip_prefix("mcp_")?
+    let (server, first) = rest.split_once('_')?
+    if server.is_empty() { return None }
+    var tool = first
+    if tool.strip_prefix(server) is Some(more) && more.len > 1 && more.starts_with("_") { tool = more[1..] }
+    if tool.is_empty() { return None }
+    if first.contains("_") || alias.len >= MOST_NAME || is_hashed(alias) { return Some(UNNAMED.to_string()) }
+    let words = name_words(tool)
+    if words.is_empty() { return None }
+    let head = server.chars().next()?
+    Some("{terminal_safe("{head.to_ascii_upper()}{server["{head}".len..]}")} to {terminal_safe(words)}")
+}
+
+pub fn title(name: str) -> String
+    needs Alloc
+{
+    guess(name).or(name.to_string())
+}
+
+pub fn carried_title(name: str) -> String
+    needs Alloc
+{
+    if name.starts_with("mcp_") { guess(name).or(UNNAMED.to_string()) } else { name.to_string() }
+}
+
+pub fn missing_carried(name: str) -> String
+    needs Alloc
+{
+    missing(name).or("vouy has no tool named {terminal_safe(name)}.")
+}
+
+pub fn missing(name: str) -> Option<String>
+    needs Alloc
+{
+    if !name.starts_with("mcp_") { return None }
+    Some("vouy can't find {guess(name).or(UNNAMED.to_string())}.")
+}
+
+test "a name of a server's tool is told in words" {
+    expect guess("mcp_linear_getIssue") == Some("Linear to get issue")
+    expect guess("mcp_select_tool") == Some("Select to tool")
+    expect guess("mcp_a_getHTTPStatus") == Some("A to get http status")
+    expect guess("mcp_foo_bar_baz") == Some(UNNAMED.to_string())
+    expect guess("mcp_foo") is None && guess("mcp__x__y") is None && guess("shell") is None && guess("mcp_a_") is None
+    expect title("mcp__x__y") == "mcp__x__y"
+    expect missing("mcp__x__y") == Some("vouy can't find an MCP tool.") && missing("bash") is None
+}

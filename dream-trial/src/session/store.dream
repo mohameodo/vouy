@@ -1,9 +1,10 @@
 use session.catalog.{append as append_to_index, gone_line, opened_at, put_line, read_index, summary}
-use session.files.{corrupt, create_file, failed, is_plain_file, is_plain_folder, load_plain, make_folder, new_id, now_ms, random_hex, read_pid, refused, stamp_of, StoreTrouble, valid_id, write_whole, copy_folder}
+use session.files.{cause_text, corrupt, create_file, failed, is_plain_file, is_plain_folder, load_plain, make_folder, new_id, now_ms, random_hex, read_pid, refused, stamp_of, StoreTrouble, valid_id, write_whole, copy_folder}
 use json.tree.{Tree, read_tree}
 use session.fold.{Child, Event, prepare, Prepared, Reason, Record, State}
 use session.lines.{Fields, fields_of, LineTrouble, MOST_RAW_BYTES, quoted, text_of, write_line}
 use session.locks.{free_lock, note_pid, take_lock}
+use session.steady.{open_to_the_end, to_the_end}
 use session.log.{entry_at, first_entry, Identity, is_message, item_type, load, Loaded, LogTrouble}
 use core.digest.sha256
 use std.checksum.to_hex
@@ -163,19 +164,19 @@ fn write_to_end(path: str, end: u64, text: str, sync: bool)
     needs Fs
     fails IoError
 {
-    let file = Fs.open(path, ReadWrite)?
+    let file = open_to_the_end(path)?
     defer Fs.close(move file)
-    if Fs.size(file)? != end { fail Busy }
+    if to_the_end(|| Fs.size(file)?)? != end { fail Busy }
     if !text.is_empty() {
-        match try write_whole(file, end, text.bytes()) {
+        match try to_the_end(|| write_whole(file, end, text.bytes())?) {
             Ok(_) => {}
             Err(e) => {
-                let _ = try Fs.cut(file, end)
+                let _ = try to_the_end(|| Fs.cut(file, end)?)
                 fail e
             }
         }
     }
-    if sync { Fs.sync(file)? }
+    if sync { to_the_end(|| Fs.sync(file)?)? }
 }
 
 impl Store {
@@ -348,6 +349,7 @@ impl Store {
         let identity = Identity { id: name.clone(), workspace: workspace.clone(), host: host.name().to_string(), forked_from: Some((id.to_string(), cut.seq)) }
         let copied = draft_copy(identity, bytes, cut, now)?
         var draft = move copied
+        if !self.has_blobs(id, draft.blobs) { fail corrupt("a saved output is missing or changed") }
         draft.withdraw_inputs(now)?
         var registered: Vec<Record> = []
         var copies: Vec<String> = []
@@ -451,6 +453,7 @@ impl Store {
         }
         let copied = draft_copy(identity, bytes, cut, now)?
         var draft = move copied
+        if !self.has_blobs(id, draft.blobs) { fail corrupt("a saved output is missing or changed") }
         draft.withdraw_inputs(cut.time)?
         if draft.state.open_turn is Some(_) { draft.end_with([Record.Interrupted(Reason.Cancel)], cut.time)? }
         self.settle_copy(mut draft, identity, id, now)?
@@ -506,8 +509,8 @@ impl Store {
         Fs.sync_folder(folder)?
         let place = self.folder(id)
         if Fs.exists(place) { fail AlreadyExists }
-        Fs.rename(folder, place)?
-        Fs.sync_folder(self.root)?
+        to_the_end(|| Fs.rename(folder, place)?)?
+        to_the_end(|| Fs.sync_folder(self.root)?)?
     }
 }
 
@@ -733,6 +736,28 @@ impl Session {
         text_of(self.state.setting("title")?)
     }
     pub fn open_turn(self) -> Option<u64> { self.state.open_turn }
+    pub fn fault(self) -> Option<String>
+        needs Alloc
+    { self.cause.clone() }
+    pub fn waiting_inputs(self) -> Vec<(u64, String)>
+        needs Alloc, Fs
+    {
+        var all: Vec<(u64, String)> = []
+        if self.state.open_inputs.is_empty() { return all }
+        let bytes = self.log() else { return all }
+        for input in self.state.open_inputs {
+            if try entry_at(bytes, input.offset as usize) is Ok(Some(entry)) && entry.line.kind == "input_accepted" && fields_of(entry.line.body) is Some(fields) && fields.text("text") is Some(text) { all.push((input.id, text.clone())) }
+        }
+        all
+    }
+    pub fn withdraw_inputs(mut self, ids: [u64])
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        var records: Vec<Record> = []
+        for id in ids { if self.state.open_inputs.iter().any(|input| input.id == id) { records.push(Record.InputWithdrawn { id }) } }
+        self.write(records)?
+    }
     fn log_path(self) -> String
         needs Alloc
     {
@@ -817,11 +842,11 @@ impl Session {
             write_line(mut text, 1, seq, one.time, one.prepared.kind, one.prepared.body) catch { e => fail line_trouble(e) }
             state.apply(Event { seq, offset, kind: one.prepared.kind, body: one.prepared.body }, 0) catch { e => fail refused(e.why) }
         }
-        let lock = match try self.store.publish(self.id, text, Set.new(), None) {
+        let lock = match try to_the_end(|| self.store.publish(self.id, text, Set.new(), None)?) {
             Ok(number) => number
             Err(e) => {
-                self.cause = Some("{e}")
-                fail Failed { why: "{e}" }
+                self.cause = Some(cause_text(e))
+                fail Failed { why: cause_text(e) }
             }
         }
         self.state = move state
@@ -852,7 +877,7 @@ impl Session {
         match try write_to_end(path, live.end, text, sync) {
             Ok(_) => {}
             Err(e) => {
-                let why: String = if e is Busy { "another program changed the saved session" } else { "{e}" }
+                let why: String = if e is Busy { "another program changed the saved session" } else { cause_text(e) }
                 self.cause = Some(why.clone())
                 fail Failed { why: move why }
             }
@@ -893,7 +918,7 @@ impl Session {
                 self.state.last_seq = seq
                 self.state.clean_exit = false
             }
-            Err(e) => self.cause = Some("{e}")
+            Err(e) => self.cause = Some(cause_text(e))
         }
     }
     fn row_text(self) -> Option<String>
@@ -951,7 +976,7 @@ impl Session {
         let path = join(folder, hash)
         if self.waiting_names.insert(hash.clone()) { self.waiting_blobs.push(hash.clone()) }
         if is_plain_file(path) { return hash }
-        store_blob(folder, path, bytes) catch { e => fail Failed { why: "{e}" } }
+        to_the_end(|| store_blob(folder, path, bytes)?) catch { e => fail Failed { why: cause_text(e) } }
         hash
     }
     pub fn note_blob(mut self, hash: str)

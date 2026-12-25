@@ -14,6 +14,7 @@ use json.tree.{Tree, read_tree}
 use acp.servers.{ServerTool, Shelf}
 use mcp.asks.Asker
 use mcp.hub
+use mcp.words
 use permissions.decide.hidden
 use process.desk.Shells
 use session.pages.CallFaces
@@ -230,14 +231,19 @@ pub fn card_of(id: str, name: str, arguments: str) -> Card
 {
     if name == "subagent" { return Card { id: id.to_string(), name: name.to_string(), title: subagent.title(arguments), kind: "other", input: arguments.to_string() } }
     if name == "toolbox" {
-        if toolbox.carried_call(arguments) is Some(carried) { return card_of(id, carried.name, carried.arguments) }
+        if toolbox.carried_call(arguments) is Some(carried) {
+            var card = card_of(id, carried.name, carried.arguments)
+            if card.title == carried.name { card.title = words.carried_title(carried.name) }
+            return move card
+        }
         return Card { id: id.to_string(), name: name.to_string(), title: toolbox.title(arguments), kind: "other", input: arguments.to_string(), internal: true }
     }
     if search_card.is_provider_search(name) { return Card { id: id.to_string(), name: "web_search", title: search_card.title(arguments), kind: "search", input: arguments.to_string() } }
+    if name == "web_search" { return Card { id: id.to_string(), name: name.to_string(), title: "Searching", kind: "search", input: arguments.to_string() } }
     let face = built_face(name)
-    let (usual, kind): (str, str) = match face { Some(known) => (known.title, known.kind), None => (name, "other") }
+    let (usual, kind): (String, String) = match face { Some(known) => (known.title.clone(), known.kind.clone()), None => (words.title(name), "other".to_string()) }
     if name == "read_tool_result" { return Card { id: id.to_string(), name: name.to_string(), title: result.title(arguments), kind: kind.to_string(), input: arguments.to_string(), internal: true } }
-    let title = if name == "shell" { shell.title(arguments) } else { usual }
+    let title = if name == "shell" { shell.title(arguments) } else { usual.as_str() }
     Card { id: id.to_string(), name: name.to_string(), title: title.to_string(), kind: kind.to_string(), input: arguments.to_string() }
 }
 
@@ -259,6 +265,7 @@ impl Bench for Workshop {
         if self.bare { return all }
         for name in front_names() {
             if self.host_tool(name) is Some(_) || hidden(name, None, self.shelf.policy) || !self.lets(name) { continue }
+            if name == "subagent" && self.shelf.session.is_empty() { continue }
             if built_face(name) is Some(face) { all.push(move face) }
         }
         for tool in self.host { all.push(host_face(tool)) }

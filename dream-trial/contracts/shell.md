@@ -15,7 +15,7 @@ Commands that go on after their call need state that outlives the call. `src/pro
 - `pub fn face() -> ToolFace needs Alloc`
 - `pub fn need(context: ToolContext, arguments: str) -> Need needs Alloc, Fs, Shells`: RunCommand for run, Nothing for interact, stop and bad arguments
 - `pub fn run(context: ToolContext, arguments: str) -> ToolOutput needs Alloc, Io, Fs, Proc, Clock, Rand, Progress, Shells fails Cancelled`
-  Works with an Arena as Alloc. Partial output goes to Progress.output. When its task is cancelled the command that it started is killed.
+  Works with an Arena as Alloc. Partial output goes to Progress.output. When its task is cancelled the command that it started is killed, and Progress.stopped gets the handle of its output.
   `npx skills add ..` and `bunx .. skills add ..` go to `skills.install.run_command` in place of a shell.
 - `ToolOutput.command_result`: the JSON object that the real engine sends as `command_result` in the last tool_call_update of a command that ended.
 - `pub fn runs_plain(arguments: str) -> bool needs Alloc`: true when no startup files are read (for names_clear)

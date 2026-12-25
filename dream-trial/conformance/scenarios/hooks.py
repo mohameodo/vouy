@@ -181,8 +181,8 @@ def a_hook_refuses_in_place_of_the_person(world):
     install(world, PermissionRequest=[("*", command(world, "ask", specific("PermissionRequest", decision={"behavior": "deny"})))])
     session = open_session(world, "ask")
     world.script(Reply(calls=Call("shell", {"command": "touch made.txt"}, id="s")), Reply(text="done"))
-    session.start(TASK)
-    world.eventually(lambda: any(t["status"] == "failed" for t in session.tools()), "the refusal", 15)
+    equal(session.ask(TASK)["stopReason"], "end_turn", "the turn ends")
+    contains(result_of(world, "s"), "tool_permission_denied", "what the model hears")
     equal(asked(session.engine), [], "nobody is asked")
     expect(not (world.workspace / "made.txt").exists(), "the command did not run")
     tool = session.tools()[0]

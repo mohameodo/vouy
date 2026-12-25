@@ -112,7 +112,7 @@ const KEY_STARTS: [str; 7] = ["sk-", "sk_live_", "pk_live_", "github_pat_", "xox
 const GITHUB_STARTS: [str; 5] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
 const AWS_STARTS: [str; 6] = ["AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA"]
 
-fn token_end(text: [u8], at: usize) -> Option<usize> {
+pub fn token_end(text: [u8], at: usize) -> Option<usize> {
     let rest = text[at..]
     let is_start = at == 0 || !is_token(text[at - 1])
     if is_start && rest.len >= 20 {
@@ -179,7 +179,7 @@ fn assigned_value(text: str, at: usize) -> Option<(usize, usize)>
     if end == from { None } else { Some((from, end)) }
 }
 
-fn login_in_address(bytes: [u8], at: usize) -> Option<(usize, usize)> {
+pub fn login_in_address(bytes: [u8], at: usize) -> Option<(usize, usize)> {
     if !bytes[at..].starts_with(b"https://") { return None }
     let from = at + 8
     var colon = false
