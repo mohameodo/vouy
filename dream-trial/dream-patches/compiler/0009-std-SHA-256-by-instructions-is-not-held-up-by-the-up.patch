@@ -1,0 +1,61 @@
+From ad809196870c4f1963db8ed3a3ad9f53671213f5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:03:25 +0000
+Subject: [PATCH 09/19] std: SHA-256 by instructions is not held up by the
+ upper halves of the registers
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ std/checksum.dream | 12 ++++++++++--
+ std/dream.assume   |  1 +
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/std/checksum.dream b/std/checksum.dream
+index 410c97e..a007eb4 100644
+--- a/std/checksum.dream
++++ b/std/checksum.dream
+@@ -4,8 +4,8 @@ use std.cpu.{
+ }
+ use std.intrinsics.{
+     bswap, carryless_high, carryless_high_pairs, carryless_high_wide, carryless_low,
+-    carryless_low_pairs, carryless_low_wide, cpu_features, crc32c_word, on_arm, ptr_cast, sha_hash,
+-    sha_hash_second, sha_message_first, sha_message_second, sha_rounds, sha_schedule,
++    carryless_low_pairs, carryless_low_wide, cpu_features, crc32c_word, on_arm, on_x64, ptr_cast,
++    sha_hash, sha_hash_second, sha_message_first, sha_message_second, sha_rounds, sha_schedule,
+     simd_reinterpret, simd_load, simd_shuffle_bytes, simd_store, slice_from_raw, slice_ptr
+ }
+ 
+@@ -473,9 +473,17 @@ fn words_at(data: [u8], i: usize) -> Simd<u32, 4>
+     arranged(simd_reinterpret<u8, u32, 16, 4>(bytes), EACH_WORD_REVERSED)
+ }
+ 
++asm x64 fn forget_upper_halves()
++    changes xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13,
++        xmm14, xmm15
++{
++    vzeroupper
++}
++
+ fn mix_by_instructions(mut state: [u32; 8], data: [u8])
+     requires on_cpu_with(SHA256)
+ {
++    if on_x64() { forget_upper_halves() }
+     let [a, b, c, d, e, f, g, h] = state
+     var both = (Simd<u32, 4>.load([f, e, b, a]), Simd<u32, 4>.load([h, g, d, c]))
+     var at = 0usize
+diff --git a/std/dream.assume b/std/dream.assume
+index 4727364..fad51c0 100644
+--- a/std/dream.assume
++++ b/std/dream.assume
+@@ -43,6 +43,7 @@ outside std.c: foreign_pointer
+ outside std.c: problem@dream
+ outside std.c: std.c.foreign fn(..) -> R.at
+ outside std.c: thrown@dream
++outside std.checksum: asm forget_upper_halves cbf9f5e0
+ outside std.code: foreign_pointer
+ outside std.context: call_code
+ outside std.context: switch_stack
+-- 
+2.43.0
+

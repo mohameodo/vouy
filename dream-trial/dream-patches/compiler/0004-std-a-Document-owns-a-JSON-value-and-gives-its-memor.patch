@@ -1,0 +1,292 @@
+From 8d66fafcb7bd231c835a3c64cd38a1e9b602f655 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 02:26:02 +0000
+Subject: [PATCH 04/19] std: a Document owns a JSON value and gives its memory
+ back
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ std/json.dream                    | 76 +++++++++++++++++++++++++-
+ std/jsonindex.dream               | 90 +++++++++++++++++++++++++++++++
+ tests/heaps/json_and_clones.dream | 67 ++++++++++++++++++++++-
+ 3 files changed, 230 insertions(+), 3 deletions(-)
+
+diff --git a/std/json.dream b/std/json.dream
+index 2269a60..360d5be 100644
+--- a/std/json.dream
++++ b/std/json.dream
+@@ -3,8 +3,8 @@ use std.float.{digits, f64_from_decimal, more_digits, parse_f32, parse_f64_prefi
+ use std.fmt.{Debug, Display, Fmt}
+ use std.intrinsics.{ctz, str_from_bytes}
+ use std.jsonindex.{
+-    AFTER_PLAIN, Cell, DEEPEST, Index, LINKS, LONGEST_QUICK, Level, Nesting, Shelf, plain_end,
+-    print_some, quick_scalar, read_as_tree
++    AFTER_PLAIN, Cell, Copied, DEEPEST, Index, LINKS, LONGEST_QUICK, Level, Nesting, Shelf,
++    plain_end, print_some, quick_scalar, read_as_tree
+ }
+ pub use std.jsonindex.{Fields, Items, Value}
+ use std.map.Map
+@@ -1118,6 +1118,78 @@ impl Value {
+     }
+ }
+ 
++@sealed
++pub struct Document { held: Copied }
++
++impl Document {
++    pub fn parse(text: str) -> Document
++        needs Alloc
++        fails JsonError
++    {
++        Self.parse_bytes(text.bytes())?
++    }
++    pub fn parse_bytes(bytes: [u8]) -> Document
++        needs Alloc
++        fails JsonError
++    {
++        match Self.within(bytes, 0) {
++            Ok(document) => document
++            Err(Some(at)) => fail BadNumber { at }
++            Err(None) => fail first_mistake(bytes)
++        }
++    }
++    fn within(bytes: [u8], from: usize) -> Result<Document, Option<usize>>
++        needs Alloc
++    {
++        let keep = |value: Value| Document.of(value)
++        provide Alloc = Arena {}
++        match try parse_bytes<Value>(bytes) {
++            Ok(value) => Ok(keep(value))
++            Err(BadNumber { at }) => Err(Some(at + from))
++            Err(_) => Err(None)
++        }
++    }
++    pub fn of(value: Value) -> Document
++        needs Alloc
++    {
++        Document { held: Copied.of(value) }
++    }
++    pub fn value(self) -> Value from self { self.held.value() }
++}
++
++impl Clone for Document {
++    fn clone(self) -> Document
++        needs Alloc
++    {
++        Document.of(self.value())
++    }
++}
++
++impl Eq for Document { fn eq(self, other: Document) -> bool { self.value() == other.value() } }
++
++impl Debug for Document { fn debug(self, mut out: Fmt) { self.value().debug(mut out) } }
++
++impl Json for Document {
++    fn write(self, mut out: Writer)
++        needs Alloc
++    {
++        self.value().write(mut out)
++    }
++    fn read(mut from: Reader) -> Document
++        needs Alloc
++        fails JsonError
++    {
++        let (at, b) = from.next()?
++        if b | 32 != b'\{' && b != b'"' { return Document.of(Value.read(mut from)?) }
++        from.skip_value()?
++        match Self.within(from.text[at..max(at, from.place())], at) {
++            Ok(document) => document
++            Err(Some(at)) => fail BadNumber { at }
++            Err(None) => fail from.mistake()
++        }
++    }
++}
++
+ impl Eq for Value {
+     fn eq(self, other: Value) -> bool {
+         match (self, other) {
+diff --git a/std/jsonindex.dream b/std/jsonindex.dream
+index 6bb31ba..907f966 100644
+--- a/std/jsonindex.dream
++++ b/std/jsonindex.dream
+@@ -1538,6 +1538,96 @@ impl Shelf {
+     }
+ }
+ 
++@internal
++@sealed
++pub struct Copied {
++    root: Room
++    cells: Vec<Room>
++    texts: Vec<u8>
++}
++
++struct Extent {
++    cells: usize = 0
++    bytes: usize = 0
++}
++
++impl Copied {
++    @internal
++    pub fn of(value: Value) -> Copied
++        needs Alloc
++    {
++        let root = value.closed()
++        var extent = Extent {}
++        root.measure(mut extent)
++        var copied = Copied {
++            root: Room { head: NULL, body: 0 }
++            cells: Vec.with_capacity(extent.cells)
++            texts: Vec.with_capacity(extent.bytes)
++        }
++        let copy = copied.copy(root)
++        copied.root = copy
++        copied
++    }
++    fn copy(mut self, from: Cell) -> Room
++        needs Alloc
++    {
++        let head = from.head & ~PLAIN
++        match from.head & 7 {
++            TEXT => {
++                let at = self.texts.len
++                self.texts.extend(from.many<u8>())
++                Room { head, body: (slice_ptr(self.texts).address() + at) as u64 }
++            }
++            LIST | OBJECT => {
++                let first = self.cells.len
++                let inner = from.many<Cell>()
++                for _ in inner { self.cells.push(Room { head: NULL, body: 0 }) }
++                for (i, cell) in inner.iter().enumerate() {
++                    let copy = self.copy(cell)
++                    self.cells[first + i] = copy
++                }
++                Room { head, body: slice_ptr(self.cells).add(first).address() as u64 }
++            }
++            _ => Room { head, body: from.body }
++        }
++    }
++    @internal
++    pub fn value(self) -> Value from self {
++        Cell { head: self.root.head, body: self.root.body, of: [] }.open()
++    }
++}
++
++impl Cell {
++    fn measure(self, mut into: Extent) {
++        match self.head & 7 {
++            TEXT => into.bytes += (self.head >> 8) as usize
++            LIST | OBJECT => {
++                into.cells += (self.head >> 8) as usize
++                for inner in self.many<Cell>() { inner.measure(mut into) }
++            }
++            _ => {}
++        }
++    }
++}
++
++impl Value {
++    fn closed(self) -> Cell {
++        match self {
++            Null => Cell.null()
++            Bool(x) => Cell.bool(x)
++            Int(x) => Cell.int(x)
++            Number(x) => Cell.number(x)
++            Text(x) => Cell.text(x, false)
++            List(Items { cells }) => {
++                Cell.frame(false, 0, 0).filled(slice_ptr(cells).address(), cells.len)
++            }
++            Object(Fields { cells }) => {
++                Cell.frame(true, 0, 0).filled(slice_ptr(cells).address(), cells.len)
++            }
++        }
++    }
++}
++
+ @internal
+ pub enum Stop {
+     Finished
+diff --git a/tests/heaps/json_and_clones.dream b/tests/heaps/json_and_clones.dream
+index 5d5b0e3..179182c 100644
+--- a/tests/heaps/json_and_clones.dream
++++ b/tests/heaps/json_and_clones.dream
+@@ -1,5 +1,5 @@
+ use std.json
+-use std.json.Json
++use std.json.{Document, Json, Value}
+ 
+ @derive(Json, Clone, Eq)
+ struct Entry { term: u64, number: u64, text: String }
+@@ -96,3 +96,68 @@ test "clone" {
+     log.clear()
+     expect c.len == 2
+ }
++
++@derive(Json, Eq)
++struct Question {
++    id: i64
++    params: Document? = None
++}
++
++fn shows_the_value_of(document: Document, text: str) -> bool {
++    provide Alloc = Arena {}
++    let value = Value.parse(text) else { return false }
++    document.value() == value &&
++        document.to_json() == value.to_json() &&
++        "{document:?}" == "{value:?}"
++}
++
++fn same_as_a_value(text: str) -> bool
++    needs Alloc
++{
++    let first = Document.parse(text) else { return false }
++    let second = first.clone()
++    shows_the_value_of(first, text) && second == first
++}
++
++fn is_read_in_a_question(params: str) -> bool
++    needs Alloc
++{
++    let whole: String = "\{\"id\":1,\"params\": {params} ,\"other\":2\}"
++    let read: Question = json.parse(whole) else { return false }
++    let own = Document.parse(params) else { return false }
++    if read.params is Some(found) { found == own } else { params == "null" }
++}
++
++fn mistake_in(params: str) -> String
++    needs Alloc
++{
++    match try json.parse<Question>("\{\"id\":1,\"params\":{params}\}") {
++        Ok(_) => "none".to_string()
++        Err(e) => e.to_string()
++    }
++}
++
++const NESTED: str =
++    "\{\"a\":[1,-2.5,\"x\\n\u{e9}\",\{\},[],\{\"b\":[null,true]\}],\"c\":\"long enough to be kept\"\}"
++
++test "a document gives back what it holds" {
++    provide Alloc = Heap {}
++    for text in ["7", "\"a\\nb\"", NESTED, "[ ]", "null", "[[[\"\"]]]"] {
++        expect same_as_a_value(text) && is_read_in_a_question(text)
++    }
++    expect mistake_in("[1 2]") == "expected `,` at byte 20"
++    expect mistake_in("[1e999]") == "invalid or out of range number at byte 18"
++    expect mistake_in("[\"\\u\"]") == "unexpected end of JSON at byte 24"
++    expect try Document.parse("[1,") is Err(UnexpectedEnd { at: 3 })
++    expect try Document.parse_bytes(b"[\"\xff\"]") is Err(BadText { .. })
++}
++
++test "a part of a document is a document of its own" {
++    provide Alloc = Heap {}
++    let part = {
++        let whole = Document.parse(NESTED) else { panic("no") }
++        let list = whole.value().get("a") else { panic("no list") }
++        Document.of(list.at(5) else { panic("no object") })
++    }
++    expect part.to_json() == "\{\"b\":[null,true]\}"
++}
+-- 
+2.43.0
+

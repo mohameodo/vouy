@@ -1,0 +1,261 @@
+From 5007018cd5b8eb307eefdc894730a7e1cf284d8d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 02:26:01 +0000
+Subject: [PATCH 1/7] std: reading a line of the input holds up no other task
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ std/os.dream   | 154 ++++++++++++++++++++++++++++++++++++++++++++++---
+ std/task.dream |  15 +++++
+ 2 files changed, 160 insertions(+), 9 deletions(-)
+
+diff --git a/std/os.dream b/std/os.dream
+index ab263ac..92b800f 100644
+--- a/std/os.dream
++++ b/std/os.dream
+@@ -1,8 +1,8 @@
+ use std.fmt.{Debug, Display, Fmt}
+ use std.intrinsics.{
+     addr_of, addr_of_mut, call_addr, fn_addr, int_to_ptr, mut_slice_from_raw, on_android, on_bsd,
+-    on_freebsd, on_macos, on_windows, ptr_set, simd_load, slice_from_raw, slice_ptr, str_from_bytes,
+-    thread_ptr
++    on_freebsd, on_macos, on_windows, ptr_set, publish, simd_load, slice_from_raw, slice_ptr,
++    str_from_bytes, thread_ptr
+ }
+ use std.map.Map
+ use std.option.Option
+@@ -25,7 +25,10 @@ use std.space.{LONGEST_PATH, SystemPath}
+ use std.room.Space as Blank
+ use std.string.String
+ use std.sys
+-use std.task.{forget_fd, has_tasks, pause, wait_for, works_alone}
++use std.task.{
++    Channel, Queue, TaskIo, forget_fd, has_tasks, pause, stop_if_cancelled, wait_for, wait_in,
++    wake_all_in, works_alone
++}
+ use std.time.{Duration, Instant, Time}
+ use std.vec.Vec
+ 
+@@ -2587,8 +2590,11 @@ pub service In {
+ @sealed
+ pub struct OsIn {
+     buffer: usize = NO_BUFFER
++    room: usize = IN_BUFFER
+     end: usize = 0
+     place: Place = Place {}
++    is_taken: bool = false
++    others: Queue = Queue { first: 0, last: 0 }
+ }
+ 
+ const IN_BUFFER: usize = 65536
+@@ -2598,12 +2604,62 @@ impl OsIn {
+     fn refill(mut self) -> bool
+         fails IoError
+     {
+-        if self.buffer == NO_BUFFER { self.buffer = map_memory(IN_BUFFER) }
++        if self.buffer == NO_BUFFER { self.buffer = map_memory(self.room) }
+         self.place = Place {}
+         self.end = 0
+-        self.end = retrying(|| sys.read(0, self.buffer, IN_BUFFER))?
++        self.end = run(Request {
++            code: READ,
++            fd: 0,
++            at: self.buffer,
++            len: self.room,
++            extra: AT_ITS_PLACE
++        })?
+         self.end > 0
+     }
++    fn refill_or_keep(mut self, begun: [u8]) -> bool
++        fails IoError
++    {
++        self.refill() catch {
++            e => {
++                if e is Cancelled { self.keep(begun) }
++                fail e
++            }
++        }
++    }
++    @cold
++    fn keep(mut self, begun: [u8]) {
++        if begun.len > self.room {
++            unmap_memory(self.buffer, self.room)
++            self.room = begun.len.next_multiple_of(IN_BUFFER)
++            self.buffer = map_memory(self.room)
++        }
++        int_to_ptr<u8>(self.buffer).copy_from(slice_ptr(begun), begun.len)
++        self.end = begun.len
++    }
++    @cold
++    @noinline
++    fn let_others_end(mut self)
++        fails IoError
++    {
++        while self.is_taken {
++            stop_if_cancelled()?
++            wait_in(addr_of_mut(mut self.others))
++            publish()
++        }
++    }
++    @inline
++    fn begin(mut self)
++        fails IoError
++    {
++        if self.is_taken { self.let_others_end()? }
++    }
++    fn take(mut self) { self.is_taken = has_tasks() }
++    fn give_back(mut self) {
++        if !self.is_taken { return }
++        self.is_taken = false
++        publish()
++        wake_all_in(addr_of_mut(mut self.others))
++    }
+     fn held(self) -> [u8] {
+         if self.buffer == 0 { return [] }
+         slice_from_raw(int_to_ptr<u8>(self.buffer), self.end)
+@@ -2631,10 +2687,13 @@ impl In for OsIn {
+     fn read(mut self, mut into: [u8]) -> usize
+         fails IoError
+     {
++        self.begin()?
+         if self.place.at == self.end {
+-            if into.len >= IN_BUFFER {
+-                let (at, len) = (slice_ptr(into).address(), into.len)
+-                let n = retrying(|| sys.read(0, at, len))?
++            self.take()
++            defer self.give_back()
++            if into.len >= self.room {
++                let (at, len) = (slice_ptr(into).address(), min(into.len, LONGEST))
++                let n = run(Request { code: READ, fd: 0, at, len, extra: AT_ITS_PLACE })?
+                 assert n <= into.len
+                 return n
+             }
+@@ -2651,6 +2710,7 @@ impl In for OsIn {
+         fails IoError
+     {
+         line.clear()
++        self.begin()?
+         for _ in 0..2 {
+             let held = self.held()
+             if next_line(held, mut self.place) is Some((start, end)) {
+@@ -2659,9 +2719,14 @@ impl In for OsIn {
+             }
+             verify(held, mut self.place)
+         }
++        self.take()
++        defer self.give_back()
+         var any = false
+         loop {
+-            if self.place.at == self.end && !more_or_nothing(try self.refill(), mut line)? { break }
++            if self.place.at == self.end {
++                let filled = try self.refill_or_keep(line.bytes)
++                if !more_or_nothing(filled, mut line)? { break }
++            }
+             any = true
+             let at = self.place.at
+             let (used, done) = take_line(self.held()[at..], mut line)
+@@ -3672,3 +3737,74 @@ test "names that are no text" {
+     provide Fs = MemFs {}
+     expect try Fs.open_raw(name) is Err(NotText) && try Fs.read_link("x") is Err(NotSupported)
+ }
++
++fn exercise_input_beside_tasks(fd: usize)
++    needs Alloc, Io, In, Fs
++    fails IoError, Cancelled
++{
++    let to = File { fd: fd as i32 }
++    defer Fs.close(move to)
++    let long = "0123456789".repeat(20000)
++    let milli = Duration { nanos: 1_000_000 }
++    let ticks = Channel<bool>.new(5)
++    var line: String = ""
++    Io.both(
++        || {
++            expect In.read_line(mut line)? && line == "first" && ticks.len() == 5
++        },
++        || {
++            for _ in 0..5 {
++                Io.sleep(milli)?
++                ticks.send(true) else {}
++            }
++            Fs.write_all(to, b"first\nbeg")?
++        }
++    )?
++    expect Io.within(milli, || In.read_line(mut line)?)? is None
++    Fs.write_all(to, b"un\n")?
++    expect In.read_line(mut line)? && line == "begun"
++    let late = Io.within(Duration { nanos: 50 * milli.nanos }) || {
++        Io.both(|| In.read_line(mut line)?, || Fs.write_all(to, long.bytes())?)?
++    }?
++    expect late is None
++    Fs.write_all(to, b"\n")?
++    expect In.read_line(mut line)? && line == long
++    let (words, _) = Io.both(
++        || Io.map([1, 2, 3], 3, |_| {
++            var own: String = ""
++            In.read_line(mut own)?
++            own.len
++        })?,
++        || {
++            for part in ["a", "bcd\nef", "\nghi", "jk\n"] {
++                Io.sleep(milli)?
++                Fs.write_all(to, part.bytes())?
++            }
++        }
++    )?
++    expect words.iter().sum() == 11 && words.contains(4) && words.contains(2)
++}
++
++fn put_in_place_of_input(fd: i32) {
++    if fd == 0 { return }
++    sys.close(0)
++    sys.duplicate_above(fd as usize, 0)
++    sys.close(fd as usize)
++}
++
++test "input that is awaited holds up no other task" {
++    if on_windows() || on_bsd() { return }
++    provide Fs = OsFs {}
++    let before = sys.duplicate_above(0, 3)
++    for on_epoll in [false, true] {
++        provide Io = if on_epoll { TaskIo.on_epoll() } else { TaskIo.new() }
++        provide In = OsIn {}
++        forget_fd(0)
++        var ends = [0i32; 2]
++        let at = addr_of_mut(mut ends).cast<i32>()
++        expect sys.open_pipe(at) == 0
++        put_in_place_of_input(at.load())
++        exercise_input_beside_tasks(at.add(1).load() as usize)?
++    }
++    if before >= 0 { put_in_place_of_input(before as i32) }
++}
+diff --git a/std/task.dream b/std/task.dream
+index 0b091f6..214e283 100644
+--- a/std/task.dream
++++ b/std/task.dream
+@@ -3081,6 +3081,21 @@ fn wake_one(q: ptr<Queue>)
+     if first != 0 { work_on(active_loop(), |mut l| l.wake(first)) }
+ }
+ 
++@internal
++pub fn wait_in(q: ptr<Queue>)
++    requires lasting(q, 1)
++{
++    push_back(q, this_task())
++    suspend()
++}
++
++@internal
++pub fn wake_all_in(q: ptr<Queue>)
++    requires lasting(q, 1)
++{
++    if q.peek().first != 0 { work_on(active_loop(), |mut l| l.wake_all(q)) }
++}
++
+ enum TestError { Broken }
+ 
+ fn broken()
+-- 
+2.43.0
+

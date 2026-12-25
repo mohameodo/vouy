@@ -1,0 +1,154 @@
+From 1413439aef12032459a1f8bb937d85217e156aaf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:40 +0000
+Subject: [PATCH 15/19] codegen: the upper halves are cleared before SHA-256
+ runs in legacy form
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/codegen/src/emit.rs      |  2 +-
+ crates/codegen/src/x64/emit.rs  | 60 +++++++++++++++++++++++++++++++--
+ crates/codegen/src/x64/mod.rs   |  2 +-
+ crates/codegen/tests/targets.rs | 11 ++++++
+ 4 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/crates/codegen/src/emit.rs b/crates/codegen/src/emit.rs
+index 4671a22..1287394 100644
+--- a/crates/codegen/src/emit.rs
++++ b/crates/codegen/src/emit.rs
+@@ -57,7 +57,7 @@ pub struct Emitter<'a, M: Machine> {
+     pub notes: M::Notes,
+     tables: Vec<(MBlock, u32)>,
+     addresses: Vec<(u32, Label)>,
+-    rest: std::ops::Range<u32>,
++    pub rest: std::ops::Range<u32>,
+     asked: BitSet,
+     tails: Vec<Tail>,
+ }
+diff --git a/crates/codegen/src/x64/emit.rs b/crates/codegen/src/x64/emit.rs
+index 3a58717..b606923 100644
+--- a/crates/codegen/src/x64/emit.rs
++++ b/crates/codegen/src/x64/emit.rs
+@@ -1,10 +1,11 @@
+ use super::{MASK_TEMP, MInst, Op, X64};
+ use crate::emit::{Assembler, Emit};
+-use crate::mir::{Class, Con, ConstLoad, MSym, Machine, NO_OPND, Remat, UpperHalves, cc};
++use crate::flow::Flow;
++use crate::mir::{Class, Con, ConstLoad, MFunc, MSym, Machine, NO_OPND, Remat, UpperHalves, VReg, cc};
+ use crate::resolve::{Loc, Step, Tie, tie};
+ use crate::x64::timing::{USED, feature, load};
+ use crate::x64::wide::has_masks;
+-use dream_base::Span;
++use dream_base::{BitSet, Span};
+ use dream_cpu::Feature;
+ use dream_ir::{GlobalId, PrivilegedOp, Sym, TrapCode};
+ use dream_x64::abi::Reg;
+@@ -358,6 +359,7 @@ impl Emit<X64> for Emitter<'_> {
+                 self.asm.crc32(Sz::Q, self.r(0), src);
+             }
+             Sha => {
++                self.leave_wide();
+                 self.tied(i);
+                 let (d, s) = (self.r(0), self.r(nd + 1));
+                 match i.sub {
+@@ -652,6 +654,23 @@ impl Emitter<'_> {
+         self.asm.vzeroupper();
+         self.also_changed = self.also_changed.union(X64::LOST_ENTERING_C);
+     }
++    fn leave_wide(&mut self) {
++        let (f, b) = (self.f, &self.f.blocks[self.at]);
++        let here = self.rest.start - 1;
++        let is_wide = |v: VReg| f.vregs[v].bytes > 16;
++        let touches = |i: u32| f.opnds(&f.insts[i as usize]).iter().any(|o| is_wide(o.v));
++        let before = (b.insts.start..here).rev().find(|i| f.insts[*i as usize].op == Op::Sha);
++        let stays_clear = before.is_some_and(|k| !(k..here).any(|i| touches(i) || matches!(f.insts[i as usize].op, Op::Call | Op::CallInd) || f.insts[i as usize].size > 16));
++        if stays_clear || (here..b.insts.end).any(touches) {
++            return;
++        }
++        let entered = self.notes.entered_wide.take().unwrap_or_else(|| entered_wide(f, self.fl));
++        let goes_on = f.succs[b.succs].iter().any(|s| entered.contains(s.block.0 as usize) || f.regs[s.args].iter().any(|v| is_wide(*v)));
++        self.notes.entered_wide = Some(entered);
++        if !goes_on {
++            self.clear_upper_halves();
++        }
++    }
+     fn incoming(&self, off: u32) -> i32 {
+         let below = if self.framed { self.frame.size + 8 * self.frame.saved.len() as u32 } else { 0 };
+         (below + 8 + off) as i32
+@@ -978,3 +997,40 @@ impl Emitter<'_> {
+         }
+     }
+ }
++
++#[derive(Default)]
++pub struct Notes {
++    entered_wide: Option<BitSet>,
++}
++
++fn entered_wide(f: &MFunc<X64>, fl: &Flow) -> BitSet {
++    let mut all = BitSet::default();
++    for v in (0..f.vregs.len() as u32).map(VReg).filter(|v| f.vregs[*v].bytes > 16) {
++        let (mut made, mut work) = (BitSet::default(), vec![]);
++        for (b, d) in f.blocks.iter_enumerated() {
++            let mut is_made = f.regs[d.params].contains(&v);
++            let mut is_used = false;
++            for i in d.insts.clone() {
++                let i = &f.insts[i as usize];
++                let ops = f.opnds(i);
++                is_used |= !is_made && ops[i.ndefs as usize..].iter().any(|o| o.v == v);
++                is_made |= ops[..i.ndefs as usize].iter().any(|o| o.v == v);
++            }
++            is_used |= !is_made && f.succs[d.succs].iter().any(|s| f.regs[s.args].contains(&v));
++            if is_made {
++                made.insert(b.0 as usize);
++            }
++            if is_used {
++                work.push(b);
++            }
++        }
++        let mut seen = BitSet::default();
++        while let Some(b) = work.pop() {
++            if seen.insert(b.0 as usize) {
++                all.insert(b.0 as usize);
++                work.extend(fl.preds(b).iter().map(|p| p.0).filter(|p| !made.contains(p.0 as usize)));
++            }
++        }
++    }
++    all
++}
+diff --git a/crates/codegen/src/x64/mod.rs b/crates/codegen/src/x64/mod.rs
+index b8aa6a2..8a6de1f 100644
+--- a/crates/codegen/src/x64/mod.rs
++++ b/crates/codegen/src/x64/mod.rs
+@@ -167,7 +167,7 @@ impl Machine for X64 {
+     type Op = Op;
+     type Vop = Vop;
+     type Asm = Asm;
+-    type Notes = ();
++    type Notes = emit::Notes;
+     const GPRS: RegSet = RegSet(0xffff);
+     const VECS: RegSet = RegSet(abi::RegSet::VECTORS.bits() as u128);
+     const HIGH_VECS: RegSet = RegSet(abi::RegSet::HIGH_VECTORS.bits() as u128);
+diff --git a/crates/codegen/tests/targets.rs b/crates/codegen/tests/targets.rs
+index 15020c6..6a93f6c 100644
+--- a/crates/codegen/tests/targets.rs
++++ b/crates/codegen/tests/targets.rs
+@@ -656,3 +656,14 @@ fn a_function_reads_where_it_jumps_to_before_it_gives_its_frame_back() {
+         assert_eq!(code.lines().any(|l| l.contains("jmp") && l.contains("PTR")), through_memory, "{code}");
+     }
+ }
++
++#[test]
++fn the_upper_halves_are_cleared_before_a_hash_unless_one_is_needed() {
++    let body = "b0:\n  v2 = load.i32x8 v0 + 0 align 4\n  store v2, v0 + 32 align 4\n  v3 = iconst.i64 0\n  v4 = load.i32x4 v0 + 64 align 4\n  v5 = load.i32x4 v0 + 80 align 4\n  jump b1(v3, v4, v5)\nb1(v6: i64, v7: i32x4, v8: i32x4):\n  v9 = sha.rounds v7, v8, v4\n  v10 = sha.rounds v8, v9, v5\n  v11 = digest.shamsg1 v9, v10\n  v12 = iconst.i64 1\n  v13 = add v6, v12\n  v14 = cmp.ne v13, v1\n  br v14, b1(v13, v10, v11), b2\nb2:\n  store v10, v0 + 96 align 4\n  store v11, v0 + 112 align 4\nREST  ret v3\n}\n";
++    let text = |rest: &str| format!("func @main(v0: ptr, v1: i64) -> i64 export {{\n{}", body.replace("REST", rest));
++    let needed = "  v15 = add v2, v2\n  store v15, v0 + 0 align 4\n";
++    for (rest, cleared) in [("", 1), (needed, 0)] {
++        let Some(code) = listing("hashes", "znver3", &text(rest)) else { return };
++        assert_eq!(code.matches("vzeroupper").count(), cleared, "{code}");
++    }
++}
+-- 
+2.43.0
+

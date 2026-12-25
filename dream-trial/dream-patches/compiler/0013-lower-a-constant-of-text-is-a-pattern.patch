@@ -1,0 +1,136 @@
+From 8674589c14f2771026b0e94b47846c33052c2c45 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:40 +0000
+Subject: [PATCH 13/19] lower: a constant of text is a pattern
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/lower/src/pat.rs                       | 23 +++++++-
+ tests/run/a_text_constant_in_a_pattern.dream  | 57 +++++++++++++++++++
+ tests/run/a_text_constant_in_a_pattern.expect |  8 +++
+ 3 files changed, 85 insertions(+), 3 deletions(-)
+ create mode 100644 tests/run/a_text_constant_in_a_pattern.dream
+ create mode 100644 tests/run/a_text_constant_in_a_pattern.expect
+
+diff --git a/crates/lower/src/pat.rs b/crates/lower/src/pat.rs
+index c1269d0..9d894f6 100644
+--- a/crates/lower/src/pat.rs
++++ b/crates/lower/src/pat.rs
+@@ -559,9 +559,10 @@ impl<'a, 'c: 'a> Fx<'a, 'c> {
+                 match b.exprs[e].kind {
+                     ExprKind::Str(s) => Test::Str(s),
+                     ExprKind::Bytes(s) => Test::Bytes(s),
+-                    _ => match self.const_float(e) {
+-                        Some(f) => Test::Float(f.to_bits()),
+-                        None => {
++                    _ => match (self.const_float(e), self.const_text(e)) {
++                        (Some(f), _) => Test::Float(f.to_bits()),
++                        (None, Some(text)) => text,
++                        (None, None) => {
+                             self.unsupported("a pattern with this kind of constant");
+                             Test::Int(0)
+                         }
+@@ -597,6 +598,22 @@ impl<'a, 'c: 'a> Fx<'a, 'c> {
+             _ => None,
+         }
+     }
++    fn const_text(&self, e: ExprId) -> Option<Test> {
++        let (mut b, mut e, mut args) = (self.body(), e, self.frames[self.fr].args);
++        for _ in 0..24 {
++            match b.exprs[e].kind {
++                ExprKind::Str(s) => return Some(Test::Str(s)),
++                ExprKind::Bytes(s) => return Some(Test::Bytes(s)),
++                ExprKind::Const(d, a) => {
++                    let (d, given) = self.cx.given(d, self.cx.mono_list(a, args));
++                    (b, args) = (self.cx.bodies.body(d)?, given);
++                    e = b.value.0;
++                }
++                _ => return None,
++            }
++        }
++        None
++    }
+     pub fn const_int(&self, e: ExprId) -> Option<i128> {
+         if self.body().exprs[e].ty.is_float() {
+             return None;
+diff --git a/tests/run/a_text_constant_in_a_pattern.dream b/tests/run/a_text_constant_in_a_pattern.dream
+new file mode 100644
+index 0000000..880fa96
+--- /dev/null
++++ b/tests/run/a_text_constant_in_a_pattern.dream
+@@ -0,0 +1,57 @@
++const KEY: str = "k"
++const SAME: str = KEY
++const MAGIC: [u8] = b"\x7fELF"
++
++trait Named {
++    const NAME: str
++}
++
++struct Dog {}
++struct Cat {}
++
++impl Named for Dog {
++    const NAME: str = "dog"
++}
++
++impl Named for Cat {
++    const NAME: str = "cat"
++}
++
++fn which(text: str) -> str {
++    match text {
++        "a" => "a letter"
++        SAME => "the key"
++        "kk" => "two"
++        _ => "other"
++    }
++}
++
++fn is_named<T: Named>(text: str) -> bool {
++    match text {
++        T.NAME => true
++        _ => false
++    }
++}
++
++fn is_program(bytes: [u8]) -> bool {
++    match bytes {
++        MAGIC => true
++        _ => false
++    }
++}
++
++fn found(text: Option<str>) -> bool {
++    match text {
++        Some(KEY) => true
++        _ => false
++    }
++}
++
++fn main()
++    needs Out
++{
++    for text in ["a", "k", "kk", "x", ""] { Out.println("{text}: {which(text)}") }
++    Out.println("{is_named<Dog>("dog")} {is_named<Cat>("dog")} {"k" is KEY}")
++    Out.println("{is_program(b"\x7fELF")} {is_program(b"ELF")}")
++    Out.println("{found(Some("k"))} {found(Some("a"))} {found(None)}")
++}
+diff --git a/tests/run/a_text_constant_in_a_pattern.expect b/tests/run/a_text_constant_in_a_pattern.expect
+new file mode 100644
+index 0000000..d6b5bce
+--- /dev/null
++++ b/tests/run/a_text_constant_in_a_pattern.expect
+@@ -0,0 +1,8 @@
++a: a letter
++k: the key
++kk: two
++x: other
++: other
++true false true
++true false
++true false false
+-- 
+2.43.0
+

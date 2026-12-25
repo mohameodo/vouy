@@ -1,0 +1,303 @@
+From 68e7331a1a3a57dd6a8f6d930a9e667e5eeee65e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:39 +0000
+Subject: [PATCH 11/19] std: a field and a variant say their name in JSON with
+ @json("..")
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/dream/src/guide.rs           |   3 +-
+ std/json.dream                      | 112 +++++++++++++++++++++++-----
+ tests/fail/derive_json_names.dream  |  20 +++++
+ tests/fail/derive_json_names.expect |  19 +++++
+ 4 files changed, 136 insertions(+), 18 deletions(-)
+ create mode 100644 tests/fail/derive_json_names.dream
+ create mode 100644 tests/fail/derive_json_names.expect
+
+diff --git a/crates/dream/src/guide.rs b/crates/dream/src/guide.rs
+index 65b068a..fb0ed81 100644
+--- a/crates/dream/src/guide.rs
++++ b/crates/dream/src/guide.rs
+@@ -387,7 +387,8 @@ fills in; `$$name` is left to a `quote` inside the `quote`. A macro with `args:
+ service or method: with `-> Code` it adds items beside it, with `-> Item` it returns what stands there instead (`item.with_body(..)`, `item.add_field(..)`).
+ `Module.here().marked(\"name\")` lists what has the attribute. `file_text! { \"data/names.txt\" }`, `file_bytes!` and `Package.text(path)` read files of the package while compiling.
+ An error in generated code names the call, the generated line and where the macro writes it. `dream expand FILE` shows all of it. Macros come last: a function
+-is nearly always enough. More: `dream api Item Module Package Tokens Parser Code`.", [
++is nearly always enough. More: `dream api Item Module Package Tokens Parser Code`.
++`@json(\"type\")` before a field or a variant is its name in JSON, for a key that is a keyword or no name.", [
+         ("let p: Point = parse(", "JSON into any type that derives Json"),
+     ]),
+ ];
+diff --git a/std/json.dream b/std/json.dream
+index 2269a60..c248795 100644
+--- a/std/json.dream
++++ b/std/json.dream
+@@ -1753,22 +1753,67 @@ impl<A: Json, B: Json> Json for (A, B) {
+ }
+ 
+ comptime fn known_key(name: str) -> Code {
++    if name.chars().any(|c| c == '"' || c == '\\' || c < ' ') { return quote { out.key($name) } }
+     let quoted: String = "\"{name}\":"
+     quote { out.known_key($(quoted.as_str())) }
+ }
+ 
+-comptime fn write_fields(fields: [Field], value: fn(Field) -> Code) -> Code {
++comptime fn key_of(attr: Option<Attr>, name: str) -> str
++    fails MacroError
++{
++    let Some(attr) = attr else { return name }
++    if attr.args.len != 1 || attr.args[0].kind != TokenKind.Str {
++        fail MacroError { msg: "expected `@json(\"..\")`", span: attr.span }
++    }
++    attr.args[0].text
++}
++
++comptime fn keys_of(fields: [Field]) -> Vec<str>
++    fails MacroError
++{
++    var keys: Vec<str> = []
++    for f in fields {
++        let key = key_of(f.attr("json"), f.name)?
++        if keys.contains(key) {
++            fail MacroError { msg: "another field has the key `{key}` too", span: f.span }
++        }
++        keys.push(key)
++    }
++    keys
++}
++
++comptime fn names_of(variants: [Variant]) -> Vec<str>
++    fails MacroError
++{
++    var names: Vec<str> = []
++    for v in variants {
++        let name = key_of(v.attr("json"), v.name)?
++        if names.contains(name) {
++            fail MacroError { msg: "another variant has the name `{name}` too", span: v.span }
++        }
++        names.push(name)
++    }
++    names
++}
++
++comptime fn write_fields(fields: [Field], value: fn(Field) -> Code) -> Code
++    fails MacroError
++{
++    let keys = keys_of(fields)?
+     quote {
+         out.begin_object()
+         $for f in fields {
+-            $(known_key(f.name))
++            $(known_key(keys[f.index]))
+             $(value(f)).write(mut out)
+         }
+         out.end_object()
+     }
+ }
+ 
+-comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
++comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code
++    fails MacroError
++{
++    let keys = keys_of(fields)?
+     let slots = fields.iter().map(|f| Code.ident("slot{f.index}")).collect()
+     let values = fields
+         .iter()
+@@ -1776,7 +1821,7 @@ comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
+             if f.default is Some(d) {
+                 quote { $(slots[f.index]) else { $d } }
+             } else {
+-                quote { or_absent(move $(slots[f.index]), $(f.name), from)? }
++                quote { or_absent(move $(slots[f.index]), $(keys[f.index]), from)? }
+             }
+         })
+         .collect()
+@@ -1788,7 +1833,7 @@ comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
+             let key = from.next_key()? else { break }
+             match key {
+                 $for f in fields {
+-                    $(f.name) if $(slots[f.index]) is None => {
++                    $(keys[f.index]) if $(slots[f.index]) is None => {
+                         $(slots[f.index]) = Some(read_as<$(f.ty)>(mut from)?)
+                         missing -= 1
+                     }
+@@ -1801,10 +1846,12 @@ comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
+     }
+ }
+ 
+-comptime fn write_variant(v: Variant) -> Code {
+-    if v.fields.len == 0 { return quote { out.string($(v.name)) } }
++comptime fn write_variant(v: Variant, name: str) -> Code
++    fails MacroError
++{
++    if v.fields.len == 0 { return quote { out.string($name) } }
+     let body = if v.fields[0].name != "0" {
+-        write_fields(v.fields, |f| Code.ident("a{f.index}"))
++        write_fields(v.fields, |f| Code.ident("a{f.index}"))?
+     } else if v.fields.len == 1 {
+         quote { $(Code.ident("a0")).write(mut out) }
+     } else {
+@@ -1819,14 +1866,16 @@ comptime fn write_variant(v: Variant) -> Code {
+     }
+     quote {
+         out.begin_object()
+-        $(known_key(v.name))
++        $(known_key(name))
+         $body
+         out.end_object()
+     }
+ }
+ 
+-comptime fn read_variant(t: Type, v: Variant) -> Code {
+-    if v.fields[0].name != "0" { return read_fields(v.fields, |values| rebuild(t, v, values)) }
++comptime fn read_variant(t: Type, v: Variant) -> Code
++    fails MacroError
++{
++    if v.fields[0].name != "0" { return read_fields(v.fields, |values| rebuild(t, v, values))? }
+     if v.fields.len == 1 { return rebuild(t, v, [quote { read_as<$(v.fields[0].ty)>(mut from)? }]) }
+     let slots = v.fields.iter().map(|f| Code.ident("part{f.index}")).collect()
+     quote {
+@@ -1840,8 +1889,11 @@ comptime fn read_variant(t: Type, v: Variant) -> Code {
+     }
+ }
+ 
+-pub comptime fn derive_json(t: Type) -> Code {
++pub comptime fn derive_json(t: Type) -> Code
++    fails MacroError
++{
+     if t.kind is Enum {
++        let names = names_of(t.variants)?
+         let plain = t.variants.iter().filter(|v| v.fields.len == 0).collect()
+         let full = t.variants.iter().filter(|v| v.fields.len > 0).collect()
+         return quote {
+@@ -1850,7 +1902,7 @@ pub comptime fn derive_json(t: Type) -> Code {
+                     needs Alloc
+                 {
+                     match self {
+-                        $for v in t.variants { $(variant_pattern(v, "a")) => { $(write_variant(v)) } }
++                        $for v in t.variants { $(variant_pattern(v, "a")) => { $(write_variant(v, names[v.index])?) } }
+                     }
+                 }
+                 fn read(mut from: Reader) -> $t
+@@ -1860,7 +1912,7 @@ pub comptime fn derive_json(t: Type) -> Code {
+                     $if plain.len > 0 {
+                         if from.peek()? == b'"' {
+                             return match from.string()? {
+-                                $for v in plain { $(v.name) => $(rebuild(t, v, [])) }
++                                $for v in plain { $(names[v.index]) => $(rebuild(t, v, [])) }
+                                 _ => fail UnknownVariant { at: from.place() }
+                             }
+                         }
+@@ -1869,7 +1921,7 @@ pub comptime fn derive_json(t: Type) -> Code {
+                         from.begin_object()?
+                         let name = from.next_key()? else { fail UnknownVariant { at: from.place() } }
+                         let value = match name {
+-                            $for v in full { $(v.name) => { $(read_variant(t, v)) } }
++                            $for v in full { $(names[v.index]) => { $(read_variant(t, v)?) } }
+                             _ => fail UnknownVariant { at: from.place() }
+                         }
+                         if from.next_key()? is Some(_) { fail Unexpected { at: from.place(), wanted: "one variant" } }
+@@ -1884,13 +1936,13 @@ pub comptime fn derive_json(t: Type) -> Code {
+             fn write(self, mut out: Writer)
+                 needs Alloc
+             {
+-                $(write_fields(t.fields, |f| quote { self.$(Code.ident(f.name)) }))
++                $(write_fields(t.fields, |f| quote { self.$(Code.ident(f.name)) })?)
+             }
+             fn read(mut from: Reader) -> $t
+                 needs Alloc
+                 fails JsonError
+             {
+-                $(read_fields(t.fields, |values| quote { $t { $for f in t.fields { $(Code.ident(f.name)): $(values[f.index]), } } }))
++                $(read_fields(t.fields, |values| quote { $t { $for f in t.fields { $(Code.ident(f.name)): $(values[f.index]), } } })?)
+             }
+         }
+     }
+@@ -2012,6 +2064,32 @@ test "derived" {
+     expect try parse<Event>("\"Go\"") is Err(UnknownVariant { .. })
+ }
+ 
++@derive(Eq, Json, Debug)
++struct Part {
++    @json("type") kind: String
++    @json("a \"b\"\n") odd: u8 = 1
++    id: u8 = 2
++}
++
++@derive(Eq, Json, Debug)
++enum Answer {
++    @json("in_progress") Running
++    @json("tool call") Call { @json("type") kind: u8, id: u8 }
++    @json("text") Say(String)
++}
++
++test "names of their own" {
++    let part = parse<Part>("\{\"type\":\"text\",\"kind\":3,\"a \\\"b\\\"\\n\":4\}")?
++    expect part == Part { kind: "text".to_string(), odd: 4 }
++    expect part.to_json() == "\{\"type\":\"text\",\"a \\\"b\\\"\\n\":4,\"id\":2\}"
++    expect parse<Part>(part.to_json())? == part
++    expect try parse<Part>("\{\"kind\":\"text\"\}") is Err(MissingField { name: "type", .. })
++    let answers: Vec<Answer> = [Answer.Running, Call { kind: 1, id: 2 }, Say("hi".to_string())]
++    let text = "[\"in_progress\",\{\"tool call\":\{\"type\":1,\"id\":2\}\},\{\"text\":\"hi\"\}]"
++    expect answers.to_json() == text && parse<Vec<Answer>>(text)? == answers
++    expect try parse<Answer>("\"Running\"") is Err(UnknownVariant { .. })
++}
++
+ test "bytes that are no text are no document" {
+     expect parse_bytes<Vec<u8>>(b" [1, 2]\n")? == [1u8, 2]
+     expect try parse_bytes<String>(b"\"caf\xc3\xa9 \xff\"") is Err(BadText { at: 7 })
+diff --git a/tests/fail/derive_json_names.dream b/tests/fail/derive_json_names.dream
+new file mode 100644
+index 0000000..d8b83d2
+--- /dev/null
++++ b/tests/fail/derive_json_names.dream
+@@ -0,0 +1,20 @@
++use std.json.Json
++
++@derive(Json)
++struct Two {
++    @json("type") kind: u8
++    @json("type") other: u8 = 1
++}
++
++@derive(Json)
++struct Bare {
++    @json(type) kind: u8
++}
++
++@derive(Json)
++enum Event {
++    @json("stop") Stop
++    @json("stop") Halt(u8)
++}
++
++fn main() {}
+diff --git a/tests/fail/derive_json_names.expect b/tests/fail/derive_json_names.expect
+new file mode 100644
+index 0000000..57cdbde
+--- /dev/null
++++ b/tests/fail/derive_json_names.expect
+@@ -0,0 +1,19 @@
++error[E0311]: another field has the key `type` too
++ --> tests/fail/derive_json_names.dream:6:19
++  |
++6 |     @json("type") other: u8 = 1
++  |                   ^^^^^
++
++error[E0311]: expected `@json("..")`
++  --> tests/fail/derive_json_names.dream:11:6
++   |
++11 |     @json(type) kind: u8
++   |      ^^^^
++
++error[E0311]: another variant has the name `stop` too
++  --> tests/fail/derive_json_names.dream:17:19
++   |
++17 |     @json("stop") Halt(u8)
++   |                   ^^^^
++
++3 errors; `dream explain E0311` tells more
+-- 
+2.43.0
+

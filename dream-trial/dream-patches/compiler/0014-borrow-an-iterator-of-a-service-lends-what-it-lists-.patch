@@ -1,0 +1,403 @@
+From 1ffa07456c2fdabd55fa97f4da9d12a6554986f3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:40 +0000
+Subject: [PATCH 14/19] borrow: an iterator of a service lends what it lists
+ and not itself
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/borrow/src/call.rs                     |  2 +-
+ crates/borrow/src/check.rs                    |  2 +-
+ crates/borrow/src/flow.rs                     | 27 ++++++--
+ crates/borrow/src/shared.rs                   |  2 +-
+ .../a_service_that_lists_what_it_owns.dream   | 69 +++++++++++++++++++
+ .../a_service_that_lists_what_it_owns.expect  | 22 ++++++
+ tests/run/a_service_that_lists_views.dream    | 49 +++++++++++++
+ tests/run/a_service_that_lists_views.expect   |  1 +
+ ...ask_ends_beside_a_service_that_lists.dream | 65 +++++++++++++++++
+ ...sk_ends_beside_a_service_that_lists.expect |  2 +
+ 10 files changed, 232 insertions(+), 9 deletions(-)
+ create mode 100644 tests/fail/a_service_that_lists_what_it_owns.dream
+ create mode 100644 tests/fail/a_service_that_lists_what_it_owns.expect
+ create mode 100644 tests/run/a_service_that_lists_views.dream
+ create mode 100644 tests/run/a_service_that_lists_views.expect
+ create mode 100644 tests/run/a_task_ends_beside_a_service_that_lists.dream
+ create mode 100644 tests/run/a_task_ends_beside_a_service_that_lists.expect
+
+diff --git a/crates/borrow/src/call.rs b/crates/borrow/src/call.rs
+index 5e6e40f..eb25abe 100644
+--- a/crates/borrow/src/call.rs
++++ b/crates/borrow/src/call.rs
+@@ -122,7 +122,7 @@ impl<'a> Checker<'a> {
+         let made = match (flow::callback_type(t, generics), t.kind()) {
+             (Some(ft), _) => Builder { p: self.p, props: &mut self.s.props }.of_callback(ft, generics),
+             (None, TyKind::Closure(_, i, _)) if (i as usize) < self.b.closures.len() => self.closure_contract(ClosureId(i)),
+-            _ => return Arc::new(Flow { result: [!0; 3], error: [!0; 3], item: [!0; 3], params: vec![], callbacks: vec![], wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![] }),
++            _ => return Arc::new(Flow { result: [!0; 3], error: [!0; 3], item: [!0; 3], params: vec![], callbacks: vec![], wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![], inside: None }),
+         };
+         let made = Arc::new(made);
+         self.s.callbacks.insert(t, made.clone());
+diff --git a/crates/borrow/src/check.rs b/crates/borrow/src/check.rs
+index e625e98..582d0d7 100644
+--- a/crates/borrow/src/check.rs
++++ b/crates/borrow/src/check.rs
+@@ -227,7 +227,7 @@ impl<'a> Checker<'a> {
+         s.sets.clear();
+         s.tokens.clear(n);
+         let sig = instance.map_or_else(|| p.fns.get(&def), |i| Some(&i.sig));
+-        let flow = sig.map(|_| flows.of(p, &mut s.props, def));
++        let flow = sig.map(|_| flows.of(p, &mut s.props, def)).map(|f| f.inside.as_deref().unwrap_or(f));
+         let copied = sig.map_or(vec![], |s| numbers_for_copied(p, &s.generics));
+         let bounds = s.without.as_deref().unwrap_or(instance.map_or_else(|| p.bounds_of(def), |i| &i.sig.generics.bounds));
+         let told = flows.tell_more(p, bounds).then(|| Box::new(s.props.within(bounds.to_vec())));
+diff --git a/crates/borrow/src/flow.rs b/crates/borrow/src/flow.rs
+index 8eb0ce5..baf41be 100644
+--- a/crates/borrow/src/flow.rs
++++ b/crates/borrow/src/flow.rs
+@@ -102,6 +102,7 @@ pub struct Flow {
+     pub reads: u32,
+     pub unnamed: u32,
+     pub from: Vec<Origin>,
++    pub inside: Option<Box<Flow>>,
+ }
+ impl Flow {
+     pub fn sources(&self, into: u32) -> Option<u32> {
+@@ -439,7 +440,7 @@ impl Builder<'_> {
+         }
+         lent(sig.ret.subst(&known)) || sig.fails.iter().any(|t| lent(t.subst(&known)))
+     }
+-    pub fn lends_owners(&mut self, service: Ty) -> bool {
++    pub fn lends_owners(&mut self, service: Ty, hides: bool) -> bool {
+         let TyKind::Service(d, args) = service.kind() else { return true };
+         let Some(sv) = self.p.services.get(&d) else { return true };
+         if self.p.lang.items.get(&sym::ALLOC) == Some(&d) || self.hands_back(service) {
+@@ -450,7 +451,11 @@ impl Builder<'_> {
+                 let from_caller = self.needs_alloc(sig);
+                 let mut owns = |t: Ty| self.props.of(self.p, t.subst(args)) & props::O != 0;
+                 let shown = |t: Ty| callback_type(t, &sig.generics).map_or(&[][..], |f| f.params);
+-                !from_caller && (owns(sig.ret) || sig.generator.is_some_and(&mut owns) || sig.fails.iter().any(|t| owns(*t)) || sig.params.iter().any(|q| q.mode == Mode::Mut && owns(q.ty) || shown(q.ty).iter().any(|a| owns(a.1))))
++                let lent = match sig.ret.kind() {
++                    TyKind::Opaque(f, given) if !hides => self.p.opaque.get(&f).is_none_or(|o| owns(o.item.subst(given))),
++                    _ => (hides || sig.generator.is_none()) && owns(sig.ret),
++                };
++                !from_caller && (lent || sig.generator.is_some_and(&mut owns) || sig.fails.iter().any(|t| owns(*t)) || sig.params.iter().any(|q| q.mode == Mode::Mut && owns(q.ty) || shown(q.ty).iter().any(|a| owns(a.1))))
+             })
+         })
+     }
+@@ -521,7 +526,11 @@ impl Builder<'_> {
+         }
+         let hands_out = sig.needs.iter().any(|s| self.hands_out(*s));
+         let mut flow = Flow { hands_out, ..self.of_signature(&Signature { params: &params, ret: sig.ret, item: sig.generator, fails: &sig.fails, ambient, in_callback: false, handler: kept, allocates, keeps: sig.keeps, services: &sig.needs, from: from.iter().map(|o| if handler.is_some() && o.is_given_back() { Origin { from: o.from | 1, ..*o } } else { *o }).collect() }, &sig.generics) };
+-        if kept.is_none() && sig.params.len() <= MAX_PARAMS && ambient & SERVICES != 0 && !sig.needs.iter().any(|s| self.lends_owners(*s)) {
++        let hides = [sig.ret].iter().chain(&sig.fails).chain(sig.params.iter().map(|q| &q.ty)).any(|t| may_hide_an_iterator(self.p, *t));
++        if kept.is_none() && sig.params.len() <= MAX_PARAMS && ambient & SERVICES != 0 && !sig.needs.iter().any(|s| self.lends_owners(*s, hides)) {
++            if sig.needs.iter().any(|s| self.lends_owners(*s, true)) {
++                flow.inside = Some(Box::new(flow.clone()));
++            }
+             let given = flow.callbacks.iter_mut().flatten().flat_map(|c| &mut c.params).map(|a| &mut a.from);
+             let sinks = [&mut flow.result, &mut flow.error, &mut flow.item].into_iter().chain(&mut flow.params).chain(given);
+             sinks.for_each(|s| s[OWNED] &= !SERVICES);
+@@ -588,11 +597,11 @@ impl Builder<'_> {
+                 Some(Callback { params: vec![Argument { explicit: 0b111, from: open }; ft.params.len()], body: Box::new(self.of_callback(ft, generics)) })
+             });
+             let callbacks = callbacks.collect();
+-            return Flow { result: open, error: open, item: open, params: vec![open; n], callbacks, wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![] };
++            return Flow { result: open, error: open, item: open, params: vec![open; n], callbacks, wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![], inside: None };
+         }
+         let reads = sig.params.iter().enumerate().fold(0, |a, (i, q)| a | ((q.0 == Mode::Read) as u32) << i);
+         if generics.params.is_empty() && sig.handler.is_none() && self.carries_nothing(sig) {
+-            return Flow { result: [0; 3], error: [0; 3], item: [0; 3], params: vec![[0; 3]; n], callbacks: vec![None; n], wraps: 0, fresh: 0, built: 0, hands_out: false, places_as_views: false, refs: 0, reads, unnamed: 0, from: vec![] };
++            return Flow { result: [0; 3], error: [0; 3], item: [0; 3], params: vec![[0; 3]; n], callbacks: vec![None; n], wraps: 0, fresh: 0, built: 0, hands_out: false, places_as_views: false, refs: 0, reads, unnamed: 0, from: vec![], inside: None };
+         }
+         let mut cx = self.context(generics);
+         let mut told = generics.bounds.iter().any(|b| crate::shared::may_reach_channels(self.p, b.trait_.def)).then(|| self.props.within(generics.bounds.clone()));
+@@ -866,7 +875,7 @@ impl Builder<'_> {
+             }));
+         }
+         let wraps = shapes.iter().enumerate().fold(0, |a, (i, s)| a | (s.wraps as u32) << i);
+-        Flow { result, error, item, params, callbacks, wraps, fresh: made.fresh, built: made.built, hands_out: false, places_as_views: has_view(sig.ret) || item_ty.is_some_and(has_view), refs, reads, unnamed, from: sig.from.clone() }
++        Flow { result, error, item, params, callbacks, wraps, fresh: made.fresh, built: made.built, hands_out: false, places_as_views: has_view(sig.ret) || item_ty.is_some_and(has_view), refs, reads, unnamed, from: sig.from.clone(), inside: None }
+     }
+ }
+ 
+@@ -983,6 +992,9 @@ fn takes_callbacks(p: &Program, t: Ty, known: usize) -> bool {
+         _ => false,
+     })
+ }
++fn may_hide_an_iterator(p: &Program, t: Ty) -> bool {
++    holds_one(p, t, &|t| matches!(t.kind(), TyKind::Any(_) | TyKind::Fn(_) | TyKind::Closure(..) | TyKind::Opaque(..) | TyKind::Param(..) | TyKind::Assoc { .. }))
++}
+ fn holds_hidden(p: &Program, t: Ty) -> bool {
+     holds_one(p, t, &|t| matches!(t.kind(), TyKind::Any(_)))
+ }
+@@ -1126,6 +1138,9 @@ impl<'p> Flows<'p> {
+             if contract != d {
+                 let own = builder.of_fn(p.sig(d), &p.sig(d).from, None, false);
+                 (flow.fresh, flow.built) = (own.fresh, own.built);
++                if let Some(f) = &mut flow.inside {
++                    (f.fresh, f.built) = (own.fresh, own.built);
++                }
+             }
+             Box::new(flow)
+         })
+diff --git a/crates/borrow/src/shared.rs b/crates/borrow/src/shared.rs
+index b231a76..a4a7b6e 100644
+--- a/crates/borrow/src/shared.rs
++++ b/crates/borrow/src/shared.rs
+@@ -66,7 +66,7 @@ impl<'a> Checker<'a> {
+         for t in memory {
+             let t = self.token(t);
+             let allowed = |c: &mut Self, slot: usize| !leaves || c.first_forbidden(t, c.flow.map_or(0, |f| f.result[slot]), false).is_none();
+-            let is_owner = t != other || needs.iter().any(|s| Builder { p: self.p, props: &mut self.s.props }.lends_owners(*s));
++            let is_owner = t != other || needs.iter().any(|s| Builder { p: self.p, props: &mut self.s.props }.lends_owners(*s, true));
+             if is_owner && allowed(self, OWNED) {
+                 v.owned = self.union(v.owned, t);
+             }
+diff --git a/tests/fail/a_service_that_lists_what_it_owns.dream b/tests/fail/a_service_that_lists_what_it_owns.dream
+new file mode 100644
+index 0000000..7a962a7
+--- /dev/null
++++ b/tests/fail/a_service_that_lists_what_it_owns.dream
+@@ -0,0 +1,69 @@
++struct Output {
++    texts: Vec<String>
++}
++
++struct Shown {
++    texts: Vec<str>
++}
++
++struct Kept {
++    count: move fn() -> usize
++}
++
++service Names {
++    fn all() -> Iter<str>
++}
++
++service Texts {
++    fn all() -> Iter<String>
++}
++
++service Bench {
++    fn owned() -> Output
++        needs Alloc
++    fn shown() -> Shown
++        needs Alloc
++    fn kept() -> Kept
++        needs Alloc
++}
++
++fn owned() -> Output
++    needs Alloc, Texts
++{
++    Output { texts: Texts.all().collect() }
++}
++
++fn shown() -> Shown
++    needs Alloc, Names
++{
++    Shown { texts: Names.all().collect() }
++}
++
++fn kept() -> Kept
++    needs Alloc, Names
++{
++    let n = Names.all().count()
++    Kept { count: move || n }
++}
++
++struct Workshop {}
++
++impl Bench for Workshop {
++    fn owned(self) -> Output
++        needs Alloc, Texts
++    {
++        owned()
++    }
++    fn shown(self) -> Shown
++        needs Alloc, Names
++    {
++        shown()
++    }
++    fn kept(self) -> Kept
++        needs Alloc, Names
++    {
++        kept()
++    }
++}
++
++fn main() {}
+diff --git a/tests/fail/a_service_that_lists_what_it_owns.expect b/tests/fail/a_service_that_lists_what_it_owns.expect
+new file mode 100644
+index 0000000..cd64ef6
+--- /dev/null
++++ b/tests/fail/a_service_that_lists_what_it_owns.expect
+@@ -0,0 +1,22 @@
++error[E0504]: the result keeps memory of a service that may end earlier
++  --> tests/fail/a_service_that_lists_what_it_owns.dream:55:9
++   |
++55 |         owned()
++   |         ^^^^^^^
++   = copy it, or store it in memory from the same `Alloc`
++
++error[E0504]: the result keeps memory of a service that may end earlier
++  --> tests/fail/a_service_that_lists_what_it_owns.dream:60:9
++   |
++60 |         shown()
++   |         ^^^^^^^
++   = copy it, or store it in memory from the same `Alloc`
++
++error[E0504]: the result keeps memory of a service that may end earlier
++  --> tests/fail/a_service_that_lists_what_it_owns.dream:65:9
++   |
++65 |         kept()
++   |         ^^^^^^
++   = copy it, or store it in memory from the same `Alloc`
++
++3 errors; `dream explain E0504` tells more
+diff --git a/tests/run/a_service_that_lists_views.dream b/tests/run/a_service_that_lists_views.dream
+new file mode 100644
+index 0000000..cda53ee
+--- /dev/null
++++ b/tests/run/a_service_that_lists_views.dream
+@@ -0,0 +1,49 @@
++struct Output {
++    text: String
++}
++
++service Names {
++    fn all() -> Iter<str>
++}
++
++service Bench {
++    fn run(name: str) -> Output
++        needs Alloc
++}
++
++struct Workshop {}
++
++struct Few {
++    names: [str; 2]
++}
++
++impl Names for Few {
++    fn all(self) -> Iter<str> {
++        for n in self.names { yield n }
++    }
++}
++
++fn built(name: str) -> Output
++    needs Alloc, Names
++{
++    Output { text: "{name} of {Names.all().count()}: {Names.all().first() else { "" }}" }
++}
++
++impl Bench for Workshop {
++    fn run(self, name: str) -> Output
++        needs Alloc, Names
++    {
++        built(name)
++    }
++}
++
++fn main()
++    needs Out, Alloc
++{
++    provide Names = Few { names: ["ann", "bob"] }
++    let out = {
++        provide Bench = Workshop {}
++        Bench.run("a")
++    }
++    Out.println(out.text)
++}
+diff --git a/tests/run/a_service_that_lists_views.expect b/tests/run/a_service_that_lists_views.expect
+new file mode 100644
+index 0000000..59a0fc4
+--- /dev/null
++++ b/tests/run/a_service_that_lists_views.expect
+@@ -0,0 +1 @@
++a of 2: ann
+diff --git a/tests/run/a_task_ends_beside_a_service_that_lists.dream b/tests/run/a_task_ends_beside_a_service_that_lists.dream
+new file mode 100644
+index 0000000..48443e4
+--- /dev/null
++++ b/tests/run/a_task_ends_beside_a_service_that_lists.dream
+@@ -0,0 +1,65 @@
++use std.task.{Cancelled, Channel, Task}
++
++service Names {
++    fn all() -> Iter<str>
++}
++
++struct Few {}
++
++impl Names for Few {
++    fn all(self) -> Iter<str> {
++        yield "ann"
++        yield "bob"
++    }
++}
++
++struct Hall {
++    lines: Channel<String>
++    done: Channel<String>
++}
++
++linear struct Running {
++    name: String
++    work: Task<(), Cancelled>
++}
++
++fn stop(hall: Hall from Alloc, move running: Running)
++    needs Alloc, Io
++{
++    let Running { name, work } = move running
++    Io.cancel(work)
++    Io.wait(move work) else {}
++    hall.done.send(move name) else {}
++}
++
++fn count(hall: Hall)
++    needs Alloc, Io, Names
++    fails Cancelled
++{
++    Io.yield()?
++    hall.done.send("{Names.all().count()}".to_string()) else {}
++}
++
++fn serve(hall: Hall from Alloc)
++    needs Alloc, Io, Names
++    fails Cancelled
++{
++    var current: Vec<Running> = []
++    defer for running in move current { stop(hall, move running) }
++    hall.lines.close()
++    while hall.lines.receive_now() is Some(line) {
++        let work = Io.spawn(|| count(hall)?)
++        current.push(Running { name: move line, work: move work })
++        Io.yield()?
++    }
++}
++
++fn main()
++    needs Alloc, Io, Out
++{
++    provide Names = Few {}
++    let hall = Hall { lines: Channel.new(4), done: Channel.new(4) }
++    hall.lines.send("one".to_string()) else {}
++    serve(hall) else {}
++    while hall.done.receive_now() is Some(line) { Out.println(line) }
++}
+diff --git a/tests/run/a_task_ends_beside_a_service_that_lists.expect b/tests/run/a_task_ends_beside_a_service_that_lists.expect
+new file mode 100644
+index 0000000..cecccc8
+--- /dev/null
++++ b/tests/run/a_task_ends_beside_a_service_that_lists.expect
+@@ -0,0 +1,2 @@
++2
++one
+-- 
+2.43.0
+
