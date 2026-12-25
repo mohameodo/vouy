@@ -1,0 +1,375 @@
+@derive(Clone, Debug, Eq)
+pub enum Node {
+    Null
+    Flag(bool)
+    Whole(i64)
+    Real(f64)
+    Raw(String)
+    Text(String)
+    List(Vec<Node>)
+    Group(Vec<Entry>)
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Entry {
+    pub key: String
+    pub value: Node
+}
+
+@derive(Clone, Debug, Eq)
+pub enum TreeError {
+    Broken { at: usize }
+    Duplicate { key: String }
+    TooDeep
+}
+
+const MOST_DEPTH: usize = 200
+
+pub fn text_node(text: str) -> Node
+    needs Alloc
+{
+    Text(text.to_string())
+}
+
+pub fn empty_group() -> Node { Group([]) }
+
+impl Node {
+    pub fn is_group(self) -> bool { self is Group(_) }
+
+    pub fn get(self, key: str) -> Option<view Node> {
+        if self is Group(entries) {
+            for entry in entries.iter() { if entry.key == key { return Some(entry.value) } }
+        }
+        None
+    }
+
+    pub fn has(self, key: str) -> bool { self.get(key).is_some() }
+
+    pub fn text(self) -> Option<str> { if self is Text(value) { Some(value) } else { None } }
+
+    pub fn flag(self) -> Option<bool> { if self is Flag(value) { Some(value) } else { None } }
+
+    pub fn whole(self) -> Option<i64> { if self is Whole(value) { Some(value) } else { None } }
+
+    pub fn entries(self) -> [Entry] { if self is Group(entries) { entries } else { [] } }
+
+    pub fn items(self) -> [Node] { if self is List(items) { items } else { [] } }
+
+    pub fn set(mut self, key: str, move value: Node) -> bool
+        needs Alloc
+    {
+        match mut self {
+            Group(entries) => {
+                for i in 0..entries.len {
+                    if entries[i].key == key {
+                        if entries[i].value == value { return false }
+                        entries[i].value = move value
+                        return true
+                    }
+                }
+                entries.push(Entry { key: key.to_string(), value: move value })
+                true
+            }
+            _ => false
+        }
+    }
+
+    pub fn remove(mut self, key: str) -> bool {
+        match mut self {
+            Group(entries) => {
+                for i in 0..entries.len {
+                    if entries[i].key == key {
+                        entries.remove(i)
+                        return true
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+    }
+}
+
+struct Cursor {
+    text: str
+    at: usize = 0
+}
+
+impl Cursor {
+    fn peek(self) -> u8 { if self.at < self.text.len { self.text.bytes()[self.at] } else { 0 } }
+
+    fn blank(mut self) {
+        while self.at < self.text.len {
+            let b = self.text.bytes()[self.at]
+            if b != b' ' && b != b'\n' && b != b'\r' && b != b'\t' { return }
+            self.at += 1
+        }
+    }
+
+    fn take(mut self, wanted: u8)
+        fails TreeError
+    {
+        if self.peek() != wanted { fail Broken { at: self.at } }
+        self.at += 1
+    }
+
+    fn word(mut self, wanted: str)
+        fails TreeError
+    {
+        if !self.text.bytes()[self.at..].starts_with(wanted.bytes()) { fail Broken { at: self.at } }
+        self.at += wanted.len
+    }
+
+    fn hex(mut self) -> u32
+        fails TreeError
+    {
+        var value = 0u32
+        for _ in 0..4 {
+            let b = self.peek()
+            let digit = if b >= b'0' && b <= b'9' {
+                b - b'0'
+            } else if b >= b'a' && b <= b'f' {
+                b - b'a' + 10
+            } else if b >= b'A' && b <= b'F' {
+                b - b'A' + 10
+            } else {
+                fail Broken { at: self.at }
+            }
+            value = value * 16 + digit as u32
+            self.at += 1
+        }
+        value
+    }
+
+    fn string(mut self) -> String
+        needs Alloc
+        fails TreeError
+    {
+        self.take(b'"')?
+        var out: String = ""
+        var from = self.at
+        loop {
+            if self.at >= self.text.len { fail Broken { at: self.at } }
+            let b = self.text.bytes()[self.at]
+            if b < 32 { fail Broken { at: self.at } }
+            if b == b'"' {
+                out.push_str(self.text[from..self.at])
+                self.at += 1
+                return out
+            }
+            if b != b'\\' { self.at += 1; continue }
+            out.push_str(self.text[from..self.at])
+            self.at += 1
+            let kind = self.peek()
+            let place = self.at
+            self.at += 1
+            match kind {
+                b'"' => out.push('"')
+                b'\\' => out.push('\\')
+                b'/' => out.push('/')
+                b'b' => out.push('\u{8}')
+                b'f' => out.push('\u{c}')
+                b'n' => out.push('\n')
+                b'r' => out.push('\r')
+                b't' => out.push('\t')
+                b'u' => {
+                    let first = self.hex()?
+                    var code = first
+                    if first >= 0xDC00 && first < 0xE000 { fail Broken { at: place } }
+                    if first >= 0xD800 && first < 0xDC00 {
+                        self.take(b'\\')?
+                        self.take(b'u')?
+                        let second = self.hex()?
+                        if second < 0xDC00 || second >= 0xE000 { fail Broken { at: place } }
+                        code = 0x10000 + (first - 0xD800) * 1024 + (second - 0xDC00)
+                    }
+                    let c = char.from_u32(code) else { fail Broken { at: place } }
+                    out.push(c)
+                }
+                _ => fail Broken { at: place }
+            }
+            from = self.at
+        }
+    }
+
+    fn digits(mut self)
+        fails TreeError
+    {
+        let from = self.at
+        while self.peek() >= b'0' && self.peek() <= b'9' { self.at += 1 }
+        if self.at == from { fail Broken { at: from } }
+    }
+
+    fn number(mut self) -> Node
+        needs Alloc
+        fails TreeError
+    {
+        let from = self.at
+        if self.peek() == b'-' { self.at += 1 }
+        if self.peek() == b'0' { self.at += 1 } else { self.digits()? }
+        var plain = true
+        if self.peek() == b'.' {
+            plain = false
+            self.at += 1
+            self.digits()?
+        }
+        if self.peek() == b'e' || self.peek() == b'E' {
+            plain = false
+            self.at += 1
+            if self.peek() == b'+' || self.peek() == b'-' { self.at += 1 }
+            self.digits()?
+        }
+        let shown = self.text[from..self.at]
+        if plain && shown != "-0" {
+            if shown.to_i64() is Some(value) { return Whole(value) }
+            return Raw(shown.to_string())
+        }
+        if shown.to_f64() is Some(value) && value.is_finite() { return Real(value) }
+        Raw(shown.to_string())
+    }
+
+    fn value(mut self, depth: usize) -> Node
+        needs Alloc
+        fails TreeError
+    {
+        if depth > MOST_DEPTH { fail TooDeep }
+        self.blank()
+        match self.peek() {
+            b'{' => {
+                self.at += 1
+                var entries: Vec<Entry> = []
+                self.blank()
+                if self.peek() == b'}' { self.at += 1; return Group(move entries) }
+                loop {
+                    self.blank()
+                    let key = self.string()?
+                    for entry in entries.iter() { if entry.key == key { fail Duplicate { key: move key } } }
+                    self.blank()
+                    self.take(b':')?
+                    let value = self.value(depth + 1)?
+                    entries.push(Entry { key: move key, value: move value })
+                    self.blank()
+                    if self.peek() == b',' { self.at += 1; continue }
+                    self.take(b'}')?
+                    return Group(move entries)
+                }
+            }
+            b'[' => {
+                self.at += 1
+                var items: Vec<Node> = []
+                self.blank()
+                if self.peek() == b']' { self.at += 1; return List(move items) }
+                loop {
+                    items.push(self.value(depth + 1)?)
+                    self.blank()
+                    if self.peek() == b',' { self.at += 1; continue }
+                    self.take(b']')?
+                    return List(move items)
+                }
+            }
+            b'"' => Text(self.string()?)
+            b't' => { self.word("true")?; Flag(true) }
+            b'f' => { self.word("false")?; Flag(false) }
+            b'n' => { self.word("null")?; Null }
+            _ => self.number()?
+        }
+    }
+}
+
+pub fn read_tree(text: str) -> Node
+    needs Alloc
+    fails TreeError
+{
+    var cursor = Cursor { text }
+    let node = cursor.value(0)?
+    cursor.blank()
+    if cursor.at != text.len { fail Broken { at: cursor.at } }
+    node
+}
+
+pub fn put_string(mut out: String, text: str)
+    needs Alloc
+{
+    out.push('"')
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            '\u{8}' => out.push_str("\\b")
+            '\u{c}' => out.push_str("\\f")
+            _ => if (c as u32) < 32 { out.push_str("\\u{c as u32:04x}") } else { out.push(c) }
+        }
+    }
+    out.push('"')
+}
+
+pub fn put_node(mut out: String, node: Node)
+    needs Alloc
+{
+    match node {
+        Null => out.push_str("null")
+        Flag(value) => out.push_str(if value { "true" } else { "false" })
+        Whole(value) => out.push_str("{value}")
+        Real(value) => {
+            let shown: String = "{value}"
+            out.push_str(if shown.ends_with(".0") { shown[..shown.len - 2] } else { shown.as_str() })
+        }
+        Raw(value) => out.push_str(value)
+        Text(value) => put_string(mut out, value)
+        List(items) => {
+            out.push('[')
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 { out.push(',') }
+                put_node(mut out, item)
+            }
+            out.push(']')
+        }
+        Group(entries) => {
+            out.push('{')
+            for (i, entry) in entries.iter().enumerate() {
+                if i > 0 { out.push(',') }
+                put_string(mut out, entry.key)
+                out.push(':')
+                put_node(mut out, entry.value)
+            }
+            out.push('}')
+        }
+    }
+}
+
+pub fn write_tree(node: Node) -> String
+    needs Alloc
+{
+    var out: String = ""
+    put_node(mut out, node)
+    out
+}
+
+test "a file comes back with its order and unknown fields" {
+    let text = r#"{"z":1,"a":{"new thing":[true,null,-3,1.5,"x\ny é"]},"big":123456789012345678901}"#
+    expect write_tree(read_tree(text)?) == text
+    expect write_tree(read_tree(" \{ \"a\" : [ ] , \"b\" : \{ \} \} ")?) == "\{\"a\":[],\"b\":\{\}\}"
+    expect write_tree(read_tree(r#""\u0001\ud83d\ude00\/""#)?) == r#""\u0001😀/""#
+}
+
+test "broken text is refused" {
+    for text in ["", "\{", "\{\"a\":1,\}", "[1,]", "01", "1.", "tru", "\"a", "\"\\ud800\"", "\{\} x", "-", "\"\n\""] {
+        expect (try read_tree(text)) is Err(_)
+    }
+    expect (try read_tree("\{\"a\":1,\"a\":2\}")) is Err(Duplicate { .. })
+    let deep = "[".repeat(5000)
+    expect (try read_tree(deep)) is Err(TooDeep)
+}
+
+test "set and remove say whether they changed something" {
+    var root = read_tree("\{\"a\":1,\"b\":2\}")?
+    expect !root.set("a", Whole(1))
+    expect root.set("a", Whole(3))
+    expect root.set("c", text_node("x"))
+    expect root.remove("b")
+    expect !root.remove("b")
+    expect write_tree(root) == "\{\"a\":3,\"c\":\"x\"\}"
+}

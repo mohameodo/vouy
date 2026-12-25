@@ -1,0 +1,89 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
+use tools.search.glob_files.{put, test_context}
+use tools.search.places.{read_source, real_root, shown_path, asked_entry}
+use tools.search.symbols.{MOST_SYMBOLS, language_of, symbols_of}
+use tools.search.words.{each_line, put_clipped, scalar}
+
+const NAME: str = "file_outline"
+const SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"A file in the workspace."}},"additionalProperties":false,"required":["path"]}"#
+const MOST_LINE: usize = 160
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "List the functions, types, and headings of one workspace file with their line numbers, to find what to read in a large file. Heuristic, by file extension.",
+        schema: SCHEMA.to_string(),
+        title: "Outlining",
+        kind: "read"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc
+{
+    Need.Nothing
+}
+
+fn path_of(arguments: Arguments) -> String
+    needs Alloc
+    fails BadArguments
+{
+    let path = arguments.need_text("path")?
+    if path.trim() == "" { fail arguments.bad("path", "must name a file") }
+    path
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs
+{
+    let read = read_arguments(NAME, arguments) catch { e => return refused(e.text) }
+    let asked = path_of(read) catch { e => return refused(e.text) }
+    let root = real_root(context.workspace)
+    let whole = match asked_entry(root, asked) {
+        At(path) => path
+        Refused(output) => return output
+    }
+    let text = match read_source(NAME, root, whole) {
+        Text(text) => text
+        Refused(output) => return output
+    }
+    let language = language_of(whole)
+    let lines: Vec<str> = each_line(text).collect()
+    let symbols = symbols_of(lines, language)
+    let listed = min(symbols.len, MOST_SYMBOLS)
+    let more = symbols.len > MOST_SYMBOLS
+    var out: String = "[outline] {scalar(shown_path(root, whole))} ({language.label()}, {lines.len} lines, {listed}{if more { "+" } else { "" }} symbols)\n"
+    if listed == 0 { return done("{out}No functions, types, or headings found. Use read_file to read it.\n") }
+    var least = usize.MAX
+    for symbol in symbols[..listed] { least = min(least, symbol.indent) }
+    for symbol in symbols[..listed] {
+        out.push_str("{symbol.line:>6}: {" ".repeat(min((symbol.indent - least) / 2, 12))}")
+        put_clipped(mut out, symbol.text, MOST_LINE)
+    }
+    if more { out.push_str("... cut at {MOST_SYMBOLS} symbols; read_file with start_line shows the rest of the file.\n") }
+    done(out)
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "symbols are listed with their lines" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "src/app.py", "import os\r\n\r\ndef main():\r\n    pass\r\n")?
+        put(root, "many.py", "def a():\n".repeat(401))?
+        expect said(root, r#"{"path":"src/app.py"}"#) == "[outline] src/app.py (python, 4 lines, 1 symbols)\n     3: def main():\n"
+        expect said(root, r#"{"path":"many.py"}"#).ends_with("\n   400: def a():\n... cut at 400 symbols; read_file with start_line shows the rest of the file.\n")
+        expect said(root, r#"{"path":"../elsewhere.py"}"#).starts_with("! Path is outside the workspace: ../elsewhere.py")
+        expect said(root, r#"{"path":"nope.zig"}"#).contains("Path not found: nope.zig")
+        expect said(root, r#"{"path":"src"}"#).contains("is a folder")
+        expect said(root, "\{\}") == "! file_outline requires string field \"path\""
+    })?
+}

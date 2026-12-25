@@ -1,0 +1,243 @@
+use json.tree.{Tree, read_tree}
+use tools.files.matching.Edit
+use tools.files.repair.{Contract, contract_of, has_double_names, repair, slot}
+use tools.files.target.trimmed_path
+
+const MOST_TEXT: usize = 4 * 1024 * 1024
+const MOST_PATH: usize = 4096
+const MOST_EDITS: usize = 64
+const MOST_LINES: usize = 400
+
+pub const READ_SCHEMA: str = r#"{"type": "object", "properties": {"path": {"type": "string", "description": "Relative to the workspace, or absolute."}, "start_line": {"type": "integer", "description": "1-based first line."}, "line_count": {"type": "integer"}}, "required": ["path"]}"#
+pub const WRITE_SCHEMA: str = r#"{"type": "object", "properties": {"path": {"type": "string", "description": "Relative to the workspace, or absolute."}, "content": {"type": "string"}}, "required": ["path", "content"]}"#
+pub const EDIT_SCHEMA: str = r#"{"type": "object", "properties": {"path": {"type": "string", "description": "Relative to the workspace, or absolute."}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean", "description": "Replace every occurrence of old_string in the file."}, "edits": {"type": "array", "description": "Apply multiple replacements to this file atomically in one call.", "minItems": 1, "maxItems": 64, "items": {"type": "object", "properties": {"old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}}, "additionalProperties": false, "required": ["old_string", "new_string"]}}}, "required": ["path"]}"#
+
+@derive(Clone, Debug, Eq)
+pub enum BadCall {
+    Refused(String)
+}
+
+impl Display for BadCall {
+    fn fmt(self, mut out: Fmt) {
+        match self { Refused(text) => out.write("{text}") }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct ReadCall {
+    pub path: String
+    pub start: usize = 1
+    pub count: usize = MOST_LINES
+}
+
+@derive(Clone, Debug)
+pub enum Change {
+    Whole(String)
+    Edits(Vec<Edit>)
+}
+
+@derive(Clone, Debug)
+pub struct WriteCall {
+    pub path: String
+    pub change: Change
+}
+
+fn text_of(tree: Tree, tool: str, name: str) -> String
+    needs Alloc
+    fails BadCall
+{
+    let value = tree.get(name) else { fail Refused("{tool} requires string field \"{name}\"") }
+    let text = value.text() else { fail Refused("{tool} field \"{name}\" must be a string") }
+    text.to_string()
+}
+
+fn count_of(tree: Tree, name: str) -> Option<usize>
+    needs Alloc
+    fails BadCall
+{
+    let value = tree.get(name) else { return None }
+    let number = value.whole() else { fail Refused("read_file field \"{name}\" must be a positive integer") }
+    if number < 0 { fail Refused("read_file field \"{name}\" must be a positive integer") }
+    if number == 0 { None } else { Some(number as usize) }
+}
+
+fn read_from(tree: Tree) -> ReadCall
+    needs Alloc
+    fails BadCall
+{
+    let path = text_of(tree, "read_file", "path")?
+    let start = count_of(tree, "start_line")?.or(1)
+    let count = count_of(tree, "line_count")?.or(MOST_LINES)
+    ReadCall { move path, start, count: if count < MOST_LINES { count } else { MOST_LINES } }
+}
+
+fn write_from(tree: Tree) -> WriteCall
+    needs Alloc
+    fails BadCall
+{
+    WriteCall { path: text_of(tree, "write_file", "path")?, change: Whole(text_of(tree, "write_file", "content")?) }
+}
+
+fn one_edit(tree: Tree) -> Edit
+    needs Alloc
+    fails BadCall
+{
+    let old = text_of(tree, "edit_file", "old_string")?
+    let new = text_of(tree, "edit_file", "new_string")?
+    var all = false
+    if tree.get("replace_all") is Some(value) {
+        all = value.truth() else { fail Refused("edit_file field \"replace_all\" must be a boolean") }
+    }
+    Edit { move old, move new, all }
+}
+
+fn edit_from(tree: Tree) -> WriteCall
+    needs Alloc
+    fails BadCall
+{
+    let path = text_of(tree, "edit_file", "path")?
+    let single = !tree.text_at("old_string").or("").is_empty()
+    if tree.get("edits") is Some(list) && !(single && list.is_list() && list.items().is_empty()) {
+        if single { fail Refused("edit_file takes either old_string and new_string, or edits, not both. Put every replacement in edits.") }
+        if list.items().is_empty() { fail Refused("edit_file field \"edits\" must be a non-empty array") }
+        if list.items().len > MOST_EDITS { fail Refused("edit_file field \"edits\" supports at most 64 replacements per call") }
+        var edits: Vec<Edit> = []
+        for item in list.items() {
+            if !item.is_object() { fail Refused("edit_file each entry in \"edits\" must be an object") }
+            edits.push(one_edit(item)?)
+        }
+        return WriteCall { move path, change: Edits(move edits) }
+    }
+    WriteCall { move path, change: Edits([one_edit(tree)?]) }
+}
+
+fn edit_items() -> Contract
+    needs Alloc
+{
+    Contract { slots: [slot("old_string", Words, true), slot("new_string", Words, true), slot("replace_all", Truth)] }
+}
+
+fn mended_tree(tool: str, arguments: str) -> Option<Tree>
+    needs Alloc
+{
+    match tool {
+        "read_file" => repair(contract_of(READ_SCHEMA)?, arguments, |t| try read_from(t) is Ok(_))
+        "write_file" => repair(contract_of(WRITE_SCHEMA)?, arguments, |t| try write_from(t) is Ok(_))
+        "edit_file" => repair(contract_of(EDIT_SCHEMA)?, arguments, |t| try edit_from(t) is Ok(_), Some(("edits".to_string(), edit_items())))
+        _ => None
+    }
+}
+
+pub fn tidy(tool: str, arguments: str) -> String
+    needs Alloc
+{
+    let tree = mended_tree(tool, arguments) else { return arguments.to_string() }
+    tree.compact()
+}
+
+fn object_of(tool: str, arguments: str) -> Tree
+    needs Alloc
+    fails BadCall
+{
+    if mended_tree(tool, arguments) is Some(tree) { return tree.clone() }
+    let tree = read_tree(arguments) catch { _ => fail Refused("{tool} arguments must be valid JSON") }
+    if has_double_names(tree) { fail Refused("{tool} arguments must be valid JSON") }
+    if !tree.is_object() { fail Refused("{tool} arguments must be an object") }
+    tree
+}
+
+pub fn read_call(arguments: str) -> ReadCall
+    needs Alloc
+    fails BadCall
+{
+    var call = read_from(object_of("read_file", arguments)?)?
+    call.path = trimmed_path(call.path).to_string()
+    if call.path.is_empty() { fail Refused("read_file field \"path\" must not be empty") }
+    call
+}
+
+fn check_path(path: str)
+    needs Alloc
+    fails BadCall
+{
+    if path.len > MOST_PATH { fail Refused("file mutation preparation failed: path exceeds the preparation limit") }
+}
+
+pub fn write_call(arguments: str) -> WriteCall
+    needs Alloc
+    fails BadCall
+{
+    let call = write_from(object_of("write_file", arguments)?)?
+    check_path(call.path)?
+    if call.change is Whole(text) && text.len > MOST_TEXT { fail Refused("write_file failed: content exceeds the 4 MiB preparation limit") }
+    call
+}
+
+pub fn edit_call(arguments: str) -> WriteCall
+    needs Alloc
+    fails BadCall
+{
+    let call = edit_from(object_of("edit_file", arguments)?)?
+    check_path(call.path)?
+    if call.change is Edits(edits) {
+        for edit in edits {
+            if edit.old.len > MOST_TEXT { fail Refused("edit_file failed: old_string exceeds the 4 MiB preparation limit") }
+            if edit.new.len > MOST_TEXT { fail Refused("edit_file failed: new_string exceeds the 4 MiB preparation limit") }
+        }
+    }
+    call
+}
+
+fn told<T>(result: Result<T, BadCall>) -> String
+    needs Alloc
+{
+    match result {
+        Ok(_) => "fine"
+        Err(Refused(text)) => text.clone()
+    }
+}
+
+test "bad arguments of edit_file say what is wrong" {
+    let cases: [(str, str)] = [
+        ("\{", "edit_file arguments must be valid JSON"),
+        ("[]", "edit_file arguments must be an object"),
+        (r#"{"old_string":"a","new_string":"b"}"#, "edit_file requires string field \"path\""),
+        (r#"{"path":1,"old_string":"a","new_string":"b"}"#, "edit_file field \"path\" must be a string"),
+        (r#"{"path":"/x","new_string":"b"}"#, "edit_file requires string field \"old_string\""),
+        (r#"{"path":"/x","old_string":1,"new_string":"b"}"#, "edit_file field \"old_string\" must be a string"),
+        (r#"{"path":"/x","old_string":"a"}"#, "edit_file requires string field \"new_string\""),
+        (r#"{"path":"/x","edits":[]}"#, "edit_file field \"edits\" must be a non-empty array"),
+        (r#"{"path":"/x","edits":[1]}"#, "edit_file each entry in \"edits\" must be an object"),
+        (r#"{"path":"/x","old_string":"a","new_string":"b","edits":[{"old_string":"c","new_string":"d"}]}"#, "edit_file takes either old_string and new_string, or edits, not both. Put every replacement in edits."),
+        (r#"{"path":"/x","old_string":"a","new_string":"b","edits":[]}"#, "fine"),
+        (r#"{"path":"/x","old_string":"a","new_string":"b","replace_all":7}"#, "edit_file field \"replace_all\" must be a boolean"),
+        (r#"{"path":"/x","path":"/y","old_string":"a","new_string":"b"}"#, "edit_file arguments must be valid JSON"),
+    ]
+    for (arguments, wanted) in cases { expect told(try edit_call(arguments)) == wanted }
+}
+
+test "more than 64 edits are refused" {
+    var many: String = r#"{"path":"/x","edits":["#
+    for i in 0..65 { many.push_str(if i == 0 { r#"{"old_string":"a","new_string":"b"}"# } else { r#",{"old_string":"a","new_string":"b"}"# }) }
+    many.push_str("]\}")
+    expect told(try edit_call(many)) == "edit_file field \"edits\" supports at most 64 replacements per call"
+}
+
+test "the lines of read_file are checked and limited" {
+    let call = read_call(r#"{"path":" a \n","start_line":0,"line_count":9999}"#)?
+    expect call.path == "a" && call.start == 1 && call.count == 400
+    expect told(try read_call(r#"{"path":"a","start_line":-1}"#)) == "read_file field \"start_line\" must be a positive integer"
+    expect told(try read_call(r#"{"path":" "}"#)) == "read_file field \"path\" must not be empty"
+}
+
+test "near misses of a model are mended" {
+    expect read_call(r#"{"file_path":"a","offset":"2","limit":3}"#)? is ReadCall { path: "a", start: 2, count: 3 }
+    expect tidy("read_file", r#"{"path":"a","start_line":"2"}"#) == r#"{"path":"a","start_line":2}"#
+    expect tidy("edit_file", r#"{"path":"a","edits":[{"old_str":"x","new_str":"y","replace_all":"true"}]}"#) == r#"{"path":"a","edits":[{"replace_all":true,"old_string":"x","new_string":"y"}]}"#
+    expect tidy("edit_file", r#"{"path":"a","edits":"[{\"old_string\":\"x\",\"new_string\":\"y\"}]"}"#) == r#"{"path":"a","edits":[{"old_string":"x","new_string":"y"}]}"#
+    expect tidy("write_file", r#"{"path":"a","contents":"null"}"#) == r#"{"path":"a","contents":"null"}"#
+}
+
+test "too much text is refused" {
+    expect told(try write_call("\{\"path\":\"a\",\"content\":\"{"x".repeat(4 * 1024 * 1024 + 1)}\"\}")).contains("4 MiB")
+}

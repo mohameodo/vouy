@@ -1,0 +1,420 @@
+use auth.access.{Login, Pass, open_pass}
+use auth.encoding.{Pair, pair, percent}
+use auth.fault.endpoint
+use auth.fake.{Asked, FakeWeb}
+use auth.web.{Web, WebAnswer, WebRequest}
+use cli.desks.{DeskError, ProviderDesk, Switched}
+use config.home.Home
+use config.settings.load_settings
+use config.store.{Change, change_settings}
+use config.tree.text_node
+use json.tree.{Tree, read_tree}
+use provider.catalog.{ModelsTrouble, trouble_text}
+use provider.presets.preset
+use std.os.FakeEnv
+
+const CODEX_VERSION: str = "0.175.0"
+const GROK_VERSION: str = "1.0.106"
+const CODEX_REVIEWER: str = "gpt-5.6-luna"
+const GOOGLE_PLAN_MODELS: [str] = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]
+const MOST_MODELS: usize = 128
+const MOST_ID: usize = 512
+const LEADING: [str] = ["google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen"]
+const FAMILIES: [str] = ["anthropic/claude-fable", "openai/gpt", "xai/grok-build", "anthropic/claude-opus", "zai/glm", "deepseek/deepseek", "minimax/minimax"]
+const MAKERS: [str] = ["anthropic/", "openai/", "google/", "xai/", "deepseek/", "meta/", "mistral/", "alibaba/"]
+
+@derive(Clone, Debug, Eq)
+struct Offer {
+    id: String
+    released: i64 = 0
+    tools: bool = false
+    fast_copy: bool = false
+}
+
+fn is_id(id: str) -> bool { !id.is_empty() && id.len() <= MOST_ID && !id.bytes().iter().any(|b| b <= 32 || b == 127) }
+
+fn codex_models(body: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    let root = try read_tree(body) else { return None }
+    let models = root.get("models")?
+    if !models.is_list() || models.items().len() > MOST_MODELS { return None }
+    var found: Vec<String> = []
+    for model in models.items() {
+        let visibility = model.text_at("visibility")?
+        let supported = model.truth_at("supported_in_api")?
+        if !supported || visibility != "list" { continue }
+        let slug = model.text_at("slug")?
+        if !is_id(slug) { return None }
+        found.push(slug.to_string())
+    }
+    if !found.iter().any(|id| id == CODEX_REVIEWER) { return None }
+    Some(move found)
+}
+
+fn grok_models(body: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    let root = try read_tree(body) else { return None }
+    let models = root.get("data")?
+    if !models.is_list() || models.items().len() > MOST_MODELS { return None }
+    var found: Vec<String> = []
+    for model in models.items() {
+        if model.text_at("api_backend")? != "responses" { continue }
+        let id = model.text_at("model")?
+        if !is_id(id) { return None }
+        let thinks = model.truth_at("supports_reasoning_effort")?
+        let efforts = model.get("reasoning_efforts")?
+        if !efforts.is_list() || thinks == efforts.items().is_empty() { return None }
+        if model.whole_at("context_window")? <= 0 { return None }
+        found.push(id.to_string())
+    }
+    Some(move found)
+}
+
+fn gateway_offers(body: str) -> Option<Vec<Offer>>
+    needs Alloc
+{
+    let root = try read_tree(body) else { return None }
+    let models = root.get("data")?
+    if !models.is_list() { return None }
+    var found: Vec<Offer> = []
+    for model in models.items() {
+        let kind = model.text_at("type") else { "language" }
+        if !["language", "router", "virtual"].iter().any(|k| kind.eq_ignore_case(k)) { continue }
+        let Some(id) = model.text_at("id") else { continue }
+        let tools = if model.get("tags") is Some(tags) { tags.items().iter().any(|t| t.text() == Some("tool-use")) } else { false }
+        let twin = model.text_at("fast_variant_of") else { "" }
+        found.push(Offer { id: id.to_string(), released: model.whole_at("released") else { 0 }, tools, fast_copy: !twin.is_empty() && twin != id })
+    }
+    Some(move found)
+}
+
+fn cut(text: str, from: usize, to: usize) -> str from text { str.from_utf8(text.bytes()[from..to]) else { "" } }
+
+fn is_letter(byte: Option<u8>) -> bool { if byte is Some(b) { b.is_alnum() } else { false } }
+
+fn has_word(text: str, word: str) -> bool {
+    let all = text.bytes()
+    let size = word.len()
+    if size > all.len() { return false }
+    for at in 0..all.len() - size + 1 {
+        let here = cut(text, at, at + size)
+        if !here.eq_ignore_case(word) { continue }
+        if at > 0 && is_letter(all.at(at - 1)) { continue }
+        if !is_letter(all.at(at + size)) { return true }
+    }
+    false
+}
+
+fn has_part(text: str, part: str) -> bool {
+    if part.len() > text.len() { return false }
+    for at in 0..text.len() - part.len() + 1 {
+        if cut(text, at, at + part.len()).eq_ignore_case(part) { return true }
+    }
+    false
+}
+
+fn has_major(text: str, family: str, least: u64) -> bool {
+    if family.len() > text.len() { return false }
+    for at in 0..text.len() - family.len() + 1 {
+        if !cut(text, at, at + family.len()).eq_ignore_case(family) { continue }
+        let rest = cut(text, at + family.len(), text.len())
+        var end = 0
+        while end < rest.len() && rest.bytes()[end].is_digit() { end += 1 }
+        if cut(rest, 0, end).to_u64() is Some(major) { if major >= least { return true } }
+    }
+    false
+}
+
+fn is_highlight(offer: Offer) -> bool {
+    if has_part(offer.id, "claude-sonnet") || offer.fast_copy { return false }
+    if offer.id.starts_with("zai/glm-") && offer.id.ends_with("-fast") { return false }
+    !["mini", "nano", "oss", "safeguard"].iter().any(|w| has_word(offer.id, w))
+}
+
+fn family_of(id: str) -> str from id {
+    if id.starts_with("openai/gpt-") && has_part(id, "-codex") { return "openai/gpt-codex" }
+    if id.starts_with("deepseek/deepseek-") { return "deepseek/deepseek" }
+    if id.starts_with("minimax/minimax-") { return "minimax/minimax" }
+    let Some(slash) = id.find("/") else { return id }
+    let all = id.bytes()
+    for at in slash + 1..all.len() {
+        if all[at] == b'-' && at + 1 < all.len() && all[at + 1].is_digit() { return cut(id, 0, at) }
+    }
+    id
+}
+
+fn maker_of(id: str) -> str from id { if id.split_once('/') is Some((maker, _)) { maker } else { id } }
+
+fn deepseek_rank(id: str) -> i64 {
+    if id.ends_with("-pro") { return 0 }
+    if has_part(id, "-thinking") || has_part(id, "-reasoning") { return 1 }
+    if has_part(id, "-flash") { 3 } else { 2 }
+}
+
+fn is_newer(a: Offer, b: Offer, family: str) -> bool {
+    if a.released != b.released { return a.released > b.released }
+    if family == "deepseek/deepseek" && deepseek_rank(a.id) != deepseek_rank(b.id) { return deepseek_rank(a.id) < deepseek_rank(b.id) }
+    if a.id.len() != b.id.len() { return a.id.len() < b.id.len() }
+    a.id < b.id
+}
+
+fn leading_rank(id: str) -> usize {
+    for (at, name) in LEADING.iter().enumerate() { if name == id || name.strip_prefix("google/") == Some(id) { return at } }
+    LEADING.len()
+}
+
+fn tier(id: str) -> i64 {
+    if leading_rank(id) < LEADING.len() { return 0 }
+    if has_part(id, "preview") || has_word(id, "beta") { return 4 }
+    if has_part(id, "haiku") || has_word(id, "mini") || has_word(id, "lite") { return 3 }
+    if has_part(id, "flash") { return 2 }
+    if has_part(id, "opus") || has_part(id, "sonnet") || has_major(id, "gpt-", 5) || has_major(id, "grok-", 4) { return 0 }
+    if ["o1", "o3", "o4", "pro"].iter().any(|w| has_word(id, w)) { 0 } else { 1 }
+}
+
+fn maker_rank(id: str) -> usize {
+    for (at, maker) in MAKERS.iter().enumerate() { if id.starts_with(maker) { return at } }
+    MAKERS.len()
+}
+
+fn ranks_before(a: Offer, b: Offer) -> bool {
+    if a.tools != b.tools { return a.tools }
+    if tier(a.id) != tier(b.id) { return tier(a.id) < tier(b.id) }
+    if maker_rank(a.id) != maker_rank(b.id) { return maker_rank(a.id) < maker_rank(b.id) }
+    if leading_rank(a.id) != leading_rank(b.id) { return leading_rank(a.id) < leading_rank(b.id) }
+    if a.released != b.released { return a.released > b.released }
+    a.id < b.id
+}
+
+fn newest_in(offers: [Offer], family: str) -> Option<String>
+    needs Alloc
+{
+    var best: Option<usize> = None
+    for (at, offer) in offers.iter().enumerate() {
+        if !is_highlight(offer) || family_of(offer.id) != family { continue }
+        if best is Some(old) { if !is_newer(offer, offers[old], family) { continue } }
+        best = Some(at)
+    }
+    Some(offers[best?].id.clone())
+}
+
+fn newest_of_maker(offers: [Offer], maker: str) -> Option<String>
+    needs Alloc
+{
+    if maker == "google" {
+        for name in LEADING { if offers.iter().any(|o| o.id == name && is_highlight(o)) { return Some(name.to_string()) } }
+    }
+    var best: Option<usize> = None
+    for (at, offer) in offers.iter().enumerate() {
+        if !is_highlight(offer) || maker_of(offer.id) != maker { continue }
+        let family = family_of(offer.id)
+        if maker == "anthropic" && family != "anthropic/claude-opus" { continue }
+        if maker == "openai" && family != "openai/gpt" && family != "openai/gpt-codex" { continue }
+        if best is Some(old) { if !is_newer(offer, offers[old], "") { continue } }
+        best = Some(at)
+    }
+    Some(offers[best?].id.clone())
+}
+
+fn first_gateway_model(offers: [Offer]) -> Option<String>
+    needs Alloc
+{
+    for family in FAMILIES { if newest_in(offers, family) is Some(id) { return Some(move id) } }
+    var makers: Vec<String> = []
+    for offer in offers {
+        let maker = maker_of(offer.id)
+        if is_highlight(offer) && !makers.iter().any(|m| m == maker) { makers.push(maker.to_string()) }
+    }
+    makers.sort()
+    for maker in makers { if newest_of_maker(offers, maker) is Some(id) { return Some(move id) } }
+    var best: Option<usize> = None
+    for (at, offer) in offers.iter().enumerate() {
+        if best is Some(old) { if !ranks_before(offer, offers[old]) { continue } }
+        best = Some(at)
+    }
+    Some(offers[best?].id.clone())
+}
+
+fn model_request(login: Login, pass: Pass) -> WebRequest
+    needs Env, Alloc
+    fails DeskError
+{
+    let (variable, usual) = match login {
+        Codex => ("VOUY_TEST_OPENAI_CODEX_MODELS_URL", "https://chatgpt.com/backend-api/codex/models")
+        Grok => ("VOUY_TEST_XAI_GROK_MODELS_URL", "https://cli-chat-proxy.grok.com/v1/models")
+        _ => ("VOUY_TEST_GATEWAY_MODELS_URL", "https://ai-gateway.vo.uy/v1/models")
+    }
+    let base = endpoint(variable, usual) catch { _ => fail Failed { text: "{variable} must be an address on this computer" } }
+    var headers: Vec<Pair> = [pair("authorization", "Bearer {pass.token}")]
+    var url = base.clone()
+    match login {
+        Codex => {
+            url = "{base}{if base.contains("?") { "&" } else { "?" }}client_version={CODEX_VERSION}"
+            if !pass.account.is_empty() { headers.push(pair("chatgpt-account-id", pass.account)) }
+            headers.push(pair("originator", "vouy"))
+            headers.push(pair("accept", "application/json"))
+        }
+        Grok => {
+            headers.push(pair("accept", "application/json"))
+            headers.push(pair("x-xai-token-auth", "xai-grok-cli"))
+            headers.push(pair("x-userid", pass.account))
+            headers.push(pair("x-grok-client-version", GROK_VERSION))
+            headers.push(pair("x-grok-client-identifier", "vouy"))
+        }
+        _ => if base == usual && !pass.account.is_empty() { url = "{base}?teamId={percent(pass.account)}" }
+    }
+    WebRequest { method: "GET", url: move url, headers: move headers, limit: 4194304 }
+}
+
+fn fetch_models(login: Login, pass: Pass) -> Vec<Offer>
+    needs Web, Env, Alloc
+    fails DeskError
+{
+    let provider = provider_name(login)
+    let request = model_request(login, pass)?
+    let answer = Web.send(request) catch {
+        BadAnswer => fail Failed { text: trouble_text(provider, Unreadable, SignIn) }
+        Stopped => fail Failed { text: trouble_text(provider, Cancelled, SignIn) }
+        _ => fail Failed { text: "couldn't connect to {if provider == "gateway" { "AI Gateway" } else { "the model provider" }} to load the target model catalog; check your network connection or firewall" }
+    }
+    if answer.status != 200 { fail Failed { text: trouble_text(provider, Refused { status: answer.status }, SignIn, "Sign in again with vouy login, then switch again.") } }
+    let found = match login {
+        Codex => plain(codex_models(answer.body))
+        Grok => plain(grok_models(answer.body))
+        _ => gateway_offers(answer.body)
+    }
+    found else { fail Failed { text: trouble_text(provider, Unreadable, SignIn).replace("could not read.", "could not read (HTTP 200).") } }
+}
+
+fn plain(move ids: Option<Vec<String>>) -> Option<Vec<Offer>>
+    needs Alloc
+{
+    var found: Vec<Offer> = []
+    let known = ids?
+    for id in known { found.push(Offer { id: id.clone() }) }
+    Some(move found)
+}
+
+fn provider_name(login: Login) -> str {
+    match login {
+        Codex => "codex"
+        Grok => "grok"
+        Google => "google"
+        Woozlit => "gateway"
+    }
+}
+
+fn login_for(provider: str) -> Option<Login> {
+    for login in [Login.Codex, Login.Grok, Login.Google, Login.Woozlit] { if provider_name(login) == provider { return Some(login) } }
+    None
+}
+
+fn pick(login: Login, offers: [Offer], saved: Option<str>) -> Option<String>
+    needs Alloc
+{
+    if saved is Some(id) { if offers.iter().any(|o| o.id == id) { return Some(id.to_string()) } }
+    if login == Woozlit { return first_gateway_model(offers) }
+    Some(offers.first()?.id.clone())
+}
+
+pub struct Chooser {
+    pub home: Home
+    pub workspace: String
+}
+
+impl ProviderDesk for Chooser {
+    fn choose_after_login(self, provider: str) -> Option<Switched>
+        needs Web, Env, Fs, Io, Clock, Rand, Proc, Alloc
+        fails DeskError
+    {
+        let login = login_for(provider) else { fail NotHere }
+        let offers = if login == Google {
+            var known: Vec<Offer> = []
+            for id in GOOGLE_PLAN_MODELS { known.push(Offer { id: id.to_string() }) }
+            known
+        } else {
+            let pass = match try open_pass(login, self.home.root) {
+                Ok(Some(found)) => found.clone()
+                _ => fail Failed { text: if login == Woozlit { "configure a Gateway credential first" } else { "{login.label()} credential is unavailable" } }
+            }
+            fetch_models(login, pass) catch {
+                Failed { text } => fail Failed { text: text.clone() }
+                NotHere => fail NotHere
+            }
+        }
+        let settings = load_settings(self.home, self.workspace) catch { _ => fail Failed { text: "failed to save provider selection" } }
+        let model = pick(login, offers, settings.saved_model(provider)) else { fail Failed { text: "target model catalog is empty" } }
+        var changes: Vec<Change> = [Change.Model { provider: provider.to_string(), model: model.clone() }, Change.Put { path: "provider", value: text_node(provider) }]
+        if login == Woozlit { changes.push(Change.Put { path: "credential_source", value: text_node("vouy_login") }) }
+        if login == Google { changes.push(Change.Drop { path: "credential_source" }) }
+        let _ = change_settings(self.home, changes) catch { _ => fail Failed { text: "failed to save provider selection" } }
+        if settings.provider == provider { return None }
+        let name = if preset(provider) is Some(found) { found.name.to_string() } else { provider.to_string() }
+        Some(Switched { move name, move model, before: settings.provider.clone() })
+    }
+}
+
+test "the Codex list keeps visible models and needs the reviewer" {
+    let body = r#"{"models":[{"slug":"hid","visibility":"hide","supported_in_api":true},{"slug":"off","visibility":"list","supported_in_api":false},{"slug":"gpt-5.9","visibility":"list","supported_in_api":true},{"slug":"gpt-5.6-luna","visibility":"list","supported_in_api":true}]}"#
+    expect codex_models(body) == Some(["gpt-5.9", "gpt-5.6-luna"])
+    expect codex_models(r#"{"models":[{"slug":"gpt-5.9","visibility":"list","supported_in_api":true}]}"#) is None
+    expect codex_models(r#"{"models":[{"slug":"a b","visibility":"list","supported_in_api":true}]}"#) is None
+    for wrong in ["", "[]", r#"{"models":{}}"#, r#"{"models":[null]}"#] { expect codex_models(wrong) is None }
+}
+
+test "the Grok list keeps models of the responses protocol" {
+    let good = r#"{"data":[{"model":"chat","api_backend":"chat_completions"},{"model":"grok-9","api_backend":"responses","context_window":5,"supports_reasoning_effort":true,"reasoning_efforts":[{"value":"low"}]}]}"#
+    expect grok_models(good) == Some(["grok-9"])
+    expect grok_models(r#"{"data":[{"model":"g","api_backend":"responses","supports_reasoning_effort":false,"reasoning_efforts":[]}]}"#) is None
+    expect grok_models(r#"{"data":[{"model":"g","api_backend":"responses","context_window":5,"supports_reasoning_effort":true,"reasoning_efforts":[]}]}"#) is None
+}
+
+fn offered(ids: [str]) -> Vec<Offer>
+    needs Alloc
+{
+    var found: Vec<Offer> = []
+    for (at, id) in ids.iter().enumerate() { found.push(Offer { id: id.to_string(), released: at as i64 }) }
+    move found
+}
+
+test "the first gateway model follows the highlights" {
+    expect first_gateway_model(offered(["zai/glm-5", "openai/gpt-5.5", "openai/gpt-5.5-codex", "openai/gpt-5.5-mini"])) == Some("openai/gpt-5.5")
+    expect first_gateway_model(offered(["openai/gpt-5", "anthropic/claude-fable-1"])) == Some("anthropic/claude-fable-1")
+    expect first_gateway_model(offered(["xai/grok-4", "google/gemini-9", "google/gemini-4-carbon"])) == Some("google/gemini-4-carbon")
+    expect first_gateway_model(offered(["zai/glm-5", "zai/glm-6-fast"])) == Some("zai/glm-5")
+    expect first_gateway_model(offered(["openai/gpt-oss", "anthropic/claude-sonnet-5"])) == Some("anthropic/claude-sonnet-5")
+    expect first_gateway_model([]) is None
+}
+
+test "a saved model stays while it is offered" {
+    expect pick(Codex, offered(["a", "b"]), Some("b")) == Some("b")
+    expect pick(Codex, offered(["a", "b"]), Some("gone")) == Some("a")
+    expect pick(Codex, [], None) is None
+}
+
+test "words and versions in model names" {
+    for text in ["mini", "openai/GPT-5.4-MINI", "acme/minimal-test-mini", "openai/o4-mini"] { expect has_word(text, "mini") }
+    for text in ["", "minimax/minimax-m3", "acme/test-5mini", "google/gemma-4-31b-it"] { expect !has_word(text, "mini") }
+    for text in ["openai/gpt-5", "openai/gpt-6.1-sol", "openai/GPT-4000000000"] { expect has_major(text, "gpt-", 5) }
+    for text in ["openai/gpt-4o", "gpt-", "openai/gpt-oss-120b"] { expect !has_major(text, "gpt-", 5) }
+}
+
+test "an odd model name does not break the ranking" {
+    for id in ["", "-", "/", "\u{00e9}/m\u{00e9}-9", "a/-1", "gpt-"] {
+        let one = offered([id])
+        expect first_gateway_model(one).is_some()
+        expect tier(id) >= 0
+    }
+}
+
+test "a refused list says why" {
+    provide Env = FakeEnv { entries: [] }
+    var asked = Asked {}
+    provide Web = FakeWeb { answers: [WebAnswer { status: 401 }], asked: mut asked }
+    let pass = Pass { token: "t", account: "team_1", expires_at_ms: 1 }
+    let Err(Failed { text }) = try fetch_models(Woozlit, pass) else { panic("no fault") }
+    expect text.contains("(HTTP 401)")
+    expect asked.text().contains("https://ai-gateway.vo.uy/v1/models?teamId=team_1")
+}

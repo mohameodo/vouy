@@ -1,0 +1,1138 @@
+use core.conversation.{Item, ModelRequest, StreamEvent, ToolCall, ToolDefinition}
+use std.checksum.Sha256
+
+pub const MAX_JSON_DEPTH: usize = 64
+pub const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024
+pub const MAX_SELECTED_TOOLS: usize = 256
+const MAX_TOOL_NAME_BYTES: usize = 128
+const MAX_MODEL_BYTES: usize = 1024
+const MAX_DESCRIPTION_BYTES: usize = 1024
+const CUT_MARK: str = "... [truncated]"
+const MAX_DIAGNOSTIC_BYTES: usize = 256
+const MAX_IDENTITY_BYTES: usize = 256
+const MAX_WIRE_ID_BYTES: usize = 64
+const MAX_SERVED_MODEL_BYTES: usize = 256
+
+@derive(Clone, Debug, Eq)
+pub enum CodecError {
+    InvalidProviderPrompt
+    InvalidModel
+    UnsupportedProviderOption
+    UnsupportedGoogleThinkingLevel
+    InvalidProviderState
+    ProviderStateTooLarge
+    ReplayTooLarge
+    InvalidOutputLimit
+    InvalidToolSchema
+    InvalidToolSelection
+    InvalidToolCallId
+    InvalidToolName
+    InvalidToolArguments
+    InvalidToolHistory
+    RequiredToolMissing
+    UnexpectedToolCall
+    ToolCallLimitExceeded
+    ToolArgumentsTooLarge
+    ResourceLimitExceeded
+    InvalidEvent
+    InvalidResponsesEvent
+    MalformedMessagesEvent
+    MalformedInteractionsEvent
+    MalformedResponsesEvent
+    ResponsesStreamIncomplete
+    ResponsesEventTooLarge
+    ResponsesOutputItemConflict
+    ResponsesReasoningConflict
+    ResponsesTextConflict
+    ResponsesToolCallConflict
+    ConflictingIdentity
+    InvalidFinishReason
+    InconsistentFinishReason
+    IncompleteStream
+    StreamClosed
+    EventTooLarge
+    StreamTooLarge
+    TooManyEvents
+    TooManyBlocks
+    TooManySteps
+    TooManyTools
+    IdentityTooLarge
+    ArgumentsTooLarge
+    ContentTooLarge
+    JsonTooDeep
+}
+
+impl Display for CodecError {
+    fn fmt(self, mut out: Fmt) { out.write("{self:?}") }
+}
+
+impl CodecError {
+    pub fn resend(self) -> bool {
+        match self {
+            MalformedMessagesEvent | MalformedInteractionsEvent | MalformedResponsesEvent => true
+            IncompleteStream | ResponsesStreamIncomplete => true
+            _ => false
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct SettingField {
+    pub name: String
+    pub value: String
+}
+
+@derive(Clone, Debug)
+pub struct CodecOptions {
+    pub send_tool_choice: bool = false
+    pub request_fields: Vec<SettingField> = []
+    pub effort_fields: Option<Vec<SettingField>> = None
+    pub include_reasoning: bool = false
+    pub reencrypts_reasoning: bool = false
+    pub secrets: Vec<String> = []
+}
+
+@derive(Clone, Debug)
+pub enum Node {
+    Null
+    Flag(bool)
+    Number(String)
+    Text(String)
+    List(Vec<Node>)
+    Object(Vec<Member>)
+}
+
+@derive(Clone, Debug)
+pub struct Member {
+    pub name: String
+    pub value: Node
+}
+
+@derive(Clone, Debug, Eq)
+pub enum JsonFault {
+    Broken
+    Repeated
+    Deep
+}
+
+pub fn nests_too_deep(text: str) -> bool {
+    let bytes = text.bytes()
+    var depth = 0usize
+    var at = 0usize
+    while at < bytes.len {
+        let byte = bytes[at]
+        if byte == b'"' {
+            at += 1
+            while at < bytes.len && bytes[at] != b'"' {
+                if bytes[at] == b'\\' { at += 1 }
+                at += 1
+            }
+        } else if byte == b'\{' || byte == b'[' {
+            if depth == MAX_JSON_DEPTH { return true }
+            depth += 1
+        } else if byte == b'\}' || byte == b']' {
+            depth = depth -| 1
+        }
+        at += 1
+    }
+    false
+}
+
+struct Scanner {
+    text: str
+    at: usize = 0
+}
+
+impl Scanner {
+    fn peek(self) -> u8 { self.text.at(self.at) else { 0 } }
+
+    fn blank(mut self) {
+        loop {
+            let byte = self.peek()
+            if byte != b' ' && byte != b'\t' && byte != b'\r' && byte != b'\n' { return }
+            self.at += 1
+        }
+    }
+
+    fn take(mut self, byte: u8) -> bool {
+        if self.peek() != byte { return false }
+        self.at += 1
+        true
+    }
+
+    fn word(mut self, wanted: str) -> bool {
+        if self.text.len - self.at < wanted.len { return false }
+        if self.text.bytes()[self.at..self.at + wanted.len] != wanted.bytes() { return false }
+        self.at += wanted.len
+        true
+    }
+
+    fn digits(mut self) -> usize {
+        let from = self.at
+        while self.peek() >= b'0' && self.peek() <= b'9' { self.at += 1 }
+        self.at - from
+    }
+
+    fn number(mut self) -> String
+        needs Alloc
+        fails JsonFault
+    {
+        let from = self.at
+        let _ = self.take(b'-')
+        if self.take(b'0') {} else if self.digits() == 0 { fail Broken }
+        if self.take(b'.') && self.digits() == 0 { fail Broken }
+        if self.peek() == b'e' || self.peek() == b'E' {
+            self.at += 1
+            if !self.take(b'+') { let _ = self.take(b'-') }
+            if self.digits() == 0 { fail Broken }
+        }
+        self.text[from..self.at].to_string()
+    }
+
+    fn four_hex(mut self) -> u32
+        fails JsonFault
+    {
+        var code = 0u32
+        for _ in 0..4 {
+            let digit = (self.peek() as char).digit(16) else { fail Broken }
+            code = code * 16 + digit
+            self.at += 1
+        }
+        code
+    }
+
+    fn string(mut self) -> String
+        needs Alloc
+        fails JsonFault
+    {
+        if !self.take(b'"') { fail Broken }
+        var out: String = ""
+        var from = self.at
+        while self.at < self.text.len {
+            let byte = self.peek()
+            if byte < 0x20 { fail Broken }
+            if byte == b'"' {
+                out.push_str(self.text[from..self.at])
+                self.at += 1
+                return out
+            }
+            if byte != b'\\' {
+                self.at += 1
+                continue
+            }
+            out.push_str(self.text[from..self.at])
+            self.at += 1
+            let escape = self.peek()
+            self.at += 1
+            if escape == b'"' || escape == b'\\' || escape == b'/' {
+                out.push(escape as char)
+            } else if escape == b'n' {
+                out.push('\n')
+            } else if escape == b't' {
+                out.push('\t')
+            } else if escape == b'r' {
+                out.push('\r')
+            } else if escape == b'b' {
+                out.push('\u{8}')
+            } else if escape == b'f' {
+                out.push('\u{c}')
+            } else if escape == b'u' {
+                var code = self.four_hex()?
+                if code >= 0xd800 && code < 0xdc00 {
+                    if !self.take(b'\\') || !self.take(b'u') { fail Broken }
+                    let low = self.four_hex()?
+                    if low < 0xdc00 || low > 0xdfff { fail Broken }
+                    code = 0x10000 + (code - 0xd800) * 0x400 + (low - 0xdc00)
+                }
+                let letter = char.from_u32(code) else { fail Broken }
+                out.push(letter)
+            } else {
+                fail Broken
+            }
+            from = self.at
+        }
+        fail Broken
+    }
+
+    fn value(mut self) -> Node
+        needs Alloc
+        fails JsonFault
+    {
+        self.blank()
+        let byte = self.peek()
+        if byte == b'"' { return Text(self.string()?) }
+        if byte == b'\{' {
+            self.at += 1
+            var members: Vec<Member> = []
+            var names: Set<String> = Set.new()
+            self.blank()
+            if self.take(b'\}') { return Object(move members) }
+            loop {
+                self.blank()
+                let name = self.string()?
+                if members.len < 16 {
+                    for member in members { if member.name == name { fail Repeated } }
+                } else {
+                    if names.len == 0 { for member in members { names.insert(member.name.clone()) } }
+                    if names.contains(name) { fail Repeated }
+                    names.insert(name.clone())
+                }
+                self.blank()
+                if !self.take(b':') { fail Broken }
+                let value = self.value()?
+                members.push(Member { name: move name, value: move value })
+                self.blank()
+                if self.take(b'\}') { return Object(move members) }
+                if !self.take(b',') { fail Broken }
+            }
+        }
+        if byte == b'[' {
+            self.at += 1
+            var items: Vec<Node> = []
+            self.blank()
+            if self.take(b']') { return List(move items) }
+            loop {
+                items.push(self.value()?)
+                self.blank()
+                if self.take(b']') { return List(move items) }
+                if !self.take(b',') { fail Broken }
+            }
+        }
+        if byte == b't' && self.word("true") { return Flag(true) }
+        if byte == b'f' && self.word("false") { return Flag(false) }
+        if byte == b'n' && self.word("null") { return Null }
+        Number(self.number()?)
+    }
+}
+
+pub fn read_json(text: str) -> Node
+    needs Alloc
+    fails JsonFault
+{
+    if nests_too_deep(text) { fail Deep }
+    var scanner = Scanner { text }
+    let node = scanner.value()?
+    scanner.blank()
+    if scanner.at != text.len { fail Broken }
+    node
+}
+
+const HEX: str = "0123456789abcdef"
+
+pub fn put_text(mut out: String, text: str)
+    needs Alloc
+{
+    out.push('"')
+    let bytes = text.bytes()
+    var from = 0usize
+    for at in 0..bytes.len {
+        let byte = bytes[at]
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' { continue }
+        out.push_str(text[from..at])
+        from = at + 1
+        if byte == b'"' {
+            out.push_str("\\\"")
+        } else if byte == b'\\' {
+            out.push_str("\\\\")
+        } else if byte == b'\n' {
+            out.push_str("\\n")
+        } else if byte == b'\r' {
+            out.push_str("\\r")
+        } else if byte == b'\t' {
+            out.push_str("\\t")
+        } else if byte == 8 {
+            out.push_str("\\b")
+        } else if byte == 12 {
+            out.push_str("\\f")
+        } else {
+            out.push_str("\\u00")
+            out.push(HEX.bytes()[(byte >> 4) as usize] as char)
+            out.push(HEX.bytes()[(byte & 15) as usize] as char)
+        }
+    }
+    out.push_str(text[from..])
+    out.push('"')
+}
+
+pub fn put_node(mut out: String, node: Node)
+    needs Alloc
+{
+    match node {
+        Null => out.push_str("null")
+        Flag(yes) => out.push_str(if yes { "true" } else { "false" })
+        Number(digits) => out.push_str(digits)
+        Text(text) => put_text(mut out, text)
+        List(items) => {
+            out.push('[')
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 { out.push(',') }
+                put_node(mut out, item)
+            }
+            out.push(']')
+        }
+        Object(members) => {
+            out.push('\{')
+            for (i, member) in members.iter().enumerate() {
+                if i > 0 { out.push(',') }
+                put_text(mut out, member.name)
+                out.push(':')
+                put_node(mut out, member.value)
+            }
+            out.push('\}')
+        }
+    }
+}
+
+pub fn node_text(node: Node) -> String
+    needs Alloc
+{
+    var out: String = ""
+    put_node(mut out, node)
+    out
+}
+
+impl Node {
+    pub fn get(self, name: str) -> view Node? {
+        match self {
+            Object(members) => {
+                for member in members { if member.name == name { return Some(member.value) } }
+                None
+            }
+            _ => None
+        }
+    }
+
+    pub fn present(self, name: str) -> view Node? {
+        match self.get(name)? {
+            Null => None
+            found => Some(found)
+        }
+    }
+
+    pub fn is_object(self) -> bool { self is Object(_) }
+
+    pub fn as_text(self) -> str? {
+        match self {
+            Text(text) => Some(text)
+            _ => None
+        }
+    }
+
+    pub fn as_flag(self) -> bool? {
+        match self {
+            Flag(yes) => Some(yes)
+            _ => None
+        }
+    }
+
+    pub fn as_whole(self) -> i64? {
+        match self {
+            Number(digits) => digits.to_i64()
+            _ => None
+        }
+    }
+
+    pub fn text_of(self, name: str) -> str? { self.get(name)?.as_text() }
+
+    pub fn count_of(self, name: str) -> u64? {
+        let count = self.get(name)?.as_whole()?
+        if count < 0 { None } else { Some(count as u64) }
+    }
+}
+
+fn same_node(left: Node, right: Node) -> bool {
+    match left {
+        Null => right is Null
+        Flag(a) => right.as_flag() == Some(a)
+        Text(a) => if right is Text(b) { a == b } else { false }
+        Number(a) => {
+            if right is Number(b) {
+                if a == b { return true }
+                let whole = a.to_i64() is Some(_)
+                if whole || b.to_i64() is Some(_) { return false }
+                a.to_f64() == b.to_f64()
+            } else {
+                false
+            }
+        }
+        List(a) => {
+            if right is List(b) {
+                if a.len != b.len { return false }
+                for i in 0..a.len { if !same_node(a[i], b[i]) { return false } }
+                true
+            } else {
+                false
+            }
+        }
+        Object(a) => {
+            if right is Object(b) {
+                if a.len != b.len { return false }
+                for member in a {
+                    let other = right.get(member.name) else { return false }
+                    if !same_node(member.value, other) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn same_json(left: str, right: str) -> bool
+    needs Alloc
+{
+    if left == right { return true }
+    let a = read_json(left) else { return false }
+    let b = read_json(right) else { return false }
+    same_node(a, b)
+}
+
+pub fn is_json_object(text: str) -> bool
+    needs Alloc
+{
+    let node = read_json(text) else { return false }
+    node.is_object()
+}
+
+@derive(Clone, Debug)
+pub enum Part {
+    User(usize)
+    Said { from: usize, to: usize }
+    Outcome(usize)
+}
+
+pub fn parts_of(items: [Item]) -> Vec<Part>
+    needs Alloc
+{
+    var parts: Vec<Part> = []
+    var from: Option<usize> = None
+    var has_text = false
+    var has_calls = false
+    for (at, item) in items.iter().enumerate() {
+        let opens = match item {
+            Assistant { .. } => has_text || has_calls
+            Reasoning { .. } => has_text || has_calls
+            Call(_) => false
+            _ => true
+        }
+        if opens {
+            if from is Some(start) { parts.push(Said { from: start, to: at }) }
+            from = None
+            has_text = false
+            has_calls = false
+        }
+        match item {
+            System { .. } => {}
+            User { .. } => parts.push(User(at))
+            Result { .. } => parts.push(Outcome(at))
+            Assistant { .. } => {
+                has_text = true
+                if from is None { from = Some(at) }
+            }
+            Reasoning { .. } => { if from is None { from = Some(at) } }
+            Call(_) => {
+                has_calls = true
+                if from is None { from = Some(at) }
+            }
+        }
+    }
+    if from is Some(start) { parts.push(Said { from: start, to: items.len }) }
+    parts
+}
+
+pub fn said_text(items: [Item]) -> str {
+    for item in items { if item is Assistant { text, .. } { return text } }
+    ""
+}
+
+pub fn said_replay(items: [Item]) -> str? {
+    for item in items {
+        match item {
+            Assistant { replay: Some(text), .. } => return Some(text)
+            Reasoning { replay: Some(text), .. } => return Some(text)
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn joined_instructions(items: [Item]) -> String
+    needs Alloc
+{
+    var joined: String = ""
+    for item in items {
+        if item is System { text } && text.len > 0 {
+            if joined.len > 0 { joined.push_str("\n\n") }
+            joined.push_str(text)
+        }
+    }
+    joined
+}
+
+pub fn check_model(model: str)
+    fails CodecError
+{
+    if model.len == 0 || model.len > MAX_MODEL_BYTES { fail InvalidModel }
+    for byte in model.bytes() { if byte < 0x20 || byte == 0x7f { fail InvalidModel } }
+    if model.starts_with(' ') || model.ends_with(' ') { fail InvalidModel }
+}
+
+pub fn check_tool_name(name: str)
+    fails CodecError
+{
+    if name.len == 0 || name.len > MAX_TOOL_NAME_BYTES { fail InvalidToolName }
+    for letter in name.chars() {
+        if !letter.is_ascii_alnum() && letter != '_' && letter != '-' && letter != '.' { fail InvalidToolName }
+    }
+}
+
+pub fn check_request(request: ModelRequest)
+    fails CodecError
+{
+    check_model(request.model)?
+    if request.max_output_tokens == Some(0) { fail InvalidOutputLimit }
+    if request.required_tool is Some(name) {
+        for tool in request.tools { if tool.name == name { return } }
+        fail RequiredToolMissing
+    }
+}
+
+pub fn check_history(items: [Item])
+    needs Alloc
+    fails CodecError
+{
+    var waiting: Vec<(str, str)> = []
+    for part in parts_of(items) {
+        match part {
+            Outcome(at) => {
+                let Result { call_id, name, .. } = items[at] else { continue }
+                if call_id.len == 0 { fail InvalidToolCallId }
+                let found = waiting.iter().position(|pair| pair.0 == call_id) else { fail InvalidToolHistory }
+                if name.len > 0 && name != waiting[found].1 { fail InvalidToolHistory }
+                let _ = waiting.remove(found)
+            }
+            User(_) => { if waiting.len > 0 { fail InvalidToolHistory } }
+            Said { from, to } => {
+                if waiting.len > 0 { fail InvalidToolHistory }
+                for item in items[from..to] {
+                    let Call(call) = item else { continue }
+                    if waiting.len == MAX_SELECTED_TOOLS { fail TooManyTools }
+                    if call.id.len == 0 { fail InvalidToolCallId }
+                    check_tool_name(call.name)?
+                    if call.arguments.len > 1024 * 1024 { fail ArgumentsTooLarge }
+                    if nests_too_deep(call.arguments) { fail JsonTooDeep }
+                    if !is_json_object(call.arguments) { fail InvalidToolArguments }
+                    for pair in waiting { if pair.0 == call.id.as_str() { fail InvalidToolHistory } }
+                    waiting.push((call.id.as_str(), call.name.as_str()))
+                }
+            }
+        }
+    }
+    if waiting.len > 0 { fail InvalidToolHistory }
+}
+
+pub fn check_tools(tools: [ToolDefinition])
+    fails CodecError
+{
+    if tools.len > MAX_SELECTED_TOOLS { fail TooManyTools }
+    for (at, tool) in tools.iter().enumerate() {
+        check_tool_name(tool.name)?
+        for earlier in tools[..at] { if earlier.name == tool.name { fail InvalidToolSelection } }
+    }
+}
+
+pub fn put_schema(mut out: String, schema: str)
+    needs Alloc
+    fails CodecError
+{
+    let node = read_json(schema) catch {
+        Deep => fail JsonTooDeep
+        _ => fail InvalidToolSchema
+    }
+    if !node.is_object() { fail InvalidToolSchema }
+    put_node(mut out, node)
+}
+
+pub fn put_description(mut out: String, description: str)
+    needs Alloc
+{
+    if description.len <= MAX_DESCRIPTION_BYTES {
+        put_text(mut out, description)
+        return
+    }
+    put_text(mut out, "{prefix_within(description, MAX_DESCRIPTION_BYTES - CUT_MARK.len)}{CUT_MARK}")
+}
+
+pub fn prefix_within(text: str, limit: usize) -> str {
+    if text.len <= limit { return text }
+    var end = limit
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+pub fn put_settings(mut out: String, request: ModelRequest, options: CodecOptions)
+    needs Alloc
+{
+    let none: Vec<SettingField> = []
+    let level = if request.effort is Some(_) && options.effort_fields is Some(fields) { fields.as_slice() } else { none.as_slice() }
+    for field in options.request_fields {
+        if level.iter().any(|other| other.name == field.name) { continue }
+        put_setting(mut out, field)
+    }
+    for field in level { put_setting(mut out, field) }
+}
+
+fn put_setting(mut out: String, field: SettingField)
+    needs Alloc
+{
+    out.push(',')
+    put_text(mut out, field.name)
+    out.push(':')
+    out.push_str(field.value)
+}
+
+pub fn text_in(node: Node, name: str) -> String
+    needs Alloc
+    fails CodecError
+{
+    let text = node.text_of(name) else { fail InvalidEvent }
+    text.to_string()
+}
+
+pub fn optional_text(node: Node, name: str) -> Option<String>
+    needs Alloc
+    fails CodecError
+{
+    let value = node.present(name) else { return None }
+    let text = value.as_text() else { fail InvalidEvent }
+    Some(text.to_string())
+}
+
+pub fn main_count(node: Node, name: str) -> Option<u64>
+    fails CodecError
+{
+    if node.present(name) is None { return None }
+    let count = node.count_of(name) else { fail InvalidEvent }
+    Some(count)
+}
+
+pub fn as_str(text: Option<String>) -> Option<str> {
+    if text is Some(value) { Some(value.as_str()) } else { None }
+}
+
+pub fn is_denied(text: str) -> bool
+    needs Alloc
+{
+    let node = read_json(text) else { return false }
+    let problem = node.get("error") else { return false }
+    let kind = problem.text_of("type") else { return false }
+    if kind != "tool_permission_denied" && kind != "tool_review_held" { return false }
+    let reason = problem.text_of("reason") else { return false }
+    match reason {
+        "user_denied" | "auto_denied" | "policy_denied" | "permission_required" => true
+        "review_caution" | "review_evidence_incomplete" | "review_unavailable" => true
+        _ => false
+    }
+}
+
+fn is_portable(id: str) -> bool {
+    if id.len == 0 || id.len > MAX_WIRE_ID_BYTES { return false }
+    for letter in id.chars() { if !letter.is_ascii_alnum() && letter != '_' && letter != '-' { return false } }
+    true
+}
+
+pub struct WireIds {
+    aliases: Map<String, String> = Map.new()
+}
+
+impl WireIds {
+    pub fn of(items: [Item]) -> WireIds
+        needs Alloc
+        fails CodecError
+    {
+        var known: Set<String> = Set.new()
+        var guarded: Set<String> = Set.new()
+        var opaque = false
+        let parts = parts_of(items)
+        for part in parts {
+            match part {
+                User(_) => {}
+                Outcome(at) => {
+                    if items[at] is Result { call_id, .. } {
+                        if call_id.len == 0 { fail InvalidToolCallId }
+                        known.insert(call_id.clone())
+                    }
+                }
+                Said { from, to } => {
+                    let signed = said_replay(items[from..to]) is Some(_)
+                    if signed { opaque = true }
+                    for item in items[from..to] {
+                        let Call(call) = item else { continue }
+                        if call.id.len == 0 { fail InvalidToolCallId }
+                        known.insert(call.id.clone())
+                        if signed { guarded.insert(call.id.clone()) }
+                    }
+                }
+            }
+        }
+        var ids = WireIds {}
+        for part in parts {
+            let Said { from, to } = part else { continue }
+            if said_replay(items[from..to]) is Some(_) { continue }
+            for item in items[from..to] {
+                let Call(call) = item else { continue }
+                if is_portable(call.id) || ids.aliases.contains(call.id) { continue }
+                if guarded.contains(call.id) { fail InvalidToolCallId }
+                let digest = short_digest(call.id)
+                var attempt = 0usize
+                loop {
+                    let alias: String = "vouy_{digest}_{attempt}"
+                    if !known.contains(alias) {
+                        known.insert(alias.clone())
+                        ids.aliases.insert(call.id.clone(), move alias)
+                        break
+                    }
+                    if opaque { fail InvalidToolCallId }
+                    attempt += 1
+                }
+            }
+        }
+        for item in items {
+            if item is Result { call_id, .. } {
+                if !guarded.contains(call_id) && !is_portable(ids.resolve(call_id)) { fail InvalidToolCallId }
+            }
+        }
+        ids
+    }
+
+    pub fn resolve(self, id: str) -> str {
+        if self.aliases.get(id) is Some(alias) { alias.as_str() } else { id }
+    }
+}
+
+fn unwrapped(arguments: str) -> Option<String>
+    needs Alloc
+{
+    let node = read_json(arguments) else { return None }
+    if node is Object(members) && members.len == 1 && members[0].name == "request" {
+        match members[0].value {
+            Object(_) => Some(node_text(members[0].value))
+            Text(text) => if is_json_object(text) { Some(text.clone()) } else { None }
+            _ => None
+        }
+    } else {
+        None
+    }
+}
+
+fn same_arguments(stored: str, sent: str) -> bool
+    needs Alloc
+{
+    if same_json(stored, sent) { return true }
+    let a = unwrapped(stored)
+    let b = unwrapped(sent)
+    if a is None && b is None { return false }
+    let left = if a is Some(text) { text.as_str() } else { stored }
+    let right = if b is Some(text) { text.as_str() } else { sent }
+    same_json(left, right)
+}
+
+fn is_usable(id: str) -> bool { id.len <= MAX_IDENTITY_BYTES && id.trim().len > 0 }
+
+pub struct ReplyIds {
+    taken: Set<String> = Set.new()
+    earlier: Vec<ToolCall> = []
+    again: Set<String> = Set.new()
+    next: u64 = 1
+}
+
+impl ReplyIds {
+    pub fn after(items: [Item]) -> ReplyIds
+        needs Alloc
+        fails CodecError
+    {
+        var ids = ReplyIds {}
+        for item in items {
+            match item {
+                Call(call) => {
+                    ids.taken.insert(call.id.clone())
+                    ids.earlier.push(call.clone())
+                }
+                Result { call_id, .. } => { ids.taken.insert(call_id.clone()) }
+                _ => {}
+            }
+        }
+        let wire = WireIds.of(items)?
+        for alias in wire.aliases.values() { ids.taken.insert(alias.clone()) }
+        ids
+    }
+
+    pub fn assign(mut self, source: Option<str>) -> String
+        needs Alloc
+    {
+        if source is Some(id) && is_usable(id) && !self.taken.contains(id) {
+            self.taken.insert(id.to_string())
+            return id.to_string()
+        }
+        loop {
+            let id: String = "vouy_call_{self.next}"
+            self.next += 1
+            if !self.taken.contains(id) {
+                self.taken.insert(id.clone())
+                return id
+            }
+        }
+    }
+
+    pub fn is_again(mut self, id: str, name: str, arguments: str) -> bool
+        needs Alloc
+    {
+        if !is_usable(id) || self.again.contains(id) { return false }
+        for call in self.earlier {
+            if call.id != id || call.name != name { continue }
+            if !same_arguments(call.arguments, arguments) { continue }
+            self.again.insert(id.to_string())
+            return true
+        }
+        false
+    }
+}
+
+pub fn masked(text: str, secrets: [String]) -> String
+    needs Alloc
+{
+    var bytes: Vec<u8> = []
+    bytes.extend(text.bytes())
+    for secret in secrets {
+        if secret.len == 0 { continue }
+        var quoted: String = ""
+        put_text(mut quoted, secret)
+        for form in [secret.as_str(), quoted[1..quoted.len - 1]] {
+            var from = 0usize
+            while from + form.len <= text.len {
+                if text.bytes()[from..from + form.len] == form.bytes() {
+                    for at in from..from + form.len { bytes[at] = b'*' }
+                }
+                from += 1
+            }
+        }
+    }
+    String.from_utf8(move bytes) else { "".to_string() }
+}
+
+pub fn diagnostic(text: str) -> String
+    needs Alloc
+{
+    if text.len <= MAX_DIAGNOSTIC_BYTES { return text.to_string() }
+    "{prefix_within(text, MAX_DIAGNOSTIC_BYTES - 3)}..."
+}
+
+pub fn failure_text(code: str, message: str, secrets: [String]) -> String
+    needs Alloc
+{
+    let safe_code = diagnostic(masked(code, secrets))
+    let safe_message = diagnostic(masked(message, secrets))
+    diagnostic("{safe_code}: {safe_message}")
+}
+
+pub fn served_model(requested: str, reply: Option<str>) -> Option<String>
+    needs Alloc
+{
+    let served = reply?
+    if served.len == 0 || served.eq_ignore_case(requested) { return None }
+    if served.len > requested.len + 1 && served.is_boundary(requested.len) {
+        let (head, tail) = served.split_at(requested.len)
+        if head.eq_ignore_case(requested) && tail.starts_with('-') {
+            let dated = tail.chars().all(|c| c == '-' || c.is_digit()) && tail.chars().any(|c| c.is_digit())
+            if dated { return None }
+        }
+    }
+    var safe: String = ""
+    var keep = 0usize
+    for letter in served.chars() {
+        let code = letter as u32
+        let hidden = code < 0x20 || (code >= 0x7f && code < 0xa0) || (code >= 0x200b && code <= 0x200f) || (code >= 0x2028 && code <= 0x202e) || (code >= 0x2060 && code <= 0x206f) || code == 0xfeff
+        let shown: String = if hidden && code < 0x100 { "\\x{code:02x}" } else if hidden { "\\u\{{code:x}\}" } else { "{letter}" }
+        if safe.len + shown.len > MAX_SERVED_MODEL_BYTES {
+            safe.truncate(keep)
+            safe.push_str("...")
+            return Some(move safe)
+        }
+        safe.push_str(shown)
+        if safe.len <= MAX_SERVED_MODEL_BYTES - 3 { keep = safe.len }
+    }
+    Some(move safe)
+}
+
+pub fn retryable_kind(kind: str) -> bool {
+    match kind {
+        "rate_limited" | "server_error" | "bad_gateway" | "unavailable" | "gateway_timeout" => true
+        _ => false
+    }
+}
+
+pub struct LiveCall {
+    pub id: String
+    pub source: Option<String>
+    pub name: String
+    pub arguments: String = ""
+    pub whole: Option<String> = None
+    pub ended: bool = false
+}
+
+impl LiveCall {
+    pub fn current(self) -> str {
+        if self.arguments.len > 0 { return self.arguments }
+        if self.whole is Some(text) { return text }
+        "\{\}"
+    }
+}
+
+pub fn end_call(mut call: LiveCall, index: u64, mut ids: ReplyIds, mut events: Vec<StreamEvent>)
+    needs Alloc
+{
+    if call.ended { return }
+    call.ended = true
+    let arguments = call.current().to_string()
+    var again = false
+    if call.source is Some(source) && source != call.id { again = ids.is_again(source, call.name, arguments) }
+    if again {
+        if call.source is Some(source) { call.id = source.clone() }
+        events.push(CallStarted { index, id: call.id.clone(), name: call.name.clone() })
+        events.push(CallArguments { index, text: move arguments })
+    } else if call.arguments.len == 0 {
+        events.push(CallArguments { index, text: move arguments })
+    }
+    events.push(CallEnded { index })
+}
+
+fn short_digest(text: str) -> String
+    needs Alloc
+{
+    var hash = Sha256.new()
+    hash.add(text.bytes())
+    let digest = hash.finish()
+    var out: String = ""
+    for byte in digest[..20] { out.push_str("{byte:02x}") }
+    out
+}
+
+test "json keeps order and numbers and refuses what is broken" {
+    let text = r#"{"b":[1,2.50,-3e2,true,null],"a":"x\n\"\u0001é"}"#
+    expect node_text(read_json(text)?) == text
+    expect node_text(read_json(r#" { "a" : "\u0041\ud83d\ude00\/" } "#)?) == r#"{"a":"A😀/"}"#
+    for bad in ["", "\{", "[1,]", "01", "1.", "-", "\"\\ud800\"", "\"a\nb\"", "\{\"a\"\}", "not json", "\{\} x", "tru", "\"\\x\"", "\"\\"] {
+        expect try read_json(bad) is Err(Broken)
+    }
+    expect try read_json(r#"{"a":1,"a":2}"#) is Err(Repeated)
+}
+
+test "the depth limit counts no brackets in strings" {
+    let at_limit: String = "{"[".repeat(64)}{"]".repeat(64)}"
+    expect !nests_too_deep(at_limit)
+    expect try read_json(at_limit) is Ok(_)
+    expect nests_too_deep("[{at_limit}]")
+    let quoted: String = "\"{"[".repeat(100)}\\\"{"[".repeat(100)}\""
+    expect !nests_too_deep(quoted)
+    expect !nests_too_deep("\"\\")
+}
+
+test "json survives any text"(text: str) {
+    let node = read_json(text) else { return }
+    expect node_text(read_json(node_text(node))?) == node_text(node)
+}
+
+test "any text comes back from json"(text: str) {
+    var quoted: String = ""
+    put_text(mut quoted, text)
+    expect read_json(quoted)?.as_text() == Some(text)
+}
+
+test "json equality ignores order and spaces but not types" {
+    for (left, right, equal) in [
+        ("\{\}", " \{ \} ", true),
+        (r#"{"a":1,"b":[true,null]}"#, r#"{"b":[true,null],"a":1}"#, true),
+        (r#"{"a":"A"}"#, r#"{"a":"\u0041"}"#, true),
+        ("[1,2]", "[2,1]", false),
+        (r#"{"a":1}"#, r#"{"b":1}"#, false),
+        ("1", "1.0", false),
+        ("null", "false", false),
+        ("\{]", "\{\}", false),
+        ("\{]", "\{]", true),
+    ] {
+        expect same_json(left, right) == equal
+    }
+}
+
+fn call_item(id: str, name: str, arguments: str) -> Item
+    needs Alloc
+{
+    Call(ToolCall { id: id.to_string(), name: name.to_string(), arguments: arguments.to_string() })
+}
+
+fn result_item(id: str, name: str) -> Item
+    needs Alloc
+{
+    Result { call_id: id.to_string(), name: name.to_string(), text: "read".to_string(), failed: false, pictures: [] }
+}
+
+test "ids that a provider would refuse get an alias on the wire" {
+    let long = "c".repeat(65)
+    let items = [call_item(long, "read_file", "\{\}"), result_item(long, "read_file")]
+    let wire = WireIds.of(items)?
+    expect wire.resolve(long).len <= 64 && wire.resolve(long).starts_with("vouy_")
+    expect wire.resolve("other") == "other"
+    let signed = [
+        Item.Reasoning { text: "".to_string(), replay: Some("[]".to_string()) },
+        call_item("signed:0", "read_file", "\{\}"),
+        result_item("signed:0", "read_file"),
+    ]
+    expect WireIds.of(signed)?.resolve("signed:0") == "signed:0"
+    expect try WireIds.of([result_item("", "x")]) is Err(InvalidToolCallId)
+}
+
+test "a reply gets ids that no earlier call has" {
+    let items = [call_item("dup", "read_file", r#"{"path":"x"}"#), result_item("dup", "read_file")]
+    var ids = ReplyIds.after(items)?
+    expect ids.assign(Some("dup")) == "vouy_call_1"
+    expect ids.assign(Some("fresh")) == "fresh"
+    expect ids.assign(Some("fresh")) == "vouy_call_2"
+    expect ids.assign(None) == "vouy_call_3"
+    expect ids.assign(Some(" \n")) == "vouy_call_4"
+    expect ids.assign(Some("i".repeat(257))) == "vouy_call_5"
+    expect !ids.is_again("dup", "read_file", r#"{"path":"y"}"#)
+    expect !ids.is_again("dup", "write_file", r#"{"path":"x"}"#)
+    expect ids.is_again("dup", "read_file", r#"{"request":{ "path" : "x" }}"#)
+    expect !ids.is_again("dup", "read_file", r#"{"path":"x"}"#)
+}
+
+test "secrets are masked before a cut" {
+    expect masked("x refused SECRET_MARK, then", ["SECRET_MARK".to_string()]) == "x refused ***********, then"
+    expect masked(r#"refused "SECRET\\MARK""#, [r"SECRET\MARK".to_string()]) == r#"refused "************""#
+    expect masked("x abcdef y", ["abcd".to_string(), "cdef".to_string()]) == "x ****** y"
+    let long = failure_text("server_error", "é".repeat(512), [])
+    expect long.len <= 256 && long.starts_with("server_error: é") && long.ends_with("...")
+}
+
+test "a dated name is the same model" {
+    expect served_model("gpt-4o", Some("gpt-4o-2024-08-06")) is None
+    expect served_model("Qwen", Some("qwen")) is None
+    expect served_model("gpt-4o", Some("gpt-4o-mini")) == Some("gpt-4o-mini".to_string())
+    expect served_model("gpt-4o", Some("gpt-4o--")) == Some("gpt-4o--".to_string())
+    expect served_model("a", None) is None && served_model("a", Some("")) is None
+    expect served_model("a", Some("b\u{1b}[31m")) == Some("b\\x1b[31m".to_string())
+    let long = served_model("a", Some("m".repeat(300))) else { "" }
+    expect long.len == 256 && long.ends_with("...")
+    expect served_model("m".repeat(300), Some("m".repeat(300))) is None
+}
+
+test "history must pair calls with results" {
+    check_history([call_item("a", "read_file", "\{\}"), result_item("a", "read_file")])?
+    expect try check_history([call_item("a", "read_file", "\{\}")]) is Err(InvalidToolHistory)
+    expect try check_history([result_item("a", "read_file")]) is Err(InvalidToolHistory)
+    expect try check_history([call_item("a", "read_file", "\{\}"), result_item("a", "shell")]) is Err(InvalidToolHistory)
+    for bad in ["[]", "42", "null", "true", "\"text\"", "\{]", r#"{"a":1,"a":2}"#] {
+        expect try check_history([call_item("a", "read_file", bad), result_item("a", "")]) is Err(InvalidToolArguments)
+    }
+}

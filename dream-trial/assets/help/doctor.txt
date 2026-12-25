@@ -1,0 +1,25 @@
+vouy doctor
+
+Check that vouy can work here, with a fix for each problem
+
+Usage:
+  vouy doctor <area...|--all> [--json] [--fix] [--deep]
+
+Commands:
+  install   This vouy and any other vouy on PATH
+  config    Settings, .vouy.json, env values, hooks
+  auth      Your credential, and the provider's model list
+  mcp       MCP config, and each approved server's tools
+  sessions  Your 64 newest saved sessions
+  git       Git, and gh for vouy pr and vouy issue
+  skills    Skill files that do not load
+  themes    Theme files that do not load
+
+Options:
+  --all   Check every area
+  --json  Emit machine-readable JSON instead of text
+  --fix   Check sessions, and remove old terminal and side folders whose session is gone
+  --deep  Check sessions, reading every saved file of each one, with no time limit; slower
+
+Doctor checks only the areas you name, so it waits only on what you asked about:
+vouy doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.

@@ -1,0 +1,249 @@
+@trusted
+
+use std.alloc.{Heap, in_heap, take_bytes}
+use std.intrinsics.{align_of, int_to_ptr, size_of, slice_from_raw}
+use std.sys
+use std.task.{Cancelled, Channel}
+
+pub const MOST_CALLS: usize = 256
+pub const MOST_PIPES: usize = 256
+
+pub struct Parcel {
+    heap: usize = 0
+    at: usize = 0
+    len: usize = 0
+}
+
+impl Copy for Parcel {}
+
+impl Parcel {
+    pub fn text(self) -> String
+        needs Alloc
+    {
+        if self.len == 0 { return "" }
+        str.from_utf8_lossy(slice_from_raw(int_to_ptr<u8>(self.at), self.len)).to_string()
+    }
+    pub fn free(self) {
+        if self.len == 0 { return }
+        provide Alloc = in_heap(self.heap)
+        Alloc.free(int_to_ptr<u8>(self.at), self.len, 8)
+    }
+    pub fn open(self) -> String
+        needs Alloc
+    {
+        let text = self.text()
+        self.free()
+        move text
+    }
+}
+
+pub enum Kind {
+    Open
+    Close
+    Call
+    List
+    Cancel
+    Line
+    Note
+    Ended
+    Head
+    Message
+    Finished
+    Progress
+    Final
+    Timer
+    Signed
+    Look
+}
+
+pub struct Letter {
+    pub kind: Kind
+    pub ticket: usize = 0
+    pub key: u64 = 0
+    pub count: i64 = 0
+    pub limit: usize = 0
+    pub a: Parcel = Parcel {}
+    pub b: Parcel = Parcel {}
+    pub c: Parcel = Parcel {}
+}
+
+impl Copy for Letter {}
+
+impl Letter {
+    pub fn free(self) {
+        self.a.free()
+        self.b.free()
+        self.c.free()
+    }
+}
+
+struct Boxes {
+    inbox: Channel<Letter>
+    replies: Vec<Channel<Letter>>
+    pipes: Vec<Channel<Letter>>
+    free: Channel<usize>
+}
+
+pub struct Hub {
+    heap: usize
+    at: usize
+}
+
+impl Copy for Hub {}
+
+fn new_heap() -> usize {
+    let at = take_bytes(size_of<Heap>())
+    int_to_ptr<Heap>(at).store(Heap {})
+    at
+}
+
+pub fn new_hub() -> Hub
+    needs Io
+{
+    let heap = new_heap()
+    provide Alloc = in_heap(heap)
+    var replies: Vec<Channel<Letter>> = []
+    var pipes: Vec<Channel<Letter>> = []
+    let free: Channel<usize> = Channel.new(MOST_CALLS)
+    for i in 0usize..MOST_CALLS {
+        replies.push(Channel.new(16))
+        free.send(i) else {}
+    }
+    for _ in 0usize..MOST_PIPES { pipes.push(Channel.new(64)) }
+    let place = Alloc.alloc(size_of<Boxes>(), align_of<Boxes>()).cast<Boxes>()
+    place.store(Boxes { inbox: Channel.new(512), move replies, move pipes, move free })
+    Hub { heap, at: place.address() }
+}
+
+impl Hub {
+    fn boxes(self) -> view Boxes { int_to_ptr<Boxes>(self.at).peek() }
+    pub fn pack(self, text: str) -> Parcel {
+        if text.len == 0 { return Parcel {} }
+        provide Alloc = in_heap(self.heap)
+        let place = Alloc.alloc(text.len, 8)
+        for (i, b) in text.bytes().iter().enumerate() { place.add(i).store(b) }
+        Parcel { heap: self.heap, at: place.address(), len: text.len }
+    }
+    pub fn post(self, letter: Letter)
+        needs Io
+    {
+        self.boxes().inbox.send(letter) else {}
+    }
+    pub fn next(self) -> Option<Letter>
+        needs Io
+        fails Cancelled
+    {
+        self.boxes().inbox.receive()?
+    }
+    pub fn next_now(self) -> Option<Letter>
+        needs Io
+    {
+        self.boxes().inbox.receive_now()
+    }
+    pub fn reply(self, ticket: usize, letter: Letter)
+        needs Io
+    {
+        let boxes = self.boxes()
+        if ticket >= boxes.replies.len { return }
+        if letter.kind is Progress && boxes.replies[ticket].len() >= 12 {
+            letter.free()
+            return
+        }
+        boxes.replies[ticket].send(letter) else {}
+    }
+    pub fn wait_reply(self, ticket: usize) -> Option<Letter>
+        needs Io
+        fails Cancelled
+    {
+        let boxes = self.boxes()
+        if ticket >= boxes.replies.len { return None }
+        boxes.replies[ticket].receive()?
+    }
+    pub fn feed(self, pipe: usize, letter: Letter) -> bool
+        needs Io
+    {
+        let boxes = self.boxes()
+        if pipe >= boxes.pipes.len || boxes.pipes[pipe].len() >= 60 { return false }
+        boxes.pipes[pipe].send(letter) else { return false }
+        true
+    }
+    pub fn push(self, pipe: usize, letter: Letter)
+        needs Io
+    {
+        let boxes = self.boxes()
+        if pipe >= boxes.pipes.len { letter.free(); return }
+        boxes.pipes[pipe].send(letter) else { letter.free() }
+    }
+    pub fn fed(self, pipe: usize) -> Option<Letter>
+        needs Io
+        fails Cancelled
+    {
+        let boxes = self.boxes()
+        if pipe >= boxes.pipes.len { return None }
+        boxes.pipes[pipe].receive()?
+    }
+    pub fn fed_now(self, pipe: usize) -> Option<Letter>
+        needs Io
+    {
+        let boxes = self.boxes()
+        if pipe >= boxes.pipes.len { return None }
+        boxes.pipes[pipe].receive_now()
+    }
+    pub fn clear_pipe(self, pipe: usize)
+        needs Io
+    {
+        let boxes = self.boxes()
+        if pipe >= boxes.pipes.len { return }
+        while boxes.pipes[pipe].receive_now() is Some(l) { l.free() }
+    }
+    pub fn take_ticket(self) -> usize
+        needs Io
+        fails Cancelled
+    {
+        self.boxes().free.receive()?.or(0)
+    }
+    pub fn give_ticket(self, ticket: usize)
+        needs Io
+    {
+        let boxes = self.boxes()
+        if ticket >= boxes.replies.len { return }
+        while boxes.replies[ticket].receive_now() is Some(l) { l.free() }
+        boxes.free.send(ticket) else {}
+    }
+}
+
+pub fn signal_group(leader: u32, signal: i32) -> bool {
+    if leader <= 1 || signal < 0 { return false }
+    sys.tell_process(leader as usize, true, signal as usize) == 0
+}
+
+test "a parcel outlives the arena that filled it" {
+    use std.alloc.Arena
+    let hub = new_hub()
+    var kept: Vec<Parcel> = []
+    for i in 0..50 {
+        let one = {
+            provide Alloc = Arena.new(1024)
+            let text: String = "hello {i}"
+            hub.pack(text)
+        }
+        kept.push(one)
+    }
+    for (i, p) in kept.iter().enumerate() { expect p.open() == "hello {i}" }
+}
+
+test "letters go around between arenas" {
+    use std.alloc.Arena
+    let hub = new_hub()
+    let ticket = hub.take_ticket()?
+    {
+        provide Alloc = Arena.new(1024)
+        hub.post(Letter { kind: Call, ticket, a: hub.pack("ask") })
+    }
+    let got = hub.next()? else { return }
+    expect got.a.open() == "ask"
+    hub.reply(got.ticket, Letter { kind: Final, a: hub.pack("answer") })
+    let back = hub.wait_reply(ticket)? else { return }
+    expect back.a.open() == "answer"
+    hub.give_ticket(ticket)
+}

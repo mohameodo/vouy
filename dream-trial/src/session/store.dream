@@ -1,0 +1,961 @@
+use session.catalog.{append as append_to_index, gone_line, opened_at, put_line, read_index, summary}
+use session.files.{
+    corrupt, create_file, failed, is_plain_file, is_plain_folder, load_plain, make_folder, new_id, now_ms, random_hex,
+    read_pid, refused, stamp_of, StoreTrouble, valid_id, write_whole,
+}
+use session.fold.{Event, prepare, Prepared, Reason, Record, State}
+use session.lines.{Fields, fields_of, LineTrouble, MOST_RAW_BYTES, quoted, text_of, write_line}
+use session.locks.{free_lock, note_pid, take_lock}
+use session.log.{entry_at, first_entry, Identity, is_message, item_type, load, Loaded, LogTrouble}
+use std.checksum.{sha256, to_hex}
+use std.os.IoError
+use std.path.join
+use std.task.TaskIo
+
+pub const MOST_BLOB_BYTES: usize = 512 << 20
+const SNAPSHOT_EVERY: u64 = 65536
+const OPEN_TRIES: u32 = 200
+const OPEN_PAUSE_MS: i64 = 10
+const CHILD_DEPTH: usize = 8
+const MOST_WORKSPACE_BYTES: usize = 4096
+
+@derive(Clone, Debug, Eq)
+pub enum Host {
+    App
+    Ask
+    Acp
+    Sdk
+    Child
+}
+
+impl Host {
+    pub fn name(self) -> str {
+        match self {
+            App => "app"
+            Ask => "ask"
+            Acp => "acp"
+            Sdk => "sdk"
+            Child => "child"
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Holder {
+    pub pid: Option<u32>
+}
+
+@derive(Clone, Debug)
+pub struct Store {
+    pub root: String
+    pub pid: u32 = 0
+}
+
+struct Live {
+    lock: i32
+    end: u64
+    version: u64
+    snapshot_base: u64
+}
+
+struct Held {
+    prepared: Prepared
+    time: u64
+}
+
+pub struct Session {
+    pub id: String
+    pub workspace: String
+    pub host: String
+    pub identity: Identity
+    pub state: State
+    pub created: u64 = 0
+    pub updated: u64 = 0
+    store: Store
+    live: Option<Live> = None
+    held: Vec<Held> = []
+    waiting_blobs: Vec<String> = []
+    worked: bool = false
+    listed_message: bool = false
+    cause: Option<String> = None
+    closed: bool = false
+}
+
+fn log_trouble(trouble: LogTrouble) -> StoreTrouble
+    needs Alloc
+{
+    match trouble {
+        NewerVersion => StoreTrouble.NewerVersion
+        Damaged { why, .. } => corrupt(why)
+    }
+}
+
+fn line_trouble(trouble: LineTrouble) -> StoreTrouble
+    needs Alloc
+{
+    match trouble {
+        TooLong => StoreTrouble.TooLarge
+        _ => corrupt("a line could not be made")
+    }
+}
+
+fn is_same(kept: Option<String>, given: Option<str>) -> bool {
+    if kept is Some(a) && given is Some(b) { return a == b }
+    false
+}
+
+fn check_workspace(path: str)
+    needs Alloc
+    fails StoreTrouble
+{
+    if path.is_empty() || path.len > MOST_WORKSPACE_BYTES { fail refused("the folder name is empty or too long") }
+}
+
+fn created_body(identity: Identity) -> String
+    needs Alloc
+{
+    var out: String = ",\"id\":{quoted(identity.id)},\"workspace\":{quoted(identity.workspace)},\"role\":\"{if identity.is_child { "child" } else { "root" }}\",\"host\":{quoted(identity.host)}"
+    if identity.parent is Some(parent) { out.push_str(",\"parent\":{quoted(parent)}") }
+    if identity.forked_from is Some((id, seq)) { out.push_str(",\"forked_from\":\{\"id\":{quoted(id)},\"seq\":{seq}\}") }
+    out
+}
+
+fn wants_sync(records: [Record]) -> bool {
+    for record in records {
+        let important = match record {
+            Committed => true
+            Interrupted(_) => true
+            Cancelling => true
+            Spawned { .. } => true
+            Finished { .. } => true
+            Set { key, .. } => key == "permissions" || key == "usage" || key == "moved_files"
+            _ => false
+        }
+        if important { return true }
+    }
+    false
+}
+
+fn changes_listing(records: [Record]) -> bool {
+    for record in records {
+        let changes = match record {
+            TurnStarted => true
+            Committed => true
+            Interrupted(_) => true
+            Set { key, .. } => key == "title" || key == "workspace" || key == "language"
+            _ => false
+        }
+        if changes { return true }
+    }
+    false
+}
+
+fn has_message(records: [Record]) -> bool {
+    for record in records {
+        if record is Item { type_, .. } && is_message(type_) { return true }
+    }
+    false
+}
+
+fn write_to_end(path: str, end: u64, text: str, sync: bool)
+    needs Fs
+    fails IoError
+{
+    let file = Fs.open(path, ReadWrite)?
+    defer Fs.close(move file)
+    if Fs.size(file)? != end { fail Busy }
+    if !text.is_empty() {
+        match try write_whole(file, end, text.bytes()) {
+            Ok(_) => {}
+            Err(e) => {
+                let _ = try Fs.cut(file, end)
+                fail e
+            }
+        }
+    }
+    if sync { Fs.sync(file)? }
+}
+
+impl Store {
+    pub fn at(home: str, pid: u32) -> Store
+        needs Alloc
+    {
+        Store { root: join(home, ".vouy/sessions/v2"), pid }
+    }
+    pub fn folder(self, id: str) -> String
+        needs Alloc
+    {
+        join(self.root, id)
+    }
+    pub fn exists(self, id: str) -> bool
+        needs Alloc, Fs
+    {
+        valid_id(id) && is_plain_file(join(self.folder(id), "log.jsonl"))
+    }
+    pub fn create(self, workspace: str, host: Host, id: Option<String> = None, parent: Option<String> = None) -> Session
+        needs Alloc, Fs, Rand
+        fails StoreTrouble
+    {
+        check_workspace(workspace)?
+        let name = match id {
+            Some(wanted) => wanted.clone()
+            None => new_id()
+        }
+        if !valid_id(name) { fail refused("the session id is not allowed") }
+        if Fs.exists(self.folder(name)) { fail refused("a session with this id is there already") }
+        let identity = Identity {
+            id: name.clone(), workspace: workspace.to_string(), is_child: parent is Some(_), host: host.name().to_string(), parent: parent.clone(),
+        }
+        Session {
+            id: move name, workspace: workspace.to_string(), host: host.name().to_string(), identity: move identity,
+            state: State { last_seq: 1 }, store: self.clone(),
+        }
+    }
+    pub fn held_by(self, id: str) -> Option<Holder>
+        needs Alloc, Fs, Io
+    {
+        if !valid_id(id) { return None }
+        let path = join(self.folder(id), "lock")
+        if !is_plain_file(path) { return None }
+        match try take_lock(path, 0, 1) {
+            Ok(Some(lock)) => {
+                free_lock(lock, false)
+                None
+            }
+            Ok(None) => Some(Holder { pid: read_pid(path) })
+            Err(_) => None
+        }
+    }
+    fn lock(self, id: str) -> i32
+        needs Alloc, Fs, Io
+        fails StoreTrouble
+    {
+        let path = join(self.folder(id), "lock")
+        if !is_plain_file(path) { fail corrupt("its lock file is missing") }
+        let taken = take_lock(path, OPEN_TRIES, OPEN_PAUSE_MS) catch { e => fail failed(e) }
+        let Some(lock) = taken else { fail Busy { pid: read_pid(path) } }
+        lock
+    }
+    pub fn open(self, id: str, host: Host, workspace: Option<str> = None, parent: Option<str> = None) -> Session
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        if !valid_id(id) || !is_plain_folder(self.folder(id)) { fail StoreTrouble.NotFound }
+        let lock = self.lock(id)?
+        note_pid(lock, self.pid)
+        match try self.open_locked(id, host, workspace, parent, lock) {
+            Ok(session) => move session
+            Err(e) => {
+                free_lock(lock, true)
+                fail e.clone()
+            }
+        }
+    }
+    fn open_locked(self, id: str, host: Host, workspace: Option<str>, parent: Option<str>, lock: i32) -> Session
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        let path = join(self.folder(id), "log.jsonl")
+        let bytes = load_plain(path)?
+        let loaded = load(bytes) catch { e => fail log_trouble(e) }
+        if loaded.identity.id != id { fail corrupt("the log belongs to another session") }
+        if loaded.identity.is_child && !is_same(loaded.identity.parent, parent) { fail StoreTrouble.IsChild }
+        if loaded.good_end != bytes.len as u64 { cut_log(path, loaded.good_end) catch { e => fail failed(e) } }
+        let saved = saved_workspace(loaded)
+        let wanted: String = workspace.or(saved).to_string()
+        var session = Session {
+            id: id.to_string(), workspace: move wanted, host: host.name().to_string(), identity: loaded.identity.clone(), state: loaded.state.clone(),
+            created: loaded.created, updated: loaded.updated, store: self.clone(),
+            live: Some(Live { lock, end: loaded.good_end, version: loaded.version, snapshot_base: loaded.snapshot_end }),
+        }
+        session.repair(saved)?
+        session.list_row()
+        session
+    }
+    pub fn delete(self, id: str)
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        self.delete_to(id, CHILD_DEPTH)?
+    }
+    fn delete_to(self, id: str, depth: usize)
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        let folder = self.folder(id)
+        if !valid_id(id) || !is_plain_folder(folder) { fail StoreTrouble.NotFound }
+        let path = join(folder, "lock")
+        var lock: Option<i32> = None
+        if is_plain_file(path) {
+            lock = take_lock(path, 0, 1) catch { e => fail failed(e) }
+            if lock is None { fail Busy { pid: read_pid(path) } }
+        }
+        defer if lock is Some(number) { free_lock(number, false) }
+        if depth > 0 {
+            for child in self.children_of(id) {
+                match try self.delete_to(child, depth - 1) {
+                    Err(Busy { pid }) => fail Busy { pid }
+                    _ => {}
+                }
+            }
+        }
+        let trash = join(self.root, ".trash")
+        let away = join(trash, "{id}.{random_hex()}")
+        self.move_away(folder, trash, away) catch { e => fail failed(e) }
+        append_to_index(self.root, gone_line(id, now_ms()))
+        let _ = try Fs.remove_all(away)
+    }
+    fn move_away(self, folder: str, trash: str, away: str)
+        needs Alloc, Fs
+        fails IoError
+    {
+        make_folder(trash)?
+        Fs.rename(folder, away)?
+        Fs.sync_folder(self.root)?
+    }
+    fn children_of(self, id: str) -> Vec<String>
+        needs Alloc, Fs
+    {
+        var all: Vec<String> = []
+        let bytes = load_plain(join(self.root, "index.jsonl")) else { return all }
+        for row in read_index(bytes).rows.values() {
+            if row.is_child && is_same(row.parent, Some(id)) { all.push(row.id.clone()) }
+        }
+        all
+    }
+    pub fn fork(self, id: str, turn: Option<u64>, host: Host) -> String
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        if !self.exists(id) { fail StoreTrouble.NotFound }
+        let whole = load_plain(join(self.folder(id), "log.jsonl"))?
+        let source = load(whole) catch { e => fail log_trouble(e) }
+        if source.identity.is_child { fail StoreTrouble.IsChild }
+        let bytes = whole[..source.good_end as usize]
+        let cut = fork_point(bytes, turn)?
+        let name = new_id()
+        let now = now_ms()
+        let identity = Identity {
+            id: name.clone(), workspace: saved_workspace(source), host: host.name().to_string(), forked_from: Some((id.to_string(), cut.seq)),
+        }
+        var text: String = ""
+        write_line(mut text, 1, 1, now, "session_created", created_body(identity)) catch { e => fail line_trouble(e) }
+        var state = State { last_seq: 1 }
+        var blobs: Set<String> = Set.new()
+        var version = 1u64
+        let (first, _) = first_entry(bytes) catch { e => fail log_trouble(e) }
+        var at = first.end
+        while at < cut.end {
+            let Some(entry) = entry_at(bytes, at as usize) catch { e => fail log_trouble(e) } else { break }
+            let line = entry.line
+            let place = text.len as u64
+            if line.kind == "snapshot" {
+                let body: String = ",\"covers_seq\":{line.seq - 1},\"state\":{state.encode()}"
+                write_line(mut text, line.version, line.seq, line.time, line.kind, body) catch { e => fail line_trouble(e) }
+            } else {
+                text.push_str(str.from_utf8(bytes[entry.offset as usize..entry.end as usize]).or(""))
+                if fields_of(line.body) is Some(fields) && fields.raw("blobs") is Some(list) { note_blobs(list, mut blobs) }
+            }
+            version = line.version
+            state.apply(Event { seq: line.seq, offset: place, kind: line.kind, body: line.body }, cut.seq) catch { e => fail corrupt(e.why) }
+            at = entry.end
+        }
+        var added: Vec<Record> = state.open_inputs.iter().map(|input| Record.InputWithdrawn { id: input.id }).collect()
+        if source.state.setting("permissions") is Some(newest) && state.setting("permissions") != Some(newest) {
+            added.push(Record.Set { key: "permissions".to_string(), value: newest.to_string() })
+        }
+        if state.setting("title") is Some(raw) && text_of(raw) is Some(title) {
+            let marked: String = if title.ends_with(" (fork)") { move title } else { "{title} (fork)" }
+            added.push(Record.Set { key: "title".to_string(), value: quoted(marked) })
+        }
+        let endings = prepare(state, added) catch { e => fail refused(e.why) }
+        for one in endings {
+            let seq = state.last_seq + 1
+            write_line(mut text, version, seq, now, one.kind, one.body) catch { e => fail line_trouble(e) }
+            state.last_seq = seq
+        }
+        let closing = state.last_seq + 1
+        write_line(mut text, version, closing, now, "closed", "") catch { e => fail line_trouble(e) }
+        let lock = self.publish(name, text, blobs, Some(self.folder(id))) catch { e => fail failed(e) }
+        free_lock(lock, true)
+        let path = join(self.folder(name), "log.jsonl")
+        let made = load(text.bytes()) catch { e => fail log_trouble(e) }
+        if try stamp_of(path) is Ok(stamp) { append_to_index(self.root, put_line(summary(made, stamp, opened_at(host.name(), 0)))) }
+        name
+    }
+    fn publish(self, id: str, text: str, blobs: Set<String>, source: Option<String>) -> i32
+        needs Alloc, Fs, Io
+        fails IoError
+    {
+        make_folder(self.root)?
+        let staging = join(self.root, ".tmp")
+        make_folder(staging)?
+        let folder = join(staging, id)
+        if Fs.exists(folder) { Fs.remove_all(folder)? }
+        make_folder(folder)?
+        make_folder(join(folder, "blobs"))?
+        if source is Some(from) {
+            for blob in blobs.iter() {
+                let old = join(join(from, "blobs"), blob)
+                let new = join(join(folder, "blobs"), blob)
+                if !is_plain_file(old) { continue }
+                if try Fs.create_hard_link(new, old) is Err(_) { create_file(new, 0o400, Fs.load(old)?)? }
+            }
+            Fs.sync_folder(join(folder, "blobs"))?
+        }
+        create_file(join(folder, "log.jsonl"), 0o600, text.bytes())?
+        let lock_path = join(folder, "lock")
+        create_file(lock_path, 0o600, [])?
+        let Some(lock) = take_lock(lock_path, 0, 1)? else { fail Busy }
+        note_pid(lock, self.pid)
+        let moved = try self.put_in_place(folder, id)
+        if moved is Err(e) {
+            free_lock(lock, true)
+            fail e
+        }
+        lock
+    }
+    fn put_in_place(self, folder: str, id: str)
+        needs Alloc, Fs
+        fails IoError
+    {
+        Fs.sync_folder(folder)?
+        let place = self.folder(id)
+        if Fs.exists(place) { fail AlreadyExists }
+        Fs.rename(folder, place)?
+        Fs.sync_folder(self.root)?
+    }
+}
+
+fn cut_log(path: str, end: u64)
+    needs Fs
+    fails IoError
+{
+    let file = Fs.open(path, ReadWrite)?
+    defer Fs.close(move file)
+    Fs.cut(file, end)?
+    Fs.sync(file)?
+}
+
+fn saved_workspace(loaded: Loaded) -> String
+    needs Alloc
+{
+    if loaded.state.setting("workspace") is Some(raw) && text_of(raw) is Some(path) { return path }
+    loaded.identity.workspace.clone()
+}
+
+struct Cut {
+    seq: u64
+    end: u64
+}
+
+fn note_blobs(list: str, mut blobs: Set<String>)
+    needs Alloc
+{
+    for part in list.split('"') {
+        if is_hash(part) { blobs.insert(part.to_string()) }
+    }
+}
+
+fn fork_point(bytes: [u8], turn: Option<u64>) -> Cut
+    needs Alloc
+    fails StoreTrouble
+{
+    var cut = Cut { seq: 1, end: 0 }
+    var before_first: Option<Cut> = None
+    var last_ended: Option<Cut> = None
+    var at = 0usize
+    while true {
+        let Some(entry) = entry_at(bytes, at) catch { e => fail log_trouble(e) } else { break }
+        if entry.line.kind == "turn_started" && before_first is None { before_first = Some(Cut { seq: cut.seq, end: cut.end }) }
+        cut = Cut { seq: entry.line.seq, end: entry.end }
+        if entry.line.kind == "turn_committed" || entry.line.kind == "turn_interrupted" {
+            last_ended = Some(Cut { seq: cut.seq, end: cut.end })
+            if fields_of(entry.line.body) is Some(fields) && turn is Some(wanted) && fields.number("turn") == Some(wanted) { return cut }
+        }
+        at = entry.end as usize
+    }
+    let first = match before_first {
+        Some(one) => Cut { seq: one.seq, end: one.end }
+        None => cut
+    }
+    match turn {
+        Some(0) => first
+        Some(_) => fail refused("the session has no such turn")
+        None => match last_ended {
+            Some(one) => Cut { seq: one.seq, end: one.end }
+            None => first
+        }
+    }
+}
+
+pub fn is_hash(text: str) -> bool {
+    if text.len != 64 { return false }
+    for byte in text.bytes() {
+        let ok = (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f')
+        if !ok { return false }
+    }
+    true
+}
+
+impl Session {
+    pub fn is_live(self) -> bool { self.live is Some(_) }
+    pub fn folder(self) -> String
+        needs Alloc
+    {
+        self.store.folder(self.id)
+    }
+    pub fn setting(self, key: str) -> Option<str> from self { self.state.setting(key) }
+    pub fn title(self) -> Option<String>
+        needs Alloc
+    {
+        text_of(self.state.setting("title")?)
+    }
+    pub fn open_turn(self) -> Option<u64> { self.state.open_turn }
+    fn log_path(self) -> String
+        needs Alloc
+    {
+        join(self.folder(), "log.jsonl")
+    }
+    fn check_open(self)
+        needs Alloc
+        fails StoreTrouble
+    {
+        if self.closed { fail refused("the session is closed") }
+        if self.cause is Some(why) { fail Failed { why: why.clone() } }
+    }
+    pub fn set(mut self, key: str, value: str)
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        if self.setting(key) == Some(value) { return }
+        self.write([Record.Set { key: key.to_string(), value: value.to_string() }])?
+    }
+    pub fn rename(mut self, title: str)
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        self.set("title", quoted(title))?
+    }
+    pub fn start_turn(mut self) -> u64
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        self.write([Record.TurnStarted])?
+        self.state.last_turn
+    }
+    pub fn write(mut self, records: [Record])
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        self.check_open()?
+        if records.is_empty() { return }
+        for record in records {
+            let size = match record {
+                Item { data, .. } => data.len
+                Compacted { data, .. } => data.len
+                Set { value, .. } => value.len
+                _ => 0
+            }
+            if size > MOST_RAW_BYTES { fail StoreTrouble.TooLarge }
+        }
+        let prepared = prepare(self.state, records) catch { e => fail refused(e.why) }
+        let now = now_ms()
+        if self.live is None {
+            self.hold(records, move prepared, now)?
+            return
+        }
+        self.append(prepared, now, wants_sync(records), records)?
+    }
+    fn hold(mut self, records: [Record], move prepared: Vec<Prepared>, now: u64)
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        let starts = records.iter().any(|record| record is TurnStarted)
+        for one in prepared { self.keep_held(one, now)? }
+        if starts { self.publish(now, records)? }
+    }
+    fn keep_held(mut self, one: Prepared, now: u64)
+        needs Alloc
+        fails StoreTrouble
+    {
+        let seq = self.state.last_seq + 1
+        self.state.apply(Event { seq, offset: 0, kind: one.kind, body: one.body }, 0) catch { e => fail refused(e.why) }
+        self.held.push(Held { prepared: Prepared { kind: one.kind.clone(), body: one.body.clone(), version: one.version }, time: now })
+    }
+    fn publish(mut self, now: u64, records: [Record])
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        var text: String = ""
+        write_line(mut text, 1, 1, now, "session_created", created_body(self.identity)) catch { e => fail line_trouble(e) }
+        var state = State { last_seq: 1 }
+        for (i, one) in self.held.iter().enumerate() {
+            let seq = i as u64 + 2
+            let offset = text.len as u64
+            write_line(mut text, 1, seq, one.time, one.prepared.kind, one.prepared.body) catch { e => fail line_trouble(e) }
+            state.apply(Event { seq, offset, kind: one.prepared.kind, body: one.prepared.body }, 0) catch { e => fail refused(e.why) }
+        }
+        let lock = match try self.store.publish(self.id, text, Set.new(), None) {
+            Ok(number) => number
+            Err(e) => {
+                self.cause = Some("{e}")
+                fail Failed { why: "{e}" }
+            }
+        }
+        self.state = move state
+        self.held.clear()
+        self.live = Some(Live { lock, end: text.len as u64, version: 1, snapshot_base: 0 })
+        self.created = now
+        self.updated = now
+        self.worked = true
+        self.listed_message = has_message(records)
+        self.list_row()
+    }
+    fn append(mut self, prepared: [Prepared], now: u64, sync: bool, records: [Record])
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        let path = self.log_path()
+        let Some(live) = mut self.live else { fail refused("the session is not on disk yet") }
+        var text: String = ""
+        var next = self.state.clone()
+        let fork_seq = self.identity.fork_seq()
+        for one in prepared {
+            if one.version > live.version { live.version = one.version }
+            let seq = next.last_seq + 1
+            let offset = live.end + text.len as u64
+            write_line(mut text, live.version, seq, now, one.kind, one.body) catch { e => fail line_trouble(e) }
+            next.apply(Event { seq, offset, kind: one.kind, body: one.body }, fork_seq) catch { e => fail refused(e.why) }
+        }
+        match try write_to_end(path, live.end, text, sync) {
+            Ok(_) => {}
+            Err(e) => {
+                let why: String = if e is Busy { "another program changed the saved session" } else { "{e}" }
+                self.cause = Some(why.clone())
+                fail Failed { why: move why }
+            }
+        }
+        live.end += text.len as u64
+        self.state = move next
+        let message = has_message(records)
+        let first_message = message && !self.listed_message
+        if message {
+            if now > self.updated { self.updated = now }
+            self.listed_message = true
+        }
+        if records.iter().any(|record| record is TurnStarted) {
+            self.worked = true
+            self.listed_message = false
+        }
+        let compacted = records.iter().any(|record| record is Compacted { .. })
+        self.maybe_snapshot(compacted, now)
+        if first_message || changes_listing(records) { self.list_row() }
+    }
+    fn maybe_snapshot(mut self, compacted: bool, now: u64)
+        needs Alloc, Fs
+    {
+        let path = self.log_path()
+        let Some(live) = mut self.live else { return }
+        if !compacted && live.end - live.snapshot_base < SNAPSHOT_EVERY { return }
+        let seq = self.state.last_seq + 1
+        let body: String = ",\"covers_seq\":{self.state.last_seq},\"state\":{self.state.encode()}"
+        var text: String = ""
+        if try write_line(mut text, live.version, seq, now, "snapshot", body) is Err(_) {
+            live.snapshot_base = live.end
+            return
+        }
+        match try write_to_end(path, live.end, text, false) {
+            Ok(_) => {
+                live.end += text.len as u64
+                live.snapshot_base = live.end
+                self.state.last_seq = seq
+                self.state.clean_exit = false
+            }
+            Err(e) => self.cause = Some("{e}")
+        }
+    }
+    fn row_text(self) -> Option<String>
+        needs Alloc, Fs
+    {
+        let stamp = match try stamp_of(self.log_path()) {
+            Ok(one) => one
+            Err(_) => return None
+        }
+        let loaded = Loaded {
+            identity: self.identity.clone(), state: self.state.clone(), snapshot_end: 0, created: self.created,
+            updated: self.updated, version: 1, good_end: 0,
+        }
+        Some(put_line(summary(loaded, stamp, opened_at(self.host, if self.worked { self.updated } else { 0 }))))
+    }
+    fn list_row(self)
+        needs Alloc, Fs, Io
+    {
+        if self.row_text() is Some(line) { append_to_index(self.store.root, line) }
+    }
+    fn repair(mut self, saved: str)
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        var records: Vec<Record> = []
+        if self.state.open_turn is Some(_) {
+            records.push(Record.Interrupted(if self.state.cancelling { Reason.Cancel } else { Reason.Crash }))
+        }
+        for child in self.state.children {
+            if !child.open { continue }
+            let known = self.store.exists(child.id)
+            records.push(Record.Finished {
+                child: child.id.clone(), work_id: child.work_id.clone(), outcome: (if known { "interrupted" } else { "lost" }).to_string(), data: None,
+            })
+        }
+        if saved != self.workspace { records.push(Record.Set { key: "workspace".to_string(), value: quoted(self.workspace) }) }
+        if records.is_empty() { return }
+        let prepared = prepare(self.state, records) catch { e => fail refused(e.why) }
+        self.append(prepared, now_ms(), true, [])?
+    }
+    pub fn put_blob(mut self, bytes: [u8]) -> String
+        needs Alloc, Fs, Rand
+        fails StoreTrouble
+    {
+        self.check_open()?
+        if self.live is None { fail refused("the session is not on disk yet") }
+        if bytes.len > MOST_BLOB_BYTES { fail StoreTrouble.TooLarge }
+        let hash = to_hex(sha256(bytes))
+        let folder = join(self.folder(), "blobs")
+        let path = join(folder, hash)
+        if !self.waiting_blobs.contains(hash) { self.waiting_blobs.push(hash.clone()) }
+        if is_plain_file(path) { return hash }
+        store_blob(folder, path, bytes) catch { e => fail Failed { why: "{e}" } }
+        hash
+    }
+    pub fn note_blob(mut self, hash: str)
+        needs Alloc
+    {
+        if !self.waiting_blobs.contains(hash) { self.waiting_blobs.push(hash.to_string()) }
+    }
+    pub fn has_blob(self, hash: str) -> bool
+        needs Alloc, Fs
+    {
+        is_hash(hash) && is_plain_file(join(join(self.folder(), "blobs"), hash))
+    }
+    pub fn take_waiting_blobs(mut self) -> Vec<String>
+        needs Alloc
+    {
+        let all = self.waiting_blobs.clone()
+        self.waiting_blobs.clear()
+        all
+    }
+    pub fn read_blob(self, hash: str) -> Option<Vec<u8>>
+        needs Alloc, Fs
+    {
+        if !is_hash(hash) { return None }
+        match try load_plain(join(join(self.folder(), "blobs"), hash)) {
+            Ok(bytes) => if to_hex(sha256(bytes)) == hash { Some(move bytes) } else { None }
+            Err(_) => None
+        }
+    }
+    pub fn log(self) -> Vec<u8>
+        needs Alloc, Fs
+        fails StoreTrouble
+    {
+        if self.live is None { return [] }
+        load_plain(self.log_path())?
+    }
+    pub fn close(mut self)
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        if self.closed { return }
+        let Some(live) = self.live else {
+            self.closed = true
+            return
+        }
+        let lock = live.lock
+        let ended = if self.cause is None { try self.write_end() } else { Ok(()) }
+        self.closed = true
+        free_lock(lock, true)
+        self.list_row()
+        ended?
+    }
+    fn write_end(mut self)
+        needs Alloc, Fs, Io, Clock
+        fails StoreTrouble
+    {
+        var prepared: Vec<Prepared> = []
+        if self.state.open_turn is Some(_) {
+            let record = Record.Interrupted(if self.state.cancelling { Reason.Cancel } else { Reason.Closed })
+            prepared = prepare(self.state, [move record]) catch { e => fail refused(e.why) }
+        }
+        prepared.push(Prepared { kind: "closed".to_string(), body: "".to_string(), version: 1 })
+        self.append(prepared, now_ms(), true, [])?
+    }
+}
+
+fn store_blob(folder: str, path: str, bytes: [u8])
+    needs Alloc, Fs, Rand
+    fails IoError
+{
+    let pending = join(folder, ".pending.{random_hex()}.tmp")
+    create_file(pending, 0o400, bytes)?
+    Fs.rename(pending, path)?
+    Fs.sync_folder(folder)?
+}
+
+fn message(kind: str, text: str) -> Record
+    needs Alloc
+{
+    Record.Item { type_: kind.to_string(), data: "\{\"text\":{quoted(text)}\}", blobs: [] }
+}
+
+fn test_store() -> Store
+    needs Alloc, Fs
+    fails IoError
+{
+    let home = Fs.create_temporary_dir("store")?
+    Store.at(home, 42)
+}
+
+fn tidy(store: Store)
+    needs Alloc, Fs
+{
+    if store.root.strip_suffix("/.vouy/sessions/v2") is Some(home) { let _ = try Fs.remove_all(home) }
+}
+
+test "nothing is on disk before the first turn, and then everything is" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    session.set("prefs", "\{\"model\":\"m\"\}")?
+    session.set("title", "\"first\"")?
+    expect !Fs.exists(store.root)
+    expect session.start_turn()? == 1
+    let folder = session.folder()
+    expect Fs.info(folder)?.mode & 0o777 == 0o700 && Fs.info(join(folder, "log.jsonl"))?.mode & 0o777 == 0o600
+    expect Fs.info(store.root)?.mode & 0o777 == 0o700
+    expect Fs.read_text(join(folder, "lock"))? == "42\n"
+    session.write([message("user", "hello")])?
+    session.write([message("assistant", "hi"), Record.Committed])?
+    session.close()?
+    expect Fs.read_text(join(folder, "lock"))? == ""
+    let kinds: Vec<String> = Fs.read_text(join(folder, "log.jsonl"))?.lines().map(|line| line.split("\"kind\":\"").collect()[1].split_once('"').or(("", "")).0.to_string()).collect()
+    expect kinds.join(" ") == "session_created set set turn_started item item turn_committed closed"
+}
+
+test "a session opens again, goes on, and is busy for others meanwhile" {
+    provide Io = TaskIo.with_fake_time()
+    let store = test_store()?
+    defer tidy(store)
+    var first = store.create("/w", Acp)?
+    let _ = first.start_turn()?
+    first.write([message("user", "a"), Record.Committed])?
+    let id = first.id.clone()
+    expect store.held_by(id) == Some(Holder { pid: Some(42) })
+    expect try store.open(id, App) is Err(Busy { pid: Some(42) })
+    expect try store.delete(id) is Err(Busy { .. })
+    first.close()?
+    expect store.held_by(id) is None
+    var second = store.open(id, App, workspace: Some("/moved"))?
+    expect second.state.committed == 1 && second.setting("workspace") == Some("\"/moved\"")
+    expect second.start_turn()? == 2
+    second.write([message("user", "b"), Record.Committed])?
+    second.close()?
+    store.delete(id)?
+    expect try store.open(id, App) is Err(NotFound)
+}
+
+test "a crash leaves a session that opens and says so" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    let _ = session.start_turn()?
+    session.write([message("user", "a"), Record.Spawned { child: "gone".to_string(), work_id: "w".to_string(), data: None }])?
+    let id = session.id.clone()
+    let path = join(session.folder(), "log.jsonl")
+    if session.live is Some(live) { free_lock(live.lock, false) }
+    Fs.append_text(path, "\{\"v\":1,\"seq\":5,\"ts\":1")?
+    var again = store.open(id, Acp)?
+    expect again.state.interrupted == 1 && again.state.last_interrupted == Some((1, "crash".to_string()))
+    expect again.state.children[0].outcome == Some("lost".to_string())
+    again.close()?
+    let loaded = load(Fs.load(path)?)?
+    expect loaded.state.clean_exit
+}
+
+test "blobs are kept by their content" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    expect try session.put_blob("x".bytes()) is Err(_)
+    let _ = session.start_turn()?
+    let hash = session.put_blob("hello".bytes())?
+    expect hash == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    expect session.put_blob("hello".bytes())? == hash
+    expect session.read_blob(hash) is Some(bytes) && str.from_utf8(bytes) == Some("hello")
+    let path = join(join(session.folder(), "blobs"), hash)
+    expect Fs.info(path)?.mode & 0o777 == 0o400
+    Fs.remove(path)?
+    create_file(path, 0o400, "other".bytes())?
+    expect session.read_blob(hash) is None
+    expect session.read_blob("../log.jsonl") is None
+    session.close()?
+}
+
+test "a long session gets snapshots and opens from them" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    let big = "x".repeat(20000)
+    for _ in 0..6 {
+        let _ = session.start_turn()?
+        session.write([message("user", big), Record.Committed])?
+    }
+    let state = session.state.encode()
+    let id = session.id.clone()
+    let text = str.from_utf8(session.log()?).or("").to_string()
+    expect text.count("\"kind\":\"snapshot\"") == 1
+    session.close()?
+    let again = store.open(id, Acp)?
+    expect again.state.encode() == state
+}
+
+test "a fork keeps the turns up to its point" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    session.rename("Work")?
+    let _ = session.start_turn()?
+    let hash = session.put_blob("kept".bytes())?
+    session.write([Record.Item { type_: "user".to_string(), data: "\{\"text\":\"a\"\}".to_string(), blobs: [hash.clone()] }, Record.Committed])?
+    let _ = session.start_turn()?
+    session.write([message("user", "b"), Record.Committed])?
+    let id = session.id.clone()
+    let copy = store.fork(id, Some(1), App)?
+    var fork = store.open(copy, App)?
+    expect fork.state.committed == 1 && fork.title() == Some("Work (fork)".to_string())
+    expect fork.read_blob(hash) is Some(_) && fork.identity.forked_from is Some((from, _)) && from == id
+    expect fork.start_turn()? == 2
+    fork.close()?
+    let empty = store.fork(id, Some(0), App)?
+    expect store.open(empty, App)?.state.committed == 0
+    expect store.open(store.fork(id, None, App)?, App)?.state.committed == 2
+    expect try store.fork(id, Some(9), App) is Err(Refused { .. })
+}
+
+test "a refused batch leaves no trace" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    let _ = session.start_turn()?
+    let before = session.log()?.len
+    expect try session.write([message("user", "a"), Record.TurnStarted]) is Err(Refused { .. })
+    expect session.log()?.len == before
+    session.write([message("user", "a"), Record.Committed])?
+    session.close()?
+    expect try session.start_turn() is Err(_)
+}

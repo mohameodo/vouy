@@ -1,0 +1,187 @@
+use auth.storage.{read_secret, write_secret}
+use json.tree.{Tree, quoted, read_tree}
+use std.calendar.Zone
+use std.checksum.{sha256, to_hex}
+use std.time.Time
+use tools.web.words.inline_safe
+
+const FILE: str = "dropped-v1.json"
+const MOST_RECORDS: usize = 64
+const MOST_FILE: usize = 65536
+const MOST_CODE: usize = 64
+const MOST_SAID: usize = 240
+const USUAL_STATUS: i64 = 400
+
+@derive(Clone, Debug, Eq, Json)
+pub struct LoginWhy {
+    pub kind: String = ""
+    pub code: String = ""
+    pub said: String = ""
+    pub status: i64 = 0
+    pub at_ms: i64 = 0
+}
+
+struct Record {
+    key: String
+    why: LoginWhy
+}
+
+fn cut(text: str, most: usize) -> str from text {
+    var end = min(text.len, most)
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+pub fn digest(name: str, url: str, workspace: str) -> String
+    needs Alloc
+{
+    var mark: Vec<u8> = []
+    for part in [name, url, workspace] {
+        mark.extend(part.bytes())
+        mark.push(0)
+    }
+    to_hex(sha256(mark))
+}
+
+fn read_records(text: str) -> Option<Vec<Record>>
+    needs Alloc
+{
+    let root = (try read_tree(text)).ok()?
+    if root.whole_at("version")? != 1 { return None }
+    let list = root.get("dropped")?
+    if !list.is_list() || list.items().len > MOST_RECORDS { return None }
+    var out: Vec<Record> = []
+    for one in list.items() {
+        let key = one.text_at("key")?
+        let kind = one.text_at("kind")?
+        let code = one.text_at("code").or("")
+        if key.len != 64 || !["login_refused", "refresh_refused"].contains(kind) || code.len > MOST_CODE { return None }
+        if !key.bytes().iter().all(|b| (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) { return None }
+        out.push(Record { key: key.to_string(), why: LoginWhy { kind: kind.to_string(), code: code.to_string(), status: one.whole_at("status").or(0), at_ms: one.whole_at("at_ms")? } })
+    }
+    Some(move out)
+}
+
+fn load(folder: str) -> Option<Vec<Record>>
+    needs Alloc, Fs
+{
+    let found = (try read_secret(folder, FILE, MOST_FILE)).ok()?
+    match found {
+        None => Some([])
+        Some(text) => read_records(text)
+    }
+}
+
+pub fn why_dropped(folder: str, key: str) -> LoginWhy
+    needs Alloc, Fs
+{
+    let all = load(folder) else { return LoginWhy {} }
+    for r in all { if r.key == key { return r.why.clone() } }
+    LoginWhy {}
+}
+
+pub fn note_drop(folder: str, key: str, why: Option<LoginWhy>)
+    needs Alloc, Fs
+{
+    var all = load(folder) else { return }
+    let before = all.len
+    all.retain(|r| r.key != key)
+    if why is None && all.len == before { return }
+    if why is Some(w) { all.push(Record { key: key.to_string(), why: w.clone() }) }
+    while all.len > MOST_RECORDS { let _ = all.remove(0) }
+    var text: String = "\{\"version\":1,\"dropped\":["
+    for (i, r) in all.iter().enumerate() {
+        if i > 0 { text.push(',') }
+        let code = if r.why.code.is_empty() { "null" } else { quoted(cut(r.why.code, MOST_CODE)) }
+        text.push_str("\{\"key\":{quoted(r.key)},\"kind\":{quoted(r.why.kind)},\"code\":{code},\"status\":{r.why.status},\"at_ms\":{r.why.at_ms}\}")
+    }
+    text.push_str("]\}")
+    let _ = try write_secret(folder, FILE, text)
+}
+
+fn plain_code(code: str) -> str from code {
+    if code.bytes().iter().all(|b| b.is_alnum() || b == b'_' || b == b'-' || b == b'.') { code } else { "" }
+}
+
+fn quoted_words(text: str) -> String
+    needs Alloc
+{
+    let safe = inline_safe(text.replace("\\", "\\\\").replace("\"", "\\\""))
+    let short = cut(safe, MOST_SAID)
+    if short.is_empty() { "" } else { "\"{short}\"" }
+}
+
+pub fn refusal_words(name: str, which: str, why: LoginWhy) -> String
+    needs Alloc
+{
+    let code = plain_code(why.code)
+    let said = quoted_words(why.said)
+    let inside: String = if !code.is_empty() && !said.is_empty() { "{code}: {said}" } else { "{code}{said}" }
+    let start: String = "{cut(inline_safe(name), 160)} refused the {which} login"
+    if inside.is_empty() { start } else { "{start} ({inside})" }
+}
+
+pub fn cause(name: str, why: LoginWhy) -> String
+    needs Alloc
+{
+    match why.kind.as_str() {
+        "login_refused" => refusal_words(name, "saved", why)
+        "refresh_refused" => {
+            let code = plain_code(why.code)
+            let odd = why.status != 0 && why.status != USUAL_STATUS
+            let detail: String = if odd && !code.is_empty() { " (HTTP {why.status}, {code})" } else if odd { " (HTTP {why.status})" } else if !code.is_empty() { " ({code})" } else { "" }
+            "The sign-in server refused to renew the saved login{detail}"
+        }
+        "more_scopes" => "{cut(inline_safe(name), 160)} asks for more access"
+        _ => ""
+    }
+}
+
+pub fn error_text(name: str, why: LoginWhy, zone: Zone) -> String
+    needs Alloc
+{
+    let what = cause(name, why)
+    if what.is_empty() { return "" }
+    if why.at_ms == 0 || why.kind == "login_refused" { return "{what}." }
+    let at = Time { seconds: why.at_ms.div_floor(1000), nanos: 0 }
+    let day = at.format("%d", zone)
+    let when: String = "{at.format("%b", zone)} {day.strip_prefix("0").or(day)} at {at.format("%H:%M", zone)}"
+    if why.kind == "more_scopes" { "{cut(inline_safe(name), 160)} has asked for more access since {when}." } else { "{what} on {when}." }
+}
+
+pub fn row_words(kind: str) -> str {
+    match kind {
+        "login_refused" => "login refused"
+        "refresh_refused" => "renewal refused"
+        "more_scopes" => "more access needed"
+        _ => ""
+    }
+}
+
+test "why a login is gone is kept, replaced and cleared" {
+    Fs.with_temporary_dir(|folder| {
+        Fs.set_mode(folder, 0o700)?
+        let one = digest("a", "https://a.example", "")
+        let two = digest("b", "https://a.example", "")
+        note_drop(folder, one, Some(LoginWhy { kind: "refresh_refused", code: "invalid_grant", status: 400, at_ms: 10 }))
+        note_drop(folder, two, Some(LoginWhy { kind: "login_refused", said: "never kept", status: 401, at_ms: 20 }))
+        note_drop(folder, one, Some(LoginWhy { kind: "refresh_refused", code: "invalid_client", status: 401, at_ms: 30 }))
+        expect why_dropped(folder, one).code == "invalid_client" && why_dropped(folder, two).said == ""
+        expect Fs.info("{folder}/{FILE}")?.mode & 0o777 == 0o600
+        note_drop(folder, one, None)
+        expect why_dropped(folder, one) == LoginWhy {} && why_dropped(folder, two).status == 401
+        write_secret(folder, FILE, "\{\"version\":2,\"dropped\":[]\}")?
+        note_drop(folder, one, Some(LoginWhy { kind: "login_refused", at_ms: 1 }))
+        expect read_secret(folder, FILE, 1000)? == Some("\{\"version\":2,\"dropped\":[]\}")
+    })?
+}
+
+test "the words say what happened" {
+    let zone = Zone.utc()
+    let full = LoginWhy { kind: "login_refused", code: "invalid_token", said: "No \"x\"", status: 401 }
+    expect refusal_words("f", "saved", full) == "f refused the saved login (invalid_token: \"No \\\"x\\\"\")"
+    expect refusal_words("f", "new", LoginWhy { code: "a b" }) == "f refused the new login"
+    expect error_text("f", LoginWhy { kind: "refresh_refused", code: "invalid_grant", status: 400, at_ms: 1765000000000 }, zone) == "The sign-in server refused to renew the saved login (invalid_grant) on Dec 6 at 05:46."
+    expect cause("f", LoginWhy { kind: "refresh_refused", code: "invalid_client", status: 401 }) == "The sign-in server refused to renew the saved login (HTTP 401, invalid_client)"
+    expect error_text("f", LoginWhy { kind: "more_scopes", at_ms: 1765000000000 }, zone) == "f has asked for more access since Dec 6 at 05:46."
+}

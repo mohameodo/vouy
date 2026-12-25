@@ -1,0 +1,95 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, refused}
+use std.os.IoError
+use std.path.join
+use tools.files.arguments.{BadCall, EDIT_SCHEMA, edit_call, tidy}
+use tools.files.change.{change_file, need_of, preflight_of, stamp_for}
+use tools.files.target.test_context
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "edit_file"
+        description: "Edit an existing file. Pass old_string and new_string for one replacement (set replace_all=true to replace every match), or pass edits=[\{old_string, new_string\}, ...] to apply several non-overlapping replacements to the same file atomically in one call."
+        schema: EDIT_SCHEMA.to_string()
+        title: "Editing"
+        kind: "edit"
+    }
+}
+
+pub fn tidied(arguments: str) -> String
+    needs Alloc
+{
+    tidy("edit_file", arguments)
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs
+{
+    let call = edit_call(arguments) else { return Nothing }
+    need_of(context, call)
+}
+
+pub fn preflight(context: ToolContext, arguments: str) -> Option<ToolOutput>
+    needs Alloc, Fs
+{
+    let call = edit_call(arguments) catch { Refused(text) => return Some(refused(text)) }
+    preflight_of(context, call)
+}
+
+pub fn stamp(context: ToolContext, arguments: str) -> Option<String>
+    needs Alloc, Fs
+{
+    let call = edit_call(arguments) else { return None }
+    stamp_for(context, call)
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Rand
+{
+    let call = edit_call(arguments) catch { Refused(text) => return refused(text) }
+    change_file(context, call)
+}
+
+test "several edits change a file at once or not at all" {
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        let path = join(context.workspace, "a")
+        Fs.write_text(path, "one\ntwo\ntwo\n")?
+        let bad = run(context, r#"{"path":"a","edits":[{"old_string":"one","new_string":"1"},{"old_string":"two","new_string":"2"}]}"#)
+        expect bad.failed && bad.text.contains("found 2 occurrences, on lines 2, 3") && Fs.read_text(path)? == "one\ntwo\ntwo\n"
+        expect preflight(context, r#"{"path":"a","old_string":"two","new_string":"2"}"#) is Some(o) && o.failed
+        let good = run(context, r#"{"path":"a","edits":[{"old_string":"one","new_string":"1"},{"old_string":"two","new_string":"2","replace_all":true}]}"#)
+        expect good.text == "edited a (6 bytes)" && Fs.read_text(path)? == "1\n2\n2\n"
+        expect good.changes[0].before == Some("one\ntwo\ntwo\n".to_string())
+        expect need(context, r#"{"path":"none","old_string":"a","new_string":"b"}"#) == Need.WriteFile { path: join(context.workspace, "none") }
+    })?
+}
+
+test "a hint outside the workspace shows no lines of the file" {
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        Fs.write_text(join(dir, "secret"), "password = 12345\n")?
+        let text = run(context, r#"{"path":"../secret","old_string":"password = 1234x","new_string":"b"}"#).text.clone()
+        expect text.contains("not found") && !text.contains("12345")
+    })?
+}
+
+test "a file that changed while the user was asked is left alone" {
+    Fs.with_temporary_dir(|dir| {
+        var context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        let path = join(context.workspace, "a")
+        Fs.write_text(path, "one two")?
+        let call = r#"{"path":"a","old_string":"one","new_string":"1"}"#
+        context.approved_stamp = stamp(context, call)
+        expect context.approved_stamp is Some(_)
+        Fs.write_text(path, "one three")?
+        let late = run(context, call)
+        expect late.failed && late.text.contains("the file changed after preview") && Fs.read_text(path)? == "one three"
+        context.approved_stamp = stamp(context, call)
+        expect run(context, call).text == "edited a (7 bytes)"
+    })?
+}

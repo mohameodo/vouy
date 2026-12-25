@@ -1,0 +1,96 @@
+use acp.cell.Cell
+use agent.route.{Keys, Route, ask_model}
+use agent.model.Book
+use core.conversation.{Item, ModelRequest, ToolCall}
+use core.toolkit.Need
+use permissions.ask.Held
+use permissions.evidence.{PriorResult, ReviewAction, ReviewJob}
+use permissions.reviewer.{Outcome, ReviewTurn, review_in_turn}
+use std.task.Cancelled
+
+const MOST_RESULTS: usize = 8
+
+pub struct ReviewBench {
+    pub turn: ReviewTurn = ReviewTurn {}
+    pub outcome: Outcome = Outcome.Stopped(Held.NoReviewer)
+}
+
+pub service Reviews {
+    fn judge(call: ToolCall, need: Need, shell: str, reads_startup: bool, schema: str)
+        needs Net, Env
+        fails Cancelled
+    fn outcome() -> Outcome
+        needs Alloc
+}
+
+pub struct Panel {
+    pub bench: view Cell<ReviewBench>
+    pub route: view Route
+    pub model: str
+}
+
+fn action_of(call: ToolCall, need: Need, shell: str, reads_startup: bool, schema: str) -> ReviewAction
+    needs Alloc
+{
+    match need {
+        RunCommand { command, folder } => Command { command: command.clone(), folder: folder.clone(), background: false, shell: shell.to_string(), startup_files: reads_startup }
+        _ => ReviewAction.Tool { tool: call.name.clone(), arguments: call.arguments.clone(), schema: if schema.is_empty() { None } else { Some(schema.to_string()) }, from_server: false }
+    }
+}
+
+fn words_of(items: [Item]) -> Vec<String>
+    needs Alloc
+{
+    var words: Vec<String> = []
+    for item in items { if item is User { text, .. } && !text.starts_with("<") { words.push(text.clone()) } }
+    words
+}
+
+fn results_of(items: [Item]) -> Vec<PriorResult>
+    needs Alloc
+{
+    var out: Vec<PriorResult> = []
+    for item in items { if item is Result { call_id, name, text, .. } { out.push(PriorResult { call_id: call_id.clone(), tool: name.clone(), text: text.clone() }) } }
+    while out.len > MOST_RESULTS { out.remove(0) }
+    out
+}
+
+pub fn review_panel(bench: view Cell<ReviewBench>, route: view Route, model: str) -> Panel from (bench, route, model) { Panel { bench, route, model } }
+
+fn told_once(request: ModelRequest) -> ModelRequest
+    needs Alloc
+{
+    var out = request.clone()
+    out.items = []
+    for item in request.items { if !(item is Call(_)) && !(item is Result { .. }) { out.items.push(item.clone()) } }
+    out
+}
+
+impl Reviews for Panel {
+    fn judge(self, call: ToolCall, need: Need, shell: str, reads_startup: bool, schema: str)
+        needs Alloc, Book, Io, Keys, Net, Env
+        fails Cancelled
+    {
+        let items = Book.items()
+        let job = ReviewJob {
+            model: self.model.to_string(),
+            call: call.clone(),
+            action: action_of(call, need, shell, reads_startup, schema),
+            words: words_of(items),
+            results: results_of(items)
+        }
+        var turn = self.bench.with(|mut b| replace(mut b.turn, ReviewTurn {}))
+        let route = self.route
+        let result = try review_in_turn(mut turn, job, |request: ModelRequest| ask_model(route, told_once(request))?)
+        self.bench.with(|mut b| {
+            b.turn = move turn
+            if result is Ok(outcome) { b.outcome = outcome.clone() }
+        })
+        if result is Err(_) { fail Cancelled {} }
+    }
+    fn outcome(self) -> Outcome
+        needs Alloc, Io
+    {
+        self.bench.look(|b| b.outcome.clone())
+    }
+}

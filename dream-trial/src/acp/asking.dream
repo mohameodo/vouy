@@ -1,0 +1,325 @@
+use acp.cell.Cell
+use acp.client.{Client, Reply}
+use acp.prompt.{Frame, Hall, Job, Work, drive}
+use acp.server.{Place, provider_json, rules_of}
+use acp.wire.Wire
+use agent.compaction.summary_text
+use agent.context
+use agent.record_store.saved_records
+use agent.route.{Keys, open_route}
+use agent.talk
+use agent.talk.Talk
+use agent.turn.{TurnEnd, TurnJob}
+use cli.ask.{AskEnd, AskJob, AskWatch}
+use config.access.has_key
+use config.options.first_choice
+use config.settings.{is_built_in, load_settings, no_model_message}
+use core.conversation.Picture
+use core.toolkit.ToolContext
+use json.tree.{Tree, read_tree}
+use mcp.hub
+use mcp.hub.SessionSetup
+use mcp.post.new_hub
+use permissions.decide.Policy
+use permissions.rules.{Mode, Rule}
+use process.desk.Shells
+use session.files.StoreTrouble
+use session.journal
+use session.replay.{items_of, restore}
+use session.store.{Host, Store}
+use std.checksum.to_base64
+use std.os.IoError
+use std.task.{Cancelled, Channel}
+use tools.files.picture.media_type
+use tools.registry.{behind_names, front_names}
+use tools.web.pages.PageCache
+
+const READ_ONLY: [str] = ["edit", "bash", "shell", "terminal", "monitor", "subagent", "install_skill", "ask_user_question", "mcp_*"]
+
+struct Seen {
+    blocked: bool = false
+    steps: i64 = 0
+    spoke: bool = false
+}
+
+struct ToPrinter { seen: view Cell<Seen> }
+
+fn first_of(tree: Tree, names: [str]) -> String
+    needs Alloc
+{
+    for name in names { if tree.text_at(name) is Some(text) { return text.to_string() } }
+    ""
+}
+
+pub fn activity(name: str, arguments: str) -> (String, String)
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { Tree.Nothing }
+    let path = first_of(tree, ["path", "file_path"])
+    let verb: str = match name {
+        "read_file" => "Reading"
+        "edit_file" => "Editing"
+        "write_file" => "Writing"
+        "glob_files" => "Matching"
+        "grep_files" => "Searching"
+        "web_fetch" => "Fetching"
+        "shell" => "Running"
+        "read_tool_result" => return ("Opening earlier tool call", "earlier tool call")
+        "update_plan" => return ("Planning plan", "")
+        "toolbox" => return ("Using a skill or tool", "")
+        "subagent" => return ("Using a subagent", "")
+        other => return if other.starts_with("mcp_") { ("Using {other}", "") } else { ("Trying a tool vouy doesn't have: {other}", "") }
+    }
+    let target: String = match name {
+        "glob_files" | "grep_files" => first_of(tree, ["pattern", "query"])
+        "web_fetch" => first_of(tree, ["url"])
+        "shell" => first_of(tree, ["command"])
+        _ => path
+    }
+    ("{verb} {target}", target.clone())
+}
+
+fn start_tool(seen: Cell<Seen>, update: Tree)
+    needs Alloc, Io, AskWatch
+{
+        let name = update.text_at("name").or("")
+        if name == "ask_user_question" { return }
+        let arguments: String = if update.get("rawInput") is Some(input) { input.compact() } else { "\{\}" }
+        let (title, target) = activity(name, arguments)
+        seen.with(|mut s| {
+            s.steps += 1
+            s.spoke = false
+        })
+        AskWatch.tool_started(update.text_at("toolCallId").or(""), name, title, target, arguments)
+}
+
+fn text_of(update: Tree) -> String
+    needs Alloc
+{
+    let content = update.get("content") else { return "" }
+    if content.text_at("text") is Some(text) { return text.to_string() }
+    var out: String = ""
+    if content is Items(parts) {
+        for part in parts { if part.get("content") is Some(inner) && inner.text_at("text") is Some(text) { out.push_str(text) } }
+    }
+    out
+}
+
+impl Client for ToPrinter {
+    fn request(self, method: str, params: str) -> Reply
+        needs Alloc, Io, AskWatch
+    {
+        let tree = read_tree(params) else { return Reply.Closed }
+        let call = tree.get("toolCall") else { return Reply.Closed }
+        if call.get("_meta") is Some(_) { return Reply.Error("\{\"code\":-32601,\"message\":\"no person\"\}") }
+        let name = call.text_at("name").or("")
+        let arguments: String = if call.get("rawInput") is Some(input) { input.compact() } else { "\{\}" }
+        let (title, _) = activity(name, arguments)
+        self.seen.with(|mut s| s.blocked = true)
+        AskWatch.blocked(call.text_at("toolCallId").or(""), name, title, arguments)
+        Reply.Closed
+    }
+    fn notify(self, method: str, params: str)
+        needs Alloc
+    {}
+    fn update(self, session: str, update: str)
+        needs Alloc, Io, Err, AskWatch
+    {
+        let tree = read_tree(update) else { return }
+        match tree.text_at("sessionUpdate").or("") {
+            "agent_message_chunk" => {
+                let text = text_of(tree)
+                self.seen.with(|mut s| s.spoke = !text.is_empty())
+                AskWatch.text(text)
+            }
+            "tool_call" => start_tool(self.seen, tree)
+            "tool_call_update" => {
+                let status = tree.text_at("status").or("")
+                if status == "completed" || status == "failed" { AskWatch.tool_ended(tree.text_at("toolCallId").or(""), status, text_of(tree)) }
+            }
+            "notice" => {
+                let text = tree.text_at("title").or("")
+                if text.starts_with("The reply reached ") || text.starts_with("The model stopped ") { Err.println(text) } else { AskWatch.notice("system", if tree.text_at("severity") == Some("warning") { "warning" } else { "neutral" }, text) }
+            }
+            "session_info_update" => {
+                if tree.get("_meta") is Some(meta) && meta.get("vouy") is Some(own) && own.get("modelResponseRecovery") is Some(note) && note.text_at("message") is Some(text) { AskWatch.notice("system", "neutral", text) }
+            }
+            _ => {}
+        }
+    }
+    fn wants_notices(self) -> bool { true }
+}
+
+fn stopped(code: i32, error: str, message: str) -> AskEnd
+    needs Alloc
+{
+    AskEnd { exit_code: code, error: error.to_string(), message: message.to_string() }
+}
+
+fn load_file(path: str) -> Vec<u8>
+    needs Alloc, Fs
+    fails IoError
+{
+    let file = Fs.open(path)?
+    defer Fs.close(move file)
+    var bytes: Vec<u8> = []
+    while Fs.read_more(file, mut bytes)? > 0 {}
+    bytes
+}
+
+fn load_pictures(paths: [String]) -> Option<Vec<Picture>>
+    needs Alloc, Fs
+{
+    var all: Vec<Picture> = []
+    for path in paths {
+        let bytes = load_file(path) else { return None }
+        all.push(Picture { media_type: media_type(bytes)?.to_string(), base64: to_base64(bytes) })
+    }
+    Some(move all)
+}
+
+fn limits(settings: view Vec<Rule>, read_only: bool) -> Vec<Rule>
+    needs Alloc
+{
+    var rules: Vec<Rule> = []
+    for rule in settings { rules.push(rule.clone()) }
+    if read_only { for name in READ_ONLY { rules.push(Rule { permission: name.to_string(), pattern: "*", action: Deny }) } }
+    rules
+}
+
+fn open_talk(ask: AskJob, place: Place, provider: str, model: str) -> Talk
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    if !ask.save { return Talk { title_asked: true } }
+    let store = Store.at(place.home.home, place.pid)
+    if ask.resume is Some(id) {
+        let session = store.open(id, Host.Ask)?
+        let history = restore(session)?
+        let shown: Option<String> = match history.summary { Some(saved) => Some(summary_text(saved.text)), None => None }
+        let items = items_of(history, provider, model, match shown { Some(text) => Some(text.as_str()), None => None })
+        let starts = talk.find_starts(items, history)
+        let records = saved_records(session)
+        let summary: Option<String> = match history.summary { Some(saved) => Some(saved.text.clone()), None => None }
+        return Talk { session: Some(move session), move items, move starts, move records, move summary, title_asked: true }
+    }
+    Talk { session: Some(store.create(ask.workspace, Host.Ask)?) }
+}
+
+fn whole(count: Option<u64>) -> Option<i64> { Some(count? as i64) }
+
+pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
+    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, AskWatch, Err
+    fails Cancelled
+{
+    let settings = load_settings(place.home, ask.workspace) catch { e => return stopped(1, "InvalidSettings", "{e}") }
+    for note in settings.notes { Err.println("vouy: {note}") }
+    if settings.refused is Some(text) { return stopped(1, "InvalidSettings", text) }
+    let provider: String = match ask.provider { Some(name) => name.clone(), None => settings.provider.clone() }
+    let connection = settings.connection(provider) else {
+        if !is_built_in(provider) { return stopped(2, "InvalidAskArgs", "unknown provider {provider}; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.vouy/settings.json or an installed mod") }
+        return stopped(1, "MissingCredentials", "The provider {provider} is not in this engine yet. Use a connection from ~/.vouy/settings.json.")
+    }
+    let first = first_choice(settings)
+    let model: String = if ask.model is Some(name) { name.clone() } else if first is Some(choice) { choice.model.clone() } else { return stopped(1, "MissingModel", no_model_message(provider)) }
+    if ask.effort is Some(effort) && !connection.effort_names(model).contains(effort) { return stopped(2, "InvalidAskArgs", "Reasoning effort is unavailable for the active model") }
+    if !has_key(connection) { return stopped(1, "MissingCredentials", "Configured provider authentication is unavailable") }
+    let effort: String = if ask.effort is Some(own) { own.clone() } else if first is Some(choice) { choice.effort.clone() } else { "auto" }
+    let mode = Mode.read(if ask.permission is Some(own) { own } else if first is Some(choice) { choice.mode } else { "auto" }).or(Mode.Auto)
+    let route = open_route(settings, place.home.root, provider, model, effort, place.trust_problem) catch { e => return stopped(1, "MissingCredentials", "{e}") }
+    let saved_rules = rules_of(settings) catch { No { message, .. } => return stopped(1, "InvalidSettings", message) }
+    let read_only = Env.get("VOUY_READ_ONLY") == Some("1")
+    let policy = Policy { mode, rules: limits(saved_rules, read_only), can_ask: true }
+    let hall = Hall { wire: Wire.open(), talk: Cell.of(Talk {}), events: Channel.new(4), policy: Cell.of(move policy), frame: Cell.of(Frame {}), hub: new_hub() }
+    let opened = open_talk(ask, place, provider, model) catch {
+        NotFound => return stopped(1, "SessionNotFound", "session not found")
+        Busy { .. } => return stopped(1, "SessionBusy", "session is busy")
+        e => return stopped(1, "SessionFailed", "{e}")
+    }
+    hall.talk.with(|mut t| {
+        t = move opened
+        t.connection = provider.clone()
+        t.model = model.clone()
+        t.provider = provider_json(settings, provider)
+        if t.session is Some(mut session) { journal.set_prefs(mut session, t.provider, model, effort, false) else {} }
+    })
+    defer hall.talk.with(|mut t| talk.close(mut t))
+    let pictures = load_pictures(ask.pictures) else { return stopped(1, "InvalidImage", "an image could not be read") }
+    let id: String = hall.talk.look(|t| if t.session is Some(session) { session.id.clone() } else { "" })
+    let resumed = ask.resume is Some(_)
+    let greeting = !ask.bare && context.is_greeting(ask.prompt, hall.talk.look(|t| t.items.iter().any(|i| i is Call(_))), !pictures.is_empty(), resumed)
+    if mode == Full { Err.println("Full access enabled: vouy permission checks disabled") }
+    AskWatch.started(id, model, provider)
+    let started = hall.talk.with(|mut t| try talk.begin(mut t, ask.prompt, pictures.clone()))
+    if started is Err(e) { return stopped(1, "SessionFailed", "The prompt could not be saved: {e}") }
+    let seen: Cell<Seen> = Cell.of(Seen {})
+    provide Client = ToPrinter { seen }
+    let servers = Io.spawn(|| hub.keep(hall.hub, place.home.root, "0.0.20")?)
+    defer {
+        Io.cancel(servers)
+        Io.wait(move servers) else {}
+    }
+    if !ask.bare {
+        var reserved: Vec<String> = []
+        for name in front_names() { reserved.push(name.to_string()) }
+        for name in behind_names() { reserved.push(name.to_string()) }
+        hub.open_session(hall.hub, SessionSetup { session: id.clone(), workspace: ask.workspace.clone(), home: place.home.root.clone(), user_home: place.home.home.clone(), servers: "", move reserved }) else {}
+    }
+    defer hub.close_session(hall.hub, id)
+    let root = place.home.root
+    let turn = TurnJob {
+        session: id.clone(),
+        greeting,
+        most_steps: settings.max_agent_steps,
+        asks_served: route.asks_served,
+        window: route.window,
+        context: ToolContext {
+            workspace: ask.workspace.clone(), folder: ask.workspace.clone(), home: place.home.home.clone(), data_folder: root.clone(),
+            session_folder: if id.is_empty() { "" } else { "{root}/sessions/v2/{id}" }, session_id: id.clone(), call_id: ""
+        }
+    }
+    let job = Job {
+        id: "", session: id.clone(), text: ask.prompt.clone(), pictures: pictures.clone(), move route, model: model.clone(), effort: effort.clone(), mode,
+        instructions: "", client: "", terminal: true, host: [], guarded: ["{root}/hook-trust.json", "{root}/control"], most_result: settings.max_tool_result_bytes,
+        home: place.home.home.clone(), root: root.clone(), workspace: ask.workspace.clone(), percent: settings.auto_compact_percent as u64,
+        titles: ask.save && settings.switch("session_titles"), system: ask.system.clone(), bare: ask.bare, work: Work.Compact
+    }
+    let ended = try drive(hall, job, turn)
+    let (blocked, steps, spoke) = seen.look(|s| (s.blocked, s.steps, s.spoke))
+    Shells.close_owner(id)
+    var end = AskEnd { model: model.clone(), session: id.clone(), steps }
+    match ended {
+        Ok(Stopped { stop, usage, dropped }) => {
+            hall.talk.with(|mut t| if dropped { talk.drop_turn(mut t) } else { talk.finish(mut t, usage) })
+            end.input_tokens = whole(usage.input)
+            end.output_tokens = whole(usage.output)
+            end.cache_read_tokens = whole(usage.cached_input)
+            end.cache_write_tokens = whole(usage.cache_write)
+            if dropped {
+                end.exit_code = 1
+                end.message = hall.talk.look(|t| t.fault.clone())
+            } else if stop is EndTurn && !spoke && steps > 0 {
+                Err.print("Done.")
+            }
+        }
+        Ok(Failed) => {
+            end.exit_code = 1
+            end.error = hall.talk.with(|mut t| {
+                talk.drop_turn(mut t)
+                t.fault.clone()
+            })
+            end.message = end.error.clone()
+        }
+        Err(_) => {
+            hall.talk.with(|mut t| talk.stop_turn(mut t))
+            end.exit_code = 1
+            if blocked { end.error = "NonInteractivePermissionRequired" } else { end.interrupted = true }
+        }
+    }
+    move end
+}
+
+test "a call is told in plain words" {
+    expect activity("shell", "\{\"action\":\"run\",\"command\":\"ls\"\}") == ("Running ls", "ls")
+    expect activity("nope", "\{\}").0 == "Trying a tool vouy doesn't have: nope"
+}

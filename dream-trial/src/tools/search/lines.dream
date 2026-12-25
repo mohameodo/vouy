@@ -1,0 +1,126 @@
+const MOST_DISTANCE: usize = 2000
+
+@derive(Clone, Eq, Debug)
+pub enum Change {
+    Same
+    Removed
+    Added
+}
+
+pub struct Step {
+    pub change: Change
+    pub before: usize
+    pub after: usize
+}
+
+pub fn compare(a: [str], b: [str]) -> Vec<Step>
+    needs Alloc
+{
+    var head = 0usize
+    while head < a.len && head < b.len && a[head] == b[head] { head += 1 }
+    var tail = 0usize
+    while tail < a.len - head && tail < b.len - head && a[a.len - 1 - tail] == b[b.len - 1 - tail] { tail += 1 }
+    var steps: Vec<Step> = []
+    for i in 0..head { steps.push(Step { change: Same, before: i, after: i }) }
+    compare_middle(a[head..a.len - tail], b[head..b.len - tail], head, mut steps)
+    for i in 0..tail { steps.push(Step { change: Same, before: a.len - tail + i, after: b.len - tail + i }) }
+    steps
+}
+
+fn compare_middle(a: [str], b: [str], base: usize, mut steps: Vec<Step>)
+    needs Alloc
+{
+    if a.len == 0 && b.len == 0 { return }
+    let most = min(a.len + b.len, MOST_DISTANCE)
+    let zero = most + 1
+    var reach: Vec<u32> = []
+    reach.resize(2 * most + 3, 0)
+    var trail: Vec<Vec<u32>> = []
+    var distance: Option<usize> = None
+    for d in 0..most + 1 {
+        var side = 0
+        while side <= d {
+            let at = zero + 2 * side - d
+            var x = if side == 0 || side != d && reach[at - 1] < reach[at + 1] { reach[at + 1] as usize } else { reach[at - 1] as usize + 1 }
+            if x + zero >= at {
+                var y = x + zero - at
+                while x < a.len && y < b.len && a[x] == b[y] {
+                    x += 1
+                    y += 1
+                }
+                reach[at] = x as u32
+                if x >= a.len && y >= b.len {
+                    distance = Some(d)
+                    break
+                }
+            } else {
+                reach[at] = x as u32
+            }
+            side += 1
+        }
+        trail.push(reach[zero - d..zero + d + 1].to_vec())
+        if distance is Some(_) { break }
+    }
+    let found = distance else {
+        for i in 0..a.len { steps.push(Step { change: Removed, before: base + i, after: base }) }
+        for j in 0..b.len { steps.push(Step { change: Added, before: base + a.len, after: base + j }) }
+        return
+    }
+    var backward: Vec<Step> = []
+    var x = a.len
+    var y = b.len
+    var d = found
+    while d > 0 {
+        let row = trail[d - 1]
+        let place = x + d - y
+        let down = place == 0 || place != 2 * d && row[place - 2] < row[place]
+        let from_x = (if down { row[place] } else { row[place - 2] }) as usize
+        let from_y = if down { from_x + d - place - 1 } else { from_x + d + 1 - place }
+        while x > from_x && y > from_y {
+            x -= 1
+            y -= 1
+            backward.push(Step { change: Same, before: base + x, after: base + y })
+        }
+        if down { y -= 1 } else { x -= 1 }
+        backward.push(Step { change: if down { Added } else { Removed }, before: base + x, after: base + y })
+        d -= 1
+    }
+    while x > 0 && y > 0 {
+        x -= 1
+        y -= 1
+        backward.push(Step { change: Same, before: base + x, after: base + y })
+    }
+    backward.reverse()
+    steps.append(mut backward)
+}
+
+fn edits(a: [str], b: [str]) -> usize
+    needs Alloc
+{
+    let steps = compare(a, b)
+    var rebuilt: Vec<str> = []
+    var passed = 0usize
+    var count = 0usize
+    for step in steps {
+        if step.change != Added { passed += 1 }
+        if step.change != Removed { rebuilt.push(b[step.after]) }
+        if step.change != Same { count += 1 }
+    }
+    if passed != a.len || rebuilt != b { panic("the steps do not rebuild the text") }
+    count
+}
+
+test "steps rebuild the second text and are few" {
+    expect edits(["a", "b", "c", "a", "b", "b", "a"], ["c", "b", "a", "b", "a", "c"]) == 5
+    expect edits([], ["x", "y"]) == 2
+    expect edits(["x", "y"], []) == 2
+    expect edits(["same", "same"], ["same", "same"]) == 0
+    expect edits(["1", "2", "3", "4", "5"], ["1", "two", "3", "4", "five", "6"]) == 5
+    expect edits([], []) == 0
+}
+
+test "any two texts can be compared"(a: str, b: str) {
+    let left: Vec<str> = a.split("a").collect()
+    let right: Vec<str> = b.split("a").collect()
+    expect edits(left, right) <= left.len + right.len
+}

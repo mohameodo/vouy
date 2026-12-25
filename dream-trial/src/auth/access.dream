@@ -1,0 +1,146 @@
+use auth.fault.AuthError
+use auth.google.{SIGN_IN_AGAIN, SIGN_IN_DAMAGED, open_account, revoke_google}
+use auth.google_store.load_record
+use auth.revocations.{Claimed, Source, Tokens, claim, forget, release}
+use auth.subscription.{Freshness, Plan, load, open_session, revoke}
+use auth.web.Web
+use auth.woozlit.{load_login, open_login, revoke_woozlit}
+use auth.fake.{Asked, FakeWeb}
+use auth.revocations.keep
+use auth.storage.open_folder
+use auth.web.WebAnswer
+use std.path.join
+use std.os.FakeEnv
+
+@derive(Clone, Debug, Eq)
+pub enum Login { Codex, Grok, Google, Woozlit }
+
+@derive(Clone, Debug, Eq)
+pub struct Pass {
+    pub token: String
+    pub account: String
+    pub expires_at_ms: i64
+    pub team_slug: String = ""
+}
+
+impl Login {
+    pub fn label(self) -> str {
+        match self {
+            Codex => "Codex"
+            Grok => "Grok"
+            Google => "Google"
+            Woozlit => "Woozlit"
+        }
+    }
+
+    pub fn source(self) -> Source {
+        match self {
+            Codex => Source.Codex
+            Grok => Source.Grok
+            Google => Source.Google
+            Woozlit => Source.Woozlit
+        }
+    }
+
+    pub fn advice(self, why: AuthError) -> String
+        needs Alloc
+    {
+        if self == Google && why == SignInAgain { return SIGN_IN_AGAIN.to_string() }
+        if self == Google && why == SessionDamaged { return SIGN_IN_DAMAGED.to_string() }
+        why.advice(self.label())
+    }
+}
+
+pub fn open_pass(login: Login, folder: str, how: Freshness = IfNeeded) -> Option<Pass>
+    needs Web, Env, Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    match login {
+        Codex | Grok => {
+            let session = open_session(if login == Codex { Plan.Codex } else { Plan.Grok }, folder, how)? else { return None }
+            Some(Pass { token: session.access_token.clone(), account: session.account_id.clone(), expires_at_ms: session.expires_at_ms })
+        }
+        Google => {
+            let account = open_account(folder, how)? else { return None }
+            Some(Pass { token: account.access_token.clone(), account: account.email.clone(), expires_at_ms: account.access_ends_s.checked_mul(1000) else { i64.MAX } })
+        }
+        Woozlit => {
+            let found = open_login(folder, how)? else { return None }
+            Some(Pass { token: found.access_token.clone(), account: found.team_id.clone(), expires_at_ms: found.expires_at_ms, team_slug: found.team_slug.clone() })
+        }
+    }
+}
+
+pub fn has_login(login: Login, folder: str) -> bool
+    needs Fs, Alloc
+{
+    match login {
+        Codex => try load(Codex, folder) is Ok(Some(_))
+        Grok => try load(Grok, folder) is Ok(Some(_))
+        Google => try load_record(folder) is Ok(Some(_))
+        Woozlit => try load_login(folder) is Ok(Some(_))
+    }
+}
+
+pub fn send_kept(login: Login, folder: str) -> Option<Claimed>
+    needs Web, Env, Fs, Io, Clock, Proc, Alloc
+{
+    let source = login.source()
+    let claimed = claim(folder, source)?
+    var gave_up = false
+    for tokens in claimed.tokens {
+        if gave_up {
+            release(folder, source, tokens.refresh_token, claimed.lease)
+            continue
+        }
+        match try revoke_one(login, tokens) {
+            Ok(_) => forget(folder, source, tokens.refresh_token)
+            Err(why) => {
+                if why == BadTestEndpoint || why == NotConfigured {
+                    forget(folder, source, tokens.refresh_token)
+                } else {
+                    release(folder, source, tokens.refresh_token, claimed.lease)
+                    gave_up = true
+                }
+            }
+        }
+    }
+    Some(move claimed)
+}
+
+fn revoke_one(login: Login, tokens: Tokens)
+    needs Web, Env, Alloc
+    fails AuthError
+{
+    match login {
+        Codex => revoke(Codex, tokens.refresh_token)?
+        Grok => revoke(Grok, tokens.refresh_token)?
+        Google => revoke_google(tokens.refresh_token)?
+        Woozlit => revoke_woozlit(tokens)?
+    }
+}
+
+test "sign-outs that were kept are sent later, and the first failure stops the rest" {
+    Fs.with_temporary_dir(|home| {
+        let folder = join(home, ".vouy")
+        open_folder(folder, true)?
+        for refresh in ["rt1", "rt2"] {
+            let lease = keep(folder, Source.Codex, Tokens { refresh_token: refresh.to_string() }).unwrap()
+            release(folder, Source.Codex, refresh, lease)
+        }
+        provide Env = FakeEnv { entries: [] }
+        var first = Asked {}
+        {
+            provide Web = FakeWeb { answers: [WebAnswer { status: 500 }], asked: mut first }
+            let _ = send_kept(Codex, folder)
+        }
+        expect first.count == 1
+        var second = Asked {}
+        {
+            provide Web = FakeWeb { answers: [WebAnswer { status: 200 }, WebAnswer { status: 200 }], asked: mut second }
+            let _ = send_kept(Codex, folder)
+            expect send_kept(Codex, folder) is None
+        }
+        expect second.count == 2 && second.text().contains("token=rt1&") && second.text().contains("token=rt2&")
+    })?
+}

@@ -1,0 +1,172 @@
+use core.conversation.{Picture, TokenUsage, ToolCall}
+use json.tree.{read_tree, quoted}
+use std.json.Writer
+
+pub fn agent_text(message: str, text: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":{quoted(message)},\"content\":\{\"type\":\"text\",\"text\":{quoted(text)}\}\}"
+}
+
+pub fn agent_thought(text: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":\{\"type\":\"text\",\"text\":{quoted(text)}\}\}"
+}
+
+pub fn user_text(message: str, text: str, steered: str = "") -> String
+    needs Alloc
+{
+    let meta: String = if steered.is_empty() { "" } else { ",\"_meta\":\{\"vouy\":\{\"steering\":\{\"requestId\":{steered}\}\}\}" }
+    "\{\"sessionUpdate\":\"user_message_chunk\",\"messageId\":{quoted(message)},\"content\":\{\"type\":\"text\",\"text\":{quoted(text)}\}{meta}\}"
+}
+
+pub fn user_picture(message: str, picture: Picture) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"user_message_chunk\",\"messageId\":{quoted(message)},\"content\":\{\"type\":\"image\",\"data\":{quoted(picture.base64)},\"mimeType\":{quoted(picture.media_type)}\}\}"
+}
+
+pub fn notice(severity: str, title: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"notice\",\"severity\":{quoted(severity)},\"title\":{quoted(title)}\}"
+}
+
+pub struct Card {
+    pub id: String
+    pub name: String
+    pub title: String
+    pub kind: String
+    pub input: String
+    pub internal: bool = false
+    pub server: String = ""
+    pub tool: String = ""
+}
+
+pub fn raw_input(arguments: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "\{\}" }
+    tree.compact()
+}
+
+pub fn tool_started(card: Card) -> String
+    needs Alloc
+{
+    let origin: String = if card.server.is_empty() { "" } else { ",\"mcp\":\{\"server\":{quoted(card.server)},\"tool\":{quoted(card.tool)}\}" }
+    "\{\"sessionUpdate\":\"tool_call\",\"toolCallId\":{quoted(card.id)},\"name\":{quoted(card.name)},\"title\":{quoted(card.title)},\"kind\":{quoted(card.kind)},\"status\":\"pending\",\"rawInput\":{raw_input(card.input)},\"_meta\":\{\"vouy\":\{\"toolCall\":\{\"internal\":{card.internal}{origin}\}\}\}\}"
+}
+
+fn text_content(text: str) -> String
+    needs Alloc
+{
+    "\{\"type\":\"content\",\"content\":\{\"type\":\"text\",\"text\":{quoted(text)}\}\}"
+}
+
+pub fn tool_running(id: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"status\":\"in_progress\"\}"
+}
+
+pub fn tool_output(id: str, text: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"content\":[{text_content(text)}]\}"
+}
+
+pub fn tool_ended(id: str, failed: bool, text: str, extra: str = "") -> String
+    needs Alloc
+{
+    let status = if failed { "failed" } else { "completed" }
+    let content: String = if text.is_empty() { "" } else { ",\"content\":[{text_content(text)}]" }
+    "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"status\":\"{status}\"{content}{extra}\}"
+}
+
+pub fn session_info(title: str, updated_at: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"session_info_update\",\"title\":{quoted(title)},\"updatedAt\":{quoted(updated_at)}\}"
+}
+
+pub fn commands(list: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":{list}\}"
+}
+
+pub fn usage_window(used: u64, size: u64) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"usage_update\",\"used\":{used},\"size\":{size}\}"
+}
+
+pub fn usage_object(usage: TokenUsage) -> String
+    needs Alloc
+{
+    var out: String = "\{"
+    for (name, value) in [("inputTokens", usage.input), ("outputTokens", usage.output), ("cacheReadTokens", usage.cached_input), ("cacheWriteTokens", usage.cache_write), ("reasoningTokens", usage.reasoning)] {
+        if value is Some(n) {
+            if out.len > 1 { out.push(',') }
+            out.push_str("\"{name}\":{n}")
+        }
+    }
+    out.push('\}')
+    move out
+}
+
+pub fn prompt_result(stop: str, usage: TokenUsage) -> String
+    needs Alloc
+{
+    "\{\"stopReason\":\"{stop}\",\"usage\":{usage_object(usage)}\}"
+}
+
+pub enum TextEnd { Empty, OpenLine, LineBreak, BlankLine }
+
+impl TextEnd {
+    pub fn after(self, text: str) -> TextEnd {
+        if text.is_empty() { return self }
+        let rest = text.trim_matches(|c| c == '\r' || c == '\n')
+        let tail = text.bytes()
+        var at = tail.len
+        var breaks = 0usize
+        while at > 0 && (tail[at - 1] == b'\n' || tail[at - 1] == b'\r') {
+            at -= 1
+            if tail[at] == b'\n' { breaks += 1 }
+        }
+        if rest.is_empty() {
+            if breaks == 0 { return self }
+            return match self {
+                Empty => TextEnd.Empty
+                OpenLine => if breaks == 1 { TextEnd.LineBreak } else { TextEnd.BlankLine }
+                _ => TextEnd.BlankLine
+            }
+        }
+        if breaks == 0 { TextEnd.OpenLine } else if breaks == 1 { TextEnd.LineBreak } else { TextEnd.BlankLine }
+    }
+    pub fn gap(self) -> str {
+        match self {
+            LineBreak => "\n"
+            OpenLine => "\n\n"
+            _ => ""
+        }
+    }
+}
+
+test "text ends decide the paragraph break" {
+    expect TextEnd.Empty.after("\n\n").gap() == ""
+    expect TextEnd.Empty.after("a").gap() == "\n\n"
+    expect TextEnd.Empty.after("a\r\n").gap() == "\n"
+    expect TextEnd.Empty.after("a").after("\n").gap() == "\n"
+    expect TextEnd.Empty.after("a\n").after("\n").gap() == ""
+    expect TextEnd.Empty.after("a\n\n").after("b").gap() == "\n\n"
+}
+
+test "updates are the shapes of the real engine" {
+    expect agent_text("m", "é\"") == "\{\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m\",\"content\":\{\"type\":\"text\",\"text\":\"é\\\"\"\}\}"
+    expect prompt_result("end_turn", TokenUsage {}) == "\{\"stopReason\":\"end_turn\",\"usage\":\{\}\}"
+    expect prompt_result("cancelled", TokenUsage { input: Some(3), reasoning: Some(1) }) == "\{\"stopReason\":\"cancelled\",\"usage\":\{\"inputTokens\":3,\"reasoningTokens\":1\}\}"
+    expect raw_input("nope") == "\{\}"
+    expect tool_ended("a", false, "ok") == "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"a\",\"status\":\"completed\",\"content\":[\{\"type\":\"content\",\"content\":\{\"type\":\"text\",\"text\":\"ok\"\}\}]\}"
+}

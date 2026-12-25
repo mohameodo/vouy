@@ -1,0 +1,305 @@
+use acp.client.Client
+use acp.host_tools.{HostTool, call_host_tool}
+use acp.updates.Card
+use agent.model.{Bench, Carried}
+use core.toolkit.{Need, Progress, ToolContext, ToolFace, ToolOutput, refused}
+use json.tree.read_tree
+use acp.servers.{ServerTool, Shelf}
+use mcp.hub
+use permissions.decide.hidden
+use process.desk.Shells
+use session.pages.CallFaces
+use skills.install
+use std.macros.{MacroError, Parser, Tokens}
+use std.task.Cancelled
+use tools.files.{edit_file, read_file, write_file}
+use tools.plan
+use tools.question
+use tools.result
+use tools.result.{Records, shorten}
+use tools.search.{diff_files, file_outline, find_symbol, folder_tree, git_history, glob_files, grep_files, json_query, regex_search}
+use tools.shell.shell
+use tools.toolbox
+use tools.toolbox.Toolbox
+use tools.web.fetch
+use tools.web.pages.PageCache
+
+macro tool_table(input: Tokens) -> Code
+    fails MacroError
+{
+    var faces = Code.empty()
+    var needs_of = Code.empty()
+    var runs = Code.empty()
+    var tidies = Code.empty()
+    var checks = Code.empty()
+    var stamps = Code.empty()
+    var front = Code.empty()
+    var behind = Code.empty()
+    var from = Parser.new(input)
+    while !from.is_empty() {
+        let name = from.ident()?.text
+        let home = Code.ident(from.ident()?.text)
+        let place = from.ident()?.text
+        let kind = from.ident()?.text
+        faces = faces + quote { $name => Some($home.face()), }
+        needs_of = needs_of + quote { $name => $home.need(context, arguments), }
+        runs = runs + if kind == "waits" { quote { $name => $home.run(context, arguments)?, } } else { quote { $name => $home.run(context, arguments), } }
+        if place == "front" { front = front + quote { $name, } }
+        if place == "behind" { behind = behind + quote { $name, } }
+        if kind == "checked" || kind == "stamped" {
+            tidies = tidies + quote { $name => $home.tidied(arguments), }
+            checks = checks + quote { $name => $home.preflight(context, arguments), }
+        }
+        if kind == "stamped" { stamps = stamps + quote { $name => $home.stamp(context, arguments), } }
+    }
+    quote {
+        pub fn front_names() -> Vec<str>
+            needs Alloc
+        {
+            [$front]
+        }
+        pub fn behind_names() -> Vec<str>
+            needs Alloc
+        {
+            [$behind]
+        }
+        pub fn built_face(name: str) -> Option<ToolFace>
+            needs Alloc
+        {
+            match name { $faces _ => None }
+        }
+        fn built_tidy(name: str, arguments: str) -> String
+            needs Alloc
+        {
+            match name { $tidies _ => arguments.to_string() }
+        }
+        fn built_check(context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
+            needs Alloc, Fs
+        {
+            match name { $checks _ => None }
+        }
+        fn built_stamp(context: ToolContext, name: str, arguments: str) -> Option<String>
+            needs Alloc, Fs
+        {
+            match name { $stamps _ => None }
+        }
+        fn built_need(context: ToolContext, name: str, arguments: str) -> Need
+            needs Alloc, Env, Fs, Shells, Toolbox
+        {
+            match name { $needs_of _ => Need.Nothing }
+        }
+        fn built_run(context: ToolContext, name: str, arguments: str) -> ToolOutput
+            needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Toolbox
+            fails Cancelled
+        {
+            match name { $runs _ => refused("Unsupported tool: {name}") }
+        }
+    }
+}
+
+tool_table! {
+    read_file read_file front checked
+    glob_files glob_files front plain
+    grep_files grep_files front plain
+    edit_file edit_file front stamped
+    write_file write_file front stamped
+    shell shell front waits
+    toolbox toolbox front plain
+    update_plan plan front plain
+    ask_user_question question front waits
+    web_fetch fetch front waits
+    read_tool_result result front plain
+    install_skill install behind waits
+    file_outline file_outline behind plain
+    regex_search regex_search behind plain
+    json_query json_query behind plain
+    diff_files diff_files behind plain
+    find_symbol find_symbol behind plain
+    git_history git_history behind plain
+    folder_tree folder_tree behind plain
+}
+
+pub fn behind_faces() -> Vec<ToolFace>
+    needs Alloc
+{
+    var all: Vec<ToolFace> = []
+    for name in behind_names() { if built_face(name) is Some(face) { all.push(move face) } }
+    move all
+}
+
+pub struct Workshop {
+    pub host: view Vec<HostTool>
+    pub most_result: usize
+    pub shelf: view Shelf
+    pub bare: bool
+}
+
+impl Workshop {
+    fn host_tool(self, name: str) -> view HostTool? {
+        for tool in self.host { if tool.name == name { return Some(tool) } }
+        None
+    }
+    fn from_server(self, name: str) -> Option<ServerTool>
+        needs Alloc, Io
+    {
+        if self.host_tool(name) is Some(_) || built_face(name) is Some(_) { return None }
+        let found = self.shelf.find(name) else { None }
+        found.clone()
+    }
+    fn behind(self) -> Vec<ToolFace>
+        needs Alloc
+    {
+        var all = behind_faces()
+        all.retain(|f| !hidden(f.name, None, self.shelf.policy))
+        move all
+    }
+}
+
+fn server_wanted(arguments: str) -> Option<String>
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return None }
+    if tree.text_at("server") is Some(name) { return Some(name.to_string()) }
+    if tree.get("search") is Some(_) { return Some("") }
+    if tree.text_at("open") is Some(name) { return Some(name.to_string()) }
+    if tree.text_at("run") is Some(name) { return Some(name.to_string()) }
+    None
+}
+
+fn host_face(tool: HostTool) -> ToolFace
+    needs Alloc
+{
+    ToolFace { name: tool.name.clone(), description: tool.description.clone(), schema: tool.schema.clone(), title: "Running", kind: "other" }
+}
+
+pub fn card_of(id: str, name: str, arguments: str) -> Card
+    needs Alloc
+{
+    if name == "toolbox" {
+        if toolbox.carried_call(arguments) is Some(carried) { return card_of(id, carried.name, carried.arguments) }
+        return Card { id: id.to_string(), name: name.to_string(), title: toolbox.title(arguments), kind: "other", input: arguments.to_string(), internal: true }
+    }
+    let face = built_face(name)
+    let (title, kind): (str, str) = match face { Some(known) => (known.title, known.kind), None => (name, "other") }
+    Card { id: id.to_string(), name: name.to_string(), title: title.to_string(), kind: kind.to_string(), input: arguments.to_string() }
+}
+
+pub struct SavedCards {}
+
+impl CallFaces for SavedCards {
+    fn card(self, id: str, name: str, arguments: str) -> Card
+        needs Alloc
+    {
+        card_of(id, name, arguments)
+    }
+}
+
+impl Bench for Workshop {
+    fn faces(self) -> Vec<ToolFace>
+        needs Alloc, Io
+    {
+        var all: Vec<ToolFace> = []
+        if self.bare { return all }
+        for name in front_names() {
+            if self.host_tool(name) is Some(_) || hidden(name, None, self.shelf.policy) { continue }
+            if built_face(name) is Some(face) { all.push(move face) }
+        }
+        for tool in self.host { all.push(host_face(tool)) }
+        let served = self.shelf.always() else { [] }
+        for face in served { all.push(face.clone()) }
+        move all
+    }
+    fn face(self, name: str) -> Option<ToolFace>
+        needs Alloc, Io
+    {
+        if self.host_tool(name) is Some(tool) { return Some(host_face(tool)) }
+        if self.from_server(name) is Some(found) { return Some(ToolFace { name: name.to_string(), description: found.description.clone(), schema: found.schema.clone(), title: found.title.clone(), kind: "other" }) }
+        built_face(name)
+    }
+    fn card(self, id: str, name: str, arguments: str) -> Card
+        needs Alloc, Io
+    {
+        if self.from_server(name) is Some(found) {
+            return Card { id: id.to_string(), name: name.to_string(), title: found.title.clone(), kind: "other", input: arguments.to_string(), server: found.server.clone(), tool: found.tool.clone() }
+        }
+        if self.host_tool(name) is Some(_) { return Card { id: id.to_string(), name: name.to_string(), title: "Running", kind: "other", input: arguments.to_string() } }
+        card_of(id, name, arguments)
+    }
+    fn carried(self, name: str, arguments: str) -> Option<Carried>
+        needs Alloc
+    {
+        if name != "toolbox" { return None }
+        let found = toolbox.carried_call(arguments)?
+        Some(Carried { name: found.name.clone(), arguments: found.arguments.clone() })
+    }
+    fn tidy(self, name: str, arguments: str) -> String
+        needs Alloc
+    {
+        if arguments.trim().is_empty() { return "\{\}" }
+        if self.host_tool(name) is Some(_) { return arguments.to_string() }
+        if name == "shell" && try read_tree(arguments) is Ok(tree) && tree.is_object() && tree.get("action") is None {
+            let rest = tree.compact()
+            return if rest == "\{\}" { "\{\"action\":\"run\"\}" } else { "\{\"action\":\"run\",{rest[1..]}" }
+        }
+        built_tidy(name, arguments)
+    }
+    fn check(self, context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
+        needs Alloc, Fs
+    {
+        if self.host_tool(name) is Some(_) { return None }
+        built_check(context, name, arguments)
+    }
+    fn stamp(self, context: ToolContext, name: str, arguments: str) -> Option<String>
+        needs Alloc, Fs
+    {
+        if self.host_tool(name) is Some(_) { return None }
+        built_stamp(context, name, arguments)
+    }
+    fn need(self, context: ToolContext, name: str, arguments: str) -> Need
+        needs Alloc, Env, Fs, Io, Shells
+    {
+        if self.host_tool(name) is Some(_) { return Nothing }
+        if self.from_server(name) is Some(_) { return hub.need_for(self.shelf.hub, self.shelf.session, name, arguments) else { Need.Named { tool: name.to_string(), detail: arguments.to_string() } } }
+        let shelf = self.shelf.toolbox(None, self.behind()) else { return Nothing }
+        provide Toolbox = shelf
+        built_need(context, name, arguments).clone()
+    }
+    fn capped(self, context: ToolContext, name: str, text: str) -> String
+        needs Alloc, Fs, Io, Rand
+    {
+        shorten(context, name, text, self.most_result)
+    }
+    fn run(self, context: ToolContext, name: str, arguments: str) -> ToolOutput
+        needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells
+        fails Cancelled
+    {
+        if self.host_tool(name) is Some(tool) {
+            return match call_host_tool(context.session_id, tool.name, context.call_id, arguments, self.most_result) {
+                Answered(output) => move output
+                Stopped => fail Cancelled {}
+            }
+        }
+        if name == "shell" && try read_tree(arguments) is Ok(tree) && tree.text_at("command") is Some(command) && install.looks_like_install(command) {
+            return install.run_command(context, command)?.clone()
+        }
+        var output = if self.from_server(name) is Some(_) {
+            hub.call(self.shelf.hub, self.shelf.session, name, arguments, self.most_result)?
+        } else {
+            let wanted: Option<String> = if name == "toolbox" { server_wanted(arguments) } else { None }
+            provide Toolbox = self.shelf.toolbox(match wanted { Some(text) => Some(text.as_str()), None => None }, self.behind())?
+            built_run(context, name, arguments)?.clone()
+        }
+        if name != "read_tool_result" { output.text = shorten(context, name, output.text, self.most_result) }
+        move output
+    }
+}
+
+test "every tool has a face under its own name" {
+    for name in front_names() { expect built_face(name).unwrap().name == name }
+    for name in behind_names() { expect built_face(name).unwrap().name == name }
+}
+
+test "toolbox shows the tool that it carries" {
+    let card = card_of("a", "toolbox", "\{\"run\":\{\"name\":\"json_query\",\"arguments\":\{\"path\":\"a.json\"\}\}\}")
+    expect card.id == "a"
+}

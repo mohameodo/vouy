@@ -1,0 +1,977 @@
+use core.conversation.{FinishReason, Item, ModelRequest, Picture, StreamEvent, TokenUsage, ToolCall, ToolDefinition}
+use provider.codec_parts.{CodecError, CodecOptions, LiveCall, Node, ReplyIds, SettingField, WireIds, as_str, main_count, optional_text, text_in}
+use provider.codec_parts.{MAX_REPLAY_BYTES, check_history, check_request, check_tool_name, check_tools, diagnostic, end_call, is_denied}
+use provider.codec_parts.{joined_instructions, masked, nests_too_deep, node_text, parts_of, put_description, put_node, put_schema}
+use provider.codec_parts.{put_settings, put_text, read_json, said_replay, said_text, served_model}
+
+pub const PATH: str = "/messages"
+pub const VERSION_HEADER: str = "2023-06-01"
+const DEFAULT_MAX_TOKENS: u64 = 16384
+const MAX_NAME_BYTES: usize = 128
+const MAX_ERROR_BYTES: usize = 64 * 1024
+
+struct Conversation {
+    out: String
+    role: String = ""
+}
+
+impl Conversation {
+    fn open_block(mut self, role: str)
+        needs Alloc
+        fails CodecError
+    {
+        if self.role == role {
+            self.out.push(',')
+            return
+        }
+        if self.role == "" {
+            if role != "user" { fail InvalidProviderPrompt }
+        } else {
+            self.out.push_str("]\},")
+        }
+        self.out.push_str("\{\"role\":\"{role}\",\"content\":[")
+        self.role = role.to_string()
+    }
+
+    fn close(mut self)
+        needs Alloc
+    {
+        if self.role != "" { self.out.push_str("]\}") }
+    }
+
+    fn say(mut self, role: str, text: str)
+        needs Alloc
+        fails CodecError
+    {
+        if text.len == 0 { return }
+        self.open_block(role)?
+        put_text_block(mut self.out, text)
+    }
+}
+
+fn put_text_block(mut out: String, text: str)
+    needs Alloc
+{
+    out.push_str(r#"{"type":"text","text":"#)
+    put_text(mut out, text)
+    out.push('\}')
+}
+
+fn put_picture(mut out: String, picture: Picture)
+    needs Alloc
+{
+    out.push_str(r#"{"type":"image","source":{"type":"base64","media_type":"#)
+    put_text(mut out, picture.media_type)
+    out.push_str(r#","data":"#)
+    put_text(mut out, picture.base64)
+    out.push_str("\}\}")
+}
+
+fn read_replay(replay: str) -> Vec<Node>
+    needs Alloc
+    fails CodecError
+{
+    if replay.len > MAX_REPLAY_BYTES { fail ReplayTooLarge }
+    let node = read_json(replay) catch {
+        Deep => fail JsonTooDeep
+        _ => fail InvalidProviderState
+    }
+    match move node {
+        List(blocks) => {
+            if blocks.len == 0 { fail InvalidProviderState }
+            for block in blocks { if !is_thinking(block) { fail InvalidProviderState } }
+            blocks
+        }
+        _ => fail InvalidProviderState
+    }
+}
+
+fn is_thinking(block: Node) -> bool {
+    let kind = block.text_of("type") else { return false }
+    let Object(members) = block else { return false }
+    match kind {
+        "thinking" => members.len == 3 && block.text_of("thinking") is Some(_) && block.text_of("signature") is Some(_)
+        "redacted_thinking" => members.len == 2 && block.text_of("data") is Some(_)
+        _ => false
+    }
+}
+
+fn put_result(mut talk: Conversation, item: Item, ids: WireIds)
+    needs Alloc
+    fails CodecError
+{
+    let Result { call_id, text, failed, pictures, .. } = item else { return }
+    talk.open_block("user")?
+    talk.out.push_str(r#"{"type":"tool_result","tool_use_id":"#)
+    put_text(mut talk.out, ids.resolve(call_id))
+    talk.out.push_str(r#","content":"#)
+    if pictures.len == 0 || (failed && is_denied(text)) {
+        put_text(mut talk.out, text)
+    } else {
+        talk.out.push('[')
+        if text.len > 0 {
+            put_text_block(mut talk.out, text)
+            talk.out.push(',')
+        }
+        for (at, picture) in pictures.iter().enumerate() {
+            if at > 0 { talk.out.push(',') }
+            put_picture(mut talk.out, picture)
+        }
+        talk.out.push(']')
+    }
+    if failed { talk.out.push_str(r#","is_error":true"#) }
+    talk.out.push('\}')
+}
+
+fn put_reply(mut talk: Conversation, items: [Item], ids: WireIds)
+    needs Alloc
+    fails CodecError
+{
+    if said_replay(items) is Some(replay) {
+        for block in read_replay(replay)? {
+            talk.open_block("assistant")?
+            put_node(mut talk.out, block)
+        }
+    }
+    talk.say("assistant", said_text(items))?
+    for item in items {
+        let Call(call) = item else { continue }
+        talk.open_block("assistant")?
+        talk.out.push_str(r#"{"type":"tool_use","id":"#)
+        put_text(mut talk.out, ids.resolve(call.id))
+        talk.out.push_str(r#","name":"#)
+        put_text(mut talk.out, call.name)
+        talk.out.push_str(r#","input":"#)
+        talk.out.push_str(call.arguments.trim())
+        talk.out.push('\}')
+    }
+}
+
+pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
+    needs Alloc
+    fails CodecError
+{
+    check_request(request)?
+    check_tools(request.tools)?
+    check_history(request.items)?
+    if request.effort is Some(_) && options.effort_fields is None { fail UnsupportedProviderOption }
+    let ids = WireIds.of(request.items)?
+    var out: String = r#"{"model":"#
+    put_text(mut out, request.model)
+    out.push_str(",\"max_tokens\":{request.max_output_tokens else { DEFAULT_MAX_TOKENS }},\"stream\":true")
+    let instructions = joined_instructions(request.items)
+    if instructions.len > 0 {
+        out.push_str(r#","system":"#)
+        put_text(mut out, instructions)
+    }
+    out.push_str(r#","messages":["#)
+    var talk = Conversation { out: move out }
+    for part in parts_of(request.items) {
+        match part {
+            User(at) => {
+                let User { text, pictures } = request.items[at] else { continue }
+                talk.say("user", text)?
+                for picture in pictures {
+                    talk.open_block("user")?
+                    put_picture(mut talk.out, picture)
+                }
+            }
+            Said { from, to } => put_reply(mut talk, request.items[from..to], ids)?
+            Outcome(at) => put_result(mut talk, request.items[at], ids)?
+        }
+    }
+    talk.close()
+    out = move talk.out
+    out.push(']')
+    if request.tools.len > 0 {
+        out.push_str(r#","tools":["#)
+        for (at, tool) in request.tools.iter().enumerate() {
+            if at > 0 { out.push(',') }
+            out.push_str(r#"{"name":"#)
+            put_text(mut out, tool.name)
+            out.push_str(r#","description":"#)
+            put_description(mut out, tool.description)
+            out.push_str(r#","input_schema":"#)
+            put_schema(mut out, tool.schema)?
+            out.push('\}')
+        }
+        out.push(']')
+        if request.required_tool is Some(name) {
+            out.push_str(r#","tool_choice":{"type":"tool","name":"#)
+            put_text(mut out, name)
+            out.push('\}')
+        } else if options.send_tool_choice {
+            out.push_str(r#","tool_choice":{"type":"auto"}"#)
+        }
+    }
+    put_settings(mut out, request, options)
+    out.push('\}')
+    out
+}
+
+struct Limits {
+    event_bytes: usize = 1024 * 1024
+    wire_bytes: usize = 32 * 1024 * 1024
+    events: usize = 100000
+    blocks: usize = 1024
+    tool_calls: usize = 128
+    identity_bytes: usize = 256
+    arguments_bytes: usize = 1024 * 1024
+    content_bytes: usize = 8 * 1024 * 1024
+    reasoning_bytes: usize = 4 * 1024 * 1024
+}
+
+@derive(Clone, Debug, Eq)
+enum Phase { Initial, Streaming, Done, Failed, Closed }
+
+@derive(Clone, Debug, Eq)
+enum BlockKind { Prose, Tool, Thinking, Redacted, Ignored }
+
+struct Block {
+    kind: BlockKind
+    slot: usize = 0
+    open: bool = true
+}
+
+struct Thought {
+    redacted: bool
+    text: String = ""
+    signature: String = ""
+}
+
+pub struct Reducer {
+    model: String
+    limits: Limits = Limits {}
+    secrets: Vec<String>
+    tools_allowed: bool
+    tool_required: bool
+    ids: ReplyIds
+    phase: Phase = Initial
+    seen_bytes: usize = 0
+    seen_events: usize = 0
+    generation: Option<String> = None
+    served: Option<String> = None
+    blocks: Vec<Block> = []
+    calls: Vec<LiveCall> = []
+    thoughts: Vec<Thought> = []
+    content_bytes: usize = 0
+    reasoning_bytes: usize = 0
+    stop: Option<String> = None
+    usage: TokenUsage = TokenUsage {}
+    failure: Option<StreamEvent> = None
+}
+
+fn retryable(kind: str) -> bool {
+    match kind {
+        "rate_limit_error" | "api_error" | "overloaded_error" | "timeout_error" => true
+        _ => false
+    }
+}
+
+impl Reducer {
+    pub fn start(request: ModelRequest, options: CodecOptions) -> Reducer
+        needs Alloc
+        fails CodecError
+    {
+        Reducer {
+            model: request.model.clone(),
+            secrets: options.secrets.clone(),
+            tools_allowed: request.tools.len > 0,
+            tool_required: request.required_tool is Some(_),
+            ids: ReplyIds.after(request.items)?,
+        }
+    }
+
+    pub fn done(self) -> bool { self.phase == Done || self.phase == Failed || self.phase == Closed }
+
+    pub fn accept(mut self, data: str) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        if self.done() { fail StreamClosed }
+        match try self.take(data) {
+            Ok(events) => events
+            Err(problem) => {
+                self.phase = Closed
+                fail problem
+            }
+        }
+    }
+
+    fn take(mut self, data: str) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        if data.len > self.limits.event_bytes { fail EventTooLarge }
+        self.seen_bytes += data.len
+        if self.seen_bytes > self.limits.wire_bytes { fail StreamTooLarge }
+        if self.seen_events == self.limits.events { fail TooManyEvents }
+        self.seen_events += 1
+        let root = read_json(data) catch {
+            Deep => fail JsonTooDeep
+            Repeated => fail InvalidEvent
+            Broken => fail MalformedMessagesEvent
+        }
+        let kind = root.text_of("type") else { fail InvalidEvent }
+        var events: Vec<StreamEvent> = []
+        match kind {
+            "error" => {
+                self.fail_with(root, data)
+                return events
+            }
+            "message_start" => self.begin(root)?
+            "content_block_start" | "content_block_delta" | "content_block_stop" | "message_delta" | "message_stop" => {
+                if self.phase != Streaming { fail InvalidEvent }
+                match kind {
+                    "content_block_start" => self.open_block(root, mut events)?
+                    "content_block_delta" => self.extend_block(root, mut events)?
+                    "content_block_stop" => {
+                        let at = self.block_at(root)?
+                        self.blocks[at].open = false
+                    }
+                    "message_delta" => self.note_end(root)?
+                    _ => self.phase = Done
+                }
+            }
+            _ => {}
+        }
+        events
+    }
+
+    fn begin(mut self, root: Node)
+        needs Alloc
+        fails CodecError
+    {
+        if self.phase != Initial { fail InvalidEvent }
+        let message = root.get("message") else { fail InvalidEvent }
+        if !message.is_object() { fail InvalidEvent }
+        if optional_text(message, "id")? is Some(id) {
+            if id.len == 0 { fail InvalidEvent }
+            if id.len > self.limits.identity_bytes { fail IdentityTooLarge }
+            self.generation = Some(id.clone())
+        }
+        self.served = optional_text(message, "model")?
+        if message.present("usage") is Some(usage) { self.count(usage)? }
+        self.phase = Streaming
+    }
+
+    fn count(mut self, usage: Node)
+        fails CodecError
+    {
+        if !usage.is_object() { fail InvalidEvent }
+        if main_count(usage, "input_tokens")? is Some(count) { self.usage.input = Some(count) }
+        if main_count(usage, "output_tokens")? is Some(count) { self.usage.output = Some(count) }
+        if usage.count_of("cache_read_input_tokens") is Some(count) { self.usage.cached_input = Some(count) }
+        if usage.count_of("cache_creation_input_tokens") is Some(count) { self.usage.cache_write = Some(count) }
+    }
+
+    fn block_at(self, root: Node) -> usize
+        fails CodecError
+    {
+        let index = root.count_of("index") else { fail InvalidEvent }
+        if index >= self.blocks.len as u64 { fail InvalidEvent }
+        let at = index as usize
+        if !self.blocks[at].open { fail InvalidEvent }
+        at
+    }
+
+    fn add_prose(mut self, move text: String, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        if text.len > self.limits.content_bytes - self.content_bytes { fail ContentTooLarge }
+        self.content_bytes += text.len
+        if text.len > 0 { events.push(StreamEvent.Text(move text)) }
+    }
+
+    fn spend_reasoning(mut self, bytes: usize)
+        fails CodecError
+    {
+        if bytes > self.limits.reasoning_bytes - self.reasoning_bytes { fail ReplayTooLarge }
+        self.reasoning_bytes += bytes
+    }
+
+    fn open_block(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        let index = root.count_of("index") else { fail InvalidEvent }
+        if index != self.blocks.len as u64 { fail InvalidEvent }
+        if self.blocks.len == self.limits.blocks { fail TooManyBlocks }
+        let block = root.get("content_block") else { fail InvalidEvent }
+        let kind = block.text_of("type") else { fail InvalidEvent }
+        match kind {
+            "text" => {
+                self.blocks.push(Block { kind: Prose })
+                if optional_text(block, "text")? is Some(text) { self.add_prose(text.clone(), mut events)? }
+            }
+            "tool_use" => self.open_call(block, mut events)?
+            "redacted_thinking" => {
+                let data = text_in(block, "data")?
+                self.spend_reasoning(data.len)?
+                self.blocks.push(Block { kind: Redacted, slot: self.thoughts.len })
+                self.thoughts.push(Thought { redacted: true, text: move data })
+                events.push(StreamEvent.Reasoning(""))
+            }
+            "thinking" => {
+                let signature = optional_text(block, "signature")? else { "" }
+                let text = optional_text(block, "thinking")? else { "" }
+                self.spend_reasoning(signature.len)?
+                self.spend_reasoning(text.len)?
+                self.blocks.push(Block { kind: Thinking, slot: self.thoughts.len })
+                self.thoughts.push(Thought { redacted: false, text: text.clone(), signature: move signature })
+                events.push(StreamEvent.Reasoning(move text))
+            }
+            _ => self.blocks.push(Block { kind: Ignored })
+        }
+    }
+
+    fn open_call(mut self, block: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        var source = optional_text(block, "id")?
+        if source is Some(id) && (id.len == 0 || id.len > self.limits.identity_bytes) { source = None }
+        let name = text_in(block, "name")?
+        if name.len > MAX_NAME_BYTES || name.len > self.limits.identity_bytes { fail IdentityTooLarge }
+        if !self.tools_allowed { fail UnexpectedToolCall }
+        if self.calls.len == self.limits.tool_calls { fail TooManyTools }
+        var whole: Option<String> = None
+        if block.get("input") is Some(input) {
+            let Object(members) = input else { fail InvalidEvent }
+            if members.len > 0 {
+                let text = node_text(input)
+                if text.len > self.limits.arguments_bytes { fail ArgumentsTooLarge }
+                whole = Some(move text)
+            }
+        }
+        let id = self.ids.assign(as_str(source))
+        events.push(CallStarted { index: self.calls.len as u64, id: id.clone(), name: name.clone() })
+        self.blocks.push(Block { kind: Tool, slot: self.calls.len })
+        self.calls.push(LiveCall { id: move id, source: move source, name: move name, whole: move whole })
+    }
+
+    fn extend_block(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        let at = self.block_at(root)?
+        let slot = self.blocks[at].slot
+        let block = self.blocks[at].kind.clone()
+        let delta = root.get("delta") else { fail InvalidEvent }
+        let kind = delta.text_of("type") else { fail InvalidEvent }
+        if block == Ignored { return }
+        match kind {
+            "text_delta" => {
+                if block != Prose { fail InvalidEvent }
+                self.add_prose(text_in(delta, "text")?, mut events)?
+            }
+            "input_json_delta" => {
+                if block != Tool { fail InvalidEvent }
+                let text = text_in(delta, "partial_json")?
+                if text.len > self.limits.arguments_bytes - self.calls[slot].arguments.len { fail ArgumentsTooLarge }
+                self.calls[slot].arguments.push_str(text)
+                if text.len > 0 { events.push(CallArguments { index: slot as u64, text: move text }) }
+            }
+            "thinking_delta" => {
+                if block != Thinking { fail InvalidEvent }
+                let text = text_in(delta, "thinking")?
+                self.spend_reasoning(text.len)?
+                self.thoughts[slot].text.push_str(text)
+                if text.len > 0 { events.push(StreamEvent.Reasoning(move text)) }
+            }
+            "signature_delta" => {
+                if block != Thinking { fail InvalidEvent }
+                let text = text_in(delta, "signature")?
+                self.spend_reasoning(text.len)?
+                self.thoughts[slot].signature.push_str(text)
+            }
+            _ => {}
+        }
+    }
+
+    fn note_end(mut self, root: Node)
+        needs Alloc
+        fails CodecError
+    {
+        if root.present("delta") is Some(delta) {
+            if !delta.is_object() { fail InvalidEvent }
+            if optional_text(delta, "stop_reason")? is Some(reason) {
+                if self.stop is Some(earlier) && earlier != reason { fail InconsistentFinishReason }
+                self.stop = Some(reason.clone())
+            }
+        }
+        if root.present("usage") is Some(usage) { self.count(usage)? }
+    }
+
+    fn fail_with(mut self, root: Node, data: str)
+        needs Alloc
+    {
+        var code: Option<String> = None
+        var message: String = ""
+        if root.get("error") is Some(problem) {
+            if problem.text_of("type") is Some(kind) { code = Some(diagnostic(masked(kind, self.secrets))) }
+            if problem.text_of("message") is Some(text) { message = diagnostic(masked(text, self.secrets)) }
+        }
+        if message.len == 0 && data.len <= MAX_ERROR_BYTES {
+            message = diagnostic(masked(data, self.secrets))
+        } else if message.len == 0 {
+            message = "Provider error details exceeded the local limit"
+        }
+        let again = if code is Some(kind) { retryable(kind) } else { false }
+        self.failure = Some(Failed { code: move code, message: move message, retryable: again })
+        self.phase = Failed
+    }
+
+    fn replay(self) -> Option<String>
+        needs Alloc
+        fails CodecError
+    {
+        if self.thoughts.len == 0 { return None }
+        var out: String = "["
+        for (at, thought) in self.thoughts.iter().enumerate() {
+            if at > 0 { out.push(',') }
+            if thought.redacted {
+                out.push_str(r#"{"type":"redacted_thinking","data":"#)
+                put_text(mut out, thought.text)
+            } else {
+                out.push_str(r#"{"type":"thinking","thinking":"#)
+                put_text(mut out, thought.text)
+                out.push_str(r#","signature":"#)
+                put_text(mut out, thought.signature)
+            }
+            out.push('\}')
+        }
+        out.push(']')
+        if out.len > MAX_REPLAY_BYTES { fail ReplayTooLarge }
+        Some(move out)
+    }
+
+    fn total_usage(self) -> TokenUsage {
+        var usage = self.usage
+        if usage.input is None && usage.cached_input is None && usage.cache_write is None { return usage }
+        let fresh = usage.input else { 0 }
+        let cached = usage.cached_input else { 0 }
+        let written = usage.cache_write else { 0 }
+        usage.input = Some(fresh +| cached +| written)
+        usage
+    }
+
+    pub fn finish(mut self) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        let phase = self.phase.clone()
+        self.phase = Closed
+        match phase {
+            Closed => fail StreamClosed
+            Initial | Streaming => fail IncompleteStream
+            Failed => {
+                var events: Vec<StreamEvent> = []
+                if self.failure is Some(failure) { events.push(failure.clone()) }
+                return events
+            }
+            Done => {}
+        }
+        let raw = self.stop.clone() else { fail InvalidFinishReason }
+        let has_calls = self.calls.len > 0
+        let reason: FinishReason = match raw.as_str() {
+            "end_turn" | "stop_sequence" => Stop
+            "tool_use" => ToolCalls
+            "max_tokens" => Length
+            "refusal" => ContentFilter
+            _ => Other(raw.clone())
+        }
+        if reason is Stop || reason is ToolCalls {
+            if (reason is ToolCalls) != has_calls { fail InconsistentFinishReason }
+            if self.tool_required && !has_calls { fail RequiredToolMissing }
+        }
+        for call in self.calls {
+            check_tool_name(call.name)?
+            if nests_too_deep(call.arguments) { fail JsonTooDeep }
+        }
+        let replay = self.replay()?
+        var events: Vec<StreamEvent> = []
+        for at in 0..self.calls.len { end_call(mut self.calls[at], at as u64, mut self.ids, mut events) }
+        events.push(Served { model: served_model(self.model, as_str(self.served)), generation: self.generation.clone() })
+        events.push(StreamEvent.Usage(self.total_usage()))
+        if replay is Some(text) { events.push(StreamEvent.Replay(text.clone())) }
+        events.push(Finished(move reason))
+        events
+    }
+}
+
+use provider.codec_probe.{Seen, assistant, call, pixel, request_of, result, system, user, with_tools}
+
+const START: str = r#"{"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":4,"output_tokens":0}}}"#
+const TEXT_START: str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+const TEXT_DELTA: str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#
+const STOP_0: str = r#"{"type":"content_block_stop","index":0}"#
+const END_TURN: str = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}"#
+const TOOL_USE_STOP: str = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}"#
+const MESSAGE_STOP: str = r#"{"type":"message_stop"}"#
+const TOOL_START: str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#
+const TOOL_DELTA: str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"x\"}"}}"#
+const THINKING_STATE: str = r#"[{"type":"thinking","thinking":"I should read it.","signature":"sig-1"},{"type":"redacted_thinking","data":"opaque"}]"#
+
+fn play(events: [str], request: ModelRequest, move limits: Limits = Limits {}) -> Seen
+    needs Alloc
+    fails CodecError
+{
+    var reducer = Reducer.start(request, CodecOptions {})?
+    reducer.limits = move limits
+    var seen = Seen {}
+    for event in events {
+        if reducer.done() { break }
+        seen.add(reducer.accept(event)?)
+    }
+    seen.add(reducer.finish()?)
+    seen
+}
+
+fn plain() -> ModelRequest
+    needs Alloc
+{
+    request_of([system("first"), system("second"), user("hi")])
+}
+
+fn tooled() -> ModelRequest
+    needs Alloc
+{
+    with_tools([system("first"), system("second"), user("hi")])
+}
+
+test "a recorded text stream is read" {
+    let seen = play([
+        r#"{"type":"message_start","message":{"id":"msg_a4216e0d39afa02d74232fc3","type":"message","role":"assistant","model":"qwen2.5:0.5b","content":[],"usage":{"input_tokens":8,"output_tokens":0}}}"#,
+        TEXT_START,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Ok"}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}}"#,
+        STOP_0,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":1,"cache_read_input_tokens":35,"output_tokens":3}}"#,
+        MESSAGE_STOP,
+    ], plain())?
+    expect seen.text == "Ok."
+    expect seen.reason == Some(FinishReason.Stop)
+    expect seen.generation == Some("msg_a4216e0d39afa02d74232fc3".to_string())
+    expect seen.served == Some("qwen2.5:0.5b".to_string())
+    expect seen.calls.len == 0 && seen.replay is None
+    expect seen.usage.input == Some(36) && seen.usage.cached_input == Some(35)
+    expect seen.usage.cache_write is None && seen.usage.output == Some(3)
+}
+
+test "a recorded tool call stream is read" {
+    let seen = play([
+        r#"{"type":"message_start","message":{"id":"msg_cc33b8e610e660f53533fcfb","type":"message","role":"assistant","model":"qwen2.5:1.5b","content":[],"usage":{"input_tokens":37,"output_tokens":0}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_xtq9b61r","name":"read_file","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"/home/user/note.txt\"}"}}"#,
+        STOP_0,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":1,"cache_read_input_tokens":151,"output_tokens":24}}"#,
+        MESSAGE_STOP,
+    ], tooled())?
+    expect seen.text == "" && seen.reason == Some(FinishReason.ToolCalls)
+    expect seen.started == "0:call_xtq9b61r:read_file;"
+    expect seen.calls.len == 1 && seen.ended == 1
+    expect seen.calls[0].arguments == r#"{"path":"/home/user/note.txt"}"#
+    expect seen.usage.input == Some(152) && seen.usage.cached_input == Some(151) && seen.usage.output == Some(24)
+}
+
+test "the exact body of a full conversation" {
+    let request = with_tools([
+        system("first"),
+        system("second"),
+        User { text: "what is this", pictures: [pixel()] },
+        assistant("Reading."),
+        call("call-1", "read_file", r#"{"path":"a"}"#),
+        call("call-2", "shell", r#"{"request":{"command":"pwd"}}"#),
+        Result { call_id: "call-1", name: "read_file", text: "file text", failed: false, pictures: [pixel()] },
+        Result { call_id: "call-2", name: "shell", text: "command failed", failed: true, pictures: [] },
+        user("continue"),
+    ])
+    let image = r#"{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8"}}"#
+    var wanted: String = r#"{"model":"claude-local","max_tokens":16384,"stream":true,"system":"first\n\nsecond","messages":["#
+    wanted.push_str(r#"{"role":"user","content":[{"type":"text","text":"what is this"},"#)
+    wanted.push_str(image)
+    wanted.push_str(r#"]},{"role":"assistant","content":[{"type":"text","text":"Reading."},{"type":"tool_use","id":"call-1","name":"read_file","input":{"path":"a"}},{"type":"tool_use","id":"call-2","name":"shell","input":{"request":{"command":"pwd"}}}]},"#)
+    wanted.push_str(r#"{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"file text"},"#)
+    wanted.push_str(image)
+    wanted.push_str(r#"]},{"type":"tool_result","tool_use_id":"call-2","content":"command failed","is_error":true},{"type":"text","text":"continue"}]}],"#)
+    wanted.push_str(r#""tools":[{"name":"read_file","description":"Read a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},{"name":"shell","description":"Run a command.","input_schema":{"type":"object","properties":{"request":{"type":"object"}}}}],"tool_choice":{"type":"auto"}}"#)
+    expect request_body(request, CodecOptions { send_tool_choice: true })? == wanted
+}
+
+test "neighbours of one role merge and a conversation starts with the user" {
+    let merged = request_of([user("a"), user("b"), assistant("c"), assistant(""), assistant("d"), user("e")])
+    expect request_body(merged, CodecOptions {})? == r#"{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]},{"role":"assistant","content":[{"type":"text","text":"c"},{"type":"text","text":"d"}]},{"role":"user","content":[{"type":"text","text":"e"}]}]}"#
+    expect try request_body(request_of([assistant("first"), user("then")]), CodecOptions {}) is Err(InvalidProviderPrompt)
+    expect !request_body(request_of([assistant(""), user("then")]), CodecOptions {})?.contains("assistant")
+    expect request_body(request_of([]), CodecOptions {})? == r#"{"model":"claude-local","max_tokens":16384,"stream":true,"messages":[]}"#
+}
+
+test "settings come last and the fields of a level win" {
+    let options = CodecOptions {
+        send_tool_choice: true,
+        request_fields: [SettingField { name: "temperature", value: "0.2" }, SettingField { name: "top_k", value: "5" }],
+        effort_fields: Some([SettingField { name: "thinking", value: r#"{"type":"enabled","budget_tokens":1024}"# }, SettingField { name: "temperature", value: "1" }]),
+    }
+    var request = tooled()
+    request.effort = Some("high")
+    expect request_body(request, options)?.ends_with(r#""tool_choice":{"type":"auto"},"top_k":5,"thinking":{"type":"enabled","budget_tokens":1024},"temperature":1}"#)
+    request.effort = None
+    expect request_body(request, options)?.ends_with(r#""tool_choice":{"type":"auto"},"temperature":0.2,"top_k":5}"#)
+    let cached = CodecOptions { request_fields: [SettingField { name: "cache_control", value: r#"{"type":"ephemeral"}"# }] }
+    expect request_body(request, cached)?.ends_with(r#","cache_control":{"type":"ephemeral"}}"#)
+}
+
+test "what cannot be sent is refused" {
+    var request = plain()
+    request.effort = Some("high")
+    expect try request_body(request, CodecOptions {}) is Err(UnsupportedProviderOption)
+    request = plain()
+    request.max_output_tokens = Some(0)
+    expect try request_body(request, CodecOptions {}) is Err(InvalidOutputLimit)
+    request.max_output_tokens = Some(64000)
+    expect request_body(request, CodecOptions {})?.contains(r#""max_tokens":64000,"#)
+    request = plain()
+    request.model = ""
+    expect try request_body(request, CodecOptions {}) is Err(InvalidModel)
+    request = plain()
+    request.required_tool = Some("answer")
+    expect try request_body(request, CodecOptions {}) is Err(RequiredToolMissing)
+    for raw in ["\{", "[]", "\{\}", r#"[{"type":"thinking","thinking":"x"}]"#, r#"[{"type":"text","text":"x"}]"#, r#"[{"type":"redacted_thinking","data":"x","extra":1}]"#] {
+        expect try request_body(request_of([user("hi"), assistant("ok", Some(raw))]), CodecOptions {}) is Err(InvalidProviderState)
+    }
+    let wrong = with_tools([user("hi"), call("call-1", "read_file", "[]"), result("call-1", "read_file", "result")])
+    expect try request_body(wrong, CodecOptions {}) is Err(InvalidToolArguments)
+}
+
+test "a required tool is forced" {
+    var request = tooled()
+    request.required_tool = Some("shell")
+    expect request_body(request, CodecOptions {})?.ends_with(r#""tool_choice":{"type":"tool","name":"shell"}}"#)
+    expect try play([START, TEXT_START, TEXT_DELTA, STOP_0, END_TURN, MESSAGE_STOP], request) is Err(RequiredToolMissing)
+    expect try play([START, TOOL_START, TOOL_DELTA, STOP_0, TOOL_USE_STOP, MESSAGE_STOP], plain()) is Err(UnexpectedToolCall)
+}
+
+test "thinking blocks go back unchanged" {
+    let seen = play([
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"I should "}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"read it."}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}"#,
+        STOP_0,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Reading."}}"#,
+        r#"{"type":"content_block_stop","index":2}"#,
+        r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+        r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"\"x\"}"}}"#,
+        r#"{"type":"content_block_stop","index":3}"#,
+        TOOL_USE_STOP,
+        MESSAGE_STOP,
+    ], tooled())?
+    expect seen.replay == Some(THINKING_STATE.to_string())
+    expect seen.reasoning == "I should read it." && seen.text == "Reading."
+    expect seen.kinds == "think;thought;thought;think;text;"
+    expect seen.calls[0].arguments == r#"{"path":"x"}"#
+    let next = with_tools([user("read it"), assistant("Reading.", Some(THINKING_STATE)), call("toolu_1", "read_file", r#"{"path":"x"}"#), result("toolu_1", "read_file", "contents")])
+    let blocks = THINKING_STATE[..THINKING_STATE.len - 1]
+    expect request_body(next, CodecOptions {})?.contains("\"content\":{blocks},\{\"type\":\"text\",\"text\":\"Reading.\"\},\{\"type\":\"tool_use\"")
+}
+
+test "errors in the stream fail the reply" {
+    for (event, code, message, again) in [
+        (r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#, Some("overloaded_error"), "Overloaded", true),
+        (r#"{"type":"error","error":{"type":"rate_limit_error","message":"Slow down"}}"#, Some("rate_limit_error"), "Slow down", true),
+        (r#"{"type":"error","error":{"type":"not_found_error","message":"model 'no-such-model' not found"},"request_id":"req_e9d719bfd8eea9534a9e8ba2"}"#, Some("not_found_error"), "model 'no-such-model' not found", false),
+        (r#"{"type":"error"}"#, None, r#"{"type":"error"}"#, false),
+    ] {
+        for before in [0usize, 3] {
+            var events: Vec<str> = []
+            events.extend([START, TEXT_START, TEXT_DELTA][..before])
+            events.push(event)
+            events.push(MESSAGE_STOP)
+            let seen = play(events, plain())?
+            expect seen.failure == Some(message.to_string())
+            expect if seen.failure_code is Some(got) { Some(got.as_str()) == code } else { code is None }
+            expect seen.retryable == again && seen.reason is None
+        }
+    }
+    expect try play([], plain()) is Err(IncompleteStream)
+    expect try play([START], plain()) is Err(IncompleteStream)
+    expect try play([START, TEXT_START, TEXT_DELTA, STOP_0, END_TURN], plain()) is Err(IncompleteStream)
+    expect play([START, TEXT_START, TEXT_DELTA, STOP_0, END_TURN, MESSAGE_STOP, "not json"], plain())?.text == "hello"
+    expect try play([START, MESSAGE_STOP], plain()) is Err(InvalidFinishReason)
+}
+
+test "an error that quotes the key is masked" {
+    for event in [
+        r#"{"type":"error","error":{"type":"authentication_error","message":"refused SECRET_MARK"}}"#,
+        r#"{"type":"error","error":{"type":"authentication_error","message":"refused \u0053ECRET_MARK"}}"#,
+    ] {
+        var reducer = Reducer.start(plain(), CodecOptions { secrets: ["SECRET_MARK".to_string()] })?
+        let _ = reducer.accept(event)?
+        var seen = Seen {}
+        seen.add(reducer.finish()?)
+        expect seen.failure == Some("refused ***********".to_string())
+    }
+}
+
+test "cached tokens count as input and a bad detail is left out" {
+    let good = play([
+        r#"{"type":"message_start","message":{"id":"msg-1","usage":{"input_tokens":3,"cache_creation_input_tokens":20,"cache_read_input_tokens":100,"output_tokens":1}}}"#,
+        TEXT_START, TEXT_DELTA, STOP_0,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
+        MESSAGE_STOP,
+    ], plain())?
+    expect good.usage.input == Some(123) && good.usage.cached_input == Some(100) && good.usage.cache_write == Some(20)
+    expect good.usage.output == Some(9) && good.usage.reasoning is None
+    let bad = play([
+        r#"{"type":"message_start","message":{"id":"msg-1","usage":{"input_tokens":3,"cache_creation_input_tokens":-2,"cache_read_input_tokens":"many","output_tokens":1}}}"#,
+        TEXT_START, TEXT_DELTA, STOP_0, END_TURN, MESSAGE_STOP,
+    ], plain())?
+    expect bad.usage.input == Some(3) && bad.usage.cached_input is None && bad.usage.cache_write is None && bad.usage.output == Some(2)
+    expect try play([r#"{"type":"message_start","message":{"id":"msg-1","usage":{"input_tokens":-3}}}"#], plain()) is Err(InvalidEvent)
+}
+
+test "stop reasons are named and agree with the calls" {
+    for (raw, reason) in [
+        ("end_turn", FinishReason.Stop),
+        ("stop_sequence", FinishReason.Stop),
+        ("max_tokens", FinishReason.Length),
+        ("refusal", FinishReason.ContentFilter),
+        ("pause_turn", FinishReason.Other("pause_turn".to_string())),
+    ] {
+        let delta: String = "\{\"type\":\"message_delta\",\"delta\":\{\"stop_reason\":\"{raw}\"\}\}"
+        let seen = play([START, TEXT_START, TEXT_DELTA, STOP_0, delta, MESSAGE_STOP], plain())?
+        expect if seen.reason is Some(got) { got == reason } else { false }
+    }
+    expect try play([START, TOOL_START, TOOL_DELTA, STOP_0, END_TURN, MESSAGE_STOP], tooled()) is Err(InconsistentFinishReason)
+    expect try play([START, TEXT_START, TEXT_DELTA, STOP_0, TOOL_USE_STOP, MESSAGE_STOP], tooled()) is Err(InconsistentFinishReason)
+    expect try play([START, END_TURN, TOOL_USE_STOP, MESSAGE_STOP], plain()) is Err(InconsistentFinishReason)
+    let cut = play([
+        START, TOOL_START,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"pa"}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
+        MESSAGE_STOP,
+    ], tooled())?
+    expect cut.reason == Some(FinishReason.Length) && cut.calls[0].arguments == "\{\"pa"
+}
+
+test "malformed arguments come as sent" {
+    for (partial, arguments) in [
+        ("", "\{\}"),
+        ("\{", "\{"),
+        ("[]", "[]"),
+        ("\{\}junk", "\{\}junk"),
+        (r#"{"x":1,"x":2}"#, r#"{"x":1,"x":2}"#),
+    ] {
+        var delta: String = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"#
+        put_text(mut delta, partial)
+        delta.push_str("\}\}")
+        let seen = play([START, TOOL_START, delta, STOP_0, TOOL_USE_STOP, MESSAGE_STOP], tooled())?
+        expect seen.calls[0].arguments == arguments
+    }
+    let whole = play([
+        START,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"y"}}}"#,
+        STOP_0, TOOL_USE_STOP, MESSAGE_STOP,
+    ], tooled())?
+    expect whole.calls[0].arguments == r#"{"path":"y"}"#
+}
+
+fn after_call(arguments: str) -> ModelRequest
+    needs Alloc
+{
+    with_tools([user("hi"), call("toolu_1", "read_file", arguments), result("toolu_1", "read_file", "read")])
+}
+
+test "ids used before are not used again" {
+    let events = [START, TOOL_START, TOOL_DELTA, STOP_0, TOOL_USE_STOP, MESSAGE_STOP]
+    let other = play(events, after_call("\{\}"))?
+    expect other.ids() == "vouy_call_1;" && other.started == "0:vouy_call_1:read_file;"
+    let again = play(events, after_call(r#"{"path":"x"}"#))?
+    expect again.ids() == "toolu_1;" && again.started == "0:vouy_call_1:read_file;0:toolu_1:read_file;"
+    expect again.calls[0].arguments == r#"{"path":"x"}"# && again.ended == 1
+    var blocks: Vec<String> = [START.to_string()]
+    let long: String = ",\"id\":\"{"i".repeat(257)}\""
+    for (at, id) in [r#","id":"toolu_1""#, r#","id":"toolu_1""#, "", r#","id":"""#, long.as_str()].iter().enumerate() {
+        blocks.push("\{\"type\":\"content_block_start\",\"index\":{at},\"content_block\":\{\"type\":\"tool_use\"{id},\"name\":\"read_file\",\"input\":\{\"path\":\"x\"\}\}\}")
+        blocks.push("\{\"type\":\"content_block_stop\",\"index\":{at}\}")
+    }
+    blocks.push(TOOL_USE_STOP.to_string())
+    blocks.push(MESSAGE_STOP.to_string())
+    let all: Vec<str> = blocks.iter().map(|text| text.as_str()).collect()
+    expect play(all, tooled())?.ids() == "toolu_1;vouy_call_1;vouy_call_2;vouy_call_3;vouy_call_4;"
+}
+
+test "unknown events and blocks are ignored but not misplaced ones" {
+    let seen = play([
+        r#"{"type":"ping"}"#, START,
+        r#"{"type":"future_event","detail":{"x":1}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"zig\"}"}}"#,
+        STOP_0,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location"}}}"#,
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello"}}"#,
+        r#"{"type":"ping"}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        END_TURN, MESSAGE_STOP,
+    ], plain())?
+    expect seen.text == "hello" && seen.calls.len == 0
+    expect try play(["not json"], tooled()) is Err(MalformedMessagesEvent)
+    expect try play([r#"{"type":"ping","type":"ping"}"#], tooled()) is Err(InvalidEvent)
+    expect try play(["[]"], tooled()) is Err(InvalidEvent)
+    expect try play([TEXT_START], tooled()) is Err(InvalidEvent)
+    expect try play([START, START], tooled()) is Err(InvalidEvent)
+    expect try play([START, TEXT_DELTA], tooled()) is Err(InvalidEvent)
+    expect try play([START, TEXT_START, STOP_0, TEXT_DELTA], tooled()) is Err(InvalidEvent)
+    expect try play([START, TOOL_START, TEXT_DELTA], tooled()) is Err(InvalidEvent)
+    expect try play([START, r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#], tooled()) is Err(InvalidEvent)
+    expect try play([START, END_TURN, r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#], tooled()) is Err(InconsistentFinishReason)
+}
+
+test "pictures of a denied tool are withheld" {
+    let denial = r#"{"error":{"type":"tool_permission_denied","reason":"user_denied"}}"#
+    let request = with_tools([
+        user("hi"),
+        call("call-1", "read_file", "\{\}"),
+        Result { call_id: "call-1", name: "read_file", text: denial.to_string(), failed: true, pictures: [pixel()] },
+    ])
+    let body = request_body(request, CodecOptions {})?
+    expect !body.contains("aGVsbG8") && body.contains(r#""is_error":true"#)
+}
+
+test "limits hold and are inclusive" {
+    let thinking = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"long thought"}}"#
+    expect try play([START], tooled(), Limits { event_bytes: 8 }) is Err(EventTooLarge)
+    expect try play([START], tooled(), Limits { wire_bytes: 8 }) is Err(StreamTooLarge)
+    expect try play([START, TEXT_START], tooled(), Limits { events: 1 }) is Err(TooManyEvents)
+    expect try play([START], tooled(), Limits { identity_bytes: 2 }) is Err(IdentityTooLarge)
+    expect try play([START, TEXT_START, TEXT_DELTA], tooled(), Limits { content_bytes: 4 }) is Err(ContentTooLarge)
+    expect try play([START, TOOL_START, TOOL_DELTA], tooled(), Limits { arguments_bytes: 4 }) is Err(ArgumentsTooLarge)
+    expect try play([START, TOOL_START], tooled(), Limits { tool_calls: 0 }) is Err(TooManyTools)
+    expect try play([START, TEXT_START], tooled(), Limits { blocks: 0 }) is Err(TooManyBlocks)
+    expect try play([START, thinking], tooled(), Limits { reasoning_bytes: 4 }) is Err(ReplayTooLarge)
+    expect try play(["{"[".repeat(65)}{"]".repeat(65)}"], tooled()) is Err(JsonTooDeep)
+    let exact = play([START, TEXT_START, TEXT_DELTA, STOP_0, END_TURN, MESSAGE_STOP], plain(), Limits { events: 6, content_bytes: 5, blocks: 1 })?
+    expect exact.text == "hello"
+}
+
+test "a failed reducer stays closed" {
+    var reducer = Reducer.start(tooled(), CodecOptions {})?
+    let _ = reducer.accept(START)?
+    expect try reducer.accept("not json") is Err(MalformedMessagesEvent)
+    expect try reducer.accept(TEXT_START) is Err(StreamClosed)
+    expect try reducer.finish() is Err(StreamClosed)
+}
+
+test "no event text stops the program"(data: str) {
+    var reducer = Reducer.start(tooled(), CodecOptions {})?
+    let _ = reducer.accept(START)?
+    let _ = try reducer.accept(data)
+}

@@ -1,0 +1,777 @@
+use agent.compaction_checkpoint.{Entry, KINDS, REPLACED_MARK, Used, highest_ids, is_digit, is_entry_id, kind_of, number_of, starts_fold}
+use agent.context_text.{head_of, trimmed}
+use json.tree.read_tree
+
+@derive(Clone, Debug)
+pub struct Heading {
+    pub number: usize
+    pub first_tool: usize = 0
+    pub last_tool: usize = 0
+    pub begins: String
+    pub tools: Vec<String> = []
+}
+
+pub struct Asked {
+    pub turns: Vec<Heading>
+    pub open: Option<Heading>
+    pub highest: [usize; 5]
+    pub saved: bool
+    pub after_conversation: bool
+    pub fold: usize
+}
+
+const FROM_VOUY: str = " This request comes from vouy, not from the user, so leave it and the writing of these notes out of every note and entry."
+const EARLIER_TAIL: str = " and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules, status and open entries stay as they are, so do not repeat them.\n\n"
+
+pub fn write_request(mut out: String, asked: Asked)
+    needs Alloc
+{
+    if asked.after_conversation {
+        out.push_str("Write the compaction notes for the turns of the conversation above that are listed below; the turns after them stay in the conversation as they are. Answer with text only and call no tools.{FROM_VOUY}")
+    } else {
+        out.push_str("Write the compaction notes for the new turns above.")
+    }
+    out.push_str(" The user's messages and the assistant's final replies stay in the conversation word for word, so do not repeat them.")
+    out.push_str(if asked.saved { " Every tool call stays saved whole under its ID; your notes tell the assistant that continues this work which ones are worth opening." } else { " The tool calls will not be available later, so keep in your notes the details from them that the work still needs." })
+    let has_open = asked.open is Some(_)
+    if asked.turns.len > 0 || has_open {
+        out.push_str("\n\nWrite these headings, in this order and without skipping any, each followed by its notes:\n\n")
+        write_headings(mut out, asked.turns, asked.open)
+        if asked.after_conversation { out.push_str("\nUnder each heading above are the turn's tool calls in order, with their IDs, so you can find them in the conversation; do not copy those lines.\n") }
+        out.push_str("\nUnder each heading:\nIn between: one to three sentences on what the assistant did before its final reply: what it looked at, what it found, what it changed or decided. Leave out what the final reply already says. Write \"none\" when there was nothing.\nThen one line for every tool call of the turn, starting with its ID like `T<number>:`, at most 15 words: why it was used and what it showed that matters. Calls with one purpose may share a line that starts `T<first>\u{2013}T<last>:`.\n")
+        if has_open {
+            out.push_str(if asked.after_conversation { "For the turn in progress, give its notes so far, through the last tool call listed under its heading; the calls after it stay in the conversation.\n" } else { "For the turn in progress, give its notes so far.\n" })
+        }
+        out.push_str("\n")
+    } else {
+        out.push_str("\n\n")
+    }
+    out.push_str("Then only the new entries of these sections, each starting with its ID and the turn or tool call it comes from, like `F<number> (T<number>):`:\n\n")
+    let source = if asked.saved { "the ID of its turn, like M<number>" } else { "its turn, like `(turn <number>)`" }
+    let running = if has_open { ", or `(turn in progress)` for the turn still in progress" } else { "" }
+    out.push_str("Rules:\nR1, R2, ...: each new instruction, rule or preference from the user, quoted word for word in double quotes, with {source}{running}.\n\n")
+    out.push_str("Facts:\nF1, F2, ...: facts the work depends on, from these turns: names, paths, values, results, causes.\n\nDecisions:\nD1, D2, ...: each decision and why. When it changes an earlier entry, end with \"replaces\" and that entry's ID.\n\nStatus:\nS1, S2, ...: where each part of the work stands now. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\nOpen:\nO1, O2, ...: questions waiting on the user, and next steps the user asked for.\n\n")
+    if asked.fold > 0 { write_earlier(mut out, asked.fold, asked.after_conversation) }
+    out.push_str("Never repeat or rewrite an entry that already exists; add a new one that replaces it. Write \"none\" under a section with nothing new.")
+    write_highest(mut out, asked.highest)
+    out.push_str(" Be exact: say what was verified, and mark anything only planned, assumed or not checked. Write only these notes.")
+}
+
+fn write_earlier(mut out: String, fold: usize, after_conversation: bool)
+    needs Alloc
+{
+    let where_it_is = if after_conversation { "at the start of the conversation above" } else { "shown above" }
+    out.push_str("Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {where_it_is}, which is saved whole as L{fold}{EARLIER_TAIL}")
+}
+
+pub fn write_follow_up(mut out: String, missing: [Heading], highest: [usize; 5], fold: usize)
+    needs Alloc
+{
+    if missing.is_empty() {
+        out.push_str("Your notes left out the summary of the earlier compacted conversation. Write only that now, under this heading:\n\n")
+        write_earlier(mut out, fold, false)
+        return
+    }
+    out.push_str("Your notes on the turns above left some out. Write the notes for only these turns now, each heading followed by its notes:\n\n")
+    write_headings(mut out, missing, None)
+    out.push_str("\nUnder each heading, In between: with what the assistant did before its final reply, then a line for every tool call, starting with its ID, on why it was used and what it showed.\n\nThen any new entries from those turns under the same sections, each starting with its ID and the turn or tool call it comes from.")
+    write_highest(mut out, highest)
+    if fold > 0 {
+        out.push_str(" Your notes also left out the summary of the earlier compacted conversation; after the entries, write it under this heading:\n\n")
+        write_earlier(mut out, fold, false)
+        out.push_str("Write only these notes.")
+    } else {
+        out.push_str(" Write only these notes.")
+    }
+}
+
+fn write_headings(mut out: String, turns: [Heading], open: Option<Heading>)
+    needs Alloc
+{
+    for turn in turns {
+        out.push_str("Turn {turn.number}")
+        write_heading_rest(mut out, turn)
+    }
+    if open is Some(turn) {
+        out.push_str("Turn in progress")
+        write_heading_rest(mut out, turn)
+    }
+}
+
+fn write_heading_rest(mut out: String, turn: Heading)
+    needs Alloc
+{
+    if turn.first_tool == 0 {
+        out.push_str(" (no tool calls)")
+    } else if turn.first_tool == turn.last_tool {
+        out.push_str(" (T{turn.first_tool})")
+    } else {
+        out.push_str(" (T{turn.first_tool}\u{2013}T{turn.last_tool})")
+    }
+    if !turn.begins.is_empty() { out.push_str(", which begins \u{201c}{turn.begins}\u{201d}") }
+    out.push_str("\n")
+    for line in turn.tools { out.push_str("  {line}\n") }
+}
+
+fn write_highest(mut out: String, highest: [usize; 5])
+    needs Alloc
+{
+    var written = 0usize
+    for (i, number) in highest.iter().enumerate() {
+        if number == 0 { continue }
+        out.push_str(if written == 0 { " The highest IDs so far: " } else { ", " })
+        out.push_str(KINDS[i..i + 1])
+        out.push_str("{number}")
+        written += 1
+    }
+    out.push_str(if written > 0 { ". Number new entries after them." } else { " Number each kind from 1." })
+}
+
+@derive(Clone, Debug)
+pub struct UserMessage {
+    pub turn: usize
+    pub text: String
+    pub running: bool
+}
+
+const MOST_CANDIDATE_BYTES: usize = 12288
+const MOST_CANDIDATE_LINE: usize = 400
+
+pub fn candidates(messages: [UserMessage], filed: [Entry]) -> Vec<UserMessage>
+    needs Alloc
+{
+    var out: Vec<UserMessage> = []
+    var bytes = 0usize
+    for message in messages {
+        var older: String = ""
+        var newer: String = ""
+        var fenced = false
+        for raw in message.text.split('\n') {
+            let line = trimmed(raw)
+            if line.starts_with("```") {
+                fenced = !fenced
+                continue
+            }
+            if fenced || line.is_empty() || line.len > MOST_CANDIDATE_LINE || !looks_written(line) { continue }
+            for sentence in sentences(line) {
+                let question = sentence.ends_with("?")
+                let words = lower_words(sentence)
+                if !question && has_rule_words(words) {
+                    let text: String = if needs_context(words) { join_sentences(older, newer, sentence) } else { sentence.clone() }
+                    let seen = out.iter().any(|c| c.text == text)
+                    let quoted = filed.iter().any(|e| e.id.starts_with("R") && e.text.contains(sentence.as_str()))
+                    if !seen && !quoted {
+                        if bytes + text.len > MOST_CANDIDATE_BYTES { return out }
+                        bytes += text.len
+                        out.push(UserMessage { turn: message.turn, move text, running: message.running })
+                    }
+                }
+                older = newer.clone()
+                newer = sentence.clone()
+            }
+        }
+    }
+    out
+}
+
+pub fn write_candidates(mut out: String, found: [UserMessage], saved: bool)
+    needs Alloc
+{
+    if found.is_empty() { return }
+    out.push_str("\n\nSentences from the user's messages that may set rules, found by code. File each one that still applies under Rules, quoted exactly with its turn ID; leave out complaints, reports and requests meant only for that moment:\n")
+    for item in found {
+        if item.running {
+            out.push_str("- turn in progress: ")
+        } else if item.turn == 0 {
+            out.push_str("- earlier message: ")
+        } else if saved {
+            out.push_str("- M{item.turn}: ")
+        } else {
+            out.push_str("- turn {item.turn}: ")
+        }
+        out.push_str("\"{item.text}\"\n")
+    }
+}
+
+fn is_letter(byte: u8) -> bool { (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') }
+
+fn looks_written(line: str) -> bool {
+    for start in ["\u{2503}", "\u{2502}", "|", ">"] { if line.starts_with(start) { return false } }
+    var written = 0usize
+    for byte in line.bytes() { if is_letter(byte) || byte == b' ' || byte == b'\'' || byte == b',' { written += 1 } }
+    written * 10 >= line.len * 7
+}
+
+fn sentences(line: str) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    let bytes = line.bytes()
+    var start = 0usize
+    while start < bytes.len {
+        var end = start
+        while end < bytes.len {
+            let byte = bytes[end]
+            end += 1
+            if (byte == b'.' || byte == b'!' || byte == b'?') && (end == bytes.len || bytes[end] == b' ') { break }
+        }
+        let sentence = line[start..end].trim_matches(|c| c == ' ')
+        if !sentence.is_empty() { out.push(sentence.to_string()) }
+        start = end
+    }
+    out
+}
+
+fn is_word_edge(c: char) -> bool { " \t,;:()\"`*_.!".contains(c) }
+
+fn lower_words(sentence: str) -> Vec<String>
+    needs Alloc
+{
+    var words: Vec<String> = []
+    var word: String = ""
+    for c in sentence.chars() {
+        if is_word_edge(c) {
+            if !word.is_empty() { words.push(word.clone()) }
+            word = ""
+        } else if c == '\u{2019}' {
+            word.push('\'')
+        } else if c >= 'A' && c <= 'Z' {
+            word.push_byte(c as u32 as u8 + 32)
+        } else {
+            word.push(c)
+        }
+    }
+    if !word.is_empty() { words.push(move word) }
+    words
+}
+
+fn among(word: str, list: [str]) -> bool {
+    for item in list { if item == word { return true } }
+    false
+}
+
+const RULE_WORDS: [str; 12] = ["never", "don't", "dont", "avoid", "always", "only", "must", "mustn't", "every", "ignore", "skip", "stop"]
+const RULE_PAIRS: [(str, str); 7] = [("do", "not"), ("instead", "of"), ("rather", "than"), ("at", "most"), ("make", "sure"), ("no", "longer"), ("no", "more")]
+const AFTER_NOT: [str; 7] = ["a", "an", "the", "by", "from", "to", "in"]
+const FILLERS: [str; 13] = ["don't", "dont", "do", "not", "never", "only", "always", "please", "just", "so", "and", "but", "then"]
+const PRONOUNS: [str; 6] = ["it", "that", "this", "them", "those", "these"]
+
+fn has_rule_words(words: [String]) -> bool {
+    for (i, word) in words.iter().enumerate() {
+        if among(word, RULE_WORDS) { return true }
+        let next = if i + 1 < words.len { words[i + 1].as_str() } else { "" }
+        for (first, second) in RULE_PAIRS { if word == first && next == second { return true } }
+        if word == "not" && among(next, AFTER_NOT) { return true }
+        if word == "under" && next.at(0) is Some(byte) && is_digit(byte) { return true }
+    }
+    false
+}
+
+fn needs_context(words: [String]) -> bool {
+    if words.len < 7 { return true }
+    for word in words {
+        if among(word, FILLERS) { continue }
+        return among(word, PRONOUNS)
+    }
+    false
+}
+
+fn join_sentences(first: str, second: str, third: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for part in [first, second, third] {
+        if part.is_empty() { continue }
+        if !out.is_empty() { out.push_str(" ") }
+        out.push_str(part)
+    }
+    out
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Note {
+    pub number: usize
+    pub text: String
+}
+
+pub struct Known {
+    pub turns: Vec<usize>
+    pub tools: Vec<usize>
+    pub open: bool
+}
+
+@derive(Clone, Debug)
+pub struct Written {
+    pub works: Vec<Note> = []
+    pub tools: Vec<Note> = []
+    pub entries: Vec<Entry> = []
+    pub noted: Vec<usize> = []
+    pub earlier: String
+    pub repeated: usize = 0
+    pub renumbered: usize = 0
+    pub unknown: usize = 0
+}
+
+pub fn note_for(notes: [Note], number: usize) -> str {
+    for note in notes { if note.number == number { return note.text } }
+    ""
+}
+
+const MOST_WORK: usize = 1200
+const MOST_TOOL_NOTE: usize = 300
+const MOST_EARLIER: usize = 2400
+const MOST_GAP: usize = 1000
+const MOST_UNREAD: usize = 8192
+
+struct Building {
+    number: usize
+    text: String
+    limit: usize
+}
+
+enum Place {
+    Nowhere
+    Work
+    Tool
+}
+
+fn finish_notes(built: [Building]) -> Vec<Note>
+    needs Alloc
+{
+    var out: Vec<Note> = []
+    for note in built {
+        let text = note.text.trim_matches(|c| c == ' ')
+        if text.is_empty() || is_none_word(text) || !note_for(out, note.number).is_empty() { continue }
+        out.push(Note { number: note.number, text: head_of(text, note.limit).to_string() })
+    }
+    out
+}
+
+enum Fate {
+    Repeat
+    Keep
+    Renumber
+}
+
+pub fn read_notes(reply: str, known: Known, earlier: [Entry], highest: [usize; 5]) -> Written
+    needs Alloc
+{
+    var works: Vec<Building> = []
+    var tools: Vec<Building> = []
+    var sections: String = ""
+    var summary: String = ""
+    var place: Place = Nowhere
+    var turn: Option<usize> = None
+    var in_sections = false
+    var in_earlier = false
+    var written = Written { earlier: "" }
+    for raw in reply.split('\n') {
+        let line = trimmed(raw)
+        let plain = undecorated(line)
+        if turn_number(plain) is Some(number) {
+            turn = Some(number)
+            in_sections = false
+            in_earlier = false
+            place = Nowhere
+            continue
+        }
+        if earlier_rest(plain) is Some(rest) {
+            in_earlier = true
+            in_sections = false
+            turn = None
+            place = Nowhere
+            if !rest.is_empty() { summary.push_str("{rest}\n") }
+            continue
+        }
+        if section_rest(plain) is Some(rest) {
+            in_sections = true
+            in_earlier = false
+            turn = None
+            place = Nowhere
+            sections.push_str("{rest}\n")
+            continue
+        }
+        if in_earlier {
+            summary.push_str("{line}\n")
+            continue
+        }
+        if in_sections {
+            sections.push_str("{raw}\n")
+            continue
+        }
+        let number = turn else { continue }
+        if in_between_rest(plain) is Some(text) {
+            place = Nowhere
+            let allowed = if number == 0 { known.open } else { known.turns.contains(number) }
+            if !allowed {
+                written.unknown += 1
+                continue
+            }
+            if number > 0 && !written.noted.contains(number) { written.noted.push(number) }
+            works.push(Building { number, text: text.to_string(), limit: MOST_WORK })
+            place = Work
+        } else if tool_note(plain) is Some(found) {
+            place = Nowhere
+            if !known.tools.contains(found.number) || (found.last > 0 && !known.tools.contains(found.last)) {
+                written.unknown += 1
+                continue
+            }
+            if is_none_word(found.text) { continue }
+            let text: String = if found.last > 0 { "T{found.number}\u{2013}T{found.last}: {found.text}" } else { found.text.clone() }
+            tools.push(Building { number: found.number, move text, limit: MOST_TOOL_NOTE })
+            place = Tool
+        } else if starts_fold(plain, "T:") || starts_fold(plain, "Tools:") || line.is_empty() {
+            place = Nowhere
+        } else {
+            match place {
+                Nowhere => {}
+                Work => if works.last_mut() is Some(mut note) { note.text.push_str(" {line}") }
+                Tool => if tools.last_mut() is Some(mut note) { note.text.push_str(" {line}") }
+            }
+        }
+    }
+    if works.is_empty() && tools.is_empty() && sections.is_empty() && summary.is_empty() && written.unknown == 0 {
+        let newest: Option<usize> = if known.open { Some(0) } else { known.turns.last() }
+        if newest is Some(number) {
+            let text = trimmed(reply)
+            works.push(Building { number, text: text.to_string(), limit: MOST_UNREAD })
+            if number > 0 && !text.is_empty() { written.noted.push(number) }
+        } else {
+            summary.push_str(reply)
+        }
+    }
+    written.works = finish_notes(works)
+    written.tools = finish_notes(tools)
+    let short = trimmed(summary)
+    if !is_none_word(short) { written.earlier = head_of(short, MOST_EARLIER).to_string() }
+    place_entries(mut written, items_of(sections), earlier, highest)
+    written
+}
+
+struct Found {
+    id: String
+    rest: String
+}
+
+fn place_entries(mut written: Written, found: [Found], earlier: [Entry], highest: [usize; 5])
+    needs Alloc
+{
+    let before = highest_ids(earlier, highest)
+    var next = before
+    var fates: Vec<Fate> = []
+    for (i, item) in found.iter().enumerate() {
+        let repeats = earlier.iter().any(|e| e.id == item.id && e.text.len >= e.id.len && e.text.strip_prefix(e.id.as_str()) == Some(item.rest.as_str()))
+        if repeats || copies_replaced(item.rest) {
+            fates.push(Repeat)
+            written.repeated += 1
+            continue
+        }
+        let kind = kind_of(item.id).or(0)
+        let number = number_of(item.id).or(0)
+        var reused = false
+        for j in 0..i { if fates[j] is Keep && found[j].id == item.id { reused = true } }
+        if number <= before[kind] || reused || number - before[kind] > MOST_GAP {
+            fates.push(Renumber)
+            continue
+        }
+        fates.push(Keep)
+        next[kind] = next[kind].max(number)
+    }
+    for (i, item) in found.iter().enumerate() {
+        var id = item.id.clone()
+        match fates[i] {
+            Repeat => continue
+            Keep => {}
+            Renumber => {
+                let kind = kind_of(item.id).or(0)
+                next[kind] = next[kind] +| 1
+                written.renumbered += 1
+                id = "{KINDS[kind..kind + 1]}{next[kind]}"
+            }
+        }
+        written.entries.push(Entry { id: id.clone(), text: "{id}{item.rest}" })
+    }
+}
+
+fn is_none_word(text: str) -> bool {
+    var end = text.len
+    while end > 0 && text.bytes()[end - 1] == b'.' { end -= 1 }
+    text[..end].eq_ignore_case("none")
+}
+
+fn after_marks(text: str, marks: str) -> str {
+    var at = 0usize
+    let bytes = text.bytes()
+    while at < bytes.len && marks.bytes().contains(bytes[at]) { at += 1 }
+    text[at..]
+}
+
+fn undecorated(line: str) -> String
+    needs Alloc
+{
+    after_marks(line, "#-*> \t").replace("**", "")
+}
+
+fn turn_number(plain: str) -> Option<usize> {
+    let inner = plain.trim_matches(|c| "[]: ".contains(c))
+    if !starts_fold(inner, "Turn ") { return None }
+    let rest = after_marks(inner[4..], "[ ")
+    if starts_fold(rest, "in progress") { return if ends_heading(rest[11..]) { Some(0) } else { None } }
+    var digits = 0usize
+    while digits < rest.len && is_digit(rest.bytes()[digits]) { digits += 1 }
+    if digits == 0 || !ends_heading(rest[digits..]) { return None }
+    let number = rest[..digits].to_usize()?
+    if number > 0 { Some(number) } else { None }
+}
+
+fn ends_heading(rest: str) -> bool {
+    let after = after_marks(rest, " ")
+    for mark in ["(", ":", "]", "\u{2013}", "\u{2014}", "-"] { if after.starts_with(mark) { return true } }
+    after.is_empty()
+}
+
+fn spaceless(text: str) -> str { text.trim_matches(|c| c == ' ') }
+
+fn in_between_rest(plain: str) -> Option<str> {
+    for label in ["In between:", "In-between:"] { if starts_fold(plain, label) { return Some(spaceless(plain[label.len..])) } }
+    None
+}
+
+fn earlier_rest(plain: str) -> Option<str> { heading_rest(plain, ["Earlier summary", "Earlier"]) }
+
+fn section_rest(plain: str) -> Option<str> { heading_rest(plain, ["Rules of the session", "Facts of the session", "Status and open", "Rules", "Facts", "Decisions", "Status", "Open"]) }
+
+fn heading_rest(plain: str, names: [str]) -> Option<str> from plain {
+    for name in names {
+        if !starts_fold(plain, name) { continue }
+        let after = plain[name.len..]
+        if after.is_empty() { return Some(after) }
+        if after.starts_with(":") { return Some(spaceless(after[1..])) }
+    }
+    None
+}
+
+struct ToolNote {
+    number: usize
+    last: usize
+    text: String
+}
+
+fn tool_number(text: str) -> Option<(usize, str)> {
+    if !text.starts_with("T") { return None }
+    var digits = 1usize
+    while digits < text.len && is_digit(text.bytes()[digits]) { digits += 1 }
+    if digits == 1 { return None }
+    Some((text[1..digits].to_usize()?, text[digits..]))
+}
+
+fn past_brackets(text: str) -> Option<str> {
+    var after = after_marks(text, " ")
+    loop {
+        let close = if after.starts_with("(") { ')' } else if after.starts_with("[") { ']' } else { return Some(after) }
+        let end = after.find(close)?
+        after = after_marks(after[end + 1..], " ")
+    }
+}
+
+fn tool_note(plain: str) -> Option<ToolNote>
+    needs Alloc
+{
+    let (number, rest) = tool_number(plain)?
+    var last = 0usize
+    var after = after_marks(rest, " ")
+    for dash in ["\u{2013}", "\u{2014}", "-", "to "] {
+        if !after.starts_with(dash) { continue }
+        if tool_number(after_marks(after[dash.len..], " ")) is Some((end, tail)) && end > number {
+            last = end
+            after = after_marks(tail, " ")
+        }
+        break
+    }
+    let body = past_brackets(after)?
+    for separator in [":", "-", "\u{2014}", "\u{2013}"] {
+        if body.starts_with(separator) { return Some(ToolNote { number, last, text: spaceless(body[separator.len..]).to_string() }) }
+    }
+    None
+}
+
+fn copies_replaced(rest: str) -> bool {
+    var end = rest.len
+    while end > 0 && (rest.bytes()[end - 1] == b' ' || rest.bytes()[end - 1] == b'.') { end -= 1 }
+    let line = rest[..end]
+    let at = line.rfind(REPLACED_MARK) else { return false }
+    let tail = line[at + REPLACED_MARK.len..]
+    let id = tail.strip_suffix(")") else { return false }
+    is_entry_id(id)
+}
+
+fn items_of(text: str) -> Vec<Found>
+    needs Alloc
+{
+    var out: Vec<Found> = []
+    var body: String = ""
+    var id: Option<String> = None
+    for line in text.split('\n') {
+        if id is Some(_) {
+            let indented = line.starts_with(" ") || line.starts_with("\t")
+            if indented && !line.trim_matches(|c| c == ' ' || c == '\t').is_empty() && item_id(line) is None {
+                body.push_str("\n{line}")
+                continue
+            }
+        }
+        keep_item(mut out, id, body)
+        id = None
+        if item_id(line) is Some(found) {
+            id = Some(found.to_string())
+            body = line.to_string()
+        }
+    }
+    keep_item(mut out, id, body)
+    out
+}
+
+fn keep_item(mut out: Vec<Found>, id: Option<String>, body: str)
+    needs Alloc
+{
+    if id is None { return }
+    let name = id.clone().or("")
+    let at = body.find(name.as_str()) else { return }
+    let rest = body[at + name.len..]
+    out.push(Found { id: name.clone(), rest: rest.strip_prefix("**").or(rest).to_string() })
+}
+
+fn item_id(line: str) -> Option<str> {
+    var rest = after_marks(line, " \t")
+    loop {
+        if rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("**") {
+            rest = rest[2..]
+        } else if rest.starts_with("[") && rest.at(2) == Some(b']') {
+            rest = after_marks(rest[3..], " ")
+        } else {
+            break
+        }
+    }
+    if rest.len < 3 || kind_of(rest) is None { return None }
+    var digits = 1usize
+    while digits < rest.len && is_digit(rest.bytes()[digits]) { digits += 1 }
+    if digits == 1 { return None }
+    let tail = rest[digits..]
+    let after = past_brackets(tail.strip_prefix("**").or(tail))?
+    if after.starts_with(":") || after.starts_with(".") || after.starts_with(")") { Some(rest[..digits]) } else { None }
+}
+
+pub struct UsedCall {
+    pub number: usize
+    pub name: String
+    pub arguments: String
+}
+
+pub fn add_used(earlier: [Used], calls: [UsedCall], toolbox: str) -> Vec<Used>
+    needs Alloc
+{
+    var out: Vec<Used> = []
+    for entry in earlier { out.push(entry.clone()) }
+    for call in calls {
+        let (skill, name) = used_by(call, toolbox) else { continue }
+        var known = false
+        for mut entry in out.iter_mut() {
+            if entry.skill == skill && entry.name == name {
+                entry.calls += 1
+                entry.last_tool = call.number
+                known = true
+                break
+            }
+        }
+        if !known { out.push(Used { skill, move name, first_tool: call.number, last_tool: call.number }) }
+    }
+    out
+}
+
+fn is_mcp(name: str) -> bool { name.starts_with("mcp_") }
+
+fn used_by(call: UsedCall, toolbox: str) -> Option<(bool, String)>
+    needs Alloc
+{
+    let boxed = !toolbox.is_empty() && call.name == toolbox
+    if !boxed && call.name != "skill" && call.name != "mcp_features" {
+        return if is_mcp(call.name) && call.name != "mcp_select_tool" { Some((false, call.name.clone())) } else { None }
+    }
+    let tree = read_tree(call.arguments) else { return if call.name == "mcp_features" { Some((false, "mcp_features  ".to_string())) } else { None } }
+    if call.name == "mcp_features" && !boxed {
+        return Some((false, "mcp_features {tree.text_at("server").or("")} {tree.text_at("action").or("")}"))
+    }
+    if boxed && tree.text_at("run") is Some(tool) { return if is_mcp(tool) { Some((false, tool.to_string())) } else { None } }
+    let opened = tree.text_at(if boxed { "open" } else { "location" })?
+    if boxed && is_mcp(opened) { return None }
+    let resource = tree.text_at("resource").or("")
+    Some((true, if resource.is_empty() { opened.to_string() } else { "{opened} {resource}" }))
+}
+
+fn known(turns: [usize], tools: [usize], open: bool) -> Known
+    needs Alloc
+{
+    Known { turns: turns.to_vec(), tools: tools.to_vec(), open }
+}
+
+test "notes are read by turn, tool and section" {
+    let reply = "## Turn 4 (T7–T9)\n**In between:** Looked at the tests,\nthen fixed one.\nT7: ran them; two failed\n- T8–T9 (shell): read and fixed\n\nTurn in progress\nIn between: started\n\nRules:\nR1 [M4]: \"Never push\"\nFacts:\n- **F3** (T8): a fact\n   with a second line\nnone\nDecisions:\nnone"
+    let written = read_notes(reply, known([4], [7, 8, 9], true), [], [0, 2, 0, 0, 0])
+    expect written.works == [Note { number: 4, text: "Looked at the tests, then fixed one." }, Note { number: 0, text: "started" }]
+    expect written.tools == [Note { number: 7, text: "ran them; two failed" }, Note { number: 8, text: "T8–T9: read and fixed" }]
+    expect written.entries == [Entry { id: "R1", text: "R1 [M4]: \"Never push\"" }, Entry { id: "F3", text: "F3 (T8): a fact\n   with a second line" }]
+    expect written.noted == [4]
+}
+
+test "taken, far and repeated entry numbers" {
+    let earlier: Vec<Entry> = [Entry { id: "F1", text: "F1 (T1): one" }]
+    let reply = "Facts:\nF1 (T1): one\nF1 (T2): two\nF2 (T2): three\nF5000 (T2): four\nF3 (T1): five (replaced by F2)"
+    let written = read_notes(reply, known([], [], false), earlier, [0; 5])
+    expect written.repeated == 2 && written.renumbered == 2
+    expect written.entries == [Entry { id: "F3", text: "F3 (T2): two" }, Entry { id: "F2", text: "F2 (T2): three" }, Entry { id: "F4", text: "F4 (T2): four" }]
+}
+
+test "notes for turns nobody asked about are dropped, and free text goes to the newest turn" {
+    let odd = read_notes("Turn 9\nIn between: x\nT99: y", known([1], [1], false), [], [0; 5])
+    expect odd.unknown == 2 && odd.works.is_empty() && odd.tools.is_empty()
+    let free = read_notes("I fixed the build.", known([1, 2], [], false), [], [0; 5])
+    expect free.works == [Note { number: 2, text: "I fixed the build." }]
+    expect free.noted == [2]
+}
+
+test "the summary of an earlier compaction" {
+    let written = read_notes("Status:\nS1: ok\n\nEarlier: The user wanted a build.\nIt works.\n", known([], [], false), [], [0; 5])
+    expect written.earlier == "The user wanted a build.\nIt works."
+    expect written.entries.len == 1
+}
+
+test "sentences that may set rules" {
+    let messages: Vec<UserMessage> = [UserMessage { turn: 2, text: "Fix the build. Never push to main without asking me about it first. Why do you never listen?\n```\nalways inside code\n```\n> never a quote", running: false }]
+    let found = candidates(messages, [])
+    expect found.len == 1
+    expect found[0].text == "Never push to main without asking me about it first."
+    var out: String = ""
+    write_candidates(mut out, found, true)
+    expect out.ends_with("that moment:\n- M2: \"Never push to main without asking me about it first.\"\n")
+    let filed: Vec<Entry> = [Entry { id: "R1", text: "R1 [M2]: \"Never push to main without asking me about it first.\"" }]
+    expect candidates(messages, filed).is_empty()
+    let short: Vec<UserMessage> = [UserMessage { turn: 1, text: "The log is noisy. Don\u{2019}t do that.", running: false }]
+    expect candidates(short, [])[0].text == "The log is noisy. Don\u{2019}t do that."
+}
+
+test "skills and MCP tools that were used" {
+    let calls: Vec<UsedCall> = [
+        UsedCall { number: 1, name: "mcp__files__read", arguments: "\{\}" },
+        UsedCall { number: 2, name: "toolbox", arguments: "\{\"run\":\"mcp__files__read\"\}" },
+        UsedCall { number: 3, name: "toolbox", arguments: "\{\"open\":\"docs\",\"resource\":\"a.md\"\}" },
+        UsedCall { number: 4, name: "shell", arguments: "\{\}" },
+    ]
+    let used = add_used([], calls, "toolbox")
+    expect used == [Used { skill: false, name: "mcp__files__read", calls: 2, first_tool: 1, last_tool: 2 }, Used { skill: true, name: "docs a.md", calls: 1, first_tool: 3, last_tool: 3 }]
+}
+
+test "any reply is read without a crash"(reply: str) {
+    let _ = read_notes(reply, known([1], [1], true), [], [0; 5])
+    let _ = read_notes("Facts:\n{reply}", known([1], [1], true), [], [0; 5])
+    let messages: Vec<UserMessage> = [UserMessage { turn: 1, text: reply.to_string(), running: false }]
+    let _ = candidates(messages, [])
+}

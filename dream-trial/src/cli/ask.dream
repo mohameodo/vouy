@@ -1,0 +1,722 @@
+use acp.cell.Cell
+use cli.arguments.{Flag, Item, Reader, asks_help, closest, shown}
+use cli.mask.{MOST_TEXT, cut_text, mask_text, shown_arguments}
+use config.home.{Home, find_home}
+use config.keys.{current_path, describe_unknown, unknown_part}
+use json.tree.quoted
+use session.catalog.list
+use session.files.valid_id
+use session.store.Store
+use std.os.File
+use std.path.join
+use std.time.Time
+use tools.files.picture.media_type
+use std.io.{CollectErr, CollectOut}
+
+const HELP: str = file_text! { "assets/help/ask.txt" }
+const MOST_PROMPT: usize = 8388608
+const FLAGS: [Flag] = [
+    Flag { name: "--permission-mode", takes_value: true },
+    Flag { name: "--ask" },
+    Flag { name: "--auto" },
+    Flag { name: "--full-access" },
+    Flag { name: "--yolo" },
+    Flag { name: "--provider", takes_value: true },
+    Flag { name: "--model", takes_value: true },
+    Flag { name: "--effort", takes_value: true },
+    Flag { name: "--fast" },
+    Flag { name: "--no-fast" },
+    Flag { name: "--ultrafast" },
+    Flag { name: "--no-ultrafast" },
+    Flag { name: "--provider-order", takes_value: true },
+    Flag { name: "--provider-strict" },
+    Flag { name: "--no-provider-strict" },
+    Flag { name: "--image", takes_value: true },
+    Flag { name: "--system", takes_value: true },
+    Flag { name: "--json" },
+    Flag { name: "--stream-events" },
+    Flag { name: "--quiet" },
+    Flag { name: "--prompt-permissions" },
+    Flag { name: "--timeout", takes_value: true },
+    Flag { name: "--config", takes_value: true },
+    Flag { name: "--no-save" },
+    Flag { name: "--bare" },
+    Flag { name: "--no-color" },
+    Flag { name: "--resume", takes_value: true }
+]
+const LAUNCH_FLAGS: [(str, str); 4] = [
+    ("--context-limit", "--context-limit <spec>"), ("--add-dir", "--add-dir <path>"), ("--no-additional-dirs", "--no-additional-dirs"), ("--tool-placement", "--tool-placement <spec>")
+]
+
+@derive(Clone, Debug, Eq)
+pub struct Setting {
+    pub key: String
+    pub value: String
+}
+
+@derive(Clone, Debug)
+pub struct AskJob {
+    pub prompt: String = ""
+    pub pictures: Vec<String> = []
+    pub provider: Option<String> = None
+    pub model: Option<String> = None
+    pub effort: Option<String> = None
+    pub permission: Option<String> = None
+    pub fast: Option<bool> = None
+    pub ultrafast: Option<bool> = None
+    pub provider_order: Vec<String> = []
+    pub provider_strict: Option<bool> = None
+    pub system: Option<String> = None
+    pub bare: bool = false
+    pub save: bool = true
+    pub resume: Option<String> = None
+    pub command_seconds: Option<u64> = None
+    pub settings: Vec<Setting> = []
+    pub prompt_permissions: bool = false
+    pub workspace: String = ""
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Form { Raw, Json, Events }
+
+pub enum AskStart {
+    Run { job: AskJob, printer: AskPrinter }
+    End(i32)
+}
+
+pub service AskWatch {
+    fn started(session: str, model: str, provider: str)
+    fn text(text: str)
+    fn tool_started(call: str, name: str, title: str, target: str, arguments: str)
+    fn tool_ended(call: str, status: str, output: str)
+    fn notice(topic: str, tone: str, text: str)
+    fn blocked(call: str, name: str, title: str, arguments: str)
+}
+
+@derive(Clone, Debug)
+pub struct AskEnd {
+    pub exit_code: i32 = 0
+    pub model: String = ""
+    pub served_model: String = ""
+    pub provider: String = ""
+    pub session: String = ""
+    pub steps: i64 = 0
+    pub input_tokens: Option<i64> = None
+    pub output_tokens: Option<i64> = None
+    pub cache_read_tokens: Option<i64> = None
+    pub cache_write_tokens: Option<i64> = None
+    pub error: String = ""
+    pub message: String = ""
+    pub note: String = ""
+    pub auth_failure: String = ""
+    pub interrupted: bool = false
+}
+
+struct Ran {
+    call: String
+    name: String
+    title: String
+    arguments: String
+    started_ms: i64
+    ended_ms: i64 = 0
+    status: String = ""
+    output: String = ""
+    bytes: usize = 0
+    is_cut: bool = false
+}
+
+struct Page {
+    output: String = ""
+    answer: String = ""
+    model_spoke: bool = false
+    gap: bool = false
+    line_open: bool = false
+    notices: String = ""
+    calls: Vec<Ran> = []
+}
+
+pub struct AskPrinter {
+    form: Form
+    quiet: bool
+    bare: bool
+    page: Cell<Page>
+}
+
+fn now_ms() -> i64
+    needs Clock
+{
+    let now = Clock.time()
+    now.seconds * 1000 + (now.nanos / 1000000) as i64
+}
+
+fn iso(ms: i64) -> String
+    needs Alloc
+{
+    if ms < 0 || ms > 253402300799999 { return "null" }
+    let time = Time { seconds: ms / 1000, nanos: 0 }.civil()
+    "\"{time.date.year:04}-{time.date.month:02}-{time.date.day:02}T{time.hour:02}:{time.minute:02}:{time.second:02}.{ms % 1000:03}Z\""
+}
+
+fn count(value: Option<i64>) -> String
+    needs Alloc
+{
+    if value is Some(number) { "{number}" } else { "null" }
+}
+
+pub fn write_result(form: Form, end: AskEnd, output: str, answer: str, calls: str, notices: str, is_partial: bool) -> String
+    needs Alloc
+{
+    var out: String = if form == Events { "\{\"type\":\"result\"," } else { "\{" }
+    out.push_str("\"output\":{quoted(output)},\"final_output\":{quoted(answer)},\"exit_code\":{end.exit_code},\"model\":{quoted(end.model)}")
+    if !end.served_model.is_empty() { out.push_str(",\"served_model\":{quoted(end.served_model)}") }
+    let provider: String = if end.provider.is_empty() { "null" } else { quoted(end.provider) }
+    out.push_str(",\"resolved_provider\":{provider},\"session_id\":{quoted(end.session)},\"steps\":{end.steps},\"tool_calls\":[{calls}]")
+    out.push_str(",\"usage\":\{\"input_tokens\":{count(end.input_tokens)},\"output_tokens\":{count(end.output_tokens)}")
+    if end.cache_read_tokens is Some(tokens) { out.push_str(",\"cache_read_tokens\":{tokens}") }
+    if end.cache_write_tokens is Some(tokens) { out.push_str(",\"cache_write_tokens\":{tokens}") }
+    out.push_str("\}")
+    if !end.error.is_empty() { out.push_str(",\"error\":{quoted(end.error)}") }
+    if !end.auth_failure.is_empty() { out.push_str(",\"auth_failure\":{end.auth_failure}") }
+    if is_partial { out.push_str(",\"partial\":true") }
+    out.push_str(",\"notices\":[{notices}]\}\n")
+    out
+}
+
+fn write_call(ran: Ran) -> String
+    needs Alloc
+{
+    let status = if ran.status == "completed" { "success" } else { "error" }
+    let took = (ran.ended_ms - ran.started_ms).max(0)
+    "\{\"name\":{quoted(ran.name)},\"status\":\"{status}\",\"call_id\":{quoted(ran.call)},\"arguments\":{ran.arguments},\"started_at\":{iso(ran.started_ms)},\"ended_at\":{iso(ran.ended_ms)},\"duration_ms\":{took},\"result\":\{\"text\":{quoted(ran.output)},\"bytes\":{ran.bytes},\"truncated\":{ran.is_cut}\}\}"
+}
+
+fn status_error(status: str, title: str, output: str) -> String
+    needs Alloc
+{
+    match status {
+        "completed" => ""
+        "denied" => ",\"error\":{quoted("Denied: {title}")}"
+        _ => ",\"error\":{quoted("Failed: {title}: {output}")}"
+    }
+}
+
+impl AskPrinter {
+    pub fn new(form: Form, quiet: bool = false, bare: bool = false) -> AskPrinter
+        needs Alloc, Io
+    {
+        AskPrinter { form, quiet, bare, page: Cell.of(Page {}) }
+    }
+
+    fn tell(self, text: str)
+        needs Out, Err, Io, Alloc
+    {
+        let split = self.page.with(|mut page| {
+            let open = page.line_open
+            page.line_open = false
+            open
+        })
+        if split { let _ = Out.flush(); Err.println("") }
+        Err.println(text)
+    }
+
+    fn event(self, line: str)
+        needs Out
+    {
+        if self.form != Events { return }
+        Out.println(line)
+        let _ = Out.flush()
+    }
+
+    pub fn finish(self, end: AskEnd) -> i32
+        needs Out, Err, Io, Alloc
+    {
+        if end.interrupted { return 130 }
+        if !end.note.is_empty() { self.tell(end.note) }
+        if !end.message.is_empty() && self.form != Json || !end.message.is_empty() && end.error.is_empty() { self.tell("vouy ask: {end.message}") }
+        if self.form == Raw {
+            let _ = Out.flush()
+            return end.exit_code
+        }
+        let line = self.page.look(|page| {
+            var calls: String = ""
+            for ran in page.calls {
+                if ran.status.is_empty() { continue }
+                if !calls.is_empty() { calls.push_str(",") }
+                calls.push_str(write_call(ran))
+            }
+            var output = page.output.clone()
+            if end.exit_code != 0 && end.error.is_empty() && !end.message.is_empty() {
+                if !output.is_empty() && !output.ends_with("\n") { output.push_str("\n") }
+                output.push_str("{end.message}\n")
+            }
+            let answer = if end.exit_code == 0 { page.answer.trim_end() } else { "" }
+            write_result(self.form, end, output, answer, calls, page.notices, end.exit_code != 0 && page.model_spoke && answer.is_empty())
+        })
+        Out.print(line)
+        let _ = Out.flush()
+        end.exit_code
+    }
+}
+
+pub struct Showing { pub printer: view AskPrinter }
+
+impl AskWatch for Showing {
+    fn started(self, session: str, model: str, provider: str)
+        needs Out, Alloc
+    {
+        self.printer.event("\{\"type\":\"turn_start\",\"session_id\":{quoted(session)},\"model\":{quoted(model)},\"provider\":{quoted(provider)}\}")
+    }
+
+    fn text(self, text: str)
+        needs Io, Alloc, Out
+    {
+        if text.is_empty() { return }
+        let gap = self.printer.page.with(|mut page| {
+            var gap: String = ""
+            if page.gap && !page.output.is_empty() {
+                gap = if page.output.ends_with("\n\n") { "" } else if page.output.ends_with("\n") { "\n" } else { "\n\n" }
+                page.answer.clear()
+            }
+            page.gap = false
+            page.model_spoke = true
+            page.output.push_str(gap)
+            page.output.push_str(text)
+            page.answer.push_str(text)
+            page.line_open = self.printer.form == Raw && !self.printer.quiet && !text.ends_with("\n")
+            gap
+        })
+        if self.printer.form == Raw && !self.printer.quiet {
+            Out.print(gap)
+            Out.print(text)
+            let _ = Out.flush()
+        }
+        if self.printer.bare && !gap.is_empty() { self.printer.event("\{\"type\":\"text\",\"text\":{quoted(gap)}\}") }
+        if self.printer.bare { self.printer.event("\{\"type\":\"text\",\"text\":{quoted(text)}\}") }
+    }
+
+    fn tool_started(self, call: str, name: str, title: str, target: str, arguments: str)
+        needs Clock, Alloc, Io, Out, Err
+    {
+        let started_ms = now_ms()
+        let safe = shown_arguments(arguments)
+        let line: String = "\{\"type\":\"tool_start\",\"call_id\":{quoted(call)},\"name\":{quoted(name)},\"target\":{quoted(target)},\"arguments\":{safe},\"started_at\":{iso(started_ms)}\}"
+        self.printer.page.with(|mut page| {
+            page.gap = true
+            page.calls.push(Ran { call: call.to_string(), name: name.to_string(), title: title.to_string(), arguments: safe.clone(), started_ms })
+        })
+        self.printer.event(line)
+        if !title.is_empty() { self.printer.tell(shown(title)) }
+    }
+
+    fn tool_ended(self, call: str, status: str, output: str)
+        needs Clock, Alloc, Io, Out
+    {
+        let ended_ms = now_ms()
+        let masked = mask_text(output)
+        let kept = cut_text(masked, MOST_TEXT)
+        let line = self.printer.page.with(|mut page| {
+            page.gap = true
+            for i in 0..page.calls.len {
+                if page.calls[i].call != call || !page.calls[i].status.is_empty() { continue }
+                page.calls[i].ended_ms = ended_ms
+                page.calls[i].status = status.to_string()
+                page.calls[i].output = kept.to_string()
+                page.calls[i].bytes = output.len
+                page.calls[i].is_cut = kept.len < masked.len
+                let took = (ended_ms - page.calls[i].started_ms).max(0)
+                return "\{\"type\":\"tool_end\",\"call_id\":{quoted(call)},\"name\":{quoted(page.calls[i].name)},\"status\":{quoted(status)}{status_error(status, page.calls[i].title, kept)},\"ended_at\":{iso(ended_ms)},\"duration_ms\":{took}\}"
+            }
+            ""
+        })
+        if !line.is_empty() { self.printer.event(line) }
+    }
+
+    fn notice(self, topic: str, tone: str, text: str)
+        needs Io, Alloc, Err, Out
+    {
+        self.printer.page.with(|mut page| {
+            if !page.notices.is_empty() { page.notices.push_str(",") }
+            page.notices.push_str("\{\"topic\":{quoted(topic)},\"tone\":{quoted(tone)},\"text\":{quoted(text)}\}")
+        })
+        self.printer.tell("[notice] {shown(text)}")
+    }
+
+    fn blocked(self, call: str, name: str, title: str, arguments: str)
+        needs Clock, Io, Alloc, Err, Out
+    {
+        let now = now_ms()
+        self.printer.page.with(|mut page| {
+            page.calls.push(Ran {
+                call: call.to_string(), name: name.to_string(), title: title.to_string(), arguments: shown_arguments(arguments), started_ms: now, ended_ms: now,
+                status: "failed", output: "Permission required", bytes: 19,
+            })
+        })
+        self.printer.tell("vouy ask: this action needs your approval, and vouy ask can't ask you")
+        self.printer.tell("vouy ask: blocked action: {shown(title)}")
+        self.printer.tell("vouy ask: rerun with --auto to let the safety review check this exact action, or approve it in an interactive vouy session")
+    }
+}
+
+fn usage_line() -> str {
+    for line in HELP.lines() { if line.starts_with("  vouy ask") { return line.trim_start() } }
+    "vouy ask"
+}
+
+struct Wrong {
+    code: String
+    text: String
+    status: i32 = 2
+    usage: bool = true
+}
+
+fn bad(text: str) -> Wrong
+    needs Alloc
+{
+    Wrong { code: "InvalidAskArgs", text: text.to_string() }
+}
+
+fn final_form(words: [str]) -> Form
+    needs Alloc
+{
+    var form = Raw
+    var reader = Reader { words, flags: FLAGS }
+    while true {
+        match try reader.next() {
+            Ok(Some(Item.Option { name: "--json", .. })) => form = Json
+            Ok(Some(Item.Option { name: "--stream-events", .. })) => form = Events
+            Ok(None) => return form
+            _ => {}
+        }
+    }
+    form
+}
+
+fn valid_provider(name: str) -> bool {
+    if name.is_empty() || name.len > 64 || !name.bytes()[0].is_alpha() { return false }
+    for b in name.bytes() { if !b.is_alnum() && b != b'_' && b != b'-' { return false } }
+    true
+}
+
+fn read_order(text: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    for part in text.split(",") {
+        let slug = part.trim().to_lower()
+        if slug.is_empty() || slug.len > 64 || !slug.bytes()[0].is_alnum() { return None }
+        for b in slug.bytes() { if !b.is_alnum() && b != b'-' { return None } }
+        for earlier in out { if earlier == slug { return None } }
+        out.push(move slug)
+    }
+    if out.len > 8 { None } else { Some(move out) }
+}
+
+fn launch_hint(problem: str) -> String
+    needs Alloc
+{
+    for (name, form) in LAUNCH_FLAGS {
+        if problem == "unknown flag {name}" { return "; it goes before the command: vouy {form} ask" }
+    }
+    ""
+}
+
+fn read_setting(text: str) -> Setting
+    needs Alloc
+    fails Wrong
+{
+    let at = text.find("=") else { fail bad("--config needs key=value, such as --config fast_mode=on") }
+    let key = text[..at].trim()
+    if key.is_empty() { fail bad("--config needs key=value, such as --config fast_mode=on") }
+    let path = current_path(key)
+    if unknown_part(key) is Some(part) { fail bad(describe_unknown(part)) }
+    if path == "permission_mode" { fail bad("can't change permission_mode with --config; use /permissions in a session, or --permission-mode for one run") }
+    Setting { key: path.to_string(), value: text[at + 1..].to_string() }
+}
+
+struct Read {
+    job: AskJob
+    words: Vec<str>
+    has_words: bool
+    quiet: bool
+}
+
+fn read_words(words: [str]) -> Read
+    needs Alloc
+    fails Wrong
+{
+    var job = AskJob {}
+    var said: Vec<str> = []
+    var quiet = false
+    var resume: Option<String> = None
+    var no_save = false
+    var reader = Reader { words, flags: FLAGS }
+    while true {
+        let item = reader.next() catch { problem => fail bad("{problem}{launch_hint(problem)}") }
+        let Some(found) = item else { break }
+        match found {
+            Item.Word(word) => said.push(word)
+            Item.Option { name, value } => match name {
+                "--permission-mode" => {
+                    job.permission = Some(match value.to_lower().as_str() {
+                        "ask" => "ask"
+                        "auto" => "auto"
+                        "full-access" | "full access" | "yolo" => "full-access"
+                        _ => fail bad("--permission-mode accepts ask, auto, or full-access")
+                    }.to_string())
+                }
+                "--ask" => job.permission = Some("ask")
+                "--auto" => job.permission = Some("auto")
+                "--full-access" | "--yolo" => job.permission = Some("full-access")
+                "--provider" => {
+                    if !valid_provider(value) { fail bad("--provider accepts gateway, google, codex, grok, or a configured provider name") }
+                    job.provider = Some(value.to_string())
+                }
+                "--model" => {
+                    if value.trim().is_empty() { fail bad("invalid value for --model: {shown(value)}") }
+                    job.model = Some(value.trim().to_string())
+                }
+                "--effort" => {
+                    let effort = value.trim()
+                    var fine = !effort.is_empty() && effort.len <= 64
+                    for b in effort.bytes() { if !b.is_alnum() && b != b'-' && b != b'_' && b != b'.' { fine = false } }
+                    if !fine { fail bad("invalid value for --effort: {shown(value)}") }
+                    job.effort = Some(effort.to_string())
+                }
+                "--fast" => job.fast = Some(true)
+                "--no-fast" => job.fast = Some(false)
+                "--ultrafast" => job.ultrafast = Some(true)
+                "--no-ultrafast" => job.ultrafast = Some(false)
+                "--provider-order" => {
+                    let order = read_order(value) else { fail bad("--provider-order accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats") }
+                    job.provider_order = move order
+                }
+                "--provider-strict" => job.provider_strict = Some(true)
+                "--no-provider-strict" => job.provider_strict = Some(false)
+                "--image" => job.pictures.push(value.to_string())
+                "--system" => job.system = Some(value.to_string())
+                "--quiet" => quiet = true
+                "--prompt-permissions" => job.prompt_permissions = true
+                "--timeout" => {
+                    let seconds = value.to_u64() else { fail bad("invalid value for --timeout: {shown(value)}") }
+                    job.command_seconds = Some(seconds)
+                }
+                "--config" => job.settings.push(read_setting(value)?)
+                "--no-save" => no_save = true
+                "--bare" => { job.bare = true; no_save = true }
+                "--resume" => {
+                    if value.is_empty() { fail bad("invalid value for --resume: ") }
+                    resume = Some(value.to_string())
+                }
+                _ => {}
+            }
+        }
+    }
+    if no_save && resume is Some(_) { fail bad("--no-save cannot be used with --resume") }
+    job.save = !no_save
+    job.resume = move resume
+    let has_words = said.len > 0
+    Read { job: move job, words: move said, has_words, quiet }
+}
+
+fn read_input() -> String
+    needs Alloc, Fs, Proc
+    fails Wrong
+{
+    let missing = Wrong { code: "MissingPrompt", text: "missing prompt" }
+    if Proc.on_terminal(0) { fail missing }
+    let unread = || Wrong { code: "PromptInputReadFailed", text: "failed to read prompt from stdin", status: 1, usage: false }
+    let input = Fs.standard(Input) else { fail unread() }
+    defer Fs.close(move input)
+    var bytes: Vec<u8> = []
+    while bytes.len <= MOST_PROMPT {
+        let before = bytes.len
+        Fs.read_more(input, mut bytes) else { fail unread() }
+        if bytes.len == before { break }
+    }
+    if bytes.len > MOST_PROMPT { fail Wrong { code: "PromptResourceLimitExceeded", text: "prompt exceeds the local input safety limit", status: 1, usage: false } }
+    let text = str.from_utf8(bytes) else { fail Wrong { code: "InvalidPromptText", text: "prompt must be valid UTF-8 and contain no NUL bytes", status: 1, usage: false } }
+    if text.trim().is_empty() { fail missing }
+    text.trim().to_string()
+}
+
+fn check_picture(path: str, workspace: str)
+    needs Alloc, Fs
+    fails Wrong
+{
+    let place: String = if path.starts_with("/") { path.to_string() } else { join(workspace, path) }
+    let refuse = |code: str, why: str| Wrong { code: "{code}: {path}", text: "failed to attach image {quoted(path)}: {why}", status: 1, usage: false }
+    if path.is_empty() { fail refuse("InvalidPath", "InvalidPath") }
+    let info = Fs.info(place) catch {
+        NotFound => fail refuse("FileNotFound", "image file not found")
+        _ => fail refuse("AccessDenied", "AccessDenied")
+    }
+    if info.kind != Regular { fail refuse("NotRegularFile", "NotRegularFile") }
+    let file = Fs.open(place) else { fail refuse("AccessDenied", "AccessDenied") }
+    defer Fs.close(move file)
+    var head: Vec<u8> = []
+    Fs.read_more(file, mut head) else { fail refuse("ReadFailed", "ReadFailed") }
+    if media_type(head) is None { fail refuse("UnsupportedImageType", "unsupported image type") }
+}
+
+fn find_session(asked: str, workspace: str) -> String
+    needs Alloc, Fs, Io, Clock, Env, Proc
+    fails Wrong
+{
+    let home = find_home() catch { problem => fail Wrong { code: "HomeNotSet", text: "{problem}", status: 1, usage: false } }
+    let store = Store { root: home.path("sessions/v2"), pid: Proc.id() }
+    if asked == "last" {
+        let rows = list(store.root, Some(workspace), 1, None)
+        if rows.rows.is_empty() { fail missing_session("NoSavedSessions", "no saved sessions") }
+        return rows.rows[0].id.clone()
+    }
+    var id = asked
+    if asked.starts_with("/") {
+        var end = asked.len
+        while end > 1 && asked.bytes()[end - 1] == b'/' { end -= 1 }
+        let folder = asked[..end]
+        let above: String = "{store.root}/"
+        if !folder.starts_with(above) || !store.exists(folder[above.len..]) { fail bad("{shown(asked)} is not a session folder in this profile") }
+        id = folder[above.len..]
+    }
+    if !valid_id(id) { fail missing_session("InvalidArgument", "invalid argument") }
+    if !store.exists(id) { fail missing_session("SessionNotFound", "session not found") }
+    id.to_string()
+}
+
+fn missing_session(code: str, text: str) -> Wrong
+    needs Alloc
+{
+    Wrong { code: "{code}", text: "vouy: {text}", status: 1, usage: false }
+}
+
+pub fn read_ask(words: [str], workspace: str) -> (AskJob, bool)
+    needs Alloc, Fs, Io, Clock, Env, Proc
+    fails Wrong
+{
+    let read = read_words(words)?
+    let Read { job, words: said, has_words, quiet } = move read
+    var full = move job
+    full.workspace = workspace.to_string()
+    full.prompt = if has_words { said.join(" ") } else { read_input()? }
+    if full.prompt.contains("\0") { fail Wrong { code: "InvalidPromptText", text: "prompt must be valid UTF-8 and contain no NUL bytes", status: 1, usage: false } }
+    for path in full.pictures { check_picture(path, workspace)? }
+    if full.resume is Some(asked) { full.resume = Some(find_session(asked, workspace)?) }
+    (move full, quiet)
+}
+
+pub fn start_ask(arguments: [str], workspace: str) -> AskStart
+    needs Alloc, Fs, Io, Clock, Env, Proc, Out, Err
+{
+    if asks_help(arguments) {
+        Out.print(HELP)
+        return End(0)
+    }
+    let form = final_form(arguments)
+    match try read_ask(arguments, workspace) {
+        Ok((job, quiet)) => {
+            let bare = job.bare
+            Run { job: move job, printer: AskPrinter.new(form, quiet, bare) }
+        }
+        Err(wrong) => {
+            if form != Json {
+                let text: String = if form == Raw && wrong.text.starts_with("vouy: ") { wrong.text.clone() } else if wrong.text.starts_with("vouy: ") { "vouy ask: {wrong.text["vouy: ".len..]}" } else { "vouy ask: {wrong.text}" }
+                Err.println(text)
+                if wrong.usage { Err.println("usage: {usage_line()}") }
+            }
+            if form != Raw { Out.print(write_result(form, AskEnd { exit_code: wrong.status, error: wrong.code.clone() }, "", "", "", "", false)) }
+            End(wrong.status)
+        }
+    }
+}
+
+fn plain_read(words: [str]) -> Read
+    needs Alloc
+    fails Wrong
+{
+    read_words(words)?
+}
+
+fn told_wrong(words: [str]) -> String
+    needs Alloc
+{
+    match try read_words(words) {
+        Ok(_) => "fine"
+        Err(wrong) => wrong.text.clone()
+    }
+}
+
+test "the forms the app uses are read" {
+    let read = plain_read(["--no-save", "--stream-events", "--ask", "--provider", "codex", "--model", "m", "--image", "a.png", "--image", "b.png", "--", "--hi", "there"])?
+    expect read.job.permission == Some("ask") && read.job.provider == Some("codex") && read.job.model == Some("m")
+    expect read.job.pictures.len == 2 && !read.job.save && !read.job.bare
+    expect read.words.join(" ") == "--hi there"
+    let bare = plain_read(["--bare", "--system", "S", "--effort", "low", "--timeout", "300"])?
+    expect bare.job.bare && !bare.job.save && !bare.has_words && bare.job.command_seconds == Some(300) && bare.job.system == Some("S")
+}
+
+test "the last flag wins" {
+    let read = plain_read(["--ask", "--yolo", "--fast", "--no-fast", "x"])?
+    expect read.job.permission == Some("full-access") && read.job.fast == Some(false)
+    expect final_form(["--json", "--stream-events"]) == Events
+    expect final_form(["--stream-events", "--json"]) == Json
+    expect final_form(["--bogus", "--json"]) == Json
+    expect final_form(["--", "--json"]) == Raw
+}
+
+test "wrong values are explained in the words of the real engine" {
+    expect told_wrong(["--allow-all", "x"]) == "unknown flag --allow-all"
+    expect told_wrong(["--add-dir=x", "hi"]) == "unknown flag --add-dir; it goes before the command: vouy --add-dir <path> ask"
+    expect told_wrong(["--timeout", "-3"]) == "invalid value for --timeout: -3"
+    expect told_wrong(["--permission-mode", "x"]) == "--permission-mode accepts ask, auto, or full-access"
+    expect told_wrong(["--provider", ""]) == "--provider accepts gateway, google, codex, grok, or a configured provider name"
+    expect told_wrong(["--provider-order", ","]) == "--provider-order accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats"
+    expect told_wrong(["--config", "x"]) == "--config needs key=value, such as --config fast_mode=on"
+    expect told_wrong(["--config", "a=b"]) == "unknown setting a"
+    expect told_wrong(["--no-save", "--resume", "last"]) == "--no-save cannot be used with --resume"
+}
+
+test "a refused call is the same JSON as the real engine writes" {
+    let line = write_result(Json, AskEnd { exit_code: 2, error: "InvalidAskArgs" }, "", "", "", "", false)
+    expect line == "\{\"output\":\"\",\"final_output\":\"\",\"exit_code\":2,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":\{\"input_tokens\":null,\"output_tokens\":null\},\"error\":\"InvalidAskArgs\",\"notices\":[]\}\n"
+}
+
+test "times are written in UTC with milliseconds" {
+    expect iso(1700000000377) == "\"2023-11-14T22:13:20.377Z\""
+    expect iso(-1) == "null"
+}
+
+fn play(form: Form, quiet: bool, bare: bool) -> (String, String)
+    needs Alloc, Io, Clock
+{
+    var said: String = ""
+    var told: String = ""
+    {
+        provide Out = CollectOut { into: mut said }
+        provide Err = CollectErr { into: mut told }
+        let printer = AskPrinter.new(form, quiet, bare)
+        {
+            provide AskWatch = Showing { printer }
+            AskWatch.started("s1", "m", "p")
+            AskWatch.text("Let me ")
+            AskWatch.text("look.")
+            AskWatch.tool_started("c1", "read_file", "Reading a.txt", "a.txt", "\{\"path\":\"a.txt\"\}")
+            AskWatch.tool_ended("c1", "completed", "one")
+            AskWatch.text("Two lines.")
+        }
+        let _ = printer.finish(AskEnd { model: "m", session: "s1", steps: 1 })
+    }
+    (move said, move told)
+}
+
+test "plain text joins the steps with an empty line and tells progress beside it" {
+    expect play(Raw, false, false) == ("Let me look.\n\nTwo lines.", "\nReading a.txt\n")
+    expect play(Raw, true, false) == ("", "Reading a.txt\n")
+}
+
+test "events hold text only in a bare run, with the gap between steps" {
+    let (plain, _) = play(Events, false, false)
+    expect !plain.contains("\"type\":\"text\"") && plain.contains("\"type\":\"tool_end\"") && plain.contains("\"final_output\":\"Two lines.\"")
+    let (bare, _) = play(Events, false, true)
+    expect bare.contains("\{\"type\":\"text\",\"text\":\"\\n\\n\"\}\n\{\"type\":\"text\",\"text\":\"Two lines.\"\}\n")
+    for line in bare.lines() { expect line.starts_with("\{\"type\":") && line.ends_with("\}") }
+}

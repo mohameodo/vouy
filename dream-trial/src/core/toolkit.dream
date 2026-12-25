@@ -7,6 +7,8 @@ pub struct ToolContext {
     pub session_folder: String
     pub session_id: String
     pub call_id: String
+    pub approved_path: Option<String> = None
+    pub approved_stamp: Option<String> = None
 }
 
 @derive(Clone, Debug)
@@ -35,6 +37,8 @@ pub struct ToolOutput {
     pub changes: Vec<FileChange> = []
     pub locations: Vec<Location> = []
     pub pictures: Vec<ToolPicture> = []
+    pub notices: Vec<String> = []
+    pub command_result: Option<String> = None
 }
 
 @derive(Clone, Debug, Eq)

@@ -1,0 +1,20 @@
+vouy hook
+
+List, show, trust, enable, and disable hooks without opening the interactive shell
+
+Usage:
+  vouy hook <command> ...
+
+Commands:
+  list        List the hooks for this workspace and whether each runs
+  show ID     Show one hook: its event, matcher, command, file, and trust
+  trust       Trust this folder's hooks and your own new or changed hook files, after a list of each hook
+  untrust     Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again
+  enable ID   Let a disabled hook run again in this workspace
+  disable ID  Stop a hook from running in this workspace
+  test EVENT  Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run
+  log         Show the most recent hook runs: the event, how many hooks ran, and what they decided
+
+A folder's hooks run only after you trust the folder, and your own hook files only after you approve them.
+A change to a hook file stops its hooks until you trust them again.
+A folder's trust covers the scripts its hooks run: a changed script runs without asking again.

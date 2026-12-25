@@ -1,0 +1,395 @@
+use core.toolkit.{Need, Progress, ToolContext, ToolFace, ToolOutput, done, refused}
+use process.desk.{Order, Seen, Shells}
+use process.startup.chosen_shell
+use std.os.IoError
+use std.task.Cancelled
+use std.time.{Duration, Instant, millis}
+use std.users.Users
+use tools.shell.arguments.{Action, Profile, ShellCall, read_call}
+use skills.install
+use tools.shell.report.{Extra, command_result, escaped, has_failed, report}
+
+const DESCRIPTION: str = file_text! { "src/tools/shell/description.txt" }
+const SCHEMA: str = file_text! { "src/tools/shell/schema.json" }
+const LONGEST_RUN_WAIT: u64 = 30000
+const SHORTEST_LOOK: u64 = 5000
+const LONGEST_LOOK: u64 = 300000
+const LONGEST_TYPING_WAIT: u64 = 30000
+const AFTER_TYPING: u64 = 100
+const LONGEST_STOP: u64 = 8000
+const QUIET_LIMIT: u64 = 120000
+const POLL: Duration = millis(10)
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace { name: "shell", description: DESCRIPTION.to_string(), schema: SCHEMA.to_string(), title: "Running", kind: "execute" }
+}
+
+fn normal_path(path: str) -> String
+    needs Alloc
+{
+    var parts: Vec<str> = []
+    for part in path.split('/') {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = parts.pop(); continue }
+        parts.push(part)
+    }
+    "/{parts.join("/")}"
+}
+
+fn shown_path(path: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for letter in path.chars() {
+        match letter {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            _ => {
+                let code = letter as u32
+                if code < 0x20 || code == 0x7f || code == 0x85 || code == 0x2028 || code == 0x2029 {
+                    out.push_str("&#x{code:02x};")
+                } else {
+                    out.push(letter)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn folder_of(context: ToolContext, asked: Option<String>) -> String
+    needs Alloc, Fs
+    fails String
+{
+    let given = if asked is Some(text) { text.clone() } else { ".".to_string() }
+    let trimmed = given.trim()
+    var path = context.folder.clone()
+    if trimmed == "~" {
+        path = context.home.clone()
+    } else if trimmed.strip_prefix("~/") is Some(rest) {
+        path = normal_path("{context.home}/{rest}")
+    } else if trimmed.starts_with("/") {
+        path = normal_path(trimmed)
+    } else if trimmed != "." && !trimmed.is_empty() {
+        path = normal_path("{context.folder}/{trimmed}")
+    }
+    let shown = shown_path(given)
+    let info = Fs.info(path) catch {
+        NotFound => fail "shell: the folder in cwd does not exist: {shown}. Leave cwd out to run in the workspace.".to_string()
+        NotADirectory => fail "shell: cwd is not a folder: {shown}".to_string()
+        PermissionDenied => fail "shell: vouy may not open the folder in cwd: {shown}".to_string()
+        _ => fail "shell: cwd cannot be used: {shown} (Unexpected)".to_string()
+    }
+    if !(info.kind is Directory) { fail "shell: cwd is not a folder: {shown}".to_string() }
+    Fs.real_path(path) else { path }
+}
+
+fn trouble(code: str) -> ToolOutput
+    needs Alloc
+{
+    refused("\{\"error\":\{\"tool\":\"shell\",\"code\":\"{code}\",\"retryable\":false\}\}")
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs, Shells
+{
+    let login = Shells.login()
+    let call = read_call(arguments, login) else { return Nothing }
+    if !(call.action is Run) { return Nothing }
+    let folder = folder_of(context, call.cwd) else { return Nothing }
+    RunCommand { command: call.command.clone(), move folder }
+}
+
+pub fn runs_plain(arguments: str) -> bool
+    needs Alloc
+{
+    let call = read_call(arguments, "") else { return false }
+    if call.shell is Some(choice) { return choice.clean_start }
+    call.profile == Some(Clean)
+}
+
+pub fn shell_path(arguments: str) -> String
+    needs Alloc, Shells
+{
+    let login = Shells.login()
+    let call = read_call(arguments, login) else { return login }
+    if call.shell is Some(choice) { choice.path.clone() } else { login }
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Io, Fs, Proc, Clock, Rand, Progress, Shells
+    fails Cancelled
+{
+    let login = Shells.login()
+    let read = try read_call(arguments, login)
+    match read {
+        Err(e) => refused(e.text)
+        Ok(call) => match call.action {
+            Run => if install.looks_like_install(call.command) { install.run_command(context, call.command)? } else { run_command(context, call)? }
+            Interact => interact(context, call)?
+            Stop => stop(context, call)?
+        }
+    }
+}
+
+fn pass_on(number: u32, mut held: Vec<u8>, is_last: bool)
+    needs Alloc, Progress, Shells
+{
+    Shells.take_fresh(number, mut held)
+    if held.is_empty() { return }
+    var end = held.len
+    if !is_last {
+        var back = 0usize
+        while back < 3 && end > 0 && held[end - 1] & 0xc0 == 0x80 { end -= 1; back += 1 }
+        if end > 0 && held[end - 1] >= 0xc0 { end -= 1 } else { end = held.len }
+        if end == 0 { return }
+    }
+    Progress.output(str.from_utf8_lossy(held[..end]))
+    let _ = held.drain(0, end)
+}
+
+fn wait_for(number: u32, limit: u64)
+    needs Alloc, Io, Progress, Shells
+    fails Cancelled
+{
+    let end = Io.now().after(millis(limit as i64))
+    var held: Vec<u8> = []
+    loop {
+        let is_over = Shells.is_over(number)
+        pass_on(number, mut held, is_over)
+        if is_over || Io.now() >= end { return }
+        Io.sleep(POLL)?
+    }
+}
+
+fn answer(seen: Seen, extra: Extra, is_stop: bool) -> ToolOutput
+    needs Alloc
+{
+    if seen.phase == NotStarted { return trouble(seen.trouble) }
+    let text = report(seen, extra)
+    ToolOutput { move text, failed: has_failed(seen, is_stop), command_result: command_result(seen) }
+}
+
+fn run_command(context: ToolContext, call: ShellCall) -> ToolOutput
+    needs Alloc, Io, Fs, Progress, Shells
+    fails Cancelled
+{
+    let folder = folder_of(context, call.cwd) catch { text => return refused(text) }
+    var shell = ""
+    var is_clean = call.profile == Some(Clean)
+    if call.shell is Some(choice) {
+        if chosen_shell(choice.path) is None {
+            return refused("Unsupported shell \"{shown_path(choice.path)}\"; supported shells: bash, zsh, powershell")
+        }
+        shell = choice.path
+        is_clean = choice.clean_start
+    }
+    let begun = Shells.begin(Order {
+        owner: context.session_id, command: call.command, folder, session_folder: context.session_folder, shell, is_clean,
+        on_screen: call.tty, reload: call.reload, timeout: call.timeout
+    })
+    let number = match begun {
+        Started(n) => n
+        Refused(code) => return trouble(code)
+    }
+    wait_for(number, min(call.wait, LONGEST_RUN_WAIT)) else {
+        Shells.abandon(number)
+        fail Cancelled
+    }
+    let seen = Shells.observe(number)
+    let notice = Shells.take_notice()
+    answer(seen, Extra { notice }, false)
+}
+
+fn interact(context: ToolContext, call: ShellCall) -> ToolOutput
+    needs Alloc, Io, Progress, Shells
+    fails Cancelled
+{
+    let number = Shells.find(context.session_id, call.session) else { return trouble("ExecutionNotFound") }
+    if call.chars.is_empty() {
+        let before = Shells.quiet_time(number)
+        wait_for(number, min(max(call.wait, SHORTEST_LOOK), LONGEST_LOOK))?
+        let seen = Shells.observe(number)
+        let is_quiet = seen.phase == Running && seen.has_times && before < QUIET_LIMIT && seen.quiet >= QUIET_LIMIT
+        return answer(seen, Extra { quiet_notice: is_quiet }, false)
+    }
+    if !Shells.is_on_screen(number) { return trouble("InvalidBackend") }
+    if Shells.is_over(number) { return trouble("ExecutionTerminal") }
+    Shells.write(number, call.chars)
+    wait_for(number, if call.wait == 0 { AFTER_TYPING } else { min(call.wait, LONGEST_TYPING_WAIT) })?
+    answer(Shells.observe(number), Extra { accepted: Some(call.chars.len) }, false)
+}
+
+fn stop(context: ToolContext, call: ShellCall) -> ToolOutput
+    needs Alloc, Io, Progress, Shells
+    fails Cancelled
+{
+    let number = Shells.find(context.session_id, call.session) else { return trouble("ExecutionNotFound") }
+    if !Shells.is_over(number) {
+        Shells.stop(number, call.force)
+        wait_for(number, LONGEST_STOP)?
+        if !Shells.is_over(number) { return trouble("StopSettlementTimedOut") }
+    }
+    answer(Shells.observe(number), Extra {}, true)
+}
+
+struct Heard {
+    text: mut String
+}
+
+impl Progress for Heard {
+    fn output(mut self, text: str)
+        needs Alloc
+    {
+        self.text.push_str(text)
+    }
+}
+
+fn test_context(folder: str, session: str) -> ToolContext
+    needs Alloc
+{
+    ToolContext {
+        workspace: folder.to_string(), folder: folder.to_string(), home: folder.to_string(), data_folder: folder.to_string(),
+        session_folder: "{folder}/session", session_id: session.to_string(), call_id: "c1"
+    }
+}
+
+fn number_after(text: str, name: str) -> i64 {
+    let (_, rest) = text.split_once(name) else { return -1 }
+    var value = 0i64
+    for b in rest.bytes() {
+        if b < b'0' || b > b'9' { return value }
+        value = value * 10 + (b - b'0') as i64
+    }
+    value
+}
+
+fn is_running(id: i64) -> bool
+    needs Alloc, Fs
+{
+    let line = Fs.read_text("/proc/{id}/stat") else { return false }
+    !line.contains(") Z ")
+}
+
+test "commands run, go on, are looked at and stopped" {
+    use process.desk.new_desk
+    var heard: String = ""
+    let place = Fs.real_path(Fs.create_temporary_dir()?)?
+    let context = test_context(place, "s1")
+    let other = test_context(place, "s2")
+    {
+        provide Progress = Heard { text: mut heard }
+        provide Shells = new_desk()
+        let _ = Io.race(|| { Shells.serve()?; 0 }, || {
+            let plain = run(context, "\{\"action\":\"run\",\"command\":\"echo hi; echo err >&2; pwd; exit 3\"\}")?
+            expect plain.failed && plain.text.starts_with("\{\"state\":\"completed\",\"exit_code\":3,\"duration_ms\":")
+            expect plain.text.ends_with("\"output_delta\":\"hi\\nerr\\n{place}\\n\"\}")
+
+            expect plain.command_result.or("").contains("\"exit_code\":3,\"signal\":null,\"timed_out\":false")
+
+            let long = run(context, "\{\"command\":\"echo a; sleep 0.6; echo b\",\"yield_time_ms\":200\}")?
+            expect !long.failed && long.text.starts_with("\{\"session_id\":\"shell-2\",\"state\":\"running\",\"backend\":\"captured\"")
+            expect long.text.ends_with("\"output_delta\":\"a\\n\"\}")
+            expect run(other, "\{\"action\":\"interact\",\"session_id\":\"shell-2\"\}")?.text.contains("ExecutionNotFound")
+            let rest = run(context, "\{\"action\":\"interact\",\"session_id\":\"shell-2\"\}")?
+            expect rest.text.contains("\"state\":\"completed\"") && rest.text.ends_with("\"output_delta\":\"b\\n\"\}")
+            let again = run(context, "\{\"action\":\"interact\",\"session_id\":\"shell-2\"\}")?
+            expect again.text.contains("\"exit_code\":0") && again.text.ends_with("\"output_delta\":\"\"\}")
+
+            let _ = run(context, "\{\"command\":\"sleep 50\",\"yield_time_ms\":100\}")?
+            let typed = run(context, "\{\"action\":\"interact\",\"session_id\":\"shell-3\",\"chars\":\"x\"\}")?
+            expect typed.failed && typed.text.contains("InvalidBackend")
+            let stopped = run(context, "\{\"action\":\"stop\",\"session_id\":\"shell-3\"\}")?
+            expect !stopped.failed && stopped.text.contains("\"state\":\"stopped\"") && stopped.text.contains("\"signal\":15")
+
+            let late = run(context, "\{\"command\":\"echo x; sleep 9\",\"timeout_ms\":300\}")?
+            expect late.failed && late.text == "\{\"state\":\"stopped\",\"error\":\"TimeoutExpired\",\"output_delta\":\"x\\n\"\}"
+
+            let bad = run(context, "\{\"command\":\"pwd\",\"cwd\":\"no<pe\"\}")?
+            expect bad.failed && bad.text == "shell: the folder in cwd does not exist: no&lt;pe. Leave cwd out to run in the workspace."
+            1
+        })?
+    }
+    expect heard.starts_with("hi\nerr\n")
+    Fs.remove_all(place)?
+}
+
+test "what a command leaves behind ends with it, also after a stop, a limit and a cancel" {
+    use core.toolkit.Silent
+    use process.desk.new_desk
+    provide Progress = Silent {}
+    let place = Fs.real_path(Fs.create_temporary_dir()?)?
+    let context = test_context(place, "s1")
+    provide Shells = new_desk()
+    let _ = Io.race(|| { Shells.serve()?; 0 }, || {
+        let job = run(context, "\{\"command\":\"sleep 60 & echo id=$!\"\}")?
+        let first = number_after(job.text, "id=")
+        Io.sleep(millis(50))?
+        expect first > 1 && !is_running(first)
+        let late = run(context, "\{\"command\":\"setsid sleep 60 & echo id=$!; wait\",\"timeout_ms\":300\}")?
+        let second = number_after(late.text, "id=")
+        Io.sleep(millis(50))?
+        expect second > 1 && !is_running(second)
+        let stubborn = run(context, "\{\"command\":\"trap '' TERM; echo id=$$; while :; do sleep 0.05; done\",\"yield_time_ms\":300\}")?
+        let third = number_after(stubborn.text, "id=")
+        let ended = run(context, "\{\"action\":\"stop\",\"session_id\":\"shell-3\"\}")?
+        expect ended.text.contains("\"signal\":9") && !is_running(third)
+        let cut = Io.within(millis(400), || run(context, "\{\"command\":\"echo $$ > note; sleep 60\"\}")?)?
+        Io.sleep(millis(100))?
+        let fourth = Fs.read_text("{place}/note")?.trim().to_i64().or(0)
+        expect cut is None && fourth > 1 && !is_running(fourth)
+        1
+    })?
+    Fs.remove_all(place)?
+}
+
+test "a program on a terminal can be typed into" {
+    use core.toolkit.Silent
+    use process.desk.new_desk
+    provide Progress = Silent {}
+    let place = Fs.real_path(Fs.create_temporary_dir()?)?
+    let context = test_context(place, "s1")
+    provide Shells = new_desk()
+    let _ = Io.race(|| { Shells.serve()?; 0 }, || {
+        let asked = run(context, "\{\"command\":\"read -p 'name? ' x; echo got $x; stty size; exit 4\",\"tty\":true,\"yield_time_ms\":700,\"profile\":\"clean\"\}")?
+        expect asked.text.contains("\"backend\":\"tty\",\"persistence\":\"session\",\"output_delta\":\"name? \"\}")
+        let (_, tail) = asked.text.split_once("\"session_id\":\"") else { panic("no id") }
+        let id = tail.split_once('"').or(("", "")).0
+        expect id.len == 28
+        let told = run(context, "\{\"action\":\"interact\",\"session_id\":\"{id}\",\"chars\":\"bob\\n\"\}")?
+        expect told.text.contains("\"exit_code\":4,\"accepted_bytes\":4,\"output_delta\":\"bob\\r\\ngot bob\\r\\n24 80\\r\\n\"")
+        let more = run(context, "\{\"action\":\"interact\",\"session_id\":\"{id}\",\"chars\":\"x\"\}")?
+        expect more.text.contains("ExecutionTerminal")
+        1
+    })?
+    Fs.remove_all(place)?
+}
+
+test "which shell a call uses is known before it runs" {
+    expect runs_plain("\{\"command\":\"ls\",\"profile\":\"clean\"\}")
+    expect !runs_plain("\{\"command\":\"ls\"\}") && !runs_plain("nonsense")
+}
+
+test "a closed chat keeps no commands" {
+    use core.toolkit.Silent
+    use process.desk.new_desk
+    provide Progress = Silent {}
+    let place = Fs.real_path(Fs.create_temporary_dir()?)?
+    let context = test_context(place, "s1")
+    provide Shells = new_desk()
+    let _ = Io.race(|| { Shells.serve()?; 0 }, || {
+        let left = run(context, "\{\"command\":\"echo id=$$; sleep 60\",\"yield_time_ms\":200\}")?
+        let id = number_after(left.text, "id=")
+        expect id > 1 && is_running(id)
+        Shells.close_owner("s1")
+        Io.sleep(millis(300))?
+        expect !is_running(id)
+        expect run(context, "\{\"action\":\"interact\",\"session_id\":\"shell-1\"\}")?.text.contains("ExecutionNotFound")
+        1
+    })?
+    Fs.remove_all(place)?
+}

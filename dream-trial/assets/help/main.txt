@@ -1,0 +1,139 @@
+vouy v0.0.20
+Fast, native coding agent for the terminal.
+
+vouy starts an interactive session by default. Use `vouy ask` to run one
+noninteractive request.
+
+Usage:
+  vouy [flags]
+  vouy [flags] "<prompt>"
+  vouy <command> [...flags] [...args]
+
+Commands:
+  ask <prompt>                       Run one noninteractive request
+
+  pr [context]                       Draft or publish a pull request
+  issue [context]                    Draft or publish a GitHub issue
+
+  sessions                           List saved sessions for the current
+                                     workspace
+  session <last|id>                  Inspect, resume, fork, or recover saved
+                                     sessions
+  session resume [last|id|folder]    Resume the latest workspace session or a
+                                     session by id
+  session fork <last|id>             Copy a saved or live session into a new
+                                     session
+  session recover <id>               Copy a recoverable corrupt session
+
+  login [provider] [--api-key]       Sign in to a model provider
+  logout [provider] [--disconnect]   Sign out of a model provider
+  provider <name>                    Choose the active model provider
+  models                             List available models
+
+  teams                              Choose a Woozlit AI Gateway team
+  credits|balance                    Show Woozlit AI Gateway credits
+
+  usage [--period <today|7d|month>]  Show your provider's usage and spend
+
+  status                             Show configuration and runtime information
+  doctor <area...|--all>             Check that vouy can work here, with a fix
+                                     for each problem
+  mcp <command> ...                  Manage MCP servers without opening the
+                                     interactive shell
+  hook <command> ...                 List, show, trust, enable, and disable
+                                     hooks without opening the interactive shell
+  slack <install|status|refresh>     Install and manage the workspace Slack bot
+                                     locally
+  permissions                        Show the permission mode and rules
+  workspace                          Manage additional workspace directories
+  config                             Show and change vouy settings
+  theme                              List vouy's color themes, show the one in
+                                     use, and choose one
+  upgrade|update                     Upgrade vouy on the selected release
+                                     channel
+  acp                                Start an ACP server over stdio
+  completion <shell>                 Print a shell completion script
+  help                               Show this help
+
+Flags:
+  --context-limit <spec>                   Set name=bytes|off; repeatable
+  --add-dir <path>                         Add a workspace directory; repeatable
+  --no-additional-dirs                     Ignore saved additional directories
+  --tool-placement <spec>                  Offer a built-in tool always or on
+                                           demand: tool=always or
+                                           tool=on_demand; repeatable
+  --provider <name>                        Override the model provider for an
+                                           interactive session (gateway, google,
+                                           codex, grok, or a configured name),
+                                           and keep it for the session's later
+                                           runs
+  --provider-order <a,b,...>               Prefer these gateway providers in
+                                           order for an interactive session
+  --provider-strict, --no-provider-strict  Restrict an interactive session to
+                                           the providers in --provider-order, or
+                                           clear the restriction
+  --model <id>                             Override the model for an interactive
+                                           session, and keep it for the
+                                           session's later runs
+  --effort <level>                         Override the reasoning effort for an
+                                           interactive session, and keep it for
+                                           the session's later runs
+  --profile <name>                         Run an interactive session in an
+                                           agent profile from ~/.vouy/agents or
+                                           the repository's .vouy/agents
+  --instances <n>                          Start n vouy instances in one
+                                           interactive session, each with its
+                                           own conversation; Down on an empty
+                                           composer, Ctrl+X, or /agents lists
+                                           them to switch
+  --control-dir <path>                     Directory for opt-in external control
+                                           files (wait.json, inbox/, acks/) in
+                                           an interactive session; needs
+                                           --control-key-fd
+  --control-key-fd <n>                     Inherited Unix socket fd that vouy
+                                           reads the control dir's signing key
+                                           from once at startup: 64 hex digits
+  --fast, --no-fast                        Turn Fast mode on or off for an
+                                           interactive session, and keep it for
+                                           the session's later runs
+  --ultrafast, --no-ultrafast              Request Ultrafast mode on or off for
+                                           an interactive session, and keep it
+                                           for the session's later runs
+  --permission-mode <mode>                 Set the permission mode for an
+                                           interactive session: ask, auto, or
+                                           full-access
+  --ask, --auto, --full-access             Shortcuts for each permission mode;
+                                           --yolo means --full-access
+  -c, --continue                           Resume the remembered workspace
+                                           session
+  -r, --resume [last|<id>|<folder>]        Pick a saved session, or resume the
+                                           latest or an exact ID. A session's
+                                           folder works too.
+  --lang <code>                            Show vouy in a language: en, zh,
+                                           zh-TW, ja, ko, ar, he, fa, fr, es,
+                                           de, nl, pl, pt-BR, ru, uk, it, tr,
+                                           hi, id, or vi
+  -h, --help                               Display this help and exit
+  -v, --version                            Print the vouy version and exit
+
+Examples:
+  vouy
+      Start a fresh interactive session
+
+  vouy "Fix the failing login test"
+      Start a session with a first prompt
+
+  vouy ask "Explain the changes in this repository"
+      Run one request and exit
+
+  vouy session resume last
+      Continue the latest session for this workspace
+
+  vouy status --json
+      Inspect the current configuration as JSON
+
+Run `vouy <command> --help` for command-specific usage and options.
+Run `/help` inside an interactive session for slash commands.
+
+Learn more about vouy:  https://vo.uy/docs
+Report a problem:       run `/feedback` inside vouy

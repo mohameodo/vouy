@@ -1,0 +1,29 @@
+use json.tree.{Tree, read_tree}
+
+fn repeats(tree: Tree) -> bool
+    needs Alloc
+{
+    match tree {
+        Items(all) => for t in all { if repeats(t) { return true } }
+        Members(all) => {
+            var seen: Set<str> = Set.new()
+            for m in all {
+                if !seen.insert(m.name.as_str()) || repeats(m.value) { return true }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+pub fn strict_tree(text: str) -> Option<Tree>
+    needs Alloc
+{
+    let tree = read_tree(text) else { return None }
+    if repeats(tree) { None } else { Some(move tree) }
+}
+
+test "a key that repeats is refused at any depth" {
+    for bad in [r#"{"a":1,"a":2}"#, r#"[{"b":{"a":1,"c":1,"a":2}}]"#, r#"{"a":1,"\u0061":2}"#, "", "x"] { expect strict_tree(bad) is None }
+    for good in [r#"{"a":1,"b":{"a":2}}"#, "[]", "1"] { expect strict_tree(good) is Some(_) }
+}

@@ -1,0 +1,68 @@
+use core.toolkit.FileChange
+use json.tree.{quoted, read_tree}
+use text.diff.preview
+
+const LABELS: [str] = ["edit_file failed: ", "file mutation preparation failed: "]
+const NOT_UNIQUE: str = "old_string is not unique (found "
+const TOO_LARGE: [str] = [
+    "the file is larger than the 16 MiB limit for edit_file and write_file",
+    "the edit would make the file larger than the 16 MiB limit for edit_file",
+    "the old and new file together are larger than the 32 MiB limit for edit_file and write_file",
+]
+
+fn line_text(line: Option<usize>) -> String
+    needs Alloc
+{
+    if line is Some(n) { "{n}" } else { "null" }
+}
+
+pub fn card(change: FileChange, shown: str, is_edit: bool) -> String
+    needs Alloc
+{
+    let before: Option<str> = if change.before is Some(b) { Some(b.as_str()) } else { None }
+    let after: str = if change.after is Some(a) { a } else { "" }
+    let seen = preview(before, after)
+    var out: String = "\{\"path\":{quoted(shown)},\"kind\":\"{if is_edit { "edited" } else { "added" }}\",\"lines\":["
+    for (i, row) in seen.rows.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"kind\":\"{row.kind.name()}\",\"old_line\":{line_text(row.old_line)},\"new_line\":{line_text(row.new_line)},\"text\":{quoted(row.text)}\}")
+    }
+    out.push_str("],\"additions\":{seen.additions},\"deletions\":{seen.deletions},\"truncated\":{seen.truncated},\"previous_content\":null,\"after_content\":null,\"lifecycle_id\":null,\"content_handle\":null\}")
+    out
+}
+
+pub fn short_failure(text: str) -> Option<String>
+    needs Alloc
+{
+    var words = text
+    for label in LABELS {
+        if text.strip_prefix(label) is Some(rest) { words = rest; break }
+    }
+    if words.starts_with("old_string not found in file") { return Some("text not found") }
+    if words.starts_with("old_string and new_string are identical") { return Some("no change") }
+    if words.strip_prefix(NOT_UNIQUE) is Some(rest) {
+        let count = str.from_utf8(rest.bytes().first_digits()).or("")
+        return if count.is_empty() { None } else { Some("text found {count} times") }
+    }
+    if TOO_LARGE.iter().any(|t| words.starts_with(t)) { Some("file too large") } else { None }
+}
+
+test "the card of a new file is what the log holds" {
+    let change = FileChange { path: "/w/b.txt", before: None, after: Some("hello") }
+    expect card(change, "b.txt", false) == r#"{"path":"b.txt","kind":"added","lines":[{"kind":"addition","old_line":null,"new_line":1,"text":"hello"}],"additions":1,"deletions":0,"truncated":false,"previous_content":null,"after_content":null,"lifecycle_id":null,"content_handle":null}"#
+}
+
+test "a card with odd text stays valid JSON" {
+    let change = FileChange { path: "/w/b", before: Some("a\"\n"), after: Some("b\\\t\u{1}\n") }
+    let tree = read_tree(card(change, "b", true))?
+    expect tree.get("lines")?.items().len == 2 && tree.text_at("kind") == Some("edited")
+}
+
+test "a failed edit reads in a few plain words" {
+    expect short_failure("edit_file failed: old_string not found in file; the closest match is line 2.\nIt") == Some("text not found")
+    expect short_failure("old_string not found in file") == Some("text not found")
+    expect short_failure("edit_file failed: old_string and new_string are identical") == Some("no change")
+    expect short_failure("edit_file failed: old_string is not unique (found 12 occurrences), provide more context") == Some("text found 12 times")
+    expect short_failure("file mutation preparation failed: the file is larger than the 16 MiB limit for edit_file and write_file; make") == Some("file too large")
+    expect short_failure("Path not found: a") is None
+}

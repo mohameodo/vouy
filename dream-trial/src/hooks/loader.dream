@@ -1,0 +1,321 @@
+use hooks.config.{Hook, HookFile, Layer, ParseOptions, parse_file}
+use hooks.trust.{FileState, OTHERS_CAN_WRITE, Origin, Store, StoreTrouble, hooks_sha, is_of_repository, load_store, trust_path}
+use std.os.{FileKind, IoError}
+use std.path.{join, parent}
+
+const FILE_BYTES: u64 = 1048576
+pub const PROJECT_FILE: str = ".vouy/hooks.json"
+pub const REPOSITORY_FILES: [str; 3] = [PROJECT_FILE, ".claude/settings.json", ".claude/settings.local.json"]
+
+@derive(Clone, Debug)
+pub struct HookHome {
+    pub enabled: bool = true
+    pub home: String
+    pub root: String
+    pub workspace: String
+    pub trust_required: bool = true
+}
+
+@derive(Clone, Debug)
+pub struct Problem {
+    pub path: String
+    pub place: String
+    pub message: String
+}
+
+struct ReadFile {
+    path: String
+    layer: Layer
+    file: HookFile
+}
+
+@derive(Clone, Debug)
+pub struct Source {
+    pub path: String
+    pub file: usize
+    pub file_layer: Layer
+    pub layer: Layer
+    pub sha: String
+    pub state: FileState
+}
+
+pub struct Listed {
+    pub file: usize
+    pub at: usize
+    pub source: usize
+    pub disabled: bool
+}
+
+pub struct Snapshot {
+    files: Vec<ReadFile> = []
+    pub sources: Vec<Source> = []
+    pub hooks: Vec<Listed> = []
+    pub problems: Vec<Problem> = []
+    pub claude_settings: bool = false
+    pub folder_trusted: bool = false
+    pub trust_refused: bool = false
+    pub store: Store = Store {}
+}
+
+enum Given {
+    Bytes(Vec<u8>)
+    Missing
+    Refused(String)
+}
+
+fn io_name(cause: IoError) -> String
+    needs Alloc
+{
+    match cause {
+        PermissionDenied => "AccessDenied"
+        NotADirectory => "NotDir"
+        other => "{other}"
+    }
+}
+
+fn read_hook_file(path: str, private: bool) -> Given
+    needs Alloc, Fs
+{
+    let info = Fs.info(path) catch {
+        NotFound => return Missing
+        cause => return Refused("could not read this file: {io_name(cause)}")
+    }
+    if info.kind != FileKind.Regular { return Refused("is not a regular file") }
+    if info.size > FILE_BYTES { return Refused("is larger than 1 MiB; vouy ignores it") }
+    if private && info.mode & OTHERS_CAN_WRITE != 0 {
+        return Refused("other users can write this file; vouy ignores it until you run chmod go-w on it")
+    }
+    let bytes = Fs.load(path) catch {
+        NotFound => return Missing
+        cause => return Refused("could not read this file: {io_name(cause)}")
+    }
+    if bytes.len as u64 > FILE_BYTES { return Refused("is larger than 1 MiB; vouy ignores it") }
+    Bytes(move bytes)
+}
+
+fn options_for(layer: Layer, workspace: str) -> ParseOptions
+    needs Alloc
+{
+    match layer {
+        Profile | Workspace => ParseOptions { layer: Profile, workspace: Some(workspace.to_string()) }
+        Project => ParseOptions { layer: Project }
+        other => ParseOptions { layer: other, report_unknown_keys: false }
+    }
+}
+
+fn same_place(a: str, b: str) -> bool
+    needs Alloc, Fs
+{
+    if a == b { return true }
+    let real_a = Fs.real_path(a) catch { _ => return false }
+    let real_b = Fs.real_path(b) catch { _ => return false }
+    real_a == real_b
+}
+
+fn trouble_text(trouble: StoreTrouble) -> str {
+    match trouble {
+        Unsafe => "other users can write this file; vouy runs no hook until you run chmod go-w on it"
+        NotRegular => "this is not a regular file; vouy runs no hook until you replace it with a file"
+        Invalid => "is not a trust file vouy wrote; vouy runs no hook until you fix or remove it"
+        Unreadable => "could not read this file; vouy runs no hook until it can"
+    }
+}
+
+impl Source {
+    pub fn origin(self, workspace: str) -> Origin
+        needs Alloc
+    {
+        Origin { path: self.path.clone(), workspace: if self.layer == Workspace { Some(workspace.to_string()) } else { None } }
+    }
+}
+
+impl Snapshot {
+    pub fn hook(self, listed: Listed) -> view Hook {
+        self.files[listed.file].file.hooks[listed.at]
+    }
+
+    pub fn state(self, listed: Listed) -> FileState {
+        self.sources[listed.source].state
+    }
+
+    pub fn hooks_of(self, source: Source) -> [Hook] {
+        self.files[source.file].file.hooks
+    }
+
+    pub fn find(self, id: str) -> Option<usize> {
+        self.hooks.iter().position(|l| self.hook(l).id == id)
+    }
+
+    pub fn count_in(self, state: FileState) -> usize {
+        if self.trust_refused { return 0 }
+        self.hooks.iter().filter(|l| !l.disabled && self.state(l) == state).count()
+    }
+
+    pub fn may_run(self, listed: Listed, trust_required: bool) -> bool {
+        !self.trust_refused && !listed.disabled && !(trust_required && self.state(listed) == WaitsForTrust)
+    }
+
+    fn problem(mut self, path: str, place: str, message: str)
+        needs Alloc
+    {
+        self.problems.push(Problem { path: path.to_string(), place: place.to_string(), message: message.to_string() })
+    }
+
+    fn read(mut self, path: str, layer: Layer, workspace: str) -> bool
+        needs Alloc, Fs
+    {
+        match read_hook_file(path, layer == Profile) {
+            Missing => false
+            Refused(message) => {
+                self.problem(path, "", message)
+                false
+            }
+            Bytes(bytes) => {
+                let file = parse_file(bytes, options_for(layer, workspace))
+                for d in file.diagnostics { self.problem(path, d.place, d.message) }
+                if file.claude_settings { self.claude_settings = true }
+                self.files.push(ReadFile { path: path.to_string(), layer, move file })
+                true
+            }
+        }
+    }
+
+    fn collect(mut self)
+        needs Alloc
+    {
+        var clashes: Vec<Problem> = []
+        var seen: Vec<(String, usize)> = []
+        for (f, read) in self.files.iter().enumerate() {
+            for (at, hook) in read.file.hooks.iter().enumerate() {
+                var source = self.sources.len
+                if self.sources.iter().position(|s| s.file == f && s.layer == hook.layer) is Some(known) {
+                    source = known
+                } else {
+                    self.sources.push(Source {
+                        path: read.path.clone(), file: f, file_layer: read.layer, layer: hook.layer, sha: hooks_sha(read.file.hooks, hook.layer), state: WaitsForTrust
+                    })
+                }
+                if seen.iter().find(|s| s.0 == hook.id) is Some(earlier) {
+                    let message = "id \"{hook.id}\" is also used in {self.files[earlier.1].path}; this hook is skipped"
+                    clashes.push(Problem { path: read.path.clone(), place: hook.place.clone(), message: message.to_string() })
+                    continue
+                }
+                seen.push((hook.id.clone(), f))
+                self.hooks.push(Listed { file: f, at, source, disabled: false })
+            }
+        }
+        self.problems.append(mut clashes)
+    }
+}
+
+pub fn load_hooks(home: HookHome) -> Snapshot
+    needs Alloc, Fs
+{
+    var all = Snapshot {}
+    let workspace = home.workspace.as_str()
+    let profile_file = join(home.root, "hooks.json")
+    let project_file = join(workspace, PROJECT_FILE)
+    let profile_read = all.read(profile_file, Profile, workspace)
+    if !same_place(profile_file, project_file) { let _ = all.read(project_file, Project, workspace) }
+    if profile_read && all.claude_settings {
+        let user_file = join(home.home, ".claude/settings.json")
+        let _ = all.read(user_file, ClaudeUser, workspace)
+        for name in REPOSITORY_FILES[1..] {
+            let file = join(workspace, name)
+            if !same_place(user_file, file) { let _ = all.read(file, ClaudeProject, workspace) }
+        }
+    }
+    let trust_file = trust_path(home.root)
+    match try load_store(trust_file) {
+        Ok(store) => { all.store = move store }
+        Err(trouble) => {
+            all.trust_refused = true
+            all.problem(trust_file, "", trouble_text(trouble))
+        }
+    }
+    all.collect()
+    all.folder_trusted = all.store.trusts(workspace)
+    for i in 0..all.sources.len {
+        let source = all.sources[i].clone()
+        all.sources[i].state = all.store.state_of(is_of_repository(source.layer), all.folder_trusted, source.origin(workspace), source.sha)
+    }
+    for i in 0..all.hooks.len {
+        let id = all.hook(all.hooks[i]).id.clone()
+        all.hooks[i].disabled = all.store.is_disabled(workspace, id)
+    }
+    all
+}
+
+pub fn sha_now(source: Source, workspace: str) -> Option<String>
+    needs Alloc, Fs
+{
+    match read_hook_file(source.path, source.file_layer == Profile) {
+        Bytes(bytes) => Some(hooks_sha(parse_file(bytes, options_for(source.file_layer, workspace)).hooks, source.layer))
+        _ => None
+    }
+}
+
+pub fn state_now(source: Source, home: HookHome) -> FileState
+    needs Alloc, Fs
+{
+    let now = sha_now(source, home.workspace) else { return Changed }
+    if now != source.sha { return Changed }
+    let store = load_store(trust_path(home.root)) catch {
+        _ => return WaitsForTrust
+    }
+    store.state_of(is_of_repository(source.layer), store.trusts(home.workspace), source.origin(home.workspace), now)
+}
+
+pub fn shown_name(path: str, workspace: str, root: str, home: str) -> String
+    needs Alloc
+{
+    if path.len > workspace.len + 1 && path.starts_with(workspace) && path.bytes()[workspace.len] == b'/' { return path[workspace.len + 1..].to_string() }
+    if root == join(home, ".vouy") { return path.to_string() }
+    path.replace("~/.vouy", "$VOUY_HOME")
+}
+
+const ONE: str = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true","id":"one"}]}]}}"#
+const BOTH: str = r#"{"claude_settings":true,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true","id":"mine"},{"type":"command","command":"x","id":"one"}]}]}}"#
+
+fn put(path: str, text: str)
+    needs Fs, Alloc
+    fails IoError
+{
+    Fs.create_dirs(parent(path) else { "/" })?
+    Fs.write_text(path, text)?
+    Fs.set_mode(path, 0o600)?
+}
+
+fn home_in(root: str) -> HookHome
+    needs Alloc
+{
+    HookHome { home: "{root}/home", root: "{root}/home/.vouy", workspace: "{root}/w" }
+}
+
+test "files are read in order and an id counts once" {
+    Fs.with_temporary_dir(|root| {
+        let home = home_in(root)
+        expect load_hooks(home).hooks.is_empty() && load_hooks(home).problems.is_empty()
+        put("{root}/home/.vouy/hooks.json", BOTH)?
+        put("{root}/w/.vouy/hooks.json", ONE)?
+        put("{root}/w/.claude/settings.json", r#"{"theme":1,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"claude"}]}]}}"#)?
+        let all = load_hooks(home)
+        expect all.hooks.len == 3 && all.problems.len == 1
+        expect all.problems[0].message == "id \"one\" is also used in {root}/home/.vouy/hooks.json; this hook is skipped"
+        expect all.hook(all.hooks[2]).layer == ClaudeProject
+        expect all.count_in(WaitsForTrust) == 3
+    })?
+}
+
+test "a file that others can write is not read, a bad trust file stops all" {
+    Fs.with_temporary_dir(|root| {
+        let home = home_in(root)
+        put("{root}/home/.vouy/hooks.json", ONE)?
+        Fs.set_mode("{root}/home/.vouy/hooks.json", 0o622)?
+        expect load_hooks(home).problems[0].message.starts_with("other users can write this file; vouy ignores it")
+        put("{root}/home/.vouy/hooks-trust.json", "no")?
+        put("{root}/w/.vouy/hooks.json", ONE)?
+        let all = load_hooks(home)
+        expect all.trust_refused && !all.may_run(all.hooks[0], false)
+    })?
+}

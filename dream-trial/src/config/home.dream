@@ -1,0 +1,87 @@
+use std.path.join
+
+@derive(Clone, Debug)
+pub struct Home {
+    pub home: String
+    pub root: String
+    pub moved: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub enum HomeError { NoHome, NotAbsolute, IsRoot, IsHome }
+
+impl Display for HomeError {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            NoHome => out.write("HOME is not set, so vouy has no folder for its files; set HOME or VOUY_HOME")
+            NotAbsolute => out.write("VOUY_HOME must be an absolute path")
+            IsRoot => out.write("VOUY_HOME can't be /")
+            IsHome => out.write("VOUY_HOME can't be your home folder itself")
+        }
+    }
+}
+
+fn without_slashes(path: str) -> str {
+    var end = path.len
+    while end > 1 && path.bytes()[end - 1] == b'/' { end -= 1 }
+    path[..end]
+}
+
+pub fn home_from(home: str, moved_to: str) -> Home
+    needs Alloc
+    fails HomeError
+{
+    let plain = without_slashes(home)
+    if moved_to.is_empty() {
+        if plain.is_empty() { fail NoHome }
+        return Home { home: plain.to_string(), root: join(plain, ".vouy") }
+    }
+    if !moved_to.starts_with("/") { fail NotAbsolute }
+    let root = without_slashes(moved_to)
+    if root == "/" { fail IsRoot }
+    if root == plain { fail IsHome }
+    if plain.is_empty() {
+        let cut = root.rfind("/") else { 0 }
+        let above = if cut == 0 { "/" } else { root[..cut] }
+        return Home { home: above.to_string(), root: root.to_string(), moved: true }
+    }
+    Home { home: plain.to_string(), root: root.to_string(), moved: true }
+}
+
+pub fn find_home() -> Home
+    needs Alloc, Env
+    fails HomeError
+{
+    home_from(Env.get("HOME") else { "" }, Env.get("VOUY_HOME") else { "" })?
+}
+
+impl Home {
+    pub fn path(self, name: str) -> String
+        needs Alloc
+    {
+        join(self.root, name)
+    }
+
+    pub fn shown(self, text: str) -> String
+        needs Alloc
+    {
+        if self.moved { text.replace("~/.vouy", "$VOUY_HOME") } else { text.to_string() }
+    }
+}
+
+test "the folder is in the home folder unless VOUY_HOME moves it" {
+    let plain = home_from("/home/a/", "")?
+    expect plain.root == "/home/a/.vouy" && plain.path("settings.json") == "/home/a/.vouy/settings.json"
+    expect plain.shown("in ~/.vouy/settings.json") == "in ~/.vouy/settings.json"
+    let moved = home_from("/home/a", "/data/vouy//")?
+    expect moved.root == "/data/vouy" && moved.home == "/home/a"
+    expect moved.shown("in ~/.vouy/settings.json") == "in $VOUY_HOME/settings.json"
+    expect home_from("", "/data/vouy")?.home == "/data"
+}
+
+test "a bad VOUY_HOME is refused" {
+    expect (try home_from("/home/a", "vouy")) is Err(NotAbsolute)
+    expect (try home_from("/home/a", "//")) is Err(IsRoot)
+    expect (try home_from("/home/a", "/home/a/")) is Err(IsHome)
+    expect (try home_from("", "")) is Err(NoHome)
+}

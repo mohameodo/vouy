@@ -1,0 +1,135 @@
+use acp.cell.Cell
+use acp.client.Client
+use acp.updates
+use hooks.moments.{AfterTool, AtPrompt, BeforeTool, HookTurn, PermissionAnswer, Shown, ToolMoment, frame}
+use std.task.Cancelled
+
+pub struct Chat {
+    pub begun: bool = false
+    pub context: String = ""
+    pub held: String = ""
+}
+
+pub service Hooks {
+    fn before(tool: ToolMoment) -> BeforeTool
+        needs Alloc
+        fails Cancelled
+    fn permission(tool: ToolMoment, label: str) -> PermissionAnswer
+        needs Alloc
+        fails Cancelled
+    fn retry(tool: ToolMoment, why: str) -> bool
+        needs Alloc
+        fails Cancelled
+    fn after(tool: ToolMoment, output: str, failed: bool) -> AfterTool
+        needs Alloc
+        fails Cancelled
+    fn batch(tools: [ToolMoment]) -> AfterTool
+        needs Alloc
+        fails Cancelled
+    fn stop(reply: str, continuations: u32) -> Option<String>
+        needs Alloc
+        fails Cancelled
+}
+
+pub struct TurnHooks {
+    pub turn: HookTurn
+    pub session: str
+    pub retries: Cell<usize>
+}
+
+pub fn show(session: str, shown: [Shown])
+    needs Alloc, Client
+{
+    if !Client.wants_notices() { return }
+    for line in shown { Client.update(session, updates.notice(if line.warning { "warning" } else { "info" }, line.text)) }
+}
+
+pub fn retry_note(tool: str) -> String
+    needs Alloc
+{
+    frame("PermissionDenied", Some(tool), "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.")
+}
+
+impl Hooks for TurnHooks {
+    fn before(self, tool: ToolMoment) -> BeforeTool
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return BeforeTool {} }
+        let told = self.turn.before_tool(tool)?
+        show(self.session, told.shown)
+        told.clone()
+    }
+    fn permission(self, tool: ToolMoment, label: str) -> PermissionAnswer
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return Ask }
+        let (answer, shown) = self.turn.permission(tool, label)?
+        show(self.session, shown)
+        answer.clone()
+    }
+    fn retry(self, tool: ToolMoment, why: str) -> bool
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return false }
+        let (again, shown) = self.turn.denied(tool, why, self.retries.look(|n| n))?
+        if again { self.retries.with(|mut n| n += 1) }
+        show(self.session, shown)
+        again
+    }
+    fn after(self, tool: ToolMoment, output: str, failed: bool) -> AfterTool
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return AfterTool {} }
+        let told = self.turn.after_tool(tool, output, failed)?
+        show(self.session, told.shown)
+        told.clone()
+    }
+    fn batch(self, tools: [ToolMoment]) -> AfterTool
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return AfterTool {} }
+        let told = self.turn.after_batch(tools)?
+        show(self.session, told.shown)
+        told.clone()
+    }
+    fn stop(self, reply: str, continuations: u32) -> Option<String>
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return None }
+        let (more, shown) = self.turn.stop(reply, continuations)?
+        show(self.session, shown)
+        more.clone()
+    }
+}
+
+pub fn start_prompt(turn: HookTurn, session: str, chat: view Cell<Chat>, prompt: str, by_person: bool, resumed: bool) -> AtPrompt
+    needs Alloc, Client, Fs, Io, Proc, Env, Clock
+    fails Cancelled
+{
+    if !turn.home.enabled { return AtPrompt {} }
+    let first = !chat.look(|c| c.begun)
+    let held = turn.held()
+    var key: String = ""
+    for line in held { key.push_str(line.text) }
+    if chat.look(|c| c.held != key) {
+        chat.with(|mut c| c.held = key.clone())
+        show(session, held)
+    }
+    if first {
+        chat.with(|mut c| c.begun = true)
+        let (context, shown) = turn.session_start(resumed)?
+        show(session, shown)
+        if context is Some(text) { chat.with(|mut c| c.context = text.clone()) }
+    }
+    if !by_person { return AtPrompt {} }
+    let told = turn.prompt(prompt)?
+    show(session, told.shown)
+    if told.blocked is Some(text) { show(session, [Shown { warning: true, text: text.clone() }]) }
+    told.clone()
+}

@@ -1,0 +1,696 @@
+use core.conversation.{FinishReason, StreamEvent}
+use http.{Call, ClientSettings, Connection, HttpError, Response, Url}
+use provider.codec_parts.masked
+use provider.failure.{
+    Codec, CodecTrouble, Failure, MOST_ERROR_BYTES, codec_failure, http_failure, io_failure,
+    network_failure, provider_failure, reply_failure, safe_detail, setup_failure, trouble
+}
+use provider.sse.{SseError, SseReader}
+use std.address.{Address, Ip}
+use std.checksum.{from_base64, to_base64}
+use std.gzip.{GunzipStream, GzipError}
+use std.net.{Listener, Net, Post, Socket}
+use std.os.{FakeEnv, IoError}
+use std.task.Cancelled
+use std.time.{Duration, millis, seconds}
+use tls.certificates.Roots
+
+const MOST_TOKEN_BYTES: usize = 16 * 1024
+const MOST_PROXY_URL: usize = 2048
+const MOST_NO_PROXY: usize = 4096
+const MOST_USER_PART: usize = 255
+const MOST_PROXY_HEAD: usize = 8192
+const SHORT_REPLY_MS: i64 = 30000
+const PROXY_REJECTED: i32 = -407
+const PROXY_FAILED: i32 = -502
+const CERTIFICATE_PROBLEM: str = "SSL_CERT_FILE is set but could not be read or has no certificate"
+const STORE_PROBLEM: str = "couldn't load trusted certificates"
+
+const STORE_PATHS: [str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem"
+]
+
+@derive(Clone, Debug)
+pub struct Endpoint {
+    pub url: String
+    pub authorization: Option<String> = None
+    pub headers: Vec<(String, String)> = []
+    pub connection: String = ""
+    pub user_agent: String = ""
+    pub connect_ms: i64 = 30000
+    pub first_response_ms: i64 = 120000
+    pub stall_ms: i64 = 600000
+    pub trust_problem: Option<String> = None
+}
+
+pub struct Trust {
+    pub roots: Roots
+    pub problem: Option<String> = None
+}
+
+fn add_pem(mut roots: Roots, text: str) -> usize
+    needs Alloc
+{
+    var added = 0usize
+    var rest = text
+    while rest.split_once("-----BEGIN CERTIFICATE-----") is Some((_, after)) {
+        let Some((body, next)) = after.split_once("-----END CERTIFICATE-----") else { break }
+        rest = next
+        var packed: String = ""
+        for word in body.words() { packed.push_str(word) }
+        if from_base64(packed) is Some(der) && der.len > 0 {
+            let before = roots.len()
+            roots.add(der)
+            if roots.len() > before { added += 1 }
+        }
+    }
+    added
+}
+
+pub fn load_trust() -> Trust
+    needs Fs, Env, Alloc
+{
+    let file = Env.get("SSL_CERT_FILE").or("").to_string()
+    let is_moved = file.len > 0 || Env.get("SSL_CERT_DIR").or("").len > 0
+    var roots = if is_moved { system_store() } else { Roots.of_system() else { Roots.new() } }
+    if file.len > 0 {
+        let added = if (try Fs.load(file)) is Ok(bytes) { add_pem(mut roots, str.from_utf8_lossy(bytes)) } else { 0 }
+        if added == 0 { return Trust { move roots, problem: Some(CERTIFICATE_PROBLEM.to_string()) } }
+    }
+    let problem: Option<String> = if roots.len() == 0 { Some(STORE_PROBLEM.to_string()) } else { None }
+    Trust { move roots, move problem }
+}
+
+fn system_store() -> Roots
+    needs Fs, Alloc
+{
+    var roots = Roots.new()
+    for path in STORE_PATHS {
+        if (try Fs.load(path)) is Ok(bytes) && add_pem(mut roots, str.from_utf8_lossy(bytes)) > 0 { break }
+    }
+    roots
+}
+
+@derive(Clone, Debug, Eq)
+struct Proxy {
+    host: String
+    port: u16
+    login: Option<String> = None
+}
+
+enum ProxyChoice {
+    Direct
+    Through(Proxy)
+    Unusable(String)
+}
+
+fn hex_of(byte: u8) -> u8? {
+    if byte >= b'0' && byte <= b'9' { return Some(byte - b'0') }
+    let low = byte | 32
+    if low >= b'a' && low <= b'f' { Some(low - b'a' + 10) } else { None }
+}
+
+fn unescaped(text: str) -> Option<Vec<u8>>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    let bytes = text.bytes()
+    var at = 0usize
+    while at < bytes.len {
+        if bytes[at] == b'%' && at + 2 < bytes.len + 0 && hex_of(bytes[at + 1]) is Some(high) && hex_of(bytes[at + 2]) is Some(low) {
+            out.push(high * 16 + low)
+            at += 3
+        } else {
+            out.push(bytes[at])
+            at += 1
+        }
+    }
+    if out.len > MOST_USER_PART { None } else { Some(move out) }
+}
+
+fn read_proxy(name: str, value: str) -> ProxyChoice
+    needs Alloc
+{
+    let invalid: String = "{name} is not a valid proxy URL, so vouy connects directly."
+    if value.len > MOST_PROXY_URL { return Unusable(move invalid) }
+    var rest = value
+    if value.split_once("://") is Some((scheme, after)) {
+        if !scheme.eq_ignore_case("http") {
+            let plain = scheme.len > 0 && scheme.chars().all(|c| c.is_ascii_alnum() || c == '+' || c == '-' || c == '.')
+            if !plain { return Unusable(move invalid) }
+            return Unusable("{name} names a {scheme.to_lower()} proxy, which vouy does not support, so vouy connects directly. Use an http:// proxy URL.")
+        }
+        rest = after
+    }
+    if rest.bytes().iter().position(|b| b == b'/' || b == b'?' || b == b'#') is Some(end) { rest = rest[..end] }
+    var login: Option<String> = None
+    if rest.rsplit_once("@") is Some((user, host)) {
+        rest = host
+        let (first, second) = user.split_once(":").or((user, ""))
+        let left = unescaped(first) else { return Unusable(move invalid) }
+        let right = unescaped(second) else { return Unusable(move invalid) }
+        var pair: Vec<u8> = move left
+        pair.push(b':')
+        pair.extend(right)
+        login = Some(to_base64(pair))
+    }
+    let address: String = "http://{rest}"
+    let at = Url.parse(address) else { return Unusable(move invalid) }
+    Through(Proxy { host: at.host.to_string(), port: at.port, move login })
+}
+
+fn is_local(host: str) -> bool {
+    if host.eq_ignore_case("localhost") { return true }
+    if Ip.parse(host) is Some(ip) { ip.is_loopback() } else { false }
+}
+
+fn is_named(host: str, list: str) -> bool
+    needs Alloc
+{
+    var known = list
+    if known.len > MOST_NO_PROXY {
+        var end = MOST_NO_PROXY
+        while end > 0 && known.bytes()[end] != b',' { end -= 1 }
+        known = known[..end]
+    }
+    let wanted = host.to_lower()
+    for part in known.split(",") {
+        var entry = part.trim()
+        if entry == "*" { return true }
+        if entry.contains("/") || entry.contains(":") { continue }
+        while entry.starts_with(".") { entry = entry[1..] }
+        if entry.len == 0 { continue }
+        let name = entry.to_lower()
+        if wanted == name || wanted.ends_with(".{name}") { return true }
+    }
+    false
+}
+
+fn first_set(names: [str]) -> Option<(str, String)>
+    needs Env, Alloc
+{
+    for name in names {
+        if Env.get(name) is Some(value) && value.trim().len > 0 { return Some((name, value.trim().to_string())) }
+    }
+    None
+}
+
+const FOR_HTTPS: [str; 4] = ["https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"]
+const FOR_HTTP: [str; 4] = ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+
+fn choose_proxy(host: str, secure: bool) -> ProxyChoice
+    needs Env, Alloc
+{
+    if is_local(host) { return Direct }
+    let Some((name, value)) = first_set(if secure { FOR_HTTPS } else { FOR_HTTP }) else { return Direct }
+    if first_set(["no_proxy", "NO_PROXY"]) is Some((_, list)) && is_named(host, list) { return Direct }
+    read_proxy(name, value)
+}
+
+pub fn proxy_note() -> Option<String>
+    needs Env, Alloc
+{
+    for names in [FOR_HTTPS, FOR_HTTP] {
+        if first_set(names) is Some((name, value)) && read_proxy(name, value) is Unusable(text) { return Some(text.clone()) }
+    }
+    None
+}
+
+struct ThroughProxy {
+    proxy: Proxy
+    secure: bool
+    site: String
+}
+
+fn bracketed(host: str) -> String
+    needs Alloc
+{
+    if host.contains(":") { "[{host}]" } else { host.to_string() }
+}
+
+fn proxy_status(head: [u8]) -> i32 {
+    if !head.starts_with(b"HTTP/1.1 ") && !head.starts_with(b"HTTP/1.0 ") || head.len < 13 { return 0 }
+    var status = 0i32
+    for byte in head[9..12] {
+        if byte < b'0' || byte > b'9' { return 0 }
+        status = status * 10 + (byte - b'0') as i32
+    }
+    if head[12] != b' ' && head[12] != b'\r' { return 0 }
+    status
+}
+
+impl ThroughProxy {
+    fn greet(self, socket: Socket, host: str, port: u16)
+        needs Net, Alloc
+        fails IoError
+    {
+        let site: String = "{bracketed(host)}:{port}"
+        var ask: String = "CONNECT {site} HTTP/1.1\r\nHost: {site}\r\n"
+        if self.proxy.login is Some(login) { ask.push_str("Proxy-Authorization: Basic {login}\r\n") }
+        ask.push_str("\r\n")
+        Net.write_all(socket, ask.bytes())?
+        var head: Vec<u8> = []
+        var one = [0u8; 1]
+        while !head.ends_with(b"\r\n\r\n") {
+            if head.len == MOST_PROXY_HEAD { fail Other(PROXY_FAILED) }
+            if Net.read(socket, mut one)? == 0 { fail Other(PROXY_FAILED) }
+            head.push(one[0])
+        }
+        let status = proxy_status(head)
+        if status == 407 { fail Other(PROXY_REJECTED) }
+        if status < 200 || status > 299 { fail Other(PROXY_FAILED) }
+    }
+}
+
+impl Net for ThroughProxy {
+    fn dial(self, host: str, port: u16, limit: Duration) -> Socket
+        needs Net, Alloc
+        fails IoError
+    {
+        let socket = Net.dial(self.proxy.host, self.proxy.port, limit)?
+        if self.secure {
+            if (try self.greet(socket, host, port)) is Err(e) {
+                Net.close(move socket)
+                fail e
+            }
+        }
+        socket
+    }
+    fn write(self, socket: Socket, bytes: [u8]) -> usize
+        needs Net
+        fails IoError
+    {
+        if self.secure { return Net.write(socket, bytes)? }
+        for method in ["POST ", "GET "] {
+            if bytes.starts_with(method.bytes()) && bytes.len > method.len && bytes[method.len] == b'/' {
+                Net.write_all(socket, method.bytes())?
+                Net.write_all(socket, self.site.bytes())?
+                Net.write_all(socket, bytes[method.len..])?
+                return bytes.len
+            }
+        }
+        Net.write(socket, bytes)?
+    }
+    fn secure(self, move socket: Socket, host: Option<str>) -> Socket needs Net fails IoError { Net.secure(move socket, host)? }
+    fn listen(self, at: Address, shared: bool) -> Listener needs Net fails IoError { Net.listen(at, shared)? }
+    fn accept(self, listener: Listener) -> Socket needs Net fails IoError { Net.accept(listener)? }
+    fn connect(self, to: Address, limit: Duration) -> Socket needs Net fails IoError { Net.connect(to, limit)? }
+    fn read(self, socket: Socket, mut into: [u8]) -> usize needs Net fails IoError { Net.read(socket, mut into)? }
+    fn finish(self, socket: Socket) needs Net fails IoError { Net.finish(socket)? }
+    fn close(self, move socket: Socket) needs Net { Net.close(move socket) }
+    fn unlisten(self, move listener: Listener) needs Net { Net.unlisten(move listener) }
+    fn bind(self, at: Address, shared: bool) -> Post needs Net fails IoError { Net.bind(at, shared)? }
+    fn send(self, post: Post, bytes: [u8], to: Address) needs Net fails IoError { Net.send(post, bytes, to)? }
+    fn receive(self, post: Post, mut into: [u8]) -> (usize, Address) needs Net fails IoError { Net.receive(post, mut into)? }
+    fn unbind(self, move post: Post) needs Net { Net.unbind(move post) }
+    fn listens_at(self, listener: Listener) -> Address needs Net fails IoError { Net.listens_at(listener)? }
+    fn bound_at(self, post: Post) -> Address needs Net fails IoError { Net.bound_at(post)? }
+    fn near(self, socket: Socket) -> Address needs Net fails IoError { Net.near(socket)? }
+    fn far(self, socket: Socket) -> Address needs Net fails IoError { Net.far(socket)? }
+    fn lookup(self, name: str) -> Vec<Ip> needs Net, Alloc fails IoError { Net.lookup(name)? }
+}
+
+struct Plan {
+    url: Url
+    method: str
+    accept: str
+    headers: Vec<(String, String)>
+    secrets: Vec<String>
+}
+
+fn check_token(authorization: str)
+    needs Alloc
+    fails Failure
+{
+    let token = if authorization.split_once(" ") is Some((_, after)) { after } else { authorization }
+    let fine = token.len > 0 && token.len <= MOST_TOKEN_BYTES && token.bytes().iter().all(|b| b > 0x20 && b < 0x7f)
+    if !fine { fail setup_failure("InvalidConfiguredProviderCredential", "the key of this connection cannot be sent in a header") }
+}
+
+fn gives(headers: [(String, String)], name: str) -> bool { headers.iter().any(|pair| pair.0.eq_ignore_case(name)) }
+
+fn plan(endpoint: Endpoint, method: str, accept: str, has_body: bool) -> Plan
+    needs Alloc
+    fails Failure
+{
+    let url = Url.parse(endpoint.url) catch { _ => fail setup_failure("InvalidProviderUrl", "the address of this connection is not a valid http or https URL") }
+    if url.secure && endpoint.trust_problem is Some(problem) { fail setup_failure("CertificateBundleLoadFailure", problem) }
+    var secrets: Vec<String> = []
+    var headers: Vec<(String, String)> = []
+    if endpoint.authorization is Some(value) {
+        check_token(value)?
+        secrets.push(if value.split_once(" ") is Some((_, token)) { token.to_string() } else { value.clone() })
+        if !gives(endpoint.headers, "authorization") { headers.push(("authorization", value.clone())) }
+    }
+    if !gives(endpoint.headers, "user-agent") { headers.push(("user-agent", if endpoint.user_agent.len > 0 { endpoint.user_agent.clone() } else { "vouy".to_string() })) }
+    if !gives(endpoint.headers, "accept") { headers.push(("accept", accept.to_string())) }
+    if has_body && !gives(endpoint.headers, "content-type") { headers.push(("content-type", "application/json")) }
+    for (name, value) in endpoint.headers {
+        headers.push((name.clone(), value.clone()))
+        if !name.eq_ignore_case("anthropic-version") { secrets.push(value.clone()) }
+    }
+    Plan { move url, method, accept, move headers, move secrets }
+}
+
+fn opening_failure(error: IoError) -> Failure
+    needs Alloc
+{
+    match error {
+        Other(PROXY_REJECTED) => network_failure("ProxyAuthenticationRequired")
+        Other(PROXY_FAILED) => network_failure("ProxyConnectFailed")
+        _ => io_failure(error, true)
+    }
+}
+
+fn wire_failure(error: HttpError) -> Failure
+    needs Alloc
+{
+    match error {
+        BadHeader => setup_failure("InvalidConfiguredProviderHeader", "a header of this connection holds characters that cannot be sent")
+        BadAddress => setup_failure("InvalidProviderUrl", "the address of this connection is not a valid http or https URL")
+        Ended => network_failure("HttpConnectionClosing")
+        TimedOut => network_failure("Timeout")
+        HeadTooLarge => codec_failure(trouble("HttpHeadersOversize"))
+        TooLarge => codec_failure(trouble("StreamTooLarge"))
+        _ => codec_failure(trouble("HttpHeadersInvalid"))
+    }
+}
+
+fn shown_wait(ms: i64) -> String
+    needs Alloc
+{
+    if ms % 1000 == 0 { "{ms / 1000} s" } else { "{ms} ms" }
+}
+
+fn late_failure(endpoint: Endpoint) -> Failure
+    needs Alloc
+{
+    var failure = network_failure("Timeout")
+    if endpoint.connection.len > 0 {
+        let cause: String = "{endpoint.connection} did not send a first response within {shown_wait(endpoint.first_response_ms)}; raise timeouts.first_response_ms"
+        failure.detail = "{cause} for this connection in settings"
+        failure.status_cause = Some(move cause)
+    }
+    failure
+}
+
+fn connect(endpoint: Endpoint, url: Url) -> Connection
+    needs Net, Io, Alloc
+    fails Cancelled, Failure
+{
+    let limit = millis(endpoint.connect_ms)
+    let settings = ClientSettings { connect_time: limit, http2: false }
+    let opened = Io.within(limit, || Connection.open(url.host, url.port, settings, url.secure)?) catch {
+        Cancelled.Cancelled => fail Cancelled.Cancelled
+        IoError.Cancelled => fail Cancelled.Cancelled
+        e @ IoError => fail opening_failure(e)
+        e @ HttpError => fail wire_failure(e)
+    }
+    match move opened {
+        Some(connection) => move connection
+        None => fail network_failure("ConnectionSetupTimedOut")
+    }
+}
+
+fn head_of(mut connection: Connection, endpoint: Endpoint, plan: Plan, body: str) -> Response
+    needs Net, Io, Alloc
+    fails Cancelled, Failure
+{
+    var pairs: Vec<(str, str)> = []
+    for (name, value) in plan.headers { pairs.push((name.as_str(), value.as_str())) }
+    let call = Call { method: plan.method, target: plan.url.target, headers: pairs, body: body.bytes() }
+    let answered = Io.within(millis(endpoint.first_response_ms), || connection.start(call)?) catch {
+        Cancelled.Cancelled => fail Cancelled.Cancelled
+        IoError.Cancelled => fail Cancelled.Cancelled
+        e @ IoError => fail io_failure(e, false)
+        e @ HttpError => fail wire_failure(e)
+    }
+    match move answered {
+        Some(response) => move response
+        None => fail late_failure(endpoint)
+    }
+}
+
+fn next_bytes(mut connection: Connection, mut room: [u8], limit: Duration) -> usize
+    needs Net, Io, Alloc
+    fails Cancelled, Failure
+{
+    let came = Io.within(limit, || connection.read(mut room)?) catch {
+        Cancelled.Cancelled => fail Cancelled.Cancelled
+        IoError.Cancelled => fail Cancelled.Cancelled
+        e @ IoError => fail io_failure(e, false)
+        _ => fail network_failure("ReadFailed")
+    }
+    came else { fail network_failure("StreamStalled") }
+}
+
+fn whole_body(mut connection: Connection, response: Response, most: usize, time_ms: i64) -> Option<Vec<u8>>
+    needs Net, Io, Alloc
+    fails Cancelled, Failure
+{
+    var all: Vec<u8> = []
+    var room = [0u8; 8192]
+    let end = Io.now().after(millis(time_ms))
+    loop {
+        let now = Io.now()
+        if now >= end { fail network_failure("Timeout") }
+        let n = next_bytes(mut connection, mut room, end.since(now))?
+        if n == 0 { break }
+        if all.len + n > most { return None }
+        all.extend(room[..n])
+    }
+    if !is_packed(response) { return Some(move all) }
+    var unpacker = GunzipStream.new()
+    unpacker.push(all)
+    unpacker.finish()
+    var plain: Vec<u8> = []
+    loop {
+        let part = unpacker.next_pushed() catch { _ => fail network_failure("ReadFailed") }
+        let Some(bytes) = part else { break }
+        if bytes.len == 0 { break }
+        if plain.len + bytes.len > most { return None }
+        plain.extend(bytes)
+    }
+    Some(move plain)
+}
+
+fn is_packed(response: Response) -> bool {
+    if response.header("content-encoding") is Some(name) { name.trim().eq_ignore_case("gzip") } else { false }
+}
+
+fn retry_after(response: Response) -> Option<u64> { response.header("retry-after")?.trim().to_u64() }
+
+fn answered_failure(mut connection: Connection, response: Response, plan: Plan) -> Failure
+    needs Net, Io, Alloc
+    fails Cancelled, Failure
+{
+    let body = whole_body(mut connection, response, MOST_ERROR_BYTES, SHORT_REPLY_MS)?
+    let detail = if body is Some(bytes) { safe_detail(bytes, plan.secrets) } else { "Provider error response exceeded the local limit" }
+    http_failure(response.status, detail, retry_after(response))
+}
+
+struct Relay<C> {
+    codec: C
+    reader: SseReader = SseReader {}
+    reason: Option<FinishReason> = None
+}
+
+fn hand_over(events: [StreamEvent], secrets: [String], mut reason: Option<FinishReason>, each: fn(StreamEvent))
+    needs Alloc
+    fails Failure
+{
+    for event in events {
+        match event {
+            Failed { code, message, retryable } => {
+                let word: Option<str> = if code is Some(text) { Some(text.as_str()) } else { None }
+                fail provider_failure(word, masked(message, secrets), retryable)
+            }
+            Finished(end) => {
+                reason = Some(end.clone())
+                each(event)
+            }
+            _ => each(event)
+        }
+    }
+}
+
+fn drain<C: Codec>(mut reader: SseReader, mut codec: C, secrets: [String], mut reason: Option<FinishReason>, each: fn(StreamEvent)) -> bool
+    needs Alloc
+    fails Failure
+{
+    loop {
+        let next = reader.next() catch {
+            BadText => fail codec_failure(CodecTrouble { name: "MalformedStreamText", resend: true })
+            e => fail codec_failure(trouble("{e}"))
+        }
+        let Some(data) = next else { return false }
+        let events = codec.accept(data) catch { e => fail reply_failure(e, secrets) }
+        hand_over(events, secrets, mut reason, each)?
+        if codec.done() { return true }
+    }
+}
+
+fn talk<C: Codec>(endpoint: Endpoint, plan: Plan, body: str, mut codec: C, each: fn(StreamEvent)) -> FinishReason
+    needs Net, Io, Alloc
+    fails Cancelled, Failure
+{
+    var connection = connect(endpoint, plan.url)?
+    defer connection.close()
+    let response = head_of(mut connection, endpoint, plan, body)?
+    if response.status != 200 { fail answered_failure(mut connection, response, plan)? }
+    var reader = SseReader {}
+    var reason: Option<FinishReason> = None
+    var room = [0u8; 16384]
+    let stall = millis(endpoint.stall_ms)
+    let packed = is_packed(response)
+    var unpacker = GunzipStream.new()
+    loop {
+        let n = next_bytes(mut connection, mut room, stall)?
+        if !packed {
+            if n == 0 { break }
+            reader.push(room[..n])
+            if drain(mut reader, mut codec, plan.secrets, mut reason, each)? { break }
+            continue
+        }
+        if n == 0 { unpacker.finish() } else { unpacker.push(room[..n]) }
+        var is_over = n == 0
+        loop {
+            let part = unpacker.next_pushed() catch { _ => fail network_failure("ReadFailed") }
+            let Some(bytes) = part else { break }
+            if bytes.len == 0 {
+                is_over = true
+                break
+            }
+            reader.push(bytes)
+            if drain(mut reader, mut codec, plan.secrets, mut reason, each)? {
+                is_over = true
+                break
+            }
+        }
+        if is_over { break }
+    }
+    let last = codec.finish() catch { e => fail reply_failure(e, plan.secrets) }
+    hand_over(last, plan.secrets, mut reason, each)?
+    reason else { fail codec_failure(trouble("IncompleteStream")) }
+}
+
+pub fn stream<C: Codec>(endpoint: Endpoint, mut codec: C, each: fn(StreamEvent)) -> FinishReason
+    needs Net, Io, Env, Alloc
+    fails Cancelled, Failure
+{
+    var plan = plan(endpoint, "POST", "text/event-stream", true)?
+    let body = codec.begin() catch { e => fail codec_failure(e) }
+    match choose_proxy(plan.url.host, plan.url.secure) {
+        Through(proxy) => {
+            provide Net = through(proxy, mut plan)
+            talk(endpoint, plan, body, mut codec, each)?
+        }
+        _ => talk(endpoint, plan, body, mut codec, each)?
+    }
+}
+
+fn through(proxy: Proxy, mut plan: Plan) -> ThroughProxy
+    needs Alloc
+{
+    if !plan.url.secure && proxy.login is Some(login) { plan.headers.push(("proxy-authorization", "Basic {login}")) }
+    let port: String = if plan.url.port == 80 { "" } else { ":{plan.url.port}" }
+    ThroughProxy { proxy: proxy.clone(), secure: plan.url.secure, site: "http://{bracketed(plan.url.host)}{port}" }
+}
+
+@derive(Clone, Debug)
+pub struct Reply {
+    pub status: u16
+    pub body: String
+}
+
+fn fetch_whole(endpoint: Endpoint, plan: Plan, body: str, most: usize, time_ms: i64) -> Reply
+    needs Net, Io, Alloc
+    fails Cancelled, Failure
+{
+    var connection = connect(endpoint, plan.url)?
+    defer connection.close()
+    let response = head_of(mut connection, endpoint, plan, body)?
+    let bytes = whole_body(mut connection, response, most, time_ms)?
+    let Some(bytes) = bytes else { fail codec_failure(trouble("StreamTooLarge")) }
+    Reply { status: response.status, body: str.from_utf8_lossy(bytes).to_string() }
+}
+
+pub fn ask_once(endpoint: Endpoint, body: Option<str>, most_bytes: usize = 4 * 1024 * 1024, time_ms: i64 = SHORT_REPLY_MS) -> Reply
+    needs Net, Io, Env, Alloc
+    fails Cancelled, Failure
+{
+    var plan = plan(endpoint, if body is Some(_) { "POST" } else { "GET" }, "application/json", body is Some(_))?
+    let text = body.or("")
+    let answer = match choose_proxy(plan.url.host, plan.url.secure) {
+        Through(proxy) => {
+            provide Net = through(proxy, mut plan)
+            Io.within(millis(time_ms), || fetch_whole(endpoint, plan, text, most_bytes, time_ms)?)?
+        }
+        _ => Io.within(millis(time_ms), || fetch_whole(endpoint, plan, text, most_bytes, time_ms)?)?
+    }
+    answer else { fail network_failure("Timeout") }
+}
+
+test "a proxy URL is read as the real engine reads it" {
+    expect read_proxy("HTTP_PROXY", "http://us%65r:p%40ss@proxy.local:3128/path") is Through(Proxy { host: "proxy.local", port: 3128, login: Some("dXNlcjpwQHNz") })
+    expect read_proxy("HTTP_PROXY", "proxy.local") is Through(Proxy { host: "proxy.local", port: 80, login: None })
+    expect read_proxy("HTTPS_PROXY", "socks5://x:1") is Unusable("HTTPS_PROXY names a socks5 proxy, which vouy does not support, so vouy connects directly. Use an http:// proxy URL.")
+    expect read_proxy("HTTPS_PROXY", "http://") is Unusable("HTTPS_PROXY is not a valid proxy URL, so vouy connects directly.")
+    expect read_proxy("HTTPS_PROXY", "http://a:b:c") is Unusable(_)
+}
+
+test "NO_PROXY names hosts and domains" {
+    for (host, list, named) in [
+        ("api.example.com", "example.com", true),
+        ("api.example.com", " .EXAMPLE.com , x", true),
+        ("badexample.com", "example.com", false),
+        ("example.com", "*", true),
+        ("example.com", "example.com:443", false),
+        ("10.0.0.1", "10.0.0.0/8", false),
+        ("10.0.0.1", "10.0.0.1", true),
+        ("a", ",,", false)
+    ] { expect is_named(host, list) == named }
+    let long: String = "{"x".repeat(4090)},example.com"
+    expect !is_named("example.com", long)
+}
+
+test "the proxy variables are asked in order and loopback goes direct" {
+    provide Env = FakeEnv { entries: [("HTTPS_PROXY", "http://second:1"), ("https_proxy", " http://first:1 "), ("ALL_PROXY", "http://all:1"), ("no_proxy", "quiet.dev")] }
+    expect choose_proxy("api.dev", true) is Through(Proxy { host: "first", .. })
+    expect choose_proxy("api.dev", false) is Through(Proxy { host: "all", .. })
+    expect choose_proxy("quiet.dev", true) is Direct
+    for host in ["localhost", "127.0.0.1", "127.9.9.9", "::1"] { expect choose_proxy(host, true) is Direct }
+}
+
+test "the reply of a proxy must be HTTP" {
+    expect proxy_status(b"HTTP/1.1 200 OK\r\n\r\n") == 200
+    expect proxy_status(b"HTTP/1.0 407\r\n\r\n") == 407
+    expect proxy_status(b"HTTP/2.0 200 OK\r\n\r\n") == 0
+    expect proxy_status(b"HTTP/1.1 2000\r\n\r\n") == 0
+    expect proxy_status(b"") == 0
+}
+
+test "a plan has the headers of the real engine and refuses bad keys" {
+    var endpoint = Endpoint { url: "https://api.dev/v1/chat/completions", authorization: Some("Bearer key"), headers: [("X-Extra", "value")], user_agent: "vouy/1.2.3" }
+    let made = plan(endpoint, "POST", "text/event-stream", true)?
+    expect made.headers.len == 5
+    expect made.secrets.len == 2 && made.secrets[0] == "key" && made.secrets[1] == "value"
+    endpoint.authorization = Some("Bearer a b")
+    expect (try plan(endpoint, "POST", "x", true)) is Err(Failure { name: "InvalidConfiguredProviderCredential", .. })
+    endpoint.authorization = None
+    endpoint.trust_problem = Some("no store")
+    expect (try plan(endpoint, "POST", "x", true)) is Err(Failure { name: "CertificateBundleLoadFailure", .. })
+    endpoint.url = "ftp://x"
+    expect (try plan(endpoint, "POST", "x", true)) is Err(Failure { name: "InvalidProviderUrl", .. })
+}
+
+test "a late first response names its setting" {
+    let failure = late_failure(Endpoint { url: "", connection: "local", first_response_ms: 1500 })
+    expect failure.detail == "local did not send a first response within 1500 ms; raise timeouts.first_response_ms for this connection in settings"
+    expect late_failure(Endpoint { url: "", connection: "local" }).status_cause == Some("local did not send a first response within 120 s; raise timeouts.first_response_ms")
+}

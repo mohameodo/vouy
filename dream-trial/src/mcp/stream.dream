@@ -1,0 +1,70 @@
+pub struct Event {
+    pub data: String = ""
+    pub has_data: bool = false
+    pub id: Option<String> = None
+}
+
+pub struct Events {
+    held: Vec<u8> = []
+    data: Vec<u8> = []
+    has_data: bool = false
+    after_return: bool = false
+    pub last_id: Option<String> = None
+    pub retry_ms: i64 = 1000
+}
+
+fn digits(text: str) -> Option<i64> {
+    if text.is_empty() || !text.bytes().iter().all(|b| b >= b'0' && b <= b'9') { return None }
+    Some(text.to_i64().or(i64.MAX))
+}
+
+impl Events {
+    pub fn size(self) -> usize { self.held.len + self.data.len }
+    pub fn push(mut self, bytes: [u8], mut into: Vec<String>)
+        needs Alloc
+    {
+        for b in bytes {
+            if self.after_return && b == b'\n' { self.after_return = false; continue }
+            self.after_return = b == b'\r'
+            if b != b'\n' && b != b'\r' { self.held.push(b); continue }
+            self.line(mut into)
+            self.held.clear()
+        }
+    }
+    fn line(mut self, mut into: Vec<String>)
+        needs Alloc
+    {
+        if self.held.is_empty() {
+            if self.has_data { into.push(str.from_utf8_lossy(self.data).to_string()) }
+            self.data.clear()
+            self.has_data = false
+            return
+        }
+        let text = str.from_utf8_lossy(self.held).to_string()
+        var name = text.as_str()
+        var value = ""
+        if text.find(":") is Some(at) {
+            name = text[..at]
+            value = text[at + 1..]
+            if value.starts_with(" ") { value = value[1..] }
+        }
+        match name {
+            "data" => {
+                if self.has_data { self.data.push(b'\n') }
+                self.data.extend(value.bytes())
+                self.has_data = true
+            }
+            "id" => if !value.contains('\0') { self.last_id = Some(value.to_string()) }
+            "retry" => if digits(value) is Some(n) { self.retry_ms = n }
+            _ => {}
+        }
+    }
+}
+
+test "events are joined whatever the pieces are" {
+    var out: Vec<String> = []
+    var e = Events {}
+    for piece in ["da", "ta: one\r", "\ndata:two\n", ": note\nevent: x\nid: 7\nretry: 50\n\n", "id\n\ndata\n\nretry: x\n", "data: lost"] { e.push(piece.bytes(), mut out) }
+    expect out.len == 2 && out[0] == "one\ntwo" && out[1] == ""
+    expect e.last_id == Some("".to_string()) && e.retry_ms == 50
+}

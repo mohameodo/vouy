@@ -1,0 +1,50 @@
+use acp.cell.Cell
+use auth.web.{RealWeb, Web}
+use cli.command.run_command
+use cli.desks.{Missing, ProviderDesk}
+use hooks.command.{NoServerTrust, ServerTrust}
+use skills.commands.{CommandHost, Ran}
+
+pub struct SlashHost {
+    pub workspace: str
+    pub options: str
+}
+
+struct IntoText { text: view Cell<String> }
+
+impl Out for IntoText {
+    fn print(self, text: str) needs Alloc, Io { self.text.with(|mut t| t.push_str(text)) }
+    fn println(self, text: str) needs Alloc, Io { self.text.with(|mut t| { t.push_str(text); t.push('\n') }) }
+    fn write(self, bytes: [u8]) needs Alloc, Io { self.text.with(|mut t| t.push_str(str.from_utf8_lossy(bytes))) }
+    fn flush(self) {}
+}
+
+impl Err for IntoText {
+    fn print(self, text: str) needs Alloc, Io { self.text.with(|mut t| t.push_str(text)) }
+    fn println(self, text: str) needs Alloc, Io { self.text.with(|mut t| { t.push_str(text); t.push('\n') }) }
+    fn write(self, bytes: [u8]) needs Alloc, Io { self.text.with(|mut t| t.push_str(str.from_utf8_lossy(bytes))) }
+}
+
+impl CommandHost for SlashHost {
+    fn run_words(self, words: [String]) -> Ran
+        needs Alloc, Env, Fs, Io, Clock, Rand, Proc, Net
+    {
+        if words.len == 1 && words[0] == "--version" { return Ran { code: 0, text: "0.0.20\n" } }
+        let said: Cell<String> = Cell.of("")
+        provide Out = IntoText { text: said }
+        provide Err = IntoText { text: said }
+        provide Web = RealWeb {}
+        provide ProviderDesk = Missing {}
+        provide ServerTrust = NoServerTrust {}
+        var list: Vec<str> = []
+        for word in words { list.push(word.as_str()) }
+        let code = run_command(list, self.workspace)
+        Ran { code, text: said.look(|t| t.clone()) }
+    }
+    fn options(self) -> String
+        needs Alloc
+    {
+        self.options.to_string()
+    }
+    fn mods_are_on(self) -> bool { false }
+}

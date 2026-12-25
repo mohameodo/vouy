@@ -1,0 +1,950 @@
+use core.conversation.{FinishReason, Item, ModelRequest, StreamEvent, TokenUsage, ToolCall}
+use provider.codec_parts.{CodecError, CodecOptions, LiveCall, Node, ReplyIds, WireIds}
+use provider.codec_parts.{MAX_REPLAY_BYTES, as_str, check_history, check_request, check_tool_name, check_tools, diagnostic, end_call}
+use provider.codec_parts.{joined_instructions, main_count, masked, nests_too_deep, node_text, optional_text, parts_of, put_description, put_node}
+use provider.codec_parts.{put_schema, put_text, read_json, said_replay, said_text, text_in}
+
+pub const PATH: str = "/v1beta/interactions"
+const MAX_NAME_BYTES: usize = 128
+const MAX_ERROR_BYTES: usize = 64 * 1024
+const UNSIGNED: str = "skip_thought_signature_validator"
+
+pub fn thinking_levels(model: str) -> Vec<str>
+    needs Alloc
+{
+    match model {
+        "gemini-4-neon" | "gemini-4-hydrogen" => ["low", "medium", "high", "xhigh"]
+        "gemini-4-carbon" => ["low", "medium", "high"]
+        "gemini-3.5-flash-lite" | "gemini-flash-lite-latest" => ["minimal", "low", "medium", "high"]
+        _ => []
+    }
+}
+
+pub fn unsupported_level_text(model: str, effort: str) -> String
+    needs Alloc
+{
+    let levels = thinking_levels(model)
+    let known: String = if levels.len == 0 { "model has no known thinking levels" } else { "supported levels: {levels.join(", ")}" }
+    "{model} does not support reasoning effort \"{effort}\"; {known}"
+}
+
+fn level_of(request: ModelRequest) -> Option<str>
+    needs Alloc
+    fails CodecError
+{
+    let effort = if request.effort is Some(name) { name.as_str() } else { return None }
+    if effort == "auto" { return None }
+    if !thinking_levels(request.model).contains(effort) { fail UnsupportedGoogleThinkingLevel }
+    Some(effort)
+}
+
+fn is_text_part(node: Node) -> bool {
+    let Object(members) = node else { return false }
+    members.len == 2 && node.text_of("type") == Some("text") && node.text_of("text") is Some(_)
+}
+
+fn is_thought(step: Node) -> bool {
+    let Object(members) = step else { return false }
+    if step.text_of("type") != Some("thought") || step.text_of("signature") is None { return false }
+    let summary = step.get("summary") else { return members.len == 2 }
+    let List(parts) = summary else { return false }
+    members.len == 3 && parts.iter().all(is_text_part)
+}
+
+fn read_replay(replay: str) -> Vec<Node>
+    needs Alloc
+    fails CodecError
+{
+    if replay.len > MAX_REPLAY_BYTES { fail ReplayTooLarge }
+    let node = read_json(replay) catch {
+        Deep => fail JsonTooDeep
+        _ => fail InvalidProviderState
+    }
+    match move node {
+        List(steps) => {
+            if steps.len == 0 { fail InvalidProviderState }
+            for step in steps { if !is_thought(step) { fail InvalidProviderState } }
+            steps
+        }
+        _ => fail InvalidProviderState
+    }
+}
+
+struct Steps {
+    out: String
+    first: bool = true
+}
+
+impl Steps {
+    fn next(mut self)
+        needs Alloc
+    {
+        if !self.first { self.out.push(',') }
+        self.first = false
+    }
+
+    fn put_user(mut self, item: Item)
+        needs Alloc
+    {
+        let User { text, pictures } = item else { return }
+        self.next()
+        self.out.push_str(r#"{"type":"user_input","content":["#)
+        let shows_text = text.len > 0 || pictures.len == 0
+        if shows_text { put_text_part(mut self.out, text) }
+        for (at, picture) in pictures.iter().enumerate() {
+            if at > 0 || shows_text { self.out.push(',') }
+            self.out.push_str(r#"{"type":"image","mime_type":"#)
+            put_text(mut self.out, picture.media_type)
+            self.out.push_str(r#","data":"#)
+            put_text(mut self.out, picture.base64)
+            self.out.push('\}')
+        }
+        self.out.push_str("]\}")
+    }
+
+    fn put_reply(mut self, items: [Item], ids: WireIds)
+        needs Alloc
+        fails CodecError
+    {
+        let replay = said_replay(items)
+        if replay is Some(text) {
+            for step in read_replay(text)? {
+                self.next()
+                put_node(mut self.out, step)
+            }
+        }
+        let text = said_text(items)
+        if text.len > 0 {
+            self.next()
+            self.out.push_str(r#"{"type":"model_output","content":["#)
+            put_text_part(mut self.out, text)
+            self.out.push_str("]\}")
+        }
+        var first_call = true
+        for item in items {
+            let Call(call) = item else { continue }
+            if first_call && replay is None {
+                self.next()
+                self.out.push_str("\{\"type\":\"thought\",\"signature\":\"{UNSIGNED}\"\}")
+            }
+            first_call = false
+            self.next()
+            self.out.push_str(r#"{"type":"function_call","id":"#)
+            put_text(mut self.out, ids.resolve(call.id))
+            self.out.push_str(r#","name":"#)
+            put_text(mut self.out, call.name)
+            self.out.push_str(r#","arguments":"#)
+            self.out.push_str(call.arguments.trim())
+            self.out.push('\}')
+        }
+    }
+
+    fn put_result(mut self, item: Item, name: str, ids: WireIds)
+        needs Alloc
+    {
+        let Result { call_id, text, failed, .. } = item else { return }
+        self.next()
+        self.out.push_str(r#"{"type":"function_result","call_id":"#)
+        put_text(mut self.out, ids.resolve(call_id))
+        self.out.push_str(r#","name":"#)
+        put_text(mut self.out, name)
+        self.out.push_str(r#","result":{"content":"#)
+        put_text(mut self.out, text)
+        self.out.push_str("\},\"is_error\":{failed}\}")
+    }
+}
+
+fn put_text_part(mut out: String, text: str)
+    needs Alloc
+{
+    out.push_str(r#"{"type":"text","text":"#)
+    put_text(mut out, text)
+    out.push('\}')
+}
+
+fn called_name(items: [Item], call_id: str) -> str {
+    var name = ""
+    for item in items { if item is Call(call) && call.id == call_id { name = call.name.as_str() } }
+    name
+}
+
+pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
+    needs Alloc
+    fails CodecError
+{
+    check_request(request)?
+    check_tools(request.tools)?
+    check_history(request.items)?
+    let level = level_of(request)?
+    let ids = WireIds.of(request.items)?
+    var out: String = r#"{"model":"#
+    put_text(mut out, request.model)
+    out.push_str(r#","store":false,"stream":true"#)
+    let instructions = joined_instructions(request.items)
+    if instructions.len > 0 {
+        out.push_str(r#","system_instruction":"#)
+        put_text(mut out, instructions)
+    }
+    out.push_str(r#","input":["#)
+    var steps = Steps { out: move out }
+    for part in parts_of(request.items) {
+        match part {
+            User(at) => steps.put_user(request.items[at])
+            Said { from, to } => steps.put_reply(request.items[from..to], ids)?
+            Outcome(at) => {
+                let Result { call_id, name, .. } = request.items[at] else { continue }
+                let shown = if name.len > 0 { name.as_str() } else { called_name(request.items[..at], call_id) }
+                steps.put_result(request.items[at], shown, ids)
+            }
+        }
+    }
+    out = move steps.out
+    out.push(']')
+    var has_tools = false
+    for tool in request.tools {
+        if request.required_tool is Some(name) && name != tool.name { continue }
+        out.push_str(if has_tools { "," } else { r#","tools":["# })
+        has_tools = true
+        out.push_str(r#"{"type":"function","name":"#)
+        put_text(mut out, tool.name)
+        out.push_str(r#","description":"#)
+        put_description(mut out, tool.description)
+        out.push_str(r#","parameters":"#)
+        put_schema(mut out, tool.schema)?
+        out.push('\}')
+    }
+    if has_tools { out.push(']') }
+    out.push_str(r#","generation_config":{"#)
+    if level is Some(name) { out.push_str("\"thinking_level\":\"{name}\",") }
+    out.push_str(r#""thinking_summaries":"auto""#)
+    if has_tools { out.push_str(if request.required_tool is Some(_) { r#","tool_choice":"any""# } else { r#","tool_choice":"auto""# }) }
+    out.push_str("\}\}")
+    out
+}
+
+struct Limits {
+    event_bytes: usize = 1024 * 1024
+    wire_bytes: usize = 32 * 1024 * 1024
+    events: usize = 100000
+    steps: usize = 1024
+    tool_calls: usize = 128
+    identity_bytes: usize = 256
+    arguments_bytes: usize = 1024 * 1024
+    content_bytes: usize = 8 * 1024 * 1024
+    reasoning_bytes: usize = 4 * 1024 * 1024
+}
+
+@derive(Clone, Debug, Eq)
+enum Phase { Initial, Streaming, Completed, Done, Failed, Closed }
+
+@derive(Clone, Debug, Eq)
+enum StepKind { Output, Tool, Thinking, Ignored }
+
+struct Step {
+    kind: StepKind
+    slot: usize = 0
+    open: bool = true
+}
+
+struct Thought {
+    signature: String = ""
+    summary: String = ""
+}
+
+pub struct Reducer {
+    limits: Limits = Limits {}
+    secrets: Vec<String>
+    tools_allowed: bool
+    tool_required: bool
+    ids: ReplyIds
+    phase: Phase = Initial
+    seen_bytes: usize = 0
+    seen_events: usize = 0
+    generation: Option<String> = None
+    steps: Vec<Step> = []
+    calls: Vec<LiveCall> = []
+    thoughts: Vec<Thought> = []
+    content_bytes: usize = 0
+    reasoning_bytes: usize = 0
+    reason: Option<FinishReason> = None
+    usage: TokenUsage = TokenUsage {}
+    failure: Option<StreamEvent> = None
+}
+
+fn retryable(code: str) -> bool {
+    match code {
+        "rate_limit_exceeded" | "resource_exhausted" | "too_many_requests" => true
+        "internal_error" | "internal" | "server_error" | "bad_gateway" => true
+        "service_unavailable" | "unavailable" | "overloaded" | "gateway_timeout" | "deadline_exceeded" => true
+        _ => false
+    }
+}
+
+impl Reducer {
+    pub fn start(request: ModelRequest, options: CodecOptions) -> Reducer
+        needs Alloc
+        fails CodecError
+    {
+        Reducer {
+            secrets: options.secrets.clone(),
+            tools_allowed: request.tools.len > 0,
+            tool_required: request.required_tool is Some(_),
+            ids: ReplyIds.after(request.items)?,
+        }
+    }
+
+    pub fn done(self) -> bool { self.phase == Done || self.phase == Failed || self.phase == Closed }
+
+    pub fn accept(mut self, data: str) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        if self.done() { fail StreamClosed }
+        match try self.take(data) {
+            Ok(events) => events
+            Err(problem) => {
+                self.phase = Closed
+                fail problem
+            }
+        }
+    }
+
+    fn take(mut self, data: str) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        if data.len > self.limits.event_bytes { fail EventTooLarge }
+        self.seen_bytes += data.len
+        if self.seen_bytes > self.limits.wire_bytes { fail StreamTooLarge }
+        if self.seen_events == self.limits.events { fail TooManyEvents }
+        self.seen_events += 1
+        var events: Vec<StreamEvent> = []
+        if data == "[DONE]" {
+            if self.phase != Completed { fail IncompleteStream }
+            self.phase = Done
+            return events
+        }
+        let root = read_json(data) catch {
+            Deep => fail JsonTooDeep
+            Repeated => fail InvalidEvent
+            Broken => fail MalformedInteractionsEvent
+        }
+        let kind = root.text_of("event_type") else { fail InvalidEvent }
+        match kind {
+            "error" => self.fail_with(root.get("error"), data)
+            "interaction.created" => {
+                if self.phase != Initial { fail InvalidEvent }
+                let interaction = root.get("interaction") else { fail InvalidEvent }
+                self.note_identity(interaction)?
+                self.phase = Streaming
+            }
+            "step.start" | "step.delta" | "step.stop" | "interaction.completed" => {
+                if self.phase != Streaming { fail InvalidEvent }
+                match kind {
+                    "step.start" => self.open_step(root, mut events)?
+                    "step.delta" => self.extend_step(root, mut events)?
+                    "step.stop" => self.close_step(root)?
+                    _ => self.complete(root, data)?
+                }
+            }
+            _ => {}
+        }
+        events
+    }
+
+    fn note_identity(mut self, interaction: Node)
+        needs Alloc
+        fails CodecError
+    {
+        if !interaction.is_object() { fail InvalidEvent }
+        let id = optional_text(interaction, "id")? else { return }
+        if id.len == 0 { return }
+        if id.len > self.limits.identity_bytes { fail IdentityTooLarge }
+        if self.generation is Some(known) {
+            if known != id { fail ConflictingIdentity }
+            return
+        }
+        self.generation = Some(move id)
+    }
+
+    fn step_at(self, root: Node) -> usize
+        fails CodecError
+    {
+        let index = root.count_of("index") else { fail InvalidEvent }
+        if index >= self.steps.len as u64 { fail InvalidEvent }
+        let at = index as usize
+        if !self.steps[at].open { fail InvalidEvent }
+        at
+    }
+
+    fn add_text(mut self, move text: String, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        if text.len > self.limits.content_bytes - self.content_bytes { fail ContentTooLarge }
+        self.content_bytes += text.len
+        if text.len > 0 { events.push(StreamEvent.Text(move text)) }
+    }
+
+    fn spend_reasoning(mut self, bytes: usize)
+        fails CodecError
+    {
+        if bytes > self.limits.reasoning_bytes - self.reasoning_bytes { fail ReplayTooLarge }
+        self.reasoning_bytes += bytes
+    }
+
+    fn open_step(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        let index = root.count_of("index") else { fail InvalidEvent }
+        if index != self.steps.len as u64 { fail InvalidEvent }
+        if self.steps.len == self.limits.steps { fail TooManySteps }
+        let step = root.get("step") else { fail InvalidEvent }
+        let kind = step.text_of("type") else { fail InvalidEvent }
+        match kind {
+            "model_output" => {
+                self.steps.push(Step { kind: Output })
+                self.add_text(joined_text(step, "content")?, mut events)?
+            }
+            "function_call" => self.open_call(step, mut events)?
+            "thought" => {
+                let signature = optional_text(step, "signature")? else { "" }
+                let summary = joined_text(step, "summary")?
+                self.spend_reasoning(signature.len)?
+                self.spend_reasoning(summary.len)?
+                self.steps.push(Step { kind: Thinking, slot: self.thoughts.len })
+                self.thoughts.push(Thought { signature: move signature, summary: summary.clone() })
+                events.push(StreamEvent.Reasoning(move summary))
+            }
+            _ => self.steps.push(Step { kind: Ignored })
+        }
+    }
+
+    fn open_call(mut self, step: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        var source = optional_text(step, "id")?
+        if source is Some(id) && (id.len == 0 || id.len > self.limits.identity_bytes) { source = None }
+        let name = text_in(step, "name")?
+        if name.len > MAX_NAME_BYTES || name.len > self.limits.identity_bytes { fail IdentityTooLarge }
+        if !self.tools_allowed { fail UnexpectedToolCall }
+        if self.calls.len == self.limits.tool_calls { fail TooManyTools }
+        var whole: Option<String> = None
+        if step.present("arguments") is Some(input) {
+            let Object(members) = input else { fail InvalidEvent }
+            if members.len > 0 {
+                let text = node_text(input)
+                if text.len > self.limits.arguments_bytes { fail ArgumentsTooLarge }
+                whole = Some(move text)
+            }
+        }
+        let id = self.ids.assign(as_str(source))
+        events.push(CallStarted { index: self.calls.len as u64, id: id.clone(), name: name.clone() })
+        self.steps.push(Step { kind: Tool, slot: self.calls.len })
+        self.calls.push(LiveCall { id: move id, source: move source, name: move name, whole: move whole })
+    }
+
+    fn extend_step(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        let at = self.step_at(root)?
+        let slot = self.steps[at].slot
+        let step = self.steps[at].kind.clone()
+        let delta = root.get("delta") else { fail InvalidEvent }
+        let kind = delta.text_of("type") else { fail InvalidEvent }
+        if step == Ignored { return }
+        match kind {
+            "text" => {
+                if step != Output { fail InvalidEvent }
+                self.add_text(text_in(delta, "text")?, mut events)?
+            }
+            "arguments_delta" => {
+                if step != Tool { fail InvalidEvent }
+                let text = text_in(delta, "arguments")?
+                if text.len > self.limits.arguments_bytes - self.calls[slot].arguments.len { fail ArgumentsTooLarge }
+                self.calls[slot].arguments.push_str(text)
+                if text.len > 0 { events.push(CallArguments { index: slot as u64, text: move text }) }
+            }
+            "thought_signature" => {
+                if step != Thinking { fail InvalidEvent }
+                let text = text_in(delta, "signature")?
+                self.spend_reasoning(text.len)?
+                self.thoughts[slot].signature.push_str(text)
+            }
+            "thought_summary" => {
+                if step != Thinking { fail InvalidEvent }
+                let content = delta.get("content") else { fail InvalidEvent }
+                let part = content.text_of("type") else { fail InvalidEvent }
+                if part != "text" { return }
+                let text = text_in(content, "text")?
+                self.spend_reasoning(text.len)?
+                self.thoughts[slot].summary.push_str(text)
+                if text.len > 0 { events.push(StreamEvent.Reasoning(move text)) }
+            }
+            _ => {}
+        }
+    }
+
+    fn close_step(mut self, root: Node)
+        needs Alloc
+        fails CodecError
+    {
+        let at = self.step_at(root)?
+        self.steps[at].open = false
+        if self.steps[at].kind == Tool && nests_too_deep(self.calls[self.steps[at].slot].current()) { fail JsonTooDeep }
+        if root.present("usage") is Some(usage) { self.count(usage)? }
+    }
+
+    fn count(mut self, usage: Node)
+        fails CodecError
+    {
+        if !usage.is_object() { fail InvalidEvent }
+        if main_count(usage, "total_input_tokens")? is Some(count) { self.usage.input = Some(count) }
+        if main_count(usage, "total_output_tokens")? is Some(count) { self.usage.output = Some(count) }
+        if usage.count_of("total_cached_tokens") is Some(count) { self.usage.cached_input = Some(count) }
+        if usage.count_of("total_thought_tokens") is Some(count) { self.usage.reasoning = Some(count) }
+    }
+
+    fn complete(mut self, root: Node, data: str)
+        needs Alloc
+        fails CodecError
+    {
+        let interaction = root.get("interaction") else { fail InvalidEvent }
+        self.note_identity(interaction)?
+        if interaction.present("usage") is Some(usage) { self.count(usage)? }
+        let status = interaction.text_of("status") else { fail InvalidEvent }
+        match status {
+            "failed" | "cancelled" => {
+                self.fail_with(interaction.get("error"), data)
+                return
+            }
+            "completed" => self.reason = Some(Stop)
+            "requires_action" => self.reason = Some(ToolCalls)
+            "incomplete" => self.reason = Some(Length)
+            _ => fail InvalidFinishReason
+        }
+        self.phase = Completed
+    }
+
+    fn fail_with(mut self, problem: Option<view Node>, data: str)
+        needs Alloc
+    {
+        var code: Option<String> = None
+        var message: String = ""
+        if problem is Some(details) {
+            if details.text_of("code") is Some(text) { code = Some(diagnostic(masked(text, self.secrets))) }
+            if details.text_of("message") is Some(text) { message = diagnostic(masked(text, self.secrets)) }
+        }
+        if message.len == 0 && data.len <= MAX_ERROR_BYTES {
+            message = diagnostic(masked(data, self.secrets))
+        } else if message.len == 0 {
+            message = "Provider error details exceeded the local limit"
+        }
+        let again = if code is Some(name) { retryable(name) } else { false }
+        self.failure = Some(Failed { code: move code, message: move message, retryable: again })
+        self.phase = Failed
+    }
+
+    fn replay(self) -> Option<String>
+        needs Alloc
+        fails CodecError
+    {
+        if self.thoughts.len == 0 { return None }
+        var out: String = "["
+        for (at, thought) in self.thoughts.iter().enumerate() {
+            if at > 0 { out.push(',') }
+            out.push_str(r#"{"type":"thought","signature":"#)
+            put_text(mut out, thought.signature)
+            out.push_str(r#","summary":["#)
+            if thought.summary.len > 0 { put_text_part(mut out, thought.summary) }
+            out.push_str("]\}")
+        }
+        out.push(']')
+        if out.len > MAX_REPLAY_BYTES { fail ReplayTooLarge }
+        Some(move out)
+    }
+
+    pub fn finish(mut self) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        let phase = self.phase.clone()
+        self.phase = Closed
+        var events: Vec<StreamEvent> = []
+        match phase {
+            Closed => fail StreamClosed
+            Initial | Streaming => fail IncompleteStream
+            Failed => {
+                if self.failure is Some(failure) { events.push(failure.clone()) }
+                return events
+            }
+            Completed | Done => {}
+        }
+        let reason = self.reason.clone() else { fail InvalidFinishReason }
+        let has_calls = self.calls.len > 0
+        if reason is Stop || reason is ToolCalls {
+            if (reason is ToolCalls) != has_calls { fail InconsistentFinishReason }
+            if self.tool_required && !has_calls { fail RequiredToolMissing }
+        }
+        for call in self.calls {
+            check_tool_name(call.name)?
+            if nests_too_deep(call.current()) { fail JsonTooDeep }
+        }
+        let replay = self.replay()?
+        for at in 0..self.calls.len { end_call(mut self.calls[at], at as u64, mut self.ids, mut events) }
+        events.push(Served { model: None, generation: self.generation.clone() })
+        var usage = self.usage
+        if usage.reasoning is Some(thought) { usage.output = Some((usage.output else { 0 }) +| thought) }
+        events.push(StreamEvent.Usage(usage))
+        if replay is Some(text) { events.push(StreamEvent.Replay(text.clone())) }
+        events.push(Finished(move reason))
+        events
+    }
+}
+
+fn joined_text(step: Node, name: str) -> String
+    needs Alloc
+    fails CodecError
+{
+    var joined: String = ""
+    let value = step.present(name) else { return joined }
+    let List(parts) = value else { fail InvalidEvent }
+    for part in parts {
+        let kind = part.text_of("type") else { fail InvalidEvent }
+        if kind != "text" { continue }
+        let text = part.text_of("text") else { fail InvalidEvent }
+        joined.push_str(text)
+    }
+    joined
+}
+
+use provider.codec_probe.{Seen, assistant, call, pixel, request_of, result, system, user, with_tools}
+
+const CREATED: str = r#"{"event_type":"interaction.created","interaction":{"id":"int_1","status":"in_progress","object":"interaction","model":"gemini-4-hydrogen"}}"#
+const TEXT_START: str = r#"{"event_type":"step.start","index":0,"step":{"type":"model_output"}}"#
+const TEXT_DELTA: str = r#"{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"hello"}}"#
+const STOP_0: str = r#"{"event_type":"step.stop","index":0}"#
+const COMPLETED: str = r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":11,"total_cached_tokens":4,"total_output_tokens":7,"total_thought_tokens":20,"total_tokens":38}}}"#
+const DONE: str = "[DONE]"
+const NEEDS_ACTION: str = r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action","usage":{"total_input_tokens":5,"total_output_tokens":3}}}"#
+
+fn on_gemini(move request: ModelRequest) -> ModelRequest
+    needs Alloc
+{
+    var changed = move request
+    changed.model = "gemini-4-hydrogen"
+    changed
+}
+
+fn plain() -> ModelRequest
+    needs Alloc
+{
+    on_gemini(request_of([user("hi")]))
+}
+
+fn tooled() -> ModelRequest
+    needs Alloc
+{
+    on_gemini(with_tools([user("hi")]))
+}
+
+fn body_of(request: ModelRequest) -> String
+    needs Alloc
+    fails CodecError
+{
+    request_body(request, CodecOptions {})?
+}
+
+fn play(events: [str], request: ModelRequest, move limits: Limits = Limits {}) -> Seen
+    needs Alloc
+    fails CodecError
+{
+    var reducer = Reducer.start(request, CodecOptions {})?
+    reducer.limits = move limits
+    var seen = Seen {}
+    for event in events {
+        if reducer.done() { break }
+        seen.add(reducer.accept(event)?)
+    }
+    seen.add(reducer.finish()?)
+    seen
+}
+
+fn step_kinds(body: str) -> String
+    needs Alloc
+{
+    let root = read_json(body) else { return "" }
+    let input = root.get("input") else { return "" }
+    let List(steps) = input else { return "" }
+    var kinds: String = ""
+    for step in steps {
+        kinds.push_str(step.text_of("type") else { "?" })
+        kinds.push(' ')
+    }
+    kinds
+}
+
+test "the exact body of a plain message" {
+    expect body_of(plain())? == r#"{"model":"gemini-4-hydrogen","store":false,"stream":true,"input":[{"type":"user_input","content":[{"type":"text","text":"hi"}]}],"generation_config":{"thinking_summaries":"auto"}}"#
+}
+
+test "instructions are joined and left out when empty" {
+    let joined = on_gemini(request_of([system("first"), system(""), system("second"), user("hi")]))
+    expect body_of(joined)?.contains(r#","system_instruction":"first\n\nsecond","input":["#)
+    expect !body_of(on_gemini(request_of([system(""), user("hi")])))?.contains("system_instruction")
+}
+
+test "tools and their choice" {
+    var request = tooled()
+    let body = body_of(request)?
+    expect body.contains(r#""tools":[{"type":"function","name":"read_file","description":"Read a file.","parameters":{"type":"object","#)
+    expect body.contains(r#"{"type":"function","name":"shell","#)
+    expect body.ends_with(r#""generation_config":{"thinking_summaries":"auto","tool_choice":"auto"}}"#)
+    request.required_tool = Some("shell")
+    let forced = body_of(request)?
+    expect forced.ends_with(r#""tool_choice":"any"}}"#) && !forced.contains("read_file")
+    var missing = plain()
+    missing.required_tool = Some("shell")
+    expect try body_of(missing) is Err(RequiredToolMissing)
+}
+
+test "calls without a signature get the skip signature" {
+    let request = on_gemini(with_tools([
+        user("run pwd"),
+        call("call_1", "read_file", r#"{"path":"a"}"#),
+        call("call_2", "shell", r#"{"request":{"command":"pwd"}}"#),
+        result("call_1", "read_file", "file text"),
+        result("call_2", "shell", "/tmp"),
+    ]))
+    let body = body_of(request)?
+    expect step_kinds(body) == "user_input thought function_call function_call function_result function_result "
+    expect body.contains(r#"{"type":"thought","signature":"skip_thought_signature_validator"},{"type":"function_call","id":"call_1","name":"read_file","arguments":{"path":"a"}}"#)
+    expect step_kinds(body_of(on_gemini(with_tools([user("hi"), assistant("Hello."), user("again")])))?) == "user_input model_output user_input "
+    let prose = on_gemini(with_tools([user("read a"), assistant("Reading a first."), call("call_1", "read_file", r#"{"path":"a"}"#), result("call_1", "read_file", "file text")]))
+    expect step_kinds(body_of(prose)?) == "user_input model_output thought function_call function_result "
+}
+
+test "thoughts, text, calls and results go in order" {
+    let state = r#"[{"type":"thought","signature":"sig-1","summary":[{"type":"text","text":"Inspecting files."}]}]"#
+    let request = on_gemini(with_tools([
+        user("read a and run pwd"),
+        assistant("Reading.", Some(state)),
+        call("call_1", "read_file", r#"{"path":"a"}"#),
+        call("functions/shell:0", "shell", r#"{"request":{"command":"pwd"}}"#),
+        result("call_1", "read_file", "file text"),
+        Result { call_id: "functions/shell:0", name: "", text: "boom", failed: true, pictures: [] },
+    ]))
+    var wanted: String = r#""input":[{"type":"user_input","content":[{"type":"text","text":"read a and run pwd"}]},"#
+    wanted.push_str(state[1..state.len - 1])
+    wanted.push_str(r#",{"type":"model_output","content":[{"type":"text","text":"Reading."}]},{"type":"function_call","id":"call_1","name":"read_file","arguments":{"path":"a"}},{"type":"function_call","id":"functions/shell:0","name":"shell","arguments":{"request":{"command":"pwd"}}},"#)
+    wanted.push_str(r#"{"type":"function_result","call_id":"call_1","name":"read_file","result":{"content":"file text"},"is_error":false},{"type":"function_result","call_id":"functions/shell:0","name":"shell","result":{"content":"boom"},"is_error":true}],"#)
+    expect body_of(request)?.contains(wanted)
+}
+
+test "user pictures are sent" {
+    let request = on_gemini(request_of([User { text: "describe", pictures: [pixel()] }]))
+    expect body_of(request)?.contains(r#""content":[{"type":"text","text":"describe"},{"type":"image","mime_type":"image/png","data":"aGVsbG8"}]"#)
+    let bare = on_gemini(request_of([User { text: "", pictures: [pixel(), pixel()] }]))
+    expect body_of(bare)?.contains(r#""content":[{"type":"image","mime_type":"image/png","data":"aGVsbG8"},{"type":"image","mime_type":"image/png","data":"aGVsbG8"}]"#)
+}
+
+test "thinking levels follow the model" {
+    for level in ["low", "medium", "high", "xhigh"] {
+        var request = plain()
+        request.effort = Some(level.to_string())
+        expect body_of(request)?.ends_with("\"generation_config\":\{\"thinking_level\":\"{level}\",\"thinking_summaries\":\"auto\"\}\}")
+    }
+    var request = plain()
+    request.effort = Some("auto")
+    expect !body_of(request)?.contains("thinking_level")
+    request.effort = Some("minimal")
+    expect try body_of(request) is Err(UnsupportedGoogleThinkingLevel)
+    expect unsupported_level_text("gemini-4-hydrogen", "minimal") == "gemini-4-hydrogen does not support reasoning effort \"minimal\"; supported levels: low, medium, high, xhigh"
+    expect unsupported_level_text("other", "low") == "other does not support reasoning effort \"low\"; model has no known thinking levels"
+    request.model = "gemini-flash-lite-latest"
+    expect body_of(request)?.contains(r#""thinking_level":"minimal""#)
+}
+
+test "the output limit is not sent and zero is refused" {
+    var request = plain()
+    request.max_output_tokens = Some(65536)
+    expect !body_of(request)?.contains("65536")
+    request.max_output_tokens = Some(0)
+    expect try body_of(request) is Err(InvalidOutputLimit)
+}
+
+test "a replay of the wrong form is refused" {
+    for raw in [
+        "\{\}", "123", "\"text\"", "[]",
+        r#"[{"type":"thought","summary":[]}]"#,
+        r#"[{"type":"thinking","signature":"sig"}]"#,
+        r#"[{"type":"thought","signature":123}]"#,
+        r#"[{"type":"thought","signature":"sig","extra":1}]"#,
+        r#"[{"type":"thought","signature":"sig","summary":[{"type":"image","data":"x"}]}]"#,
+    ] {
+        expect try read_replay(raw) is Err(InvalidProviderState)
+    }
+    expect read_replay(r#"[{"type":"thought","signature":"sig-1"}]"#)?.len == 1
+}
+
+test "text is streamed and usage counted" {
+    let seen = play([
+        CREATED, TEXT_START,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Hel"}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"lo!"}}"#,
+        STOP_0, COMPLETED, DONE,
+    ], plain())?
+    expect seen.text == "Hello!" && seen.generation == Some("int_1".to_string())
+    expect seen.reason == Some(FinishReason.Stop) && seen.replay is None
+    expect seen.usage.input == Some(11) && seen.usage.output == Some(27) && seen.usage.cached_input == Some(4)
+    expect seen.usage.cache_write is None && seen.usage.reasoning == Some(20)
+}
+
+test "thoughts count once in the output" {
+    for (stop, usage, output, reasoning) in [
+        (STOP_0, r#"{"total_input_tokens":5,"total_thought_tokens":20}"#, Some(20u64), Some(20u64)),
+        (STOP_0, r#"{"total_input_tokens":5,"total_output_tokens":7}"#, Some(7), None),
+        (STOP_0, r#"{"total_input_tokens":5}"#, None, None),
+        (STOP_0, r#"{"total_output_tokens":7,"total_thought_tokens":-3}"#, Some(7), None),
+        (STOP_0, r#"{"total_output_tokens":7,"total_thought_tokens":"many"}"#, Some(7), None),
+        (STOP_0, r#"{"total_output_tokens":7,"total_thought_tokens":null}"#, Some(7), None),
+        (r#"{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}"#, r#"{"total_output_tokens":7}"#, Some(12), Some(5)),
+        (r#"{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}"#, r#"{"total_output_tokens":7,"total_thought_tokens":5}"#, Some(12), Some(5)),
+        (r#"{"event_type":"step.stop","index":0,"usage":{"total_output_tokens":3,"total_thought_tokens":5}}"#, r#"{"total_output_tokens":7}"#, Some(12), Some(5)),
+    ] {
+        let completed: String = "\{\"event_type\":\"interaction.completed\",\"interaction\":\{\"id\":\"int_1\",\"status\":\"completed\",\"usage\":{usage}\}\}"
+        let seen = play([CREATED, TEXT_START, TEXT_DELTA, stop, completed, DONE], plain())?
+        expect seen.usage.output == output && seen.usage.reasoning == reasoning
+    }
+}
+
+test "the empty id of an interaction that is not stored is fine" {
+    let seen = play([
+        r#"{"interaction":{"id":"","status":"in_progress","object":"interaction","model":"gemini-4-hydrogen"},"event_type":"interaction.created"}"#,
+        TEXT_START, TEXT_DELTA, STOP_0,
+        r#"{"event_type":"interaction.completed","interaction":{"id":"","status":"completed"}}"#,
+        DONE,
+    ], plain())?
+    expect seen.text == "hello" && seen.generation is None
+}
+
+test "thought steps are kept in order and go back" {
+    let seen = play([
+        CREATED,
+        r#"{"event_type":"step.start","index":0,"step":{"type":"thought"}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Step 1 "}}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"done."}}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-0"}}"#,
+        STOP_0,
+        r#"{"event_type":"step.start","index":1,"step":{"type":"thought"}}"#,
+        r#"{"event_type":"step.delta","index":1,"delta":{"type":"thought_signature","signature":"sig-1"}}"#,
+        r#"{"event_type":"step.stop","index":1}"#,
+        r#"{"event_type":"step.start","index":2,"step":{"type":"model_output"}}"#,
+        r#"{"event_type":"step.delta","index":2,"delta":{"type":"text","text":"Answer."}}"#,
+        r#"{"event_type":"step.stop","index":2}"#,
+        COMPLETED, DONE,
+    ], plain())?
+    let state = r#"[{"type":"thought","signature":"sig-0","summary":[{"type":"text","text":"Step 1 done."}]},{"type":"thought","signature":"sig-1","summary":[]}]"#
+    expect seen.reasoning == "Step 1 done." && seen.text == "Answer."
+    expect seen.kinds == "think;thought;thought;think;text;"
+    expect seen.replay == Some(state.to_string())
+    let next = on_gemini(request_of([user("ask"), assistant("Answer.", Some(state)), user("follow up")]))
+    let body = body_of(next)?
+    expect body.contains(state[1..state.len - 1])
+    expect step_kinds(body) == "user_input thought thought model_output user_input "
+}
+
+test "a call is put together from its parts" {
+    let seen = play([
+        CREATED,
+        r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_9","name":"read_file","arguments":{}}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"path\":"}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"\"src/a.zig\"}"}}"#,
+        STOP_0, NEEDS_ACTION, DONE,
+    ], tooled())?
+    expect seen.reason == Some(FinishReason.ToolCalls) && seen.started == "0:call_9:read_file;"
+    expect seen.calls.len == 1 && seen.calls[0].arguments == r#"{"path":"src/a.zig"}"# && seen.ended == 1
+    let cut = play([
+        CREATED,
+        r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_cut","name":"read_file","arguments":{}}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"pa"}}"#,
+        r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"incomplete"}}"#,
+        DONE,
+    ], tooled())?
+    expect cut.reason == Some(FinishReason.Length) && cut.calls[0].arguments == "\{\"pa"
+    let whole = play([
+        CREATED,
+        r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","name":"read_file","arguments":{"path":"y"}}}"#,
+        STOP_0, NEEDS_ACTION,
+    ], tooled())?
+    expect whole.calls[0].arguments == r#"{"path":"y"}"# && whole.ids() == "vouy_call_1;"
+}
+
+test "errors and failed replies" {
+    for (event, code, message, again) in [
+        (r#"{"event_type":"error","error":{"code":"gateway_timeout","message":"Timeout"}}"#, "gateway_timeout", "Timeout", true),
+        (r#"{"event_type":"error","error":{"code":"rate_limit_exceeded","message":"Slow"}}"#, "rate_limit_exceeded", "Slow", true),
+        (r#"{"event_type":"error","error":{"code":"not_found","message":"Missing"}}"#, "not_found", "Missing", false),
+        (r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"failed"}}"#, "", r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"failed"}}"#, false),
+    ] {
+        let seen = play([CREATED, TEXT_START, TEXT_DELTA, event, DONE], plain())?
+        expect seen.failure == Some(message.to_string()) && seen.retryable == again && seen.reason is None
+        expect (seen.failure_code.clone() else { "" }) == code
+    }
+    var reducer = Reducer.start(plain(), CodecOptions { secrets: ["SECRET_MARK".to_string()] })?
+    let _ = reducer.accept(CREATED)?
+    let _ = reducer.accept("\{\"event_type\":\"error\",\"error\":\{\"message\":\"refused SECRET_MARK\",\n\"code\":\"unauthenticated\"\}\}")?
+    var seen = Seen {}
+    seen.add(reducer.finish()?)
+    expect seen.failure == Some("refused ***********".to_string()) && !seen.retryable
+}
+
+test "a stream must be complete" {
+    expect try play([], plain()) is Err(IncompleteStream)
+    expect try play([CREATED], plain()) is Err(IncompleteStream)
+    expect try play([CREATED, TEXT_START, TEXT_DELTA, STOP_0], plain()) is Err(IncompleteStream)
+    expect try play([CREATED, DONE], plain()) is Err(IncompleteStream)
+    expect play([CREATED, TEXT_START, TEXT_DELTA, STOP_0, COMPLETED, DONE, "not json"], plain())?.text == "hello"
+    expect play([CREATED, TEXT_START, TEXT_DELTA, STOP_0, COMPLETED], plain())?.text == "hello"
+    expect play([CREATED, r#"{"event_type":"interaction.status_update","status":"in_progress"}"#, r#"{"event_type":"future.event","x":1}"#, TEXT_START, TEXT_DELTA, STOP_0, COMPLETED, DONE], plain())?.text == "hello"
+}
+
+test "misplaced events are refused" {
+    expect try play(["not json"], tooled()) is Err(MalformedInteractionsEvent)
+    expect try play(["[]"], tooled()) is Err(InvalidEvent)
+    expect try play([TEXT_START], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, CREATED], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, TEXT_DELTA], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, r#"{"event_type":"step.start","index":1,"step":{"type":"model_output"}}"#], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, TEXT_START, r#"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"x"}}"#], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, TEXT_START, STOP_0, TEXT_DELTA], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"c1","name":"read_file"}}"#, TEXT_DELTA], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, COMPLETED, COMPLETED], tooled()) is Err(InvalidEvent)
+    expect try play([CREATED, r#"{"event_type":"interaction.completed","interaction":{"id":"int_2","status":"completed"}}"#], tooled()) is Err(ConflictingIdentity)
+}
+
+test "limits hold and are inclusive" {
+    let thought = r#"{"event_type":"step.start","index":0,"step":{"type":"thought","summary":[{"type":"text","text":"long thought"}]}}"#
+    let call_start = r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"read_file","arguments":{}}}"#
+    let call_delta = r#"{"event_type":"step.delta","index":0,"delta":{"type":"arguments_delta","arguments":"{\"path\":\"x\"}"}}"#
+    expect try play([CREATED], tooled(), Limits { event_bytes: 8 }) is Err(EventTooLarge)
+    expect try play([CREATED], tooled(), Limits { wire_bytes: 8 }) is Err(StreamTooLarge)
+    expect try play([CREATED, TEXT_START], tooled(), Limits { events: 1 }) is Err(TooManyEvents)
+    expect try play([CREATED], tooled(), Limits { identity_bytes: 2 }) is Err(IdentityTooLarge)
+    expect try play([CREATED, TEXT_START, TEXT_DELTA], tooled(), Limits { content_bytes: 4 }) is Err(ContentTooLarge)
+    expect try play([CREATED, call_start, call_delta], tooled(), Limits { arguments_bytes: 4 }) is Err(ArgumentsTooLarge)
+    expect try play([CREATED, call_start], tooled(), Limits { tool_calls: 0 }) is Err(TooManyTools)
+    expect try play([CREATED, TEXT_START], tooled(), Limits { steps: 0 }) is Err(TooManySteps)
+    expect try play([CREATED, thought], tooled(), Limits { reasoning_bytes: 4 }) is Err(ReplayTooLarge)
+    expect try play(["{"[".repeat(65)}{"]".repeat(65)}"], tooled()) is Err(JsonTooDeep)
+    expect play([CREATED, TEXT_START, TEXT_DELTA, STOP_0, COMPLETED, DONE], plain(), Limits { events: 6, content_bytes: 5, steps: 1 })?.text == "hello"
+}
+
+test "no event text stops the program"(data: str) {
+    var reducer = Reducer.start(tooled(), CodecOptions {})?
+    let _ = reducer.accept(CREATED)?
+    let _ = try reducer.accept(data)
+}

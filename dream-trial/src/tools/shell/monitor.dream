@@ -1,0 +1,17 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, refused}
+
+const UNAVAILABLE: str = "monitor is not available here: only terminal UI instances run monitors."
+
+pub fn need(context: ToolContext, arguments: str) -> Need { Nothing }
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc
+{
+    refused(UNAVAILABLE)
+}
+
+test "a monitor says where it works" {
+    let context = ToolContext { workspace: "/w", folder: "/w", home: "/h", data_folder: "/d", session_folder: "/s", session_id: "s", call_id: "c" }
+    let output = run(context, "\{\"action\":\"list\"\}")
+    expect output.failed && output.text == UNAVAILABLE
+}

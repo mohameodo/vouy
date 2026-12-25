@@ -1,0 +1,393 @@
+use std.address.Ip
+use tools.web.shown_url.{UrlTrouble, read_url}
+use tools.web.words.{BLANKS, is_digit, is_hex, is_space, is_word, lower}
+
+pub const MOST_URL_BYTES: usize = 2000
+
+@derive(Clone, Debug, Eq)
+pub enum AddressTrouble {
+    EmptyUrl
+    UrlTooLong
+    ControlByte
+    MalformedPercentEncoding
+    RequestTargetWhitespace
+    UnsupportedScheme
+    MissingHost
+    CredentialedUrl
+    ScopeIdRejected
+    PercentEncodedHost
+    UnicodeHost
+    InvalidPort
+    MalformedHost
+    InvalidIpv4
+    SingleLabelHost
+    NonPublicAddress
+    MalformedLocation
+    PortChanged
+}
+
+impl Display for AddressTrouble {
+    fn fmt(self, mut out: Fmt) { out.write("{self:?}") }
+}
+
+impl AddressTrouble {
+    pub fn refusal(self) -> str {
+        match self {
+            EmptyUrl => "web_fetch field \"url\" must not be empty"
+            UrlTooLong => "web_fetch field \"url\" must be at most 2000 bytes"
+            UnsupportedScheme => "web_fetch url must start with http:// or https://"
+            MissingHost => "web_fetch url must include a host"
+            CredentialedUrl => "web_fetch refuses credential-bearing URLs"
+            NonPublicAddress | SingleLabelHost => "web_fetch only fetches known public HTTP(S) URLs"
+            _ => "web_fetch url is malformed"
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Target {
+    pub host: String
+    pub literal: Option<Ip>
+    pub port: u16
+    pub path_query: String
+    pub url: String
+}
+
+impl Target {
+    pub fn host_header(self) -> String
+        needs Alloc
+    {
+        let shown: String = if self.host.contains(':') { "[{self.host}]" } else { "{self.host}" }
+        if self.port == 443 { shown } else { "{shown}:{self.port}" }
+    }
+}
+
+pub fn target_of(text: str) -> Target
+    needs Alloc
+    fails AddressTrouble
+{
+    let bytes = text.bytes()
+    if bytes.len == 0 { fail EmptyUrl }
+    if bytes.len > MOST_URL_BYTES { fail UrlTooLong }
+    refuse_controls(bytes)?
+    for (i, b) in bytes.iter().enumerate() {
+        if b == b'%' && (i + 2 >= bytes.len || !is_hex(bytes[i + 1]) || !is_hex(bytes[i + 2])) { fail MalformedPercentEncoding }
+    }
+    if bytes[0] == b' ' || bytes[bytes.len - 1] == b' ' { fail RequestTargetWhitespace }
+    let url = read_url(text) catch { e => fail of_url(e) }
+    if url.has_login { fail CredentialedUrl }
+    var port = 443u16
+    if url.port is Some(digits) {
+        port = digits.to_u16() else { fail InvalidPort }
+        if port == 80 && url.scheme.eq_ignore_case("http") { port = 443 }
+    }
+    let (host, literal) = canonical_host(url.host)?
+    var rest = text[url.after_login..]
+    rest = rest[..rest.find('#').or(rest.len)]
+    for b in rest.bytes() { if is_space(b) { fail RequestTargetWhitespace } }
+    let path_query: String = if rest.starts_with("/") { "{rest}" } else { "/{rest}" }
+    var target = Target { move host, literal, port, move path_query, url: "" }
+    target.url = "https://{target.host_header()}{target.path_query}"
+    target
+}
+
+fn refuse_controls(bytes: [u8])
+    fails AddressTrouble
+{
+    for b in bytes { if b < 0x20 || b == 0x7f { fail ControlByte } }
+}
+
+fn of_url(trouble: UrlTrouble) -> AddressTrouble {
+    match trouble {
+        Empty => EmptyUrl
+        ControlByte => AddressTrouble.ControlByte
+        NoHttpScheme => UnsupportedScheme
+        MalformedHost => AddressTrouble.MalformedHost
+        EmptyHost => MissingHost
+        ZoneInHost => ScopeIdRejected
+        PercentInHost => PercentEncodedHost
+        NonAsciiHost => UnicodeHost
+        BadPort => InvalidPort
+    }
+}
+
+fn canonical_host(host: str) -> (String, Option<Ip>)
+    needs Alloc
+    fails AddressTrouble
+{
+    var lowered: String = ""
+    for b in host.bytes() { lowered.push_byte(lower(b)) }
+    if lowered.starts_with("[") {
+        let inner = lowered[1..lowered.len - 1].to_string()
+        let Some(ip) = Ip.parse(inner) else { fail MalformedHost }
+        if !(ip is V6(_)) { fail MalformedHost }
+        if !is_public(ip) { fail NonPublicAddress }
+        return (move inner, Some(ip))
+    }
+    let name = lowered.strip_suffix(".").or(lowered.as_str())
+    if name.len == 0 { fail MalformedHost }
+    if strict_v4(name)? is Some(ip) {
+        if !is_public(ip) { fail NonPublicAddress }
+        return (name.to_string(), Some(ip))
+    }
+    if looks_like_v4(name) { fail InvalidIpv4 }
+    if !name.contains('.') { fail SingleLabelHost }
+    if !is_host_name(name) { fail MalformedHost }
+    if BLOCKED.contains(name) { fail NonPublicAddress }
+    for end in BLOCKED_ENDS { if name.ends_with(end) { fail NonPublicAddress } }
+    (name.to_string(), None)
+}
+
+const BLOCKED: [str; 4] = ["localhost", "localhost.localdomain", "metadata.google.internal", "metadata.goog"]
+const BLOCKED_ENDS: [str; 4] = [".localhost", ".local", ".localdomain", ".internal"]
+
+fn is_number(label: str) -> bool { label.len > 0 && label.bytes().iter().all(is_digit) }
+
+fn strict_v4(name: str) -> Option<Ip>
+    fails AddressTrouble
+{
+    var parts = [0u8; 4]
+    var count = 0usize
+    for label in name.split('.') {
+        if count == 4 { fail InvalidIpv4 }
+        if label.len == 0 { return None }
+        if label.len > 1 && label[0] == b'0' { fail InvalidIpv4 }
+        if !is_number(label) { return None }
+        parts[count] = label.to_u8() else { fail InvalidIpv4 }
+        count += 1
+    }
+    if count == 1 { return None }
+    if count != 4 { fail InvalidIpv4 }
+    Some(V4(parts))
+}
+
+fn looks_like_v4(name: str) -> bool {
+    if name.contains("0x") { return true }
+    var labels = 0usize
+    var numbers = 0usize
+    for label in name.split('.') {
+        if label.len == 0 { return true }
+        labels += 1
+        if is_number(label) { numbers += 1 }
+    }
+    (labels > 1 && numbers == labels) || (labels == 4 && numbers > 0)
+}
+
+fn is_host_name(name: str) -> bool {
+    for label in name.split('.') {
+        if label.len == 0 || label.len > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for b in label.bytes() { if !is_word(b) && b != b'-' { return false } }
+    }
+    true
+}
+
+pub fn is_public(ip: Ip) -> bool {
+    match ip {
+        V4(b) => is_public_v4(b)
+        V6(b) => {
+            if b[..12] == [0u8, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0][..] { return is_public_v4([b[12], b[13], b[14], b[15]]) }
+            if b[0] & 0xe0 != 0x20 { return false }
+            if b[0] == 0x20 && b[1] == 0x01 && b[2] & 0xfe == 0 { return false }
+            if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8 { return false }
+            if b[0] == 0x20 && b[1] == 0x02 { return false }
+            if b[0] == 0x3f && b[1] & 0xf0 == 0xf0 { return false }
+            true
+        }
+    }
+}
+
+fn is_public_v4(b: [u8; 4]) -> bool {
+    match b[0] {
+        0 | 10 | 127 => false
+        100 => b[1] & 0xc0 != 64
+        169 => b[1] != 254
+        172 => b[1] & 0xf0 != 16
+        192 => !(b[1] == 168 || (b[1] == 0 && (b[2] == 0 || b[2] == 2)) || (b[1] == 88 && b[2] == 99))
+        198 => !(b[1] & 0xfe == 18 || (b[1] == 51 && b[2] == 100))
+        203 => !(b[1] == 0 && b[2] == 113)
+        first => first < 224
+    }
+}
+
+pub enum Redirect {
+    Follow(Target)
+    OtherHost(String)
+}
+
+pub fn redirect_from(current: Target, location: str) -> Redirect
+    needs Alloc
+    fails AddressTrouble
+{
+    if location.len == 0 { fail MalformedLocation }
+    refuse_controls(location.bytes())?
+    let bare = location[..location.find('#').or(location.len)]
+    let whole = resolved(current, bare)?
+    let target = target_of(whole) catch {
+        UnsupportedScheme => fail UnsupportedScheme
+        CredentialedUrl => fail CredentialedUrl
+        ScopeIdRejected => fail ScopeIdRejected
+        ControlByte => fail ControlByte
+        RequestTargetWhitespace => fail RequestTargetWhitespace
+        UrlTooLong => fail UrlTooLong
+        NonPublicAddress => fail NonPublicAddress
+        _ => fail MalformedLocation
+    }
+    if target.port != current.port { fail PortChanged }
+    if without_www(target.host) == without_www(current.host) && !(target.host.starts_with("www.www.") || current.host.starts_with("www.www.")) || target.host == current.host {
+        return Follow(move target)
+    }
+    OtherHost(move target.url)
+}
+
+fn without_www(host: str) -> str { host.strip_prefix("www.").or(host) }
+
+fn resolved(current: Target, location: str) -> String
+    needs Alloc
+    fails AddressTrouble
+{
+    if location.len == 0 { return current.url.clone() }
+    if location.starts_with("http://") || location.starts_with("https://") { return "{location}" }
+    if location.starts_with("//") { return "https:{location}" }
+    let first = location[..location.bytes().iter().position(|b| b == b'/' || b == b'?').or(location.len)]
+    if first.contains(':') { fail UnsupportedScheme }
+    let origin: String = "https://{current.host_header()}"
+    let path = current.path_query[..current.path_query.find('?').or(current.path_query.len)]
+    let (given, query) = match location.find('?') {
+        Some(at) => (location[..at], location[at..])
+        None => (location, "")
+    }
+    if given.starts_with("/") { return "{origin}{given}{query}" }
+    let folder = path[..path.rfind('/').or(0) + 1]
+    "{origin}{without_dots("{folder}{given}")}{query}"
+}
+
+fn without_dots(path: str) -> String
+    needs Alloc
+{
+    var parts: Vec<str> = []
+    var last = ""
+    for part in path.split('/') {
+        last = part
+        if part == ".." { parts.pop() } else if part != "" && part != "." { parts.push(part) }
+    }
+    var out: String = ""
+    for part in parts { out.push('/'); out.push_str(part) }
+    if out.len == 0 || last == "" { out.push('/') }
+    out
+}
+
+fn trouble(url: str) -> Option<AddressTrouble>
+    needs Alloc
+{
+    match try target_of(url) {
+        Ok(_) => None
+        Err(e) => Some(e)
+    }
+}
+
+test "a name that starts like an address is not looked up" {
+    for url in ["https://192.168.0.1.nip.io/", "https://1.2.3.4.5/", "https://01a.example.com/", "https://1.2.3.x/"] { expect refused_as(url, InvalidIpv4) }
+    expect target_of("https://1.example.com/")?.host == "1.example.com"
+}
+
+fn refused_as(url: str, wanted: AddressTrouble) -> bool
+    needs Alloc
+{
+    trouble(url) == Some(wanted)
+}
+
+test "an address gets one canonical form" {
+    let t = target_of("http://Example.COM./docs?q=1#frag")?
+    expect t.host == "example.com" && t.port == 443 && t.path_query == "/docs?q=1"
+    expect t.url == "https://example.com/docs?q=1"
+    expect target_of("http://example.com:80")?.url == "https://example.com/"
+    expect target_of("https://example.com:8443?x")?.url == "https://example.com:8443/?x"
+    expect target_of("https://[2606:4700:4700::1111]/a")?.host_header() == "[2606:4700:4700::1111]"
+}
+
+test "addresses that are not right are refused" {
+    expect refused_as("", EmptyUrl)
+    expect refused_as("ftp://example.com/file", UnsupportedScheme)
+    expect refused_as("https://token@example.com/private", CredentialedUrl)
+    expect refused_as("https://intranet/path", SingleLabelHost)
+    expect refused_as("a".repeat(2001), UrlTooLong)
+    for url in ["https://a_b.com/x", "https://a_b/x", "https://a.com\}https://user:pw@b.com/y", "https://a~b.com/x", "https://a;b.com/x"] {
+        expect refused_as(url, MalformedHost)
+    }
+    expect refused_as("http://https://user:pw@b.com/y", InvalidPort)
+    expect refused_as("https://[2606:4700::1]://user:pw@b.com/y", InvalidPort)
+    expect refused_as("https://example.com/%zz", MalformedPercentEncoding)
+    expect refused_as("https://exa%6dple.com/", PercentEncodedHost)
+    expect refused_as("https://éxample.com/", UnicodeHost)
+    expect refused_as("https://example.com/a b", RequestTargetWhitespace)
+    expect refused_as("https://example.com/a\nb", ControlByte)
+    expect refused_as("https://example.com:0x1/", InvalidPort)
+}
+
+test "a host written as a number in another way is refused" {
+    for host in ["2130706433.1", "0x7f.0.0.1", "010.0.0.1", "127.1", "1.2.3", "1.2.3.4.5", "256.1.1.1", "1.2.3.x", "a..b"] {
+        expect refused_as("https://{host}/", InvalidIpv4)
+    }
+    for host in ["127.0.0.1", "10.1.1.1", "169.254.169.254", "metadata.google.internal", "x.localhost", "printer.local", "localhost.localdomain", "[::1]", "[fe80::1]"] {
+        expect refused_as("https://{host}/", NonPublicAddress)
+    }
+}
+
+fn ip_is_public(text: str) -> bool {
+    let ip = Ip.parse(text) else { return true }
+    is_public(ip)
+}
+
+test "private and special ranges are not public" {
+    for text in [
+        "0.1.2.3", "10.0.0.1", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.0.1", "192.0.0.1", "192.0.2.1",
+        "192.88.99.1", "192.168.0.1", "198.18.0.1", "198.19.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+        "::1", "fc00::1", "fe80::1", "ff00::1", "2001::1", "2001:db8::1", "2002::1", "3fff::1", "::ffff:127.0.0.1", "::ffff:192.168.0.1",
+        "::ffff:93.184.216.34", "64:ff9b::", "64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b::6440:1", "64:ff9b::a9fe:a9fe", "64:ff9b::ac10:1",
+        "64:ff9b::c0a8:1", "64:ff9b::ffff:ffff", "64:ff9b:1::5db8:d822", "64:ff9b::1:5db8:d822", "::a00:1", "::a9fe:a9fe", "::5db8:d822"
+    ] { expect !ip_is_public(text) }
+    for text in ["93.184.216.34", "100.128.0.1", "172.32.0.1", "192.1.0.1", "198.20.0.1", "2606:4700:4700::1111", "64:ff9b::40ef:7b41", "64:ff9b::5db8:d822"] {
+        expect ip_is_public(text)
+    }
+    expect trouble("https://[64:ff9b::40ef:7b41]/") is None
+    expect refused_as("https://[0064:FF9B:0000:0000:0000:0000:7F00:0001]/", NonPublicAddress)
+    expect trouble("https://[64:ff9b::127.0.0.1]/") is Some(_)
+}
+
+fn moved(from: str, location: str) -> String
+    needs Alloc
+{
+    let current = target_of(from) else { return "bad start" }
+    match try redirect_from(current, location) {
+        Ok(Follow(t)) => "follow {t.url}"
+        Ok(OtherHost(url)) => "other {url}"
+        Err(e) => "{e}"
+    }
+}
+
+test "a redirect is resolved and checked again" {
+    let page = "https://example.com/a/b/page?x=1"
+    expect moved(page, "../next?q=1") == "follow https://example.com/a/next?q=1"
+    expect moved(page, "//example.com/next#frag") == "follow https://example.com/next"
+    expect moved(page, "#section") == "follow https://example.com/a/b/page?x=1"
+    expect moved(page, "/root") == "follow https://example.com/root"
+    expect moved(page, "?y=2") == "follow https://example.com/a/b/?y=2"
+    expect moved(page, "http://www.example.com/docs") == "follow https://www.example.com/docs"
+    expect moved(page, "https://example.org/docs") == "other https://example.org/docs"
+    expect moved(page, "javascript:alert(1)") == "UnsupportedScheme"
+    expect moved(page, "https://exa mple.com/") == "MalformedLocation"
+    expect moved(page, "/a b") == "RequestTargetWhitespace"
+    expect moved(page, "https://token@example.com/") == "CredentialedUrl"
+    expect moved(page, "https://[2606:4700:4700::1111%25en0]/") == "ScopeIdRejected"
+    expect moved(page, "https://example.com/a\nb") == "ControlByte"
+    expect moved(page, "https://example.com:8443/docs") == "PortChanged"
+    expect moved(page, "https://127.0.0.1/") == "NonPublicAddress"
+    expect moved(page, "") == "MalformedLocation"
+}
+
+test "an address that is let in reads back the same"(text: str) {
+    if try target_of("https://{text}") is Ok(first) {
+        let again = target_of(first.url)?
+        expect again.url == first.url && again.host == first.host
+    }
+}

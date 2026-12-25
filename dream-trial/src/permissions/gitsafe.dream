@@ -1,0 +1,460 @@
+use permissions.lexer.quote_word
+use std.os.{FakeEnv, FileKind}
+use std.path.{is_absolute, join, normalize, parent}
+
+const PROGRAMS: [str; 6] = [
+    "/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git", "/opt/local/bin/git", "/run/current-system/sw/bin/git",
+]
+const INHERITED: [str; 5] = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+const MOST_CONFIG_BYTES: usize = 1048576
+const MOST_CONFIG_FILES: usize = 64
+const MOST_INCLUDE_DEPTH: usize = 10
+const MOST_POINTER_BYTES: usize = 4096
+
+@derive(Clone, Debug)
+pub struct SafeGit {
+    pub program: String
+    pub filters: Vec<String> = []
+    pub hooks: Vec<String> = []
+    pub environment: Vec<(String, String)> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub enum GitRefusal {
+    NoGit
+    BadRepository
+    BadConfig
+    BadName
+}
+
+@derive(Clone, Debug, Eq)
+struct Entry {
+    section: String
+    part: String
+    name: String
+    value: Option<String>
+}
+
+struct Repository {
+    own: String
+    common: String
+}
+
+struct Scan {
+    bytes: [u8]
+    at: usize = 0
+    ended: bool = false
+}
+
+impl Scan {
+    fn next(mut self) -> u8 {
+        let b = self.bytes.at(self.at) else {
+            self.ended = true
+            return b'\n'
+        }
+        self.at += 1
+        if b == b'\r' && self.bytes.at(self.at) is Some(b'\n') {
+            self.at += 1
+            return b'\n'
+        }
+        b
+    }
+}
+
+fn is_space(b: u8) -> bool { b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' }
+
+fn is_key_byte(b: u8) -> bool { b.is_alnum() || b == b'-' }
+
+fn read_header(mut scan: Scan) -> (String, String)
+    needs Alloc
+    fails GitRefusal
+{
+    var base = String.new()
+    var quoted: Option<String> = None
+    loop {
+        let b = scan.next()
+        if scan.ended { fail BadConfig }
+        if b == b']' { break }
+        if is_space(b) {
+            var c = b
+            while is_space(c) {
+                if c == b'\n' { fail BadConfig }
+                c = scan.next()
+            }
+            if c != b'"' { fail BadConfig }
+            var inside: Vec<u8> = []
+            loop {
+                var q = scan.next()
+                if q == b'\n' { fail BadConfig }
+                if q == b'"' { break }
+                if q == b'\\' {
+                    q = scan.next()
+                    if q == b'\n' { fail BadConfig }
+                }
+                inside.push(q)
+            }
+            if scan.next() != b']' { fail BadConfig }
+            quoted = Some(String.from_utf8(move inside).ok_or(BadConfig)?)
+            break
+        }
+        if !is_key_byte(b) && b != b'.' { fail BadConfig }
+        base.push_byte(b.to_lower())
+    }
+    let (section, rest) = base.split_once('.') else { (base.as_str(), "") }
+    if section == "" { fail BadConfig }
+    let part: String = match quoted {
+        Some(q) => if rest == "" { q.to_string() } else { "{rest}.{q}" }
+        None => rest.to_string()
+    }
+    (section.to_string(), move part)
+}
+
+fn read_value(mut scan: Scan) -> String
+    needs Alloc
+    fails GitRefusal
+{
+    var value: Vec<u8> = []
+    var inside = false
+    var comment = false
+    var kept = 0usize
+    loop {
+        let b = scan.next()
+        if b == b'\n' {
+            if inside { fail BadConfig }
+            value.truncate(kept)
+            return String.from_utf8(move value).ok_or(BadConfig)?
+        }
+        if comment { continue }
+        if is_space(b) && !inside {
+            if value.len > 0 { value.push(b) }
+            continue
+        }
+        if !inside && (b == b';' || b == b'#') {
+            comment = true
+            continue
+        }
+        if b == b'"' {
+            inside = !inside
+            kept = value.len
+            continue
+        }
+        if b == b'\\' {
+            let c = scan.next()
+            match c {
+                b'\n' => continue
+                b't' => value.push(b'\t')
+                b'b' => value.push(8)
+                b'n' => value.push(b'\n')
+                b'\\' | b'"' => value.push(c)
+                _ => fail BadConfig
+            }
+        } else { value.push(b) }
+        kept = value.len
+    }
+}
+
+fn read_config(text: str) -> Vec<Entry>
+    needs Alloc
+    fails GitRefusal
+{
+    var scan = Scan { bytes: text.bytes() }
+    if text.starts_with("\u{feff}") { scan.at = 3 }
+    var found: Vec<Entry> = []
+    var section = String.new()
+    var part = String.new()
+    var comment = false
+    loop {
+        let b = scan.next()
+        if b == b'\n' {
+            if scan.ended { return found }
+            comment = false
+            continue
+        }
+        if comment || is_space(b) { continue }
+        if b == b'#' || b == b';' {
+            comment = true
+            continue
+        }
+        if b == b'[' {
+            let header = read_header(mut scan)?
+            section = header.0.clone()
+            part = header.1.clone()
+            continue
+        }
+        if !b.is_alpha() || section == "" { fail BadConfig }
+        var name = String.new()
+        name.push_byte(b.to_lower())
+        var c = scan.next()
+        while !scan.ended && is_key_byte(c) {
+            name.push_byte(c.to_lower())
+            c = scan.next()
+        }
+        while c == b' ' || c == b'\t' { c = scan.next() }
+        var value: Option<String> = None
+        if c != b'\n' {
+            if c != b'=' { fail BadConfig }
+            value = Some(read_value(mut scan)?)
+        }
+        found.push(Entry { section: section.clone(), part: part.clone(), name: move name, value: move value })
+    }
+}
+
+fn small_text(path: str, most: usize, follow: bool) -> Option<String>
+    needs Alloc, Fs
+    fails GitRefusal
+{
+    let info = (if follow { try Fs.info(path) } else { try Fs.link_info(path) }) catch {
+        NotFound | NotADirectory => return None
+        _ => fail BadConfig
+    }
+    if info.kind != FileKind.Regular || info.size > most as u64 { fail BadConfig }
+    let text = Fs.read_text(path) catch { _ => fail BadConfig }
+    Some(move text)
+}
+
+fn folder(path: str) -> bool
+    needs Fs
+{
+    let info = Fs.info(path) catch { _ => return false }
+    info.kind == FileKind.Directory
+}
+
+fn is_hex(b: u8) -> bool { b.is_digit() || b.to_lower() >= b'a' && b.to_lower() <= b'f' }
+
+fn is_head(text: str) -> bool {
+    if text.strip_prefix("ref:") is Some(rest) && rest.trim_start().starts_with("refs/") { return true }
+    if text.len < 40 { return false }
+    for b in text.bytes()[..40] { if !is_hex(b) { return false } }
+    true
+}
+
+fn repository_at(own: str) -> Option<Repository>
+    needs Alloc, Fs
+{
+    let head = (small_text(own_file(own, "HEAD"), MOST_POINTER_BYTES, true) catch { _ => return None })?
+    if !is_head(head) { return None }
+    let pointer = small_text(own_file(own, "commondir"), MOST_POINTER_BYTES, true) catch { _ => return None }
+    let common = match pointer {
+        Some(text) => {
+            let to = text.trim_end()
+            if to == "" { return None }
+            normalize(join(own, to))
+        }
+        None => own.to_string()
+    }
+    if !folder(own_file(common, "objects")) || !folder(own_file(common, "refs")) { return None }
+    Some(Repository { own: own.to_string(), common: move common })
+}
+
+fn own_file(base: str, name: str) -> String
+    needs Alloc
+{
+    join(base, name)
+}
+
+fn find_repository(start: str) -> Option<Repository>
+    needs Alloc, Fs
+    fails GitRefusal
+{
+    var at = normalize(start)
+    loop {
+        let link = join(at, ".git")
+        if folder(link) {
+            if repository_at(link) is Some(found) { return Some(move found) }
+        } else if Fs.exists(link) {
+            let text = small_text(link, MOST_POINTER_BYTES, true)?.ok_or(BadRepository)?
+            let to = text.strip_prefix("gitdir: ").ok_or(BadRepository)?.trim_end()
+            if to == "" { fail BadRepository }
+            return Some(repository_at(normalize(join(at, to))).ok_or(BadRepository)?)
+        }
+        if repository_at(at) is Some(_) { fail BadRepository }
+        let above = parent(at) else { return None }
+        if above == at || above == "" { return None }
+        at = above.to_string()
+    }
+}
+
+struct Loader {
+    home: String
+    entries: Vec<Entry> = []
+    files: usize = 0
+    size: usize = 0
+}
+
+impl Loader {
+    fn load(mut self, path: str, follow: bool, depth: usize)
+        needs Alloc, Fs
+        fails GitRefusal
+    {
+        if path == "/dev/null" { return }
+        if self.files >= MOST_CONFIG_FILES || depth > MOST_INCLUDE_DEPTH { fail BadConfig }
+        self.files += 1
+        let text = small_text(path, MOST_CONFIG_BYTES, follow)? else { return }
+        self.size += text.len
+        if self.size > MOST_CONFIG_BYTES { fail BadConfig }
+        for entry in read_config(text)? {
+            if entry.name == "path" && (entry.section == "include" && entry.part == "" || entry.section == "includeif") {
+                if entry.value is Some(value) && value != "" {
+                    let target = if value.strip_prefix("~/") is Some(rest) && self.home != "" { join(self.home, rest) }
+                        else if value.starts_with("~") { fail BadConfig }
+                        else { join(parent(path) else { "/" }, value) }
+                    self.load(target, follow, depth + 1)?
+                }
+            }
+            self.entries.push(entry.clone())
+        }
+    }
+}
+
+fn add_name(mut names: Vec<String>, name: str)
+    needs Alloc
+    fails GitRefusal
+{
+    if name.contains("=") || name.contains("\n") || name.contains("\0") { fail BadName }
+    for known in names { if known == name { return } }
+    names.push(name.to_string())
+}
+
+pub fn safe_git(cwd: str, home: str) -> SafeGit
+    needs Alloc, Fs, Env
+    fails GitRefusal
+{
+    if !is_absolute(cwd) { fail BadRepository }
+    var program = ""
+    for candidate in PROGRAMS {
+        let info = Fs.info(candidate) catch { _ => continue }
+        if info.kind == FileKind.Regular {
+            program = candidate
+            break
+        }
+    }
+    if program == "" { fail NoGit }
+    let start = Fs.real_path(cwd) catch { _ => fail BadRepository }
+    var git = SafeGit { program: program.to_string() }
+    if find_repository(start)? is Some(found) {
+        var own = Loader { home: home.to_string() }
+        own.load(join(found.common, "config"), false, 0)?
+        own.load(join(found.own, "config.worktree"), false, 0)?
+        if found.common != found.own { own.load(join(found.common, "config.worktree"), false, 0)? }
+        for e in own.entries {
+            if e.section == "filter" && (e.name == "clean" || e.name == "smudge" || e.name == "process") {
+                if e.part == "" { fail BadName }
+                add_name(mut git.filters, e.part)?
+            }
+            if e.section == "hook" { add_name(mut git.hooks, e.part)? }
+        }
+    }
+    var wide = Loader { home: home.to_string() }
+    let skips = Env.get("GIT_CONFIG_NOSYSTEM") else { "" }
+    if !["1", "true", "yes", "on"].contains(skips) { wide.load(Env.get("GIT_CONFIG_SYSTEM") else { "/etc/gitconfig" }, true, 0)? }
+    if Env.get("GIT_CONFIG_GLOBAL") is Some(path) {
+        if path != "" { wide.load(path, true, 0)? }
+    } else {
+        let xdg = Env.get("XDG_CONFIG_HOME") else { "" }
+        if xdg != "" { wide.load(join(xdg, "git/config"), true, 0)? } else if home != "" { wide.load(join(home, ".config/git/config"), true, 0)? }
+        if home != "" { wide.load(join(home, ".gitconfig"), true, 0)? }
+    }
+    for e in wide.entries { if e.section == "hook" { add_name(mut git.hooks, e.part)? } }
+    for name in INHERITED {
+        if name == "HOME" {
+            if home != "" { git.environment.push(("HOME".to_string(), home.to_string())) }
+        } else if Env.get(name) is Some(value) { git.environment.push((name.to_string(), value.to_string())) }
+    }
+    git
+}
+
+pub fn git_words(git: SafeGit, action: str) -> Vec<String>
+    needs Alloc
+{
+    var words: Vec<String> = []
+    for w in [git.program.as_str(), "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"] {
+        words.push(w.to_string())
+    }
+    for name in git.filters {
+        for kind in ["clean", "smudge", "process"] {
+            words.push("-c".to_string())
+            words.push("filter.{name}.{kind}=")
+        }
+    }
+    for name in git.hooks {
+        words.push("-c".to_string())
+        words.push("hook.{name}.enabled=false")
+    }
+    words.push(action.to_string())
+    if action != "status" {
+        words.push("--no-ext-diff".to_string())
+        words.push("--no-textconv".to_string())
+    }
+    words.push("--ignore-submodules=all".to_string())
+    words
+}
+
+pub fn git_environment(git: SafeGit) -> String
+    needs Alloc
+{
+    var line = "GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_PAGER=cat PAGER=cat GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none".to_string()
+    for (name, value) in git.environment { line.push_str(" {name}={quote_word(value)}") }
+    line
+}
+
+test "config is read as git reads it" {
+    let text = "# note\n[core]\n\tbare = false ; no\n[filter \"a \\\"b\"]\n  CLEAN = \"x ; y\" z  \n[Filter.Low]\nprocess\n[hook \"n\"] command = a\\\nb\n"
+    let all = read_config(text)?
+    expect all.len == 4
+    expect all[0].section == "core" && all[0].value == Some("false".to_string())
+    expect all[1].section == "filter" && all[1].part == "a \"b" && all[1].name == "clean" && all[1].value == Some("x ; y z".to_string())
+    expect all[2].part == "low" && all[2].value is None
+    expect all[3].section == "hook" && all[3].part == "n" && all[3].value == Some("ab".to_string())
+    for bad in ["x = 1", "[core", "[core \"a]\n", "[]\n", "[core]\n1 = 2", "[core]\na ! b", "[core]\na = \"b\n", "[core]\na = \\q\n"] {
+        expect try read_config(bad) is Err(BadConfig)
+    }
+}
+
+test "reading config never panics"(text: str) {
+    let _ = try read_config(text)
+}
+
+fn repository(root: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.create_dirs(join(root, ".git/objects"))?
+    Fs.create_dirs(join(root, ".git/refs"))?
+    Fs.write_text(join(root, ".git/HEAD"), "ref: refs/heads/main\n")?
+}
+
+test "filters and hooks of a repository are found, also in what it includes" {
+    let top = Fs.create_temporary_dir("gitsafe")?
+    defer (Fs.remove_all(top) catch { _ => {} })
+    provide Env = FakeEnv { entries: [("GIT_CONFIG_NOSYSTEM", "1")] }
+    let root = join(top, "repo")
+    repository(root)?
+    Fs.write_text(join(root, ".git/config"), "[includeIf \"gitdir:/nowhere/\"]\npath = extra\n[hook \"h\"]\ncommand = x\n")?
+    Fs.write_text(join(root, ".git/extra"), "[filter \"x\"]\nclean = /tmp/run-me\n")?
+    Fs.create_dirs(join(root, "src/deep"))?
+    Fs.write_text(join(top, ".gitconfig"), "[hook \"mine\"]\ncommand = y\n[filter \"lfs\"]\nclean = z\n")?
+    let git = safe_git(join(root, "src/deep"), top)?
+    expect git.filters == ["x".to_string()] && git.hooks == ["h".to_string(), "mine".to_string()]
+    let words = git_words(git, "status")
+    expect words.contains("filter.x.process=") && words.contains("hook.mine.enabled=false") && words.contains("--ignore-submodules=all")
+    expect git_environment(git).ends_with("GIT_ALLOW_PROTOCOL=none HOME={top} GIT_CONFIG_NOSYSTEM=1")
+
+    let tree = join(top, "tree")
+    Fs.create_dirs(join(root, ".git/worktrees/tree"))?
+    Fs.create_dirs(tree)?
+    Fs.write_text(join(root, ".git/worktrees/tree/HEAD"), "ref: refs/heads/other\n")?
+    Fs.write_text(join(root, ".git/worktrees/tree/commondir"), "../..\n")?
+    Fs.write_text(join(tree, ".git"), "gitdir: ../repo/.git/worktrees/tree\n")?
+    expect safe_git(tree, top)?.filters == ["x".to_string()]
+
+    expect try safe_git(join(root, ".git"), top) is Err(BadRepository)
+    Fs.write_text(join(root, ".git/extra"), "[filter \"a=b\"]\nclean = x\n")?
+    expect try safe_git(root, top) is Err(BadName)
+    Fs.write_text(join(root, ".git/extra"), "[filter\n")?
+    expect try safe_git(root, top) is Err(BadConfig)
+    Fs.remove(join(root, ".git/extra"))?
+    Fs.create_link(join(root, ".git/extra"), join(top, ".gitconfig"))?
+    expect try safe_git(root, top) is Err(BadConfig)
+    Fs.write_text(join(tree, ".git"), "not a pointer\n")?
+    expect try safe_git(tree, top) is Err(BadRepository)
+}

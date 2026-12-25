@@ -1,0 +1,106 @@
+use auth.encoding.is_loopback_url
+use auth.storage.StoreFault
+use auth.web.WebFault
+use std.os.FakeEnv
+
+@derive(Clone, Debug, Eq)
+pub enum AuthError {
+    SignInAgain
+    AccountChanged
+    SaveUncertain
+    StoreUnavailable
+    SessionDamaged
+    NotAnswered
+    Refused
+    BadAnswer
+    BadTestEndpoint
+    Denied
+    TimedOut
+    Stopped
+    StateMismatch
+    BadCallback
+    CodeTooLong
+    ScopeMissing
+    NotConfigured
+    ClientRejected
+    TeamsUnavailable
+    NoListener
+}
+
+impl AuthError {
+    pub fn code(self) -> str {
+        match self {
+            SignInAgain => "CredentialRefreshRejected"
+            AccountChanged => "CredentialAuthorityChanged"
+            SaveUncertain => "CredentialRefreshPersistenceUncertain"
+            StoreUnavailable => "CredentialStorageUnavailable"
+            SessionDamaged => "InvalidAuthSession"
+            NotAnswered => "CredentialTemporarilyUnavailable"
+            Refused => "OAuthRequestFailed"
+            BadAnswer => "InvalidOAuthResponse"
+            BadTestEndpoint => "InvalidE2EOAuthEndpoint"
+            Denied => "AccessDenied"
+            TimedOut => "ExpiredToken"
+            Stopped => "Cancelled"
+            StateMismatch => "OAuthStateMismatch"
+            BadCallback => "InvalidOAuthCallback"
+            CodeTooLong => "AuthorizationCodeTooLong"
+            ScopeMissing => "GoogleScopeMissing"
+            NotConfigured => "GoogleClientNotConfigured"
+            ClientRejected => "InvalidClient"
+            TeamsUnavailable => "TeamsRequestFailed"
+            NoListener => "OAuthCallbackListenerFailed"
+        }
+    }
+
+    pub fn advice(self, label: str) -> String
+        needs Alloc
+    {
+        match self {
+            SignInAgain => "{label} requires a new sign-in."
+            SaveUncertain => "{label}: Credential could not be saved. Check authentication storage before signing in again."
+            StoreUnavailable | SessionDamaged => "{label}: Saved credential storage is unavailable. Check the saved credential, then retry."
+            AccountChanged => "{label}: The credential account or team changed. Review authentication before retrying."
+            _ => "{label}: Credential refresh is temporarily unavailable. Retry shortly."
+        }
+    }
+}
+
+impl Display for AuthError {
+    fn fmt(self, mut out: Fmt) { out.write(self.code()) }
+}
+
+impl From<StoreFault> for AuthError {
+    fn from(move e: StoreFault) -> AuthError {
+        match e {
+            Stopped => AuthError.Stopped
+            TooLarge => AuthError.SessionDamaged
+            _ => AuthError.StoreUnavailable
+        }
+    }
+}
+
+impl From<WebFault> for AuthError {
+    fn from(move e: WebFault) -> AuthError {
+        match e {
+            Stopped => AuthError.Stopped
+            _ => AuthError.NotAnswered
+        }
+    }
+}
+
+pub fn endpoint(variable: str, usual: str) -> String
+    needs Env, Alloc
+    fails AuthError
+{
+    let asked = Env.get(variable) else { return usual.to_string() }
+    if !is_loopback_url(asked) { fail BadTestEndpoint }
+    asked.to_string()
+}
+
+test "a test address must be on this computer" {
+    provide Env = FakeEnv { entries: [("GOOD", "http://127.0.0.1:81/token"), ("BAD", "https://example.com/token")] }
+    expect endpoint("GOOD", "x")? == "http://127.0.0.1:81/token"
+    expect endpoint("NONE", "https://auth.example")? == "https://auth.example"
+    expect try endpoint("BAD", "x") == Err(BadTestEndpoint)
+}

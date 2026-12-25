@@ -1,0 +1,341 @@
+use core.toolkit.ToolContext
+use std.os.{FileKind, Info, IoError}
+use std.path.{file_name, is_absolute, join, normalize, parent}
+
+const MOST_LINKS: usize = 40
+const MOST_PARTS: usize = 256
+const MOST_PATH_BYTES: usize = 4096
+const MOST_NAME_BYTES: usize = 255
+
+@derive(Clone, Debug, Eq)
+pub enum PathError {
+    Outside
+    NotFound
+    HomeNotSet
+    BadPath
+    TooManyParts
+    Denied
+    NotAFolder
+    LinkLoop
+    NameTooLong
+    BadName
+    Unavailable
+}
+
+impl PathError {
+    pub fn name(self) -> str {
+        match self {
+            Outside => "path_outside_workspace"
+            NotFound => "file_not_found"
+            HomeNotSet => "home_not_set"
+            BadPath => "invalid_path"
+            TooManyParts => "too_many_path_components"
+            Denied => "access_denied"
+            NotAFolder => "not_directory"
+            LinkLoop => "symlink_loop"
+            NameTooLong => "name_too_long"
+            BadName => "bad_path_name"
+            Unavailable => "filesystem_unavailable"
+        }
+    }
+    fn long_name(self) -> str {
+        match self {
+            HomeNotSet => "HomeNotSet"
+            BadPath => "InvalidPath"
+            TooManyParts => "TooManyPathComponents"
+            LinkLoop => "SymLinkLoop"
+            NameTooLong => "NameTooLong"
+            BadName => "BadPathName"
+            _ => "Unexpected"
+        }
+    }
+}
+
+impl Display for PathError {
+    fn fmt(self, mut out: Fmt) { out.write(self.name()) }
+}
+
+pub fn path_error(e: IoError) -> PathError {
+    match e {
+        NotFound => NotFound
+        PermissionDenied => Denied
+        NotADirectory => NotAFolder
+        BadPath => NameTooLong
+        TooManyLinks => LinkLoop
+        NotText => BadName
+        _ => Unavailable
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Asked {
+    pub path: String
+    pub external: bool
+}
+
+@derive(Debug)
+pub struct Folder {
+    pub path: String
+    pub info: Option<Info>
+}
+
+@derive(Debug)
+pub struct Target {
+    pub path: String
+    pub inside: bool
+    pub info: Option<Info>
+    pub folders: Vec<Folder>
+}
+
+pub fn trimmed_path(path: str) -> str { path.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n') }
+
+pub fn is_inside(root: str, path: str) -> bool {
+    if path == root { return true }
+    let rest = path.strip_prefix(root) else { return false }
+    root.ends_with("/") || rest.starts_with("/")
+}
+
+pub fn relative_to(root: str, path: str) -> str from path {
+    if !is_inside(root, path) { return path }
+    let after = path[root.len..]
+    let rest = after.strip_prefix("/").or(after)
+    if rest.is_empty() { "." } else { rest }
+}
+
+pub fn workspace_root(context: ToolContext) -> String
+    needs Alloc, Fs
+{
+    Fs.real_path(context.workspace) catch { _ => normalize(context.workspace) }
+}
+
+pub fn asked_path(context: ToolContext, root: str, given: str) -> Asked
+    needs Alloc
+    fails PathError
+{
+    let clean = trimmed_path(given)
+    if clean.is_empty() || clean.contains('\0') { fail BadPath }
+    if clean.starts_with("~") {
+        if clean.len > 1 && !clean.starts_with("~/") { fail BadPath }
+        if context.home.is_empty() { fail HomeNotSet }
+        if !is_absolute(context.home) { fail BadPath }
+        return Asked { path: normalize("{context.home}/{clean[1..]}"), external: true }
+    }
+    if is_absolute(clean) { return Asked { path: normalize(clean), external: true } }
+    let path = normalize("{root}/{clean}")
+    let external = !is_inside(root, path)
+    Asked { move path, external }
+}
+
+pub fn readable(context: ToolContext, root: str, given: str) -> String
+    needs Alloc, Fs
+    fails PathError
+{
+    if given.contains('\0') { fail NotFound }
+    let asked = asked_path(context, root, given)?
+    let real = Fs.real_path(asked.path) catch { e => fail path_error(e) }
+    if !asked.external && !is_inside(root, real) { fail Outside }
+    real
+}
+
+fn step_into(folder: str, name: str) -> Option<Info>
+    needs Alloc, Fs
+    fails PathError
+{
+    if name.len > MOST_NAME_BYTES { fail NameTooLong }
+    Some(Fs.link_info(join(folder, name)) catch {
+        NotFound => return None
+        e => fail path_error(e)
+    })
+}
+
+pub fn writable(context: ToolContext, root: str, given: str, must_exist: bool) -> Target
+    needs Alloc, Fs
+    fails PathError
+{
+    let asked = asked_path(context, root, given)?
+    var pending = asked.path.clone()
+    var links = 0usize
+    loop {
+        if pending.len >= MOST_PATH_BYTES { fail BadPath }
+        let parts: Vec<str> = pending.split('/').filter(|p| !p.is_empty()).collect()
+        if parts.is_empty() { fail BadPath }
+        if parts.len > MOST_PARTS { fail TooManyParts }
+        var here: String = "/"
+        var folders: Vec<Folder> = [Folder { path: "/", info: Some(Fs.link_info("/") catch { e => fail path_error(e) }) }]
+        var again: Option<String> = None
+        var missing = false
+        var last: Option<Info> = None
+        for (i, part) in parts.iter().enumerate() {
+            let found = if missing { None } else { step_into(here, part)? }
+            let full = join(here, part)
+            if i + 1 == parts.len {
+                last = found
+                here = move full
+                break
+            }
+            if found is Some(info) {
+                if info.kind == Link {
+                    links += 1
+                    if links > MOST_LINKS { fail LinkLoop }
+                    let to = Fs.read_link(full) catch { e => fail path_error(e) }
+                    let base = if is_absolute(to) { to } else { join(here, to) }
+                    again = Some(normalize("{base}/{parts[i + 1..].join("/")}"))
+                    break
+                }
+                if info.kind != Directory { fail NotAFolder }
+            } else {
+                if must_exist { fail NotFound }
+                missing = true
+            }
+            folders.push(Folder { path: full.clone(), info: found })
+            here = move full
+        }
+        let restart = again is Some(_)
+        let path = again.or(move here)
+        if !asked.external && !is_inside(root, path) { fail Outside }
+        if restart { pending = move path; continue }
+        if must_exist && last is None { fail NotFound }
+        let inside = is_inside(root, path)
+        return Target { path: path.clone(), inside, info: last, move folders }
+    }
+}
+
+pub fn same_folders(before: [Folder], after: [Folder], made: [str]) -> bool {
+    if before.len != after.len { return false }
+    for (i, b) in before.iter().enumerate() {
+        let a = after[i]
+        if a.path != b.path { return false }
+        let now = a.info else { return false }
+        if now.kind != Directory { return false }
+        if b.info is Some(old) {
+            if !old.is_same_file(now) { return false }
+        } else if !made.contains(b.path.as_str()) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn encoded(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for c in text.chars() {
+        let code = c as u32
+        match c {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            _ => {
+                if code < 0x20 || code == 0x7f || code == 0x85 || code == 0x2028 || code == 0x2029 {
+                    out.push_str(if code < 0x100 { "&#x{code:02x};" } else { "&#x{code:x};" })
+                } else {
+                    out.push(c)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn read_trouble(error: PathError, given: str) -> String
+    needs Alloc
+{
+    let shown = encoded(trimmed_path(given))
+    match error {
+        NotFound => "Path not found: {shown}"
+        NotAFolder => "Path is not a directory: {shown}"
+        Denied => "Access denied for path: {shown}"
+        Outside => "Path is outside the workspace: {shown}"
+        other => "Cannot resolve path \"{shown}\": {other.long_name()}"
+    }
+}
+
+pub fn is_trust_file(context: ToolContext, path: str) -> bool
+    needs Alloc, Fs
+{
+    for folder in [context.data_folder.clone(), join(context.home, ".vouy")] {
+        if folder.is_empty() || !is_absolute(folder) { continue }
+        let real = Fs.real_path(folder) catch { _ => normalize(folder) }
+        for place in [folder.as_str(), real.as_str()] {
+            if join(place, "hooks-trust.json").to_lower() == path.to_lower() { return true }
+        }
+    }
+    false
+}
+
+pub fn test_context(folder: str) -> ToolContext
+    needs Alloc
+{
+    ToolContext {
+        workspace: join(folder, "ws")
+        folder: join(folder, "ws")
+        home: join(folder, "home")
+        data_folder: join(folder, "home/.vouy")
+        session_folder: join(folder, "session")
+        session_id: "s"
+        call_id: "c"
+    }
+}
+
+fn name_of(result: Result<Target, PathError>) -> String
+    needs Alloc
+{
+    match result {
+        Ok(t) => t.path.clone()
+        Err(e) => e.name().to_string()
+    }
+}
+
+test "a path is found from the workspace, the home folder or the root" {
+    let context = test_context("/x")
+    expect asked_path(context, "/x/ws", " a/../b.txt\n")? is Asked { path: "/x/ws/b.txt", external: false }
+    expect asked_path(context, "/x/ws", "../b")? is Asked { path: "/x/b", external: true }
+    expect asked_path(context, "/x/ws", "~/n")? is Asked { path: "/x/home/n", external: true }
+    expect asked_path(context, "/x/ws", "~")? is Asked { path: "/x/home", external: true }
+    expect try asked_path(context, "/x/ws", "~root/n") is Err(BadPath)
+    expect try asked_path(context, "/x/ws", " ") is Err(BadPath)
+    expect relative_to("/x/ws", "/x/ws/a/b") == "a/b" && relative_to("/x/ws", "/x/wsa") == "/x/wsa" && relative_to("/x/ws", "/x/ws") == "."
+}
+
+test "links on the way are followed and links out are refused" {
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(join(context.workspace, "real"))?
+        Fs.create_dirs(join(dir, "out"))?
+        Fs.write_text(join(context.workspace, "real/f"), "x")?
+        Fs.create_link(join(context.workspace, "in"), "real")?
+        Fs.create_link(join(context.workspace, "away"), "../out")?
+        Fs.create_link(join(context.workspace, "loop"), "loop")?
+        let root = workspace_root(context)
+        expect name_of(try writable(context, root, "in/f", true)) == "{root}/real/f"
+        expect name_of(try writable(context, root, "in/n/m", false)) == "{root}/real/n/m"
+        expect name_of(try writable(context, root, "away/f", false)) == "path_outside_workspace"
+        expect name_of(try writable(context, root, "loop/f", false)) == "symlink_loop"
+        expect name_of(try writable(context, root, "real/f/g", false)) == "not_directory"
+        expect name_of(try writable(context, root, "none", true)) == "file_not_found"
+        expect name_of(try writable(context, root, "{"d/".repeat(300)}f", false)) == "too_many_path_components"
+        expect name_of(try writable(context, root, "n".repeat(300), false)) == "name_too_long"
+        let link = writable(context, root, "loop", true) catch { _ => return }
+        expect link.info is Some(i) && i.kind == Link
+        let seen = readable(context, root, "in/f") catch { _ => return }
+        expect seen == "{root}/real/f"
+        expect try readable(context, root, "away") is Err(Outside)
+        expect try readable(context, root, "loop") is Err(LinkLoop)
+        expect try readable(context, root, "n".repeat(300)) is Err(NameTooLong)
+        expect try readable(context, root, "a\0b") is Err(NotFound)
+    })?
+}
+
+test "a path in a message cannot end its line or open a tag" {
+    expect read_trouble(NotFound, "a<b>&\"\n\u{2028}c") == "Path not found: a&lt;b&gt;&amp;&quot;&#x0a;&#x2028;c"
+}
+
+test "the trust file is known in any letter case" {
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(dir)
+        expect is_trust_file(context, "{dir}/home/.vouy/Hooks-Trust.json")
+        expect !is_trust_file(context, "{dir}/home/.vouy/other.json")
+    })?
+}

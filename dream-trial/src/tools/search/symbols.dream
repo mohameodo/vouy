@@ -1,0 +1,297 @@
+pub const MOST_SYMBOLS: usize = 400
+
+@derive(Clone, Eq, Debug)
+pub enum Language {
+    Zig
+    Rust
+    JavaScript
+    Python
+    Go
+    Markdown
+    CFamily
+    Ruby
+    Shell
+    Lua
+    Generic
+}
+
+impl Language {
+    pub fn label(self) -> str {
+        match self {
+            Zig => "zig"
+            Rust => "rust"
+            JavaScript => "js/ts"
+            Python => "python"
+            Go => "go"
+            Markdown => "markdown"
+            CFamily => "c-family"
+            Ruby => "ruby"
+            Shell => "shell"
+            Lua => "lua"
+            Generic => "generic"
+        }
+    }
+}
+
+const JS_MODIFIERS: [str] = ["export", "default", "declare", "abstract", "async", "public", "private", "protected", "static", "readonly", "override", "get", "set"]
+const GENERIC_MODIFIERS: [str] = ["export", "default", "declare", "abstract", "async", "public", "private", "protected", "static", "readonly", "override", "get", "set", "pub", "async"]
+const CONTROL_WORDS: [str] = ["if", "for", "while", "switch", "catch", "return", "else", "do", "with", "new", "await", "typeof", "super", "this", "throw", "case", "using", "lock", "foreach", "synchronized", "sizeof", "defer", "try", "when", "guard", "elif"]
+const C_MODIFIERS: [str] = ["public", "private", "protected", "internal", "static", "final", "abstract", "override", "open", "virtual", "async", "suspend", "inline", "native", "sealed", "data", "partial", "readonly", "extern", "unsafe", "export", "const", "constexpr", "explicit", "fileprivate", "mutating", "required", "convenience", "operator", "infix", "tailrec", "synchronized", "template", "typedef"]
+
+const ENDINGS: [(Language, [str])] = [
+    (Language.Zig, [".zig", ".zon"]),
+    (Language.Rust, [".rs"]),
+    (Language.JavaScript, [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]),
+    (Language.Python, [".py", ".pyi"]),
+    (Language.Go, [".go"]),
+    (Language.Markdown, [".md", ".mdx", ".markdown"]),
+    (Language.CFamily, [".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".m", ".mm", ".java", ".kt", ".kts", ".cs", ".swift", ".scala", ".dart", ".php"]),
+    (Language.Ruby, [".rb"]),
+    (Language.Shell, [".sh", ".bash", ".zsh"]),
+    (Language.Lua, [".lua"])
+]
+
+pub fn language_of(path: str) -> Language {
+    let name = match path.rfind("/") {
+        Some(slash) => path[slash + 1..]
+        None => path
+    }
+    let dot = name.rfind(".") else { return Generic }
+    if dot == 0 { return Generic }
+    let ending = name[dot..]
+    for (language, endings) in ENDINGS {
+        if endings.iter().any(|e| e.eq_ignore_case(ending)) { return language }
+    }
+    Generic
+}
+
+pub struct Symbol {
+    pub line: usize
+    pub indent: usize
+    pub text: String
+}
+
+pub fn blank_trimmed(text: str) -> str { text.trim_matches(|c| c == ' ' || c == '\t') }
+
+fn starts_with_any(text: str, starts: [str]) -> bool { starts.iter().any(|s| text.starts_with(s)) }
+
+fn without_words(text: str, words: [str]) -> str {
+    var rest = text
+    loop {
+        var found = false
+        for word in words {
+            if rest.len > word.len && rest.starts_with(word) && rest.bytes()[word.len] == b' ' {
+                rest = rest[word.len..].trim_matches(|c| c == ' ')
+                found = true
+                break
+            }
+        }
+        if !found { return rest }
+    }
+}
+
+fn is_name_start(b: u8) -> bool { b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b == b'_' || b == b'$' || b >= 0x80 }
+
+pub fn is_name_byte(b: u8) -> bool { is_name_start(b) || b >= b'0' && b <= b'9' }
+
+fn name_length(text: str) -> usize {
+    let bytes = text.bytes()
+    if bytes.len == 0 || !is_name_start(bytes[0]) { return 0 }
+    var length = 1
+    while length < bytes.len && is_name_byte(bytes[length]) { length += 1 }
+    length
+}
+
+fn columns_of(line: str) -> usize {
+    var columns = 0usize
+    for b in line.bytes() {
+        if b == b' ' { columns += 1 } else if b == b'\t' { columns += 4 } else { break }
+    }
+    columns
+}
+
+pub fn defines_something(language: Language, line: str, next: str) -> bool {
+    let trimmed = blank_trimmed(line)
+    if language == Markdown || trimmed == "" { return false }
+    is_symbol(language, line, trimmed, next)
+}
+
+fn is_symbol(language: Language, line: str, trimmed: str, next: str) -> bool {
+    if language != Markdown && is_comment(language, trimmed) { return false }
+    match language {
+        Zig => is_zig_symbol(trimmed)
+        Rust => is_rust_symbol(trimmed)
+        JavaScript => is_js_symbol(line, trimmed)
+        Python => {
+            let rest = without_words(trimmed, ["async"])
+            rest.starts_with("def ") || rest.starts_with("class ")
+        }
+        Go => starts_with_any(trimmed, ["func ", "func("]) || trimmed.starts_with("type ") && !trimmed.starts_with("type (")
+        Markdown => is_heading(line)
+        CFamily => is_c_symbol(line, trimmed, next)
+        Ruby => starts_with_any(trimmed, ["def ", "class ", "module "])
+        Shell => is_shell_function(trimmed)
+        Lua => starts_with_any(trimmed, ["function ", "local function "])
+        Generic => starts_with_any(without_words(trimmed, GENERIC_MODIFIERS), ["fn ", "func ", "fun ", "def ", "function ", "class ", "interface ", "struct ", "enum ", "trait ", "impl ", "module ", "type ", "protocol "])
+    }
+}
+
+fn is_comment(language: Language, trimmed: str) -> bool {
+    if starts_with_any(trimmed, ["//", "/*", "* ", "*/"]) || trimmed == "*" { return true }
+    match language {
+        Python | Ruby | Shell | Generic | CFamily => trimmed.starts_with("#")
+        Lua => trimmed.starts_with("--")
+        _ => false
+    }
+}
+
+fn is_zig_symbol(trimmed: str) -> bool {
+    let rest = without_words(trimmed, ["pub", "export", "extern", "inline", "noinline"])
+    if starts_with_any(rest, ["fn ", "test \"", "test \{"]) { return true }
+    if !starts_with_any(rest, ["const ", "var "]) { return false }
+    let at = rest.find(" = ") else { return false }
+    starts_with_any(without_words(rest[at + 3..], ["extern", "packed"]), ["struct", "enum", "union", "opaque", "error\{", "error \{"])
+}
+
+fn is_rust_symbol(trimmed: str) -> bool {
+    var rest = trimmed
+    if rest.starts_with("pub(") {
+        let close = rest.find(")") else { return false }
+        rest = rest[close + 1..].trim_matches(|c| c == ' ')
+    }
+    starts_with_any(without_words(rest, ["pub", "async", "unsafe", "default", "extern \"C\"", "extern", "const"]), ["fn ", "struct ", "enum ", "trait ", "impl ", "impl<", "mod ", "type ", "union ", "macro_rules!"])
+}
+
+fn is_js_symbol(line: str, trimmed: str) -> bool {
+    let rest = without_words(trimmed, JS_MODIFIERS)
+    if starts_with_any(rest, ["function ", "function*", "class ", "interface ", "enum ", "namespace ", "module ", "const enum "]) { return true }
+    if rest.starts_with("type ") && rest.contains("=") { return true }
+    if starts_with_any(rest, ["const ", "let ", "var "]) {
+        let at = rest.find("= ") else { return false }
+        let value = rest[at + 2..].trim_matches(|c| c == ' ')
+        if value.starts_with("function") || value.starts_with("async") { return true }
+        return value.contains("=>") && (value.starts_with("(") || name_length(value) > 0)
+    }
+    columns_of(line) > 0 && is_method_line(rest)
+}
+
+fn is_method_line(rest: str) -> bool {
+    if !rest.ends_with("\{") { return false }
+    let named = if rest.starts_with("#") || rest.starts_with("*") { rest[1..] } else { rest }
+    let length = name_length(named)
+    if length == 0 || CONTROL_WORDS.contains(named[..length]) { return false }
+    var after = named[length..].trim_matches(|c| c == ' ')
+    if after.starts_with("<") {
+        let close = after.find(">") else { return false }
+        after = after[close + 1..]
+    }
+    after.starts_with("(")
+}
+
+fn is_heading(line: str) -> bool {
+    var level = 0
+    while level < line.len && line.bytes()[level] == b'#' { level += 1 }
+    level >= 1 && level <= 6 && level < line.len && line.bytes()[level] == b' '
+}
+
+fn is_c_symbol(line: str, trimmed: str, next: str) -> bool {
+    let rest = without_words(trimmed, C_MODIFIERS)
+    if starts_with_any(rest, ["class ", "interface ", "enum ", "struct ", "union ", "record ", "object ", "trait ", "protocol ", "extension ", "namespace ", "fun ", "func ", "def ", "function ", "impl "]) {
+        return !rest.ends_with(";")
+    }
+    if rest.starts_with("\}") { return false }
+    if rest.ends_with("\{") && is_function_head(rest[..rest.len - 1]) { return true }
+    columns_of(line) == 0 && next == "\{" && is_function_head(rest)
+}
+
+fn is_function_head(head: str) -> bool {
+    let paren = head.find("(") else { return false }
+    if head[..paren].contains("=") { return false }
+    let trimmed = head.trim_matches(|c| c == ' ')
+    if trimmed == "" || trimmed.ends_with(";") || trimmed.ends_with(",") { return false }
+    if !head[paren..].contains(")") { return false }
+    let before = head[..paren].trim_matches(|c| c == ' ')
+    let bytes = before.bytes()
+    var start = bytes.len
+    while start > 0 && (is_name_byte(bytes[start - 1]) || bytes[start - 1] == b':' || bytes[start - 1] == b'~') { start -= 1 }
+    let name = before[start..]
+    if name == "" { return false }
+    let first = name_length(before)
+    if first > 0 && CONTROL_WORDS.contains(before[..first]) { return false }
+    !CONTROL_WORDS.contains(name)
+}
+
+fn is_shell_function(trimmed: str) -> bool {
+    if trimmed.starts_with("function ") { return true }
+    let bytes = trimmed.bytes()
+    var length = 0
+    while length < bytes.len && (is_name_byte(bytes[length]) || bytes[length] == b'-' || bytes[length] == b':' || bytes[length] == b'.') { length += 1 }
+    length > 0 && trimmed[length..].trim_matches(|c| c == ' ').starts_with("()")
+}
+
+pub fn next_filled(lines: [str], from: usize) -> str from lines {
+    for i in from..lines.len {
+        let trimmed = blank_trimmed(lines[i])
+        if trimmed != "" { return trimmed }
+    }
+    ""
+}
+
+pub fn symbols_of(lines: [str], language: Language) -> Vec<Symbol>
+    needs Alloc
+{
+    var symbols: Vec<Symbol> = []
+    var fenced = false
+    var ahead = 0usize
+    for i in 0..lines.len {
+        let line = lines[i]
+        let trimmed = blank_trimmed(line)
+        if language == Markdown {
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                fenced = !fenced
+                continue
+            }
+            if fenced { continue }
+        }
+        if trimmed == "" { continue }
+        ahead = max(ahead, i + 1)
+        while ahead < lines.len && blank_trimmed(lines[ahead]) == "" { ahead += 1 }
+        let next = if ahead < lines.len { blank_trimmed(lines[ahead]) } else { "" }
+        if !is_symbol(language, line, trimmed, next) { continue }
+        if symbols.len > MOST_SYMBOLS { break }
+        let text = trimmed.trim_matches(|c| c == '\{' || c == ' ' || c == '\t')
+        symbols.push(Symbol { line: i + 1, indent: columns_of(line), text: (if text == "" { trimmed } else { text }).to_string() })
+    }
+    symbols
+}
+
+fn seen(language: Language, text: str) -> String
+    needs Alloc
+{
+    let lines: Vec<str> = text.split("\n").collect()
+    var out: String = ""
+    for symbol in symbols_of(lines, language) { out.push_str("{symbol.line} {symbol.text}\n") }
+    out
+}
+
+test "an outline reads zig declarations, tests, and container types" {
+    expect seen(Language.Zig, "const std = @import(\"std\");\npub const Point = struct \{\n    x: i32,\n    pub fn len(self: Point) i32 \{\n        return self.x;\n    \}\n\};\nconst Kind = enum(u8) \{ a, b \};\n// fn commented() void \{\}\npub inline fn fast() void \{\}\nconst E = error\{Bad\};\ntest \"point length\" \{\}\n") == "2 pub const Point = struct\n4 pub fn len(self: Point) i32\n8 const Kind = enum(u8) \{ a, b \};\n10 pub inline fn fast() void \{\}\n11 const E = error\{Bad\};\n12 test \"point length\" \{\}\n"
+}
+
+test "an outline reads rust items" {
+    expect seen(Language.Rust, "use std::fmt;\npub(crate) struct Thing \{\n\}\nimpl fmt::Display for Thing \{\n    pub async fn run(&self) -> u8 \{\n        let x = 1;\n    \}\n\}\nconst LIMIT: usize = 4;\nmacro_rules! go \{\n") == "2 pub(crate) struct Thing\n4 impl fmt::Display for Thing\n5 pub async fn run(&self) -> u8\n10 macro_rules! go\n"
+}
+
+test "an outline reads ts functions, classes, arrow functions, and methods, not control flow" {
+    expect seen(Language.JavaScript, "import x from \"y\";\nexport default async function main() \{\n\}\nexport const add = (a: number, b: number) => a + b;\nconst value = 3;\nexport interface Props \{\n\}\ntype Id = string;\nclass Store \{\n  private async load(id: Id): Promise<void> \{\n    if (id) \{\n    \}\n    for (const a of b) \{\n    \}\n  \}\n\}\n") == "2 export default async function main()\n4 export const add = (a: number, b: number) => a + b;\n6 export interface Props\n8 type Id = string;\n9 class Store\n10 private async load(id: Id): Promise<void>\n"
+}
+
+test "an outline reads python, go, and markdown outside code fences" {
+    expect seen(Language.Python, "import os\n# def not_this():\nclass Model:\n    async def save(self):\n        pass\ndef helper():\n") == "3 class Model:\n4 async def save(self):\n6 def helper():\n"
+    expect seen(Language.Go, "package main\ntype Server struct \{\n\}\nfunc (s *Server) Run() error \{\n\}\n") == "2 type Server struct\n4 func (s *Server) Run() error\n"
+    expect seen(Language.Markdown, "# Title\ntext\n```sh\n# not a heading\n```\n## Usage\n#nospace\n") == "1 # Title\n6 ## Usage\n"
+}
+
+test "an outline reads C-family functions and types, with a brace on the next line" {
+    expect seen(Language.CFamily, "#include <stdio.h>\nstruct point;\ntypedef struct node \{\n\} node;\nstatic int add(int a, int b)\n\{\n    if (a) \{\n    \}\n    return a + b;\n\}\npublic class Main \{\n    public static void main(String[] args) \{\n        while (true) \{\n        \}\n    \}\n\}\n") == "3 typedef struct node\n5 static int add(int a, int b)\n11 public class Main\n12 public static void main(String[] args)\n"
+}

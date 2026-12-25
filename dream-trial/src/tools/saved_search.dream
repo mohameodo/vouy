@@ -1,0 +1,614 @@
+use json.tree.quoted
+use std.os.MemFs
+use tools.result.Records
+use tools.web.words.is_digit
+
+const MOST_FILE: usize = 8 * 1024 * 1024
+const SHOWN: usize = 3000
+const TITLE_WEIGHT: usize = 3
+const MOST_TERMS: usize = 32
+const MOST_RESULTS: usize = 5
+const KINDS: str = "MTL"
+
+pub struct SavedRecords {}
+
+impl Records for SavedRecords {
+    fn read_record(self, folder: str, file: str) -> Option<String>
+        needs Alloc, Fs
+    {
+        let id = record_of(file)?
+        saved_text("{folder}/{id.file()}")
+    }
+    fn search_records(self, folder: str, phrases: [String]) -> Option<String>
+        needs Alloc, Fs
+    {
+        let names = match try Fs.list(folder) {
+            Ok(found) => found
+            Err(NotFound) => []
+            Err(_) => return None
+        }
+        var docs: Vec<Doc> = []
+        for name in names {
+            let id = record_of(name)
+            if id is None && !is_archive(name) { continue }
+            if id is Some(found) && found.letter == b'P' { continue }
+            let text = saved_text("{folder}/{name}") else { continue }
+            add_docs(mut docs, name, id, text)
+        }
+        search(move docs, phrases, MOST_RESULTS)
+    }
+}
+
+pub struct BlobRecords {
+    pub blobs: Vec<(String, String)>
+}
+
+impl Records for BlobRecords {
+    fn read_record(self, folder: str, file: str) -> Option<String>
+        needs Alloc, Fs
+    {
+        for (name, hash) in self.blobs { if name == file { return saved_text("{folder}/blobs/{hash}") } }
+        None
+    }
+    fn search_records(self, folder: str, phrases: [String]) -> Option<String>
+        needs Alloc, Fs
+    {
+        var docs: Vec<Doc> = []
+        for (name, hash) in self.blobs {
+            let id = record_of(name) else { continue }
+            if id.letter == b'P' { continue }
+            let text = saved_text("{folder}/blobs/{hash}") else { continue }
+            add_docs(mut docs, name, Some(id), text)
+        }
+        search(move docs, phrases, MOST_RESULTS)
+    }
+}
+
+fn saved_text(path: str) -> Option<String>
+    needs Alloc, Fs
+{
+    let info = Fs.link_info(path) else { return None }
+    if info.kind != Regular || info.size > MOST_FILE as u64 { return None }
+    let bytes = Fs.load(path) else { return None }
+    Some(str.from_utf8_lossy(bytes).to_string())
+}
+
+@derive(Clone, Debug, Eq)
+struct RecordName {
+    letter: u8
+    number: usize
+}
+
+impl RecordName {
+    fn shown(self) -> String
+        needs Alloc
+    {
+        let letter = match self.letter {
+            b'T' => "T"
+            b'M' => "M"
+            b'L' => "L"
+            _ => "P"
+        }
+        "{letter}{self.number}"
+    }
+    fn file(self) -> String
+        needs Alloc
+    {
+        "compacted-{self.shown()}.txt"
+    }
+}
+
+fn record_of(name: str) -> Option<RecordName> {
+    let id = name.strip_prefix("compacted-")?.strip_suffix(".txt")?
+    let letter = id.at(0)?
+    if letter != b'T' && letter != b'M' && letter != b'L' && letter != b'P' { return None }
+    let digits = id[1..]
+    if digits.is_empty() || !digits.bytes().iter().all(is_digit) { return None }
+    let number = digits.to_usize()?
+    if number == 0 { None } else { Some(RecordName { letter, number }) }
+}
+
+fn is_archive(name: str) -> bool { name.starts_with("result-source-") && name.ends_with(".txt") }
+
+struct Doc {
+    id: Option<RecordName> = None
+    archive: String = ""
+    title: String = ""
+    body: String
+    offset: usize = 0
+    file_bytes: usize = 0
+    length: usize = 0
+    score: f64 = 0.0
+    complete: [bool; 3] = [false; 3]
+}
+
+impl Doc {
+    fn rank(self) -> i64 {
+        match self.id {
+            None => 0
+            Some(id) => if id.letter == b'M' { 0 } else if id.letter == b'T' { 1 } else { 2 }
+        }
+    }
+    fn number(self) -> usize {
+        match self.id {
+            None => 0
+            Some(id) => id.number
+        }
+    }
+}
+
+fn better(a: Doc, b: Doc) -> Ordering {
+    b.score.total_cmp(a.score).then(a.rank().cmp(b.rank())).then(b.number().cmp(a.number()))
+}
+
+fn add_docs(mut docs: Vec<Doc>, name: str, id: Option<RecordName>, text: str)
+    needs Alloc
+{
+    if id is Some(_) {
+        let title_end = text.find("\n") else { text.len }
+        let start = text.len.min(title_end + 1)
+        docs.push(Doc { id, title: text[..title_end].to_string(), body: text[start..].to_string(), offset: start, file_bytes: text.len })
+        return
+    }
+    var start = 0
+    var at = 0
+    while at < text.len {
+        let end = if text[at..].find("\n") is Some(found) { at + found } else { text.len }
+        let line = text[at..end]
+        if at > start && line.starts_with("### ") && !line.starts_with("### Tool call") {
+            docs.push(Doc { archive: name.to_string(), body: text[start..at].to_string(), offset: start, file_bytes: text.len })
+            start = at
+        }
+        at = end + 1
+    }
+    if start < text.len { docs.push(Doc { archive: name.to_string(), body: text[start..].to_string(), offset: start, file_bytes: text.len }) }
+}
+
+@derive(Clone, Eq)
+enum Class {
+    Letter
+    Digit
+    Other
+}
+
+fn class(byte: u8) -> Class {
+    if is_digit(byte) { return Digit }
+    let small = byte | 0x20
+    if small >= b'a' && small <= b'z' || byte >= 0x80 { Letter } else { Other }
+}
+
+fn next_word(text: str, from: usize) -> Option<(usize, usize)> {
+    var at = from
+    while at < text.len {
+        let byte = text.at(at)?
+        if byte == b'\\' && is_break_letter(text.at(at + 1) else { 0 }) {
+            at += 2
+        } else if class(byte) == Other {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at >= text.len { return None }
+    let kind = class(text.at(at)?)
+    var end = at
+    while end < text.len && class(text.at(end) else { 0 }) == kind { end += 1 }
+    Some((at, end))
+}
+
+fn is_break_letter(byte: u8) -> bool { byte == b'n' || byte == b't' || byte == b'r' }
+
+fn singular(word: str) -> str {
+    if word.len <= 3 { return word }
+    let last = (word.at(word.len - 1) else { 0 }) | 0x20
+    let before = (word.at(word.len - 2) else { 0 }) | 0x20
+    if last == b's' && before != b's' { word[..word.len - 1] } else { word }
+}
+
+struct Question {
+    terms: Vec<String> = []
+    texts: Vec<String> = []
+    words: Vec<Vec<usize>> = []
+}
+
+fn read_question(phrases: [String]) -> Question
+    needs Alloc
+{
+    var question = Question {}
+    for text in phrases {
+        var words: Vec<usize> = []
+        var at = 0
+        while next_word(text, at) is Some((start, end)) {
+            at = end
+            let word = text[start..end]
+            if term_of(question.terms, word) is Some(known) {
+                words.push(known)
+            } else if question.terms.len < MOST_TERMS {
+                question.terms.push(singular(word).to_lower())
+                words.push(question.terms.len - 1)
+            }
+        }
+        if words.len > 0 && question.texts.len < 3 {
+            question.texts.push(text.trim().to_string())
+            question.words.push(move words)
+        }
+    }
+    question
+}
+
+fn term_of(terms: [String], token: str) -> Option<usize> {
+    let word = singular(token)
+    for (index, term) in terms.iter().enumerate() {
+        if term.len == word.len && term.eq_ignore_case(word) { return Some(index) }
+    }
+    None
+}
+
+fn count_terms(text: str, question: Question, weight: usize, mut counts: [usize], mut hits: [bool]) -> usize {
+    var progress: [usize; 3] = [0; 3]
+    var length = 0
+    var at = 0
+    while next_word(text, at) is Some((start, end)) {
+        at = end
+        length += 1
+        let term = term_of(question.terms, text[start..end])
+        if term is Some(index) { counts[index] += weight }
+        for (index, phrase) in question.words.iter().enumerate() {
+            if phrase.len < 2 { continue }
+            if term is Some(found) && phrase[progress[index]] == found {
+                progress[index] += 1
+                if progress[index] == phrase.len {
+                    hits[index] = true
+                    progress[index] = 0
+                }
+            } else {
+                progress[index] = if term is Some(found) && phrase[0] == found { 1 } else { 0 }
+            }
+        }
+    }
+    length
+}
+
+fn give_scores(mut docs: Vec<Doc>, question: Question) -> Vec<f64>
+    needs Alloc
+{
+    let terms = question.terms.len
+    var counts: Vec<Vec<usize>> = []
+    var found: Vec<Vec<bool>> = []
+    var total = 0
+    for index in 0..docs.len {
+        var own: Vec<usize> = []
+        for _ in 0..terms { own.push(0) }
+        var hits: Vec<bool> = [false, false, false]
+        let length = count_terms(docs[index].title, question, TITLE_WEIGHT, mut own, mut hits) + count_terms(docs[index].body, question, 1, mut own, mut hits)
+        docs[index].length = length
+        total += length
+        counts.push(move own)
+        found.push(move hits)
+    }
+    let amount = docs.len as f64
+    var weights: Vec<f64> = []
+    for term in 0..terms {
+        var holding = 0.0
+        for own in counts { if own[term] > 0 { holding += 1.0 } }
+        weights.push((1.0 + (amount - holding + 0.5) / (holding + 0.5)).ln())
+    }
+    if docs.len == 0 { return weights }
+    let average = (total as f64 / amount).max(1.0)
+    for index in 0..docs.len {
+        let length = docs[index].length as f64
+        var score = 0.0
+        for term in 0..terms {
+            if counts[index][term] == 0 { continue }
+            let times = counts[index][term] as f64
+            score += weights[term] * times * 2.2 / (times + 1.2 * (0.25 + 0.75 * length / average))
+        }
+        for (place, phrase) in question.words.iter().enumerate() {
+            if found[index][place] { for term in phrase { score += weights[term] } }
+            docs[index].complete[place] = phrase.iter().all(|term| counts[index][term] > 0)
+        }
+        docs[index].score = score
+    }
+    weights
+}
+
+fn search(move docs: Vec<Doc>, phrases: [String], most: usize) -> Option<String>
+    needs Alloc
+{
+    let question = read_question(phrases)
+    if question.terms.is_empty() { return None }
+    var docs = move docs
+    let weights = give_scores(mut docs, question)
+    docs.sort_by(better)
+    var found = 0
+    while found < most.min(docs.len) && docs[found].score > 0.0 { found += 1 }
+    var names: Vec<String> = []
+    for text in phrases { names.push(quoted(text)) }
+    var out: String = "<saved_search query=[{names.join(",")}] matches=\"{found}\">\n"
+    if found == 0 { out.push_str("(no saved turns or tool calls match)\n") } else { out.push_str(coverage(question, docs)) }
+    for place in 0..found {
+        let doc = docs[place]
+        out.push_str("\n[{place + 1}] ")
+        if doc.id is Some(_) { out.push_str(doc.title) } else { out.push_str("Earlier conversation archive {doc.archive}, bytes {doc.offset + 1}–{doc.offset + doc.body.len}") }
+        out.push_str("\n")
+        let (from, to) = excerpt(doc.body, question, weights)
+        if to - from < doc.body.len {
+            out.push_str("(bytes {doc.offset + from + 1}–{doc.offset + to} of {doc.file_bytes}; ")
+            if doc.id is Some(id) { out.push_str("open {id.shown()} for all of it)\n") } else { out.push_str("read more with its handle, start_byte and byte_count)\n") }
+        }
+        var end = to
+        while end > from && doc.body.at(end - 1) == Some(b'\n') { end -= 1 }
+        out.push_str(doc.body[from..end])
+        out.push_str("\n")
+    }
+    out.push_str("</saved_search>\n")
+    if found > 0 { out.push_str("Open a turn, tool call or earlier compaction by its ID (like M12, T12 or L2) with read_tool_result; read an archive by its handle with start_byte and byte_count.\n") }
+    Some(move out)
+}
+
+fn noun(letter: u8, count: usize) -> str {
+    let one = count == 1
+    match letter {
+        b'M' => if one { "turn" } else { "turns" }
+        b'T' => if one { "tool call" } else { "tool calls" }
+        _ => if one { "earlier compaction" } else { "earlier compactions" }
+    }
+}
+
+fn coverage(question: Question, docs: [Doc]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var any = false
+    for (place, text) in question.texts.iter().enumerate() {
+        out.push_str("Every word of {quoted(text)}")
+        var parts = 0
+        for letter in KINDS.bytes() {
+            var count = 0
+            var first: usize = 0
+            var last: usize = 0
+            for doc in docs {
+                if !doc.complete[place] { continue }
+                let id = doc.id else { continue }
+                if id.letter != letter { continue }
+                count += 1
+                first = if first == 0 { id.number } else { first.min(id.number) }
+                last = last.max(id.number)
+            }
+            if count == 0 { continue }
+            out.push_str(if parts == 0 { " is in " } else { ", " })
+            out.push_str("{count} {noun(letter, count)} (")
+            let low = RecordName { letter, number: first }.shown()
+            if count == 1 { out.push_str("{low})") } else { out.push_str("first {low}, last {RecordName { letter, number: last }.shown()})") }
+            parts += 1
+        }
+        let archives = docs.iter().filter(|doc| doc.id is None && doc.complete[place]).count()
+        if archives > 0 {
+            out.push_str(if parts == 0 { " is in " } else { ", " })
+            out.push_str("{archives} earlier archive {if archives == 1 { "part" } else { "parts" }}")
+            parts += 1
+        }
+        out.push_str(if parts == 0 { " is in no saved record.\n" } else { ".\n" })
+        any = any || parts > 0
+    }
+    if any { out.push_str("IDs count up in time order: a lower number came earlier.\n") }
+    out
+}
+
+fn is_inside(text: str, at: usize) -> bool { (text.at(at) else { 0 }) & 0xc0 == 0x80 }
+
+fn excerpt(body: str, question: Question, weights: [f64]) -> (usize, usize)
+    needs Alloc
+{
+    if body.len <= SHOWN { return (0, body.len) }
+    var places: Vec<(usize, usize)> = []
+    var at = 0
+    while next_word(body, at) is Some((start, end)) {
+        at = end
+        if term_of(question.terms, body[start..end]) is Some(term) { places.push((start, term)) }
+    }
+    if places.is_empty() {
+        var end = SHOWN
+        while end > 0 && is_inside(body, end) { end -= 1 }
+        return (0, end)
+    }
+    let (words_start, words_end) = best_words(places, weights)
+    var to = body.len.min((words_start + words_end) / 2 -| SHOWN / 2 + SHOWN)
+    var from = to -| SHOWN
+    let slack = SHOWN / 4
+    if from > 0 {
+        if after_break(body.bytes()[from..words_start.min(from + slack).max(from)]) is Some(offset) { from += offset }
+    }
+    let tail = words_end.max(to -| slack)
+    if to < body.len && tail < to {
+        if before_break(body.bytes()[tail..to]) is Some(offset) { to = tail + offset }
+    }
+    while from > 0 && from < body.len && is_inside(body, from) { from += 1 }
+    while to < body.len && to > from && is_inside(body, to) { to -= 1 }
+    (from, to)
+}
+
+fn best_words(places: [(usize, usize)], weights: [f64]) -> (usize, usize) {
+    var counts: [usize; 32] = [0; 32]
+    var covered = 0.0
+    var best = -1.0
+    var chosen = (0, 0)
+    var end = 0
+    for (first, (start, own)) in places.iter().enumerate() {
+        while end < places.len && places[end].0 < start + SHOWN * 3 / 4 {
+            let term = places[end].1
+            if counts[term] == 0 { covered += weights[term] }
+            counts[term] += 1
+            end += 1
+        }
+        if covered > best {
+            best = covered
+            chosen = (places[first].0, places[end - 1].0)
+        }
+        counts[own] -= 1
+        if counts[own] == 0 { covered -= weights[own] }
+    }
+    chosen
+}
+
+fn after_break(text: [u8]) -> Option<usize> {
+    for index in 0..text.len {
+        if text[index] == b'\n' { return Some(index + 1) }
+        if text[index] == b'\\' && text.at(index + 1) == Some(b'n') { return Some(index + 2) }
+    }
+    None
+}
+
+fn before_break(text: [u8]) -> Option<usize> {
+    var index = text.len
+    while index > 0 {
+        index -= 1
+        if text[index] == b'\n' { return Some(index + 1) }
+        if index > 0 && text[index] == b'n' && text[index - 1] == b'\\' { return Some(index + 1) }
+    }
+    None
+}
+
+fn found_in(files: [(str, str)], phrases: [str], most: usize) -> String
+    needs Alloc
+{
+    var docs: Vec<Doc> = []
+    for (name, text) in files { add_docs(mut docs, name, record_of(name), text) }
+    var asked: Vec<String> = []
+    for phrase in phrases { asked.push(phrase.to_string()) }
+    search(move docs, asked, most) else { "empty search" }
+}
+
+fn comes_before(text: str, first: str, second: str) -> bool {
+    let a = text.find(first) else { return false }
+    let b = text.find(second) else { return false }
+    a < b
+}
+
+test "words match in any form and order, and rare words count more" {
+    let files = [
+        ("compacted-M21.txt", "M21 turn: okay so you saying that if 2 GB exeeds then what happens ?\nUser 21:\nokay so you saying that if 2 GB exeeds then what happens ?\n\nAssistant, final reply:\nNothing happens: 2GB is not a limit in the disk-reserve design.\n"),
+        ("compacted-T7.txt", "T7 shell: ls\nResult:\nthe limit is the limit is the limit\n"),
+        ("compacted-T8.txt", "T8 shell: du -sh\nResult:\nunrelated output\n")
+    ]
+    let found = found_in(files, ["2gb limit"], 5)
+    expect found.contains("matches=\"2\"")
+    expect comes_before(found, "[1] M21 turn:", "[2] T7 shell")
+    expect found.contains("Nothing happens: 2GB is not a limit in the disk-reserve design.")
+    expect found_in(files, ["limits"], 5).contains("matches=\"2\"")
+    expect found_in(files, ["zebra quantum"], 5) == "<saved_search query=[\"zebra quantum\"] matches=\"0\">\n(no saved turns or tool calls match)\n</saved_search>\n"
+    expect found_in(files, [" ", ""], 5) == "empty search"
+    expect singular("sessions") == "session" && singular("process") == "process" && singular("gbs") == "gbs"
+}
+
+test "a phrase found whole outranks its words found apart, and index lines count more" {
+    let found = found_in([
+        ("compacted-T1.txt", "T1 read_file: notes.md\nResult:\nrecovery comes first; the session list is second\n"),
+        ("compacted-T2.txt", "T2 read_file: plan.md\nResult:\nwe fixed session recovery today\n"),
+        ("compacted-T3.txt", "T3 shell: bun test session-recovery.test.ts\nResult:\nok\n"),
+        ("compacted-T4.txt", "T4 shell: ls\nResult:\nnothing\n")
+    ], ["session recovery"], 5)
+    expect comes_before(found, "[1] T3 shell", "[2] T2 read_file")
+    expect comes_before(found, "[2] T2 read_file", "[3] T1 read_file")
+    expect !found.contains("T4 shell")
+}
+
+test "each search says which records hold all its words, first and last, beyond the results shown" {
+    let files = [
+        ("compacted-T1.txt", "T1 shell: zig build test\nResult:\n8199/8199 tests passed\n"),
+        ("compacted-T2.txt", "T2 shell: zig build test\nResult:\n8195/8199 tests passed (2 failed)\n"),
+        ("compacted-T3.txt", "T3 shell: zig build test\nResult:\n8202/8206 tests passed (2 failed)\n"),
+        ("compacted-T5.txt", "T5 shell: zig build test\nResult:\ntests failed, tests failed, tests failed\n"),
+        ("compacted-M1.txt", "M1 turn: fix it\nUser 1:\nfix it\n\nAssistant, final reply:\nThe tests failed twice.\n")
+    ]
+    let found = found_in(files, ["tests failed", "zebra"], 1)
+    expect found.contains("[1] T5 shell") && !found.contains("[2]")
+    expect found.contains("Every word of \"tests failed\" is in 1 turn (M1), 3 tool calls (first T2, last T5).\n")
+    expect found.contains("Every word of \"zebra\" is in no saved record.\n")
+    expect found.contains("IDs count up in time order: a lower number came earlier.\n")
+    expect comes_before(found, "Every word of", "[1] T5")
+    let none = found_in(files, ["zebra"], 5)
+    expect !none.contains("Every word of") && !none.contains("IDs count up")
+}
+
+test "long records show the lines that match best" {
+    var content: String = "T5 shell: cat big.log\nResult:\n"
+    for line in 0..400 { content.push_str("line {line} filler text\n") }
+    content.push_str("the checksum mismatch is in chunk 7\n")
+    for line in 400..800 { content.push_str("line {line} filler text\n") }
+    let found = found_in([("compacted-T5.txt", content)], ["checksum mismatch"], 5)
+    expect found.contains("the checksum mismatch is in chunk 7")
+    expect found.contains("; open T5 for all of it)")
+    expect found.contains("line 399 filler text")
+    expect !found.contains("line 0 filler text")
+    expect found.len < SHOWN + 1000
+}
+
+test "earlier conversation archives are searched one message at a time" {
+    let archive = "## Purpose\nold archive\n### Original user\nwhat should we cap?\n### Original assistant\nMaybe 64 MB per command.\n### Original user\nokay so you saying that if 2 GB exeeds then what happens ?\n### Original assistant\nNothing special happens at 2 GB. In the disk-reserve design, 2 GB is not a limit.\n### Tool call (not a completion result): name=shell; id=c1; argument_excerpt=df -h\n### Tool result shell id=c1 status=success\nFilesystem 2 GB free\n"
+    let files = [("compacted-T1.txt", "T1 shell: du -sh sessions\nResult:\n2 GB used on disk\n"), ("result-source-aaaa-bbbb.txt", archive)]
+    let found = found_in(files, ["2 GB is not a limit"], 5)
+    let start = archive.find("### Original assistant\nNothing")?
+    let end = archive.find("### Tool result")?
+    expect found.contains("[1] Earlier conversation archive result-source-aaaa-bbbb.txt, bytes {start + 1}–{end}\n### Original assistant\nNothing special happens at 2 GB.")
+    expect found.contains("argument_excerpt=df -h")
+    expect !found.contains("64 MB")
+    expect found_in(files, ["aaaa"], 5).contains("matches=\"0\"")
+}
+
+test "conversation outranks tool output, and both a saved ledger, on equal scores" {
+    var docs: Vec<Doc> = []
+    for (letter, number) in [(b'L', 1), (b'T', 9), (b'M', 2), (b'T', 10)] { docs.push(Doc { id: Some(RecordName { letter, number }), body: "", score: 1.0 }) }
+    docs.sort_by(better)
+    expect docs[0].id == Some(RecordName { letter: b'M', number: 2 })
+    expect docs[1].number() == 10
+    expect docs[3].id == Some(RecordName { letter: b'L', number: 1 })
+}
+
+test "excerpts of one long line never split a character" {
+    let line = "{"é".repeat(2000)} needle {"ü".repeat(2000)}"
+    let question = read_question(["needle".to_string()])
+    let (from, to) = excerpt(line, question, [1.0])
+    expect to - from <= SHOWN
+    expect !is_inside(line, from) && !is_inside(line, to)
+    expect line[from..to].contains("needle")
+}
+
+test "long shell results show the matching part of their one JSON line" {
+    let body = "\{\"session_id\":null,\"output_delta\":\"{"noise row here\\n".repeat(400)}total sessions: 11,355\\n{"more noise\\n".repeat(400)}\"\}"
+    let question = read_question(["total sessions".to_string()])
+    var counts: Vec<usize> = [0, 0]
+    var hits: Vec<bool> = [false, false, false]
+    let _ = count_terms(body, question, 1, mut counts, mut hits)
+    expect counts[0] == 1 && hits[0]
+    let (from, to) = excerpt(body, question, [1.0, 1.0])
+    let shown = body[from..to]
+    expect shown.len <= SHOWN
+    expect shown.contains("total sessions: 11,355") && !shown.contains("session_id")
+    expect shown.starts_with("noise row here\\n") && shown.ends_with("more noise\\n")
+}
+
+test "the folder is searched without parts, other files and unreadable names" {
+    provide Fs = MemFs {}
+    let records = SavedRecords {}
+    expect records.search_records("/none", ["anything".to_string()])?.contains("matches=\"0\"")
+    Fs.create_dirs("/s")?
+    Fs.write_text("/s/compacted-P1.txt", "P1 part of the turn in progress; follows P0\n[T1 shell: flamingo report]\n\n")?
+    Fs.write_text("/s/result-shell-aaaa-bbbb.txt", "flamingo")?
+    Fs.write_text("/s/compacted-T1.txt", "T1 shell: ls\nResult:\nunrelated output\n")?
+    expect records.search_records("/s", ["flamingo".to_string()])?.contains("matches=\"0\"")
+    expect records.search_records("/s", ["unrelated".to_string()])?.contains("[1] T1 shell: ls\nResult:\nunrelated output\n</saved_search>")
+    expect records.read_record("/s", "compacted-T1.txt")?.starts_with("T1 shell")
+    expect records.read_record("/s", "compacted-T2.txt") is None
+    expect records.read_record("/s", "../x") is None
+}
+
+test "records kept as blobs are found by their names" {
+    provide Fs = MemFs {}
+    Fs.create_dirs("/s/blobs")?
+    Fs.write_text("/s/blobs/aa", "M3 turn: run the tests\nUser 3:\nrun the tests\n")?
+    let records = BlobRecords { blobs: [("compacted-M3.txt".to_string(), "aa".to_string())] }
+    expect records.read_record("/s", "compacted-M3.txt")?.starts_with("M3 turn")
+    expect records.read_record("/s", "compacted-M4.txt") is None
+    expect records.search_records("/s", ["run the tests".to_string()])?.contains("[1] M3 turn")
+}

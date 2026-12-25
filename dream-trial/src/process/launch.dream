@@ -1,0 +1,175 @@
+use process.group.{KILL, file_of, ignore_broken_pipes, number_of, signal_family, signal_group}
+use std.os.{File, IoError}
+use std.process.{Child, Ending, Environment}
+use std.refs.Ref
+use std.task.Cancelled
+use std.time.{Duration, millis}
+
+const DRAIN_STEPS: usize = 200
+const DRAIN_STEP: Duration = millis(5)
+
+pub struct Launch {
+    pub command: [str]
+    pub input: [u8] = []
+    pub folder: str = "."
+    pub environment: Environment = Same
+    pub limit: Duration = Duration.MAX
+    pub most_bytes: usize = 1048576
+}
+
+pub struct Launched {
+    pub out: Vec<u8>
+    pub err: Vec<u8>
+    pub ending: Ending
+    pub timed_out: bool
+    pub was_cut: bool
+}
+
+pub enum LaunchError {
+    NotStarted(IoError)
+}
+
+struct Gathered {
+    bytes: Vec<u8> = []
+    was_cut: bool = false
+}
+
+fn gather(file: File, mut into: Gathered, most: usize)
+    needs Alloc, Fs
+{
+    var block = [0u8; 16384]
+    loop {
+        let count = Fs.read(file, mut block) else { return }
+        if count == 0 { return }
+        let room = most -| into.bytes.len
+        into.bytes.extend(block[..min(count, room)])
+        if count > room { into.was_cut = true }
+    }
+}
+
+fn feed(number: i32, input: [u8])
+    needs Fs
+{
+    let file = file_of(number)
+    Fs.write_all(file, input) else {}
+    Fs.close(move file)
+}
+
+enum Outcome {
+    Ended(Ending)
+    TooLate
+    Stopped
+}
+
+fn look_after(mut child: Child, is_drained: Ref<bool>, limit: Duration) -> Outcome
+    needs Alloc, Io, Proc, Fs
+{
+    let id = child.id()
+    var outcome = Outcome.Stopped
+    match try Proc.wait_within(mut child, limit) {
+        Ok(Some(e)) => outcome = Ended(e)
+        Ok(None) => outcome = TooLate
+        _ => {}
+    }
+    if !(outcome is Ended(_)) { signal_family(id, KILL) }
+    signal_group(id, KILL)
+    for _ in 0..DRAIN_STEPS {
+        if is_drained.get() { break }
+        Io.sleep(DRAIN_STEP) else { break }
+    }
+    outcome
+}
+
+pub fn launch(order: Launch) -> Launched
+    needs Alloc, Io, Proc, Fs
+    fails LaunchError, Cancelled
+{
+    ignore_broken_pipes()
+    let started = try Proc.start(order.command, input: Piped, out: Piped, err: Piped, folder: order.folder, environment: order.environment, group: Own)
+    var child = match move started {
+        Ok(c) => move c
+        Err(e) => fail NotStarted(e)
+    }
+    let input = number_of(child.take_input())
+    let out = child.take_out()
+    let err = child.take_err()
+    var from_out = Gathered {}
+    var from_err = Gathered {}
+    let is_drained = Ref.new(false)
+    let (_, outcome) = Io.both(|| feed(input, order.input), || {
+        let reading = Io.spawn(|| {
+            Io.both(|| gather(out, mut from_out, order.most_bytes), || gather(err, mut from_err, order.most_bytes))
+            is_drained.set(true)
+        })
+        let seen = look_after(mut child, is_drained, order.limit)
+        Io.cancel(reading)
+        Io.wait(move reading)
+        seen
+    })
+    Fs.close(move out)
+    Fs.close(move err)
+    let last = Proc.stop(move child, grace: Duration.ZERO)
+    let was_cut = from_out.was_cut || from_err.was_cut
+    match outcome {
+        Stopped => fail Cancelled
+        Ended(ending) => Launched { out: move from_out.bytes, err: move from_err.bytes, ending, timed_out: false, was_cut }
+        TooLate => Launched { out: move from_out.bytes, err: move from_err.bytes, ending: last, timed_out: true, was_cut }
+    }
+}
+
+fn is_alive(text: str) -> bool
+    needs Alloc, Fs
+{
+    let id = text.trim().to_u32() else { return false }
+    let line = Fs.read_text("/proc/{id}/stat") else { return false }
+    !line.contains(") Z ")
+}
+
+test "a program gets its input and gives output, errors and its status" {
+    let done = launch(Launch { command: ["sh", "-c", "cat; echo bad >&2; exit 3"], input: "hello".bytes() })?
+    expect done.out == "hello".bytes() && done.err == "bad\n".bytes()
+    expect done.ending == Code(3) && !done.timed_out && !done.was_cut
+}
+
+test "a large input and output do not block each other" {
+    let much = [120u8; 400000]
+    let done = launch(Launch { command: ["cat"], input: much, most_bytes: 1000 })?
+    expect done.out.len == 1000 && done.was_cut && done.ending == Code(0)
+}
+
+test "the limit ends the program and what it started" {
+    let done = launch(Launch { command: ["sh", "-c", "sleep 60 & echo $!; wait"], limit: millis(200) })?
+    expect done.timed_out && done.ending == Signal(9)
+    Io.sleep(millis(50))?
+    expect !is_alive(str.from_utf8(done.out).or(""))
+}
+
+test "a job left behind ends with its program" {
+    let done = launch(Launch { command: ["sh", "-c", "sleep 60 & echo $!"] })?
+    expect done.ending == Code(0)
+    Io.sleep(millis(50))?
+    expect !is_alive(str.from_utf8(done.out).or(""))
+}
+
+test "cancelling kills the program" {
+    let folder = Fs.create_temporary_dir()?
+    let note: String = "{folder}/id"
+    let script: String = "echo $$ > {note}; sleep 60"
+    let ended = Io.within(millis(300), || try launch(Launch { command: ["sh", "-c", script.as_str()] }))?
+    expect ended is None || ended is Some(Err(Cancelled))
+    Io.sleep(millis(50))?
+    let id = Fs.read_text(note)?
+    expect !id.is_empty() && !is_alive(id)
+    Fs.remove_all(folder)?
+}
+
+test "a program that is not there is reported" {
+    let end = try launch(Launch { command: ["/no/such/program"] })
+    expect end is Err(NotStarted(_))
+}
+
+test "a program that ends before it reads its input does no harm" {
+    let much = [120u8; 400000]
+    let done = launch(Launch { command: ["true"], input: much })?
+    expect done.ending == Code(0)
+}

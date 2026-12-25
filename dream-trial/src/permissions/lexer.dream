@@ -1,0 +1,336 @@
+@derive(Clone, Debug, Eq)
+pub enum LexError {
+    Nul
+    Escape
+    Quote
+}
+
+@derive(Clone, Debug)
+pub struct Token {
+    pub raw: String
+    pub value: String
+    pub start: usize
+    pub end: usize
+    pub quoted: bool = false
+}
+
+const REDIRECTS: [str; 11] = ["&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">"]
+const LISTS: [str; 5] = [";", "|", "||", "&", "&&"]
+
+pub fn is_redirect(value: str) -> bool { REDIRECTS.contains(value) }
+
+pub fn is_list_operator(value: str) -> bool { LISTS.contains(value) }
+
+pub fn is_control_operator(value: str) -> bool {
+    is_list_operator(value) || value == "(" || value == ")" || value == "\{" || value == "\}"
+}
+
+pub fn is_blank(b: u8) -> bool { b == b' ' || b == b'\t' || b == b'\n' }
+
+fn byte(text: str, i: usize) -> u8 { text.at(i) else { 0 } }
+
+fn skip_continuations(text: str, from: usize) -> usize {
+    var at = from
+    while byte(text, at) == b'\\' && byte(text, at + 1) == b'\n' { at += 2 }
+    at
+}
+
+fn escaped_at(text: str, i: usize) -> bool {
+    var count = 0usize
+    while count < i && byte(text, i - 1 - count) == b'\\' { count += 1 }
+    count % 2 == 1
+}
+
+fn before_continuations(text: str, i: usize) -> Option<usize> {
+    var at = i
+    while at >= 2 && byte(text, at - 1) == b'\n' && byte(text, at - 2) == b'\\' {
+        if escaped_at(text, at - 2) { break }
+        at -= 2
+    }
+    if at > 0 { Some(at - 1) } else { None }
+}
+
+fn follows_redirect(text: str, i: usize) -> bool {
+    let at = before_continuations(text, i) else { return false }
+    byte(text, at) == b'>' && !escaped_at(text, at)
+}
+
+fn redirect_at(text: str, start: usize) -> Option<(usize, str)> {
+    for operator in REDIRECTS {
+        var at = start
+        var whole = true
+        for (n, wanted) in operator.bytes().iter().enumerate() {
+            if n > 0 { at = skip_continuations(text, at) }
+            if byte(text, at) != wanted { whole = false; break }
+            at += 1
+        }
+        if whole { return Some((at - start, operator)) }
+    }
+    None
+}
+
+fn control_at(text: str, start: usize) -> Option<(usize, str)> {
+    match byte(text, start) {
+        b';' => Some((1, ";"))
+        b'(' => Some((1, "("))
+        b')' => Some((1, ")"))
+        b'\{' => Some((1, "\{"))
+        b'}' => Some((1, "\}"))
+        b'|' => {
+            let next = skip_continuations(text, start + 1)
+            if byte(text, next) == b'|' { Some((next + 1 - start, "||")) } else { Some((1, "|")) }
+        }
+        b'&' => {
+            let next = skip_continuations(text, start + 1)
+            if byte(text, next) == b'&' { Some((next + 1 - start, "&&")) } else { Some((1, "&")) }
+        }
+        _ => None
+    }
+}
+
+fn first_of(a: Option<(usize, str)>, b: Option<(usize, str)>) -> Option<(usize, str)> {
+    if a is Some(_) { a } else { b }
+}
+
+fn checked(text: str)
+    fails LexError
+{
+    if text.bytes().contains(0) { fail Nul }
+}
+
+fn word(text: str, bytes: [u8], start: usize, end: usize, quoted: bool) -> Token
+    needs Alloc
+{
+    Token { raw: text[start..end].to_string(), value: str.from_utf8_lossy(bytes).to_string(), start, end, quoted }
+}
+
+pub fn tokens(text: str) -> Vec<Token>
+    needs Alloc
+    fails LexError
+{
+    checked(text)?
+    var found: Vec<Token> = []
+    var value: Vec<u8> = []
+    var start = 0usize
+    var active = false
+    var quoted = false
+    var single = false
+    var double = false
+    var i = 0usize
+    while i < text.len {
+        let b = byte(text, i)
+        if !single && !double {
+            let step: Option<(usize, str)> = if is_blank(b) { Some((1, "")) } else { first_of(redirect_at(text, i), control_at(text, i)) }
+            if step is Some((size, operator)) {
+                if active { found.push(word(text, value, start, i, quoted)) }
+                value.clear()
+                active = false
+                quoted = false
+                if operator != "" {
+                    found.push(Token { raw: text[i..i + size].to_string(), value: operator.to_string(), start: i, end: i + size })
+                }
+                i += size
+                continue
+            }
+        }
+        if b == b'\\' && !single && byte(text, i + 1) == b'\n' {
+            i += 2
+            continue
+        }
+        if !active {
+            start = i
+            active = true
+        }
+        if b == b'\'' && !double {
+            single = !single
+            quoted = true
+            i += 1
+        } else if b == b'"' && !single {
+            double = !double
+            quoted = true
+            i += 1
+        } else if b == b'\\' && !single {
+            if i + 1 >= text.len { fail Escape }
+            let next = byte(text, i + 1)
+            if double && next != b'$' && next != b'`' && next != b'"' && next != b'\\' { value.push(b) }
+            value.push(next)
+            i += 2
+        } else {
+            value.push(b)
+            i += 1
+        }
+    }
+    if single || double { fail Quote }
+    if active { found.push(word(text, value, start, text.len, quoted)) }
+    found
+}
+
+fn trimmed(text: str, from: usize, to: usize) -> str from text {
+    var start = from
+    while start < to {
+        let next = skip_continuations(text, start)
+        if next != start && next <= to { start = next } else if is_blank(byte(text, start)) { start += 1 } else { break }
+    }
+    var end = to
+    while end > start {
+        let last = end - 1
+        if !escaped_at(text, last) {
+            if !is_blank(byte(text, last)) { break }
+            end = last
+        } else if byte(text, last) == b'\n' && last > start {
+            end = last - 1
+        } else { break }
+    }
+    text[start..end]
+}
+
+pub fn pipe_parts(text: str) -> Vec<str>
+    needs Alloc
+    fails LexError
+{
+    checked(text)?
+    var parts: Vec<str> = []
+    var single = false
+    var double = false
+    var start = 0usize
+    var i = 0usize
+    while i < text.len {
+        let b = byte(text, i)
+        if b == b'\\' && !single {
+            if i + 1 >= text.len { fail Escape }
+            i += 2
+            continue
+        }
+        if b == b'\'' && !double { single = !single } else if b == b'"' && !single { double = !double }
+        else if b == b'|' && !single && !double && !follows_redirect(text, i) {
+            let next = skip_continuations(text, i + 1)
+            if byte(text, next) == b'|' {
+                i = next + 1
+                continue
+            }
+            parts.push(trimmed(text, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    if single || double { fail Quote }
+    parts.push(trimmed(text, start, text.len))
+    parts
+}
+
+pub fn quote_word(word: str) -> String
+    needs Alloc
+{
+    var bare = word.len > 0
+    for b in word.bytes() {
+        if !b.is_alnum() && b != b'.' && b != b'_' && b != b'/' && b != b'-' { bare = false }
+    }
+    if bare { return word.to_string() }
+    let inside = word.replace("'", r"'\''")
+    "'{inside}'"
+}
+
+fn values(text: str) -> String
+    needs Alloc
+{
+    let all = tokens(text) catch { _ => return "error".to_string() }
+    var out = ""
+    var said = String.new()
+    for t in all {
+        said.push_str(out)
+        said.push_str(t.value)
+        out = " "
+    }
+    said
+}
+
+test "pipes are split only where the shell splits them" {
+    let cases: Vec<(str, Vec<str>)> = [
+        ("printf a | grep a | wc -l", ["printf a", "grep a", "wc -l"]),
+        ("printf 'a|b' | grep \"c|d\"", ["printf 'a|b'", "grep \"c|d\""]),
+        ("printf a\\|b | cat", ["printf a\\|b", "cat"]),
+        ("grep x file || true", ["grep x file || true"]),
+        ("printf x >| out | cat", ["printf x >| out", "cat"]),
+        ("false |\\\n| echo b", ["false |\\\n| echo b"]),
+        ("printf x >\\\n| out | cat", ["printf x >\\\n| out", "cat"]),
+        ("ls \\>| grep", ["ls \\>", "grep"]),
+        ("printf x \\>\\\n| tr x y", ["printf x \\>", "tr x y"]),
+        ("printf x \\>\\\n\\\n| tr x y", ["printf x \\>", "tr x y"]),
+        ("echo a\\\\\\>| cat", ["echo a\\\\\\>", "cat"]),
+        ("printf x \\\\>| out", ["printf x \\\\>| out"]),
+        ("\\>| grep", ["\\>", "grep"]),
+        ("printf x\\ | cat", ["printf x\\ ", "cat"]),
+        ("ls |\\\n grep x", ["ls", "grep x"]),
+        ("printf x\\\t| cat", ["printf x\\\t", "cat"]),
+        ("printf x\\   | cat", ["printf x\\ ", "cat"]),
+        ("ls | \\  | cat", ["ls", "\\ ", "cat"]),
+        ("echo a\\\\\n| cat", ["echo a\\\\", "cat"]),
+        ("echo a\\\\\\\n| cat", ["echo a\\\\", "cat"]),
+        ("echo a\\\\ | cat", ["echo a\\\\", "cat"]),
+        ("echo a\\\\\\ | cat", ["echo a\\\\\\ ", "cat"]),
+        ("\\\n", [""]),
+        ("ls | \\\n\\\n", ["ls", ""]),
+    ]
+    for (text, wanted) in cases {
+        let parts = pipe_parts(text)?
+        expect parts == wanted
+        for part in parts { let _ = tokens(part)? }
+    }
+    expect try pipe_parts("printf 'x | cat") is Err(Quote)
+    expect try pipe_parts("printf x\\") is Err(Escape)
+    expect try pipe_parts("cat \0 file") is Err(Nul)
+}
+
+test "a redirect split by a line continuation is one operator" {
+    let cases: Vec<(str, str)> = [
+        ("echo a >\\\n&2", "echo a >& 2"),
+        ("echo a >\\\n\\\n&2", "echo a >& 2"),
+        ("printf x >\\\n| out", "printf x >| out"),
+        ("echo a >\\\n>out", "echo a >> out"),
+        ("echo a &\\\n>out", "echo a &> out"),
+        ("echo a &\\\n>\\\n>out", "echo a &>> out"),
+        ("cat <\\\n<EOF", "cat << EOF"),
+        ("cat <\\\n<\\\n<hi", "cat <<< hi"),
+        ("cat <\\\n&0", "cat <& 0"),
+        ("cat <\\\n>f", "cat <> f"),
+        ("echo a >\\\\\n&2", "echo a > \\ & 2"),
+        ("false |\\\n| echo b &\\\n& true", "false || echo b && true"),
+        ("printf ok>out.txt &>> log.txt >&err.txt < in.txt <> state.txt << EOF <<< value <& 0",
+            "printf ok > out.txt &>> log.txt >& err.txt < in.txt <> state.txt << EOF <<< value <& 0"),
+        ("cat file\\ name.txt", "cat file name.txt"),
+        ("ls alpha\rbeta \rgamma", "ls alpha\rbeta \rgamma"),
+    ]
+    for (text, wanted) in cases { expect values(text) == wanted }
+}
+
+test "quotes, escapes and places are read as the shell reads them" {
+    let plain = tokens("grep 'hello world' \"file name.txt\"")?
+    expect plain.len == 3 && plain[1].value == "hello world" && plain[2].value == "file name.txt" && plain[1].quoted
+    let kept = tokens("printf \"a\\&b\" \"\\$x \\` \\\" \\\\\" a\\&b")?
+    expect kept.len == 4 && kept[1].value == "a\\&b" && kept[2].value == "$x ` \" \\" && kept[3].value == "a&b"
+    let joined = tokens("printf \"a\\\nb\" a\\\nb \\\n c")?
+    expect joined.len == 4 && joined[1].value == "ab" && joined[2].value == "ab" && joined[3].value == "c"
+    let placed = tokens("  cat 'a b'")?
+    expect placed[0].start == 2 && placed[0].end == 5 && placed[1].raw == "'a b'"
+    expect tokens("")?.len == 0
+    expect try tokens("cat x\\") is Err(Escape)
+    expect try tokens("cat 'x") is Err(Quote)
+}
+
+test "a quoted word is read back as one word" {
+    for word in ["github", "my-server_2", "/tmp/a.b", "v1.2"] { expect quote_word(word) == word }
+    for word in ["", "x; touch /tmp/p #", "$(id)", "`id`", "it's", "a\"b", "two words", "line\nbreak", "~/x", "a|b&c>d<e", "*?[x]", "\\", "car\rriage"] {
+        let line: String = "vouy mcp approve {quote_word(word)}"
+        let read = tokens(line)?
+        expect read.len == 4 && read[3].value == word
+    }
+}
+
+test "lexing never panics and quoting is a way there and back"(text: str) {
+    let _ = try tokens(text)
+    let _ = try pipe_parts(text)
+    if !text.contains("\0") {
+        let read = tokens(quote_word(text))?
+        expect read.len == 1 && read[0].value == text
+    }
+}

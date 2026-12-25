@@ -1,0 +1,86 @@
+pub fn scalar(text: str) -> String
+    needs Alloc
+{
+    var out = String.with_capacity(text.len)
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            _ => {
+                let code = c as u32
+                if code < 0x20 || code == 0x7f {
+                    out.push_str("&#x{code:02x};")
+                } else if code == 0x85 || code == 0x2028 || code == 0x2029 {
+                    out.push_str("&#x{code:x};")
+                } else {
+                    out.push(c)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn unscalar(text: str) -> String
+    needs Alloc
+{
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
+}
+
+pub fn prefix_at(text: str, most: usize) -> usize {
+    if text.len <= most { return text.len }
+    var at = most
+    while at > 0 && !text.is_boundary(at) { at -= 1 }
+    at
+}
+
+pub fn line_prefix(text: str, most: usize) -> usize {
+    let end = prefix_at(text, most)
+    if end == text.len { return end }
+    if text[..end].rfind("\n") is Some(at) { return at + 1 }
+    end
+}
+
+pub fn is_space(b: u8) -> bool { b == b' ' || (b >= 9 && b <= 13) }
+
+pub fn trim_space(text: str) -> str {
+    text.trim_matches(|c| c == ' ' || (c as u32 >= 9 && c as u32 <= 13))
+}
+
+const CARRIED: [str; 3] = ["scoped-rules", "vouy-context-update", "vouy-skill-used"]
+
+pub fn carried(text: str) -> String
+    needs Alloc
+{
+    var out = String.with_capacity(text.len)
+    var from = 0usize
+    while text[from..].find("<") is Some(step) {
+        let at = from + step
+        out.push_str(text[from..at])
+        out.push_str(if opens_carried(text[at + 1..]) { "&lt;" } else { "<" })
+        from = at + 1
+    }
+    out.push_str(text[from..])
+    out
+}
+
+fn opens_carried(rest: str) -> bool {
+    let name = rest.strip_prefix("/").or(rest)
+    for tag in CARRIED {
+        if name.len >= tag.len && name.bytes()[..tag.len].eq_ignore_case(tag.bytes()) { return true }
+    }
+    false
+}
+
+test "marks and control characters are written as entities" {
+    expect scalar("a<b>&\"c\"\n\u{85}\u{2028}é") == "a&lt;b&gt;&amp;&quot;c&quot;&#x0a;&#x85;&#x2028;é"
+    expect unscalar(scalar("a<b>&\"")) == "a<b>&\""
+}
+
+test "a cut ends at a line when it can" {
+    expect line_prefix("one\ntwo\n", 7) == 4
+    expect line_prefix("éclair", 1) == 0
+    expect line_prefix("éclair", 2) == 2
+}

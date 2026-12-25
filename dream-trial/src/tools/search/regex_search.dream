@@ -1,0 +1,303 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
+use tools.search.disk.{is_folder, joined, read_regular}
+use tools.search.glob.{Glob, MOST_GLOB_BYTES, glob_of}
+use tools.search.glob_files.{MOST_ENTRIES, put, test_context}
+use tools.search.grep_files.{MOST_LINE, lower_into}
+use tools.search.listing.{ListOptions, last_part, list_files}
+use tools.search.pattern.{MOST_PATTERN_BYTES, Matcher, Problem, ProblemKind, Regex, compile}
+use tools.search.places.{real_root, shown_path, asked_entry}
+use tools.search.words.{cut_at, each_line, is_text, plural, put_clipped, terminal_safe}
+
+pub const MOST_FILE_BYTES: usize = 2 * 1024 * 1024
+
+const NAME: str = "regex_search"
+const SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Such as fn \\w+Alloc\\( or TODO|FIXME. Matched against each line."},"path":{"type":"string","description":"File or folder in the workspace. Defaults to the workspace."},"include":{"type":"string","description":"Only search files matching this glob, such as *.ts."},"case_insensitive":{"type":"boolean"},"mode":{"type":"string","enum":["matches","files_with_matches","count"]},"head_limit":{"type":"integer","description":"Maximum results."},"offset":{"type":"integer","description":"Results to skip, for paging."}},"additionalProperties":false,"required":["pattern"]}"#
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "Search workspace file contents with a regular expression, when literal text is not enough. Linear-time engine: no backreferences, lookaround, \\b, or \{n\} bounds.",
+        schema: SCHEMA.to_string(),
+        title: "Searching",
+        kind: "search"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc
+{
+    Need.Nothing
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Env
+{
+    search(context, arguments) catch { e => refused(e.text) }
+}
+
+enum Mode {
+    Matches
+    Files
+    Count
+}
+
+struct Call {
+    pattern: String
+    path: String
+    include: Option<String>
+    fold_case: bool
+    mode: Mode
+    limit: usize
+    offset: usize
+}
+
+fn call_of(arguments: Arguments) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    let pattern = arguments.need_text("pattern")?
+    let path = arguments.path()?
+    var include = arguments.text("include")?
+    let wanted = arguments.text("mode")?
+    if pattern == "" { fail arguments.bad("pattern", "must not be empty") }
+    let mode = match wanted.or("matches").as_str() {
+        "matches" => Mode.Matches
+        "files_with_matches" => Mode.Files
+        "count" => Mode.Count
+        _ => fail arguments.bad("mode", "must be one of matches, files_with_matches, count")
+    }
+    let fold_case = arguments.truth("case_insensitive")?
+    let limit = arguments.count("head_limit")?
+    if limit == Some(0) { fail arguments.bad("head_limit", "must be at least 1") }
+    let offset = arguments.count("offset")?.or(0)
+    if include is Some(text) && text == "" { include = None }
+    Call { move pattern, move path, move include, fold_case, mode, limit: min(limit.or(MOST_ENTRIES), MOST_ENTRIES), offset }
+}
+
+fn decode(text: str) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    call_of(read_arguments(NAME, text)?)?
+}
+
+fn explained(pattern: str, problem: Problem) -> String
+    needs Alloc
+{
+    let bytes = pattern.bytes()
+    let end = min(bytes.len, problem.offset +| max(problem.length, 1))
+    let start = min(problem.offset, end)
+    let piece = String.from_utf8_lossy(bytes[start..end].to_vec())
+    let hint = match problem.kind {
+        InlineFlag => "Inline flags are not supported; pass case_insensitive=true instead."
+        WordBoundary => "\\b is not supported; use a class such as [^A-Za-z0-9_] or drop it."
+        CountedRepeat => "\{n\} bounds are not supported; repeat the atom, such as [0-9][0-9] for [0-9]\{2\}."
+        Lookaround => "Lookaround is not supported; match the text you want directly."
+        BackReference => "Backreferences are not supported."
+        UnmatchedClose => "This ) has no matching (; escape it as \\) to match it literally."
+        UnclosedGroup => "This ( is never closed; close it or escape it as \\(."
+        UnclosedClass => "This [ is never closed; close it or escape it as \\[."
+        DanglingQuantifier => "There is nothing before this to repeat; escape it with a backslash to match it literally."
+        Unknown => "Escape a literal ( ) [ ] \{ \} * + ? . | ^ $ or \\ with a backslash."
+    }
+    "regex_search field \"pattern\" is not a supported regex at byte {problem.offset} (\"{terminal_safe(piece)}\"). {hint} Supported: literals, . ^ $ ( ) (?:) | * + ? and lazy forms, [...] classes, \\d \\w \\s \\D \\W \\S."
+}
+
+pub fn lowered_pattern(pattern: str) -> Vec<u8>
+    needs Alloc
+{
+    var out = pattern.bytes().to_vec()
+    var i = 0
+    while i < out.len {
+        if out[i] == b'\\' {
+            i += 2
+            continue
+        }
+        if out[i] >= b'A' && out[i] <= b'Z' { out[i] += 32 }
+        i += 1
+    }
+    out
+}
+
+struct Hit {
+    path: String
+    number: usize
+    line: String
+}
+
+struct Scan {
+    fold_case: bool
+    keep: usize
+    hits: Vec<Hit> = []
+    total: usize = 0
+    files: Vec<String> = []
+    searched: usize = 0
+    large: usize = 0
+    binary: usize = 0
+    lowered: Vec<u8> = []
+}
+
+impl Scan {
+    fn file(mut self, regex: Regex, mut matcher: Matcher, whole: str, shown: str)
+        needs Alloc, Fs
+    {
+        let bytes = read_regular(whole, MOST_FILE_BYTES, true) catch {
+            TooLarge => {
+                self.large += 1
+                return
+            }
+            _ => return
+        }
+        if !is_text(bytes) {
+            self.binary += 1
+            return
+        }
+        self.searched += 1
+        let text = str.from_utf8(bytes) else { return }
+        var number = 0usize
+        var found = false
+        for line in each_line(text) {
+            number += 1
+            if self.fold_case {
+                lower_into(mut self.lowered, line.bytes())
+                if !matcher.matches(regex, self.lowered) { continue }
+            } else if !matcher.matches(regex, line.bytes()) {
+                continue
+            }
+            found = true
+            self.total += 1
+            if self.hits.len < self.keep {
+                self.hits.push(Hit { path: shown.to_string(), number, line: line[..cut_at(line, MOST_LINE + 1)].to_string() })
+            }
+        }
+        if found { self.files.push(shown.to_string()) }
+    }
+}
+
+fn search(context: ToolContext, text: str) -> ToolOutput
+    needs Alloc, Fs, Env
+    fails BadArguments
+{
+    let call = decode(text)?
+    if call.pattern.len > MOST_PATTERN_BYTES {
+        return refused("regex_search field \"pattern\" must be at most {MOST_PATTERN_BYTES} bytes")
+    }
+    let plain = compile(call.pattern.bytes()) catch {
+        Invalid(problem) => return refused(explained(call.pattern, problem))
+        TooLong => return refused("regex_search field \"pattern\" is too complex; split it into simpler searches")
+    }
+    let root = real_root(context.workspace)
+    let start = match asked_entry(root, call.path) {
+        At(path) => path
+        Refused(output) => return output
+    }
+    var regex = move plain
+    if call.fold_case {
+        regex = compile(lowered_pattern(call.pattern)) catch {
+            Invalid(problem) => return refused(explained(call.pattern, problem))
+            TooLong => return refused("regex_search field \"pattern\" is too complex; split it into simpler searches")
+        }
+    }
+    var glob: Option<Glob> = None
+    if call.include is Some(include) {
+        glob = Some(glob_of(include) else {
+            return refused("regex_search field \"include\" must be at most {MOST_GLOB_BYTES} bytes")
+        })
+    }
+    var matcher = Matcher {}
+    var scan = Scan { fold_case: call.fold_case, keep: if call.mode is Matches { call.offset +| call.limit } else { 0 } }
+    var notes: String = ""
+    if is_folder(start) {
+        let listing = list_files(start, context.home, ListOptions {})
+        notes = listing.notes()
+        for path in listing.files {
+            let whole = joined(start, path)
+            let shown = shown_path(root, whole)
+            if glob is Some(wanted) {
+                let included = if wanted.has_slash { wanted.matches_path(shown) } else { wanted.matches_name(last_part(path)) }
+                if !included { continue }
+            }
+            scan.file(regex, mut matcher, whole, shown)
+        }
+    } else {
+        scan.file(regex, mut matcher, start, shown_path(root, start))
+    }
+    done("{rendered(call, scan)}{notes}")
+}
+
+fn rendered(call: Call, scan: Scan) -> String
+    needs Alloc
+{
+    let named = terminal_safe(call.pattern)
+    var out: String = ""
+    match call.mode {
+        Count => out.push_str("[regex] {scan.total} matches in {scan.files.len} files for {named} ({scan.searched} files searched)\n")
+        Files => {
+            let total = scan.files.len
+            let from = min(call.offset, total)
+            let to = min(from + call.limit, total)
+            if total == 0 {
+                out.push_str("[regex] no files match {named} ({scan.searched} files searched)\n")
+            } else {
+                out.push_str("[regex] {total} files match {named}{if from > 0 || to < total { " (paged)" } else { "" }}\n")
+            }
+            for i in from..to { out.push_str(" - {terminal_safe(scan.files[i])}\n") }
+            if to < total { out.push_str("... more files available; use offset {to} to continue\n") }
+        }
+        Matches => {
+            let from = min(call.offset, scan.hits.len)
+            let to = min(from + call.limit, scan.hits.len)
+            if scan.total == 0 {
+                out.push_str("[regex] no matches for {named} ({scan.searched} files searched)\n")
+            } else if from == 0 && to == scan.total {
+                out.push_str("[regex] {scan.total} matches for {named}\n")
+            } else {
+                out.push_str("[regex] {scan.total} matches for {named} (showing {from + 1}-{to})\n")
+            }
+            for i in from..to {
+                let hit = scan.hits[i]
+                out.push_str(" - {terminal_safe(hit.path)}:{hit.number}: ")
+                put_clipped(mut out, hit.line, MOST_LINE)
+            }
+            if to < scan.total { out.push_str("... more matches available; use offset {to} to continue\n") }
+        }
+    }
+    if scan.large > 0 { out.push_str("... skipped {scan.large} file{plural(scan.large)} over 2 MiB\n") }
+    if scan.binary > 0 { out.push_str("... skipped {scan.binary} binary or non-UTF-8 file{plural(scan.binary)}\n") }
+    out
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs, Env
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "a pattern is lowered but keeps its escapes" {
+    expect lowered_pattern("Foo\\D[A-Z]\\W") == "foo\\D[a-z]\\W".bytes()
+}
+
+test "matches are found, filtered and paged" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "src/a.zig", "fn readAlloc() void \{\}\nfn write() void \{\}\r\nfn openAlloc() void \{\}\n")?
+        put(root, "src/b.ts", "// TODO: fix\nconst x = 1;\n")?
+        put(root, "notes.md", "todo later\n")?
+        expect said(root, r#"{"pattern":"fn \\w+Alloc\\("}"#) == "[regex] 2 matches for fn \\w+Alloc\\(\n - src/a.zig:1: fn readAlloc() void \{\}\n - src/a.zig:3: fn openAlloc() void \{\}\n"
+        expect said(root, r#"{"pattern":"^(//\\s*)?TODO","case_insensitive":true,"mode":"files_with_matches"}"#) == "[regex] 2 files match ^(//\\s*)?TODO\n - notes.md\n - src/b.ts\n"
+        expect said(root, r#"{"pattern":"TODO","include":"*.ts","mode":"count"}"#) == "[regex] 1 matches in 1 files for TODO (1 files searched)\n"
+        expect said(root, r#"{"pattern":"^fn","path":"src/a.zig","head_limit":1,"offset":1}"#) == "[regex] 3 matches for ^fn (showing 2-2)\n - src/a.zig:2: fn write() void \{\}\n... more matches available; use offset 2 to continue\n"
+        put(root, "big.txt", "a".repeat(MOST_FILE_BYTES + 1))?
+        expect said(root, r#"{"pattern":"a+"}"#).ends_with("... skipped 1 file over 2 MiB\n")
+    })?
+}
+
+test "patterns that are not supported are explained" {
+    expect said("/nowhere", r#"{"pattern":"a{2}"}"#).contains("bounds are not supported")
+    expect said("/nowhere", r#"{"pattern":""}"#) == "! regex_search field \"pattern\" must not be empty"
+    expect said("/nowhere", r#"{"pattern":"a","head_limit":-1}"#) == "! regex_search field \"head_limit\" must not be negative"
+}

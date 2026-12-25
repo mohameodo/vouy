@@ -1,0 +1,114 @@
+use core.conversation.{FinishReason, Item, ModelRequest, Picture, StreamEvent, TokenUsage, ToolCall, ToolDefinition}
+
+pub struct Seen {
+    pub kinds: String = ""
+    pub text: String = ""
+    pub reasoning: String = ""
+    pub started: String = ""
+    pub calls: Vec<ToolCall> = []
+    pub ended: usize = 0
+    pub replay: Option<String> = None
+    pub served: Option<String> = None
+    pub generation: Option<String> = None
+    pub usage: TokenUsage = TokenUsage {}
+    pub reason: Option<FinishReason> = None
+    pub failure: Option<String> = None
+    pub failure_code: Option<String> = None
+    pub retryable: bool = false
+}
+
+impl Seen {
+    pub fn add(mut self, move events: Vec<StreamEvent>)
+        needs Alloc
+    {
+        for event in move events {
+            match move event {
+                Served { model, generation } => {
+                    self.served = move model
+                    self.generation = move generation
+                }
+                Text(text) => {
+                    self.kinds.push_str("text;")
+                    self.text.push_str(text)
+                }
+                Reasoning(text) => {
+                    self.kinds.push_str(if text.len == 0 { "think;" } else { "thought;" })
+                    self.reasoning.push_str(text)
+                }
+                Replay(text) => self.replay = Some(move text)
+                CallStarted { index, id, name } => {
+                    self.started.push_str("{index}:{id}:{name};")
+                    let call = ToolCall { move id, move name, arguments: "" }
+                    if index as usize < self.calls.len { self.calls[index as usize] = move call } else { self.calls.push(move call) }
+                }
+                CallArguments { index, text } => self.calls[index as usize].arguments.push_str(text)
+                CallEnded { .. } => self.ended += 1
+                Usage(usage) => self.usage = usage
+                Finished(reason) => self.reason = Some(move reason)
+                Failed { code, message, retryable } => {
+                    self.failure = Some(move message)
+                    self.failure_code = move code
+                    self.retryable = retryable
+                }
+            }
+        }
+    }
+
+    pub fn ids(self) -> String
+        needs Alloc
+    {
+        var out: String = ""
+        for call in self.calls { out.push_str("{call.id};") }
+        out
+    }
+}
+
+pub fn user(text: str) -> Item
+    needs Alloc
+{
+    User { text: text.to_string(), pictures: [] }
+}
+
+pub fn system(text: str) -> Item
+    needs Alloc
+{
+    System { text: text.to_string() }
+}
+
+pub fn assistant(text: str, replay: Option<str> = None) -> Item
+    needs Alloc
+{
+    Item.Assistant { text: text.to_string(), replay: if replay is Some(value) { Some(value.to_string()) } else { None } }
+}
+
+pub fn call(id: str, name: str, arguments: str) -> Item
+    needs Alloc
+{
+    Call(ToolCall { id: id.to_string(), name: name.to_string(), arguments: arguments.to_string() })
+}
+
+pub fn result(id: str, name: str, text: str) -> Item
+    needs Alloc
+{
+    Result { call_id: id.to_string(), name: name.to_string(), text: text.to_string(), failed: false, pictures: [] }
+}
+
+pub fn request_of(move items: Vec<Item>) -> ModelRequest
+    needs Alloc
+{
+    ModelRequest { model: "claude-local", items: move items, tools: [] }
+}
+
+pub fn with_tools(move items: Vec<Item>) -> ModelRequest
+    needs Alloc
+{
+    let read = ToolDefinition { name: "read_file", description: "Read a file.", schema: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"# }
+    let shell = ToolDefinition { name: "shell", description: "Run a command.", schema: r#"{"type":"object","properties":{"request":{"type":"object"}}}"# }
+    ModelRequest { model: "claude-local", items: move items, tools: [move read, move shell] }
+}
+
+pub fn pixel() -> Picture
+    needs Alloc
+{
+    Picture { media_type: "image/png", base64: "aGVsbG8" }
+}

@@ -1,0 +1,511 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use json.tree.{quoted, read_tree}
+use skills.catalog.{Candidate, load, open_plain, read_identity}
+use skills.escape.scalar
+use skills.frontmatter.{Metadata, name_fault}
+use std.os.{File, FileKind, Info, IoError}
+use std.path.{file_name, is_absolute, join, parent}
+use std.process.Environment
+use std.task.Cancelled
+use std.time.{millis, seconds}
+
+@derive(Clone, Debug, Eq)
+pub enum InstallError {
+    InvalidSkillInstallSource
+    ConflictingSkillInstallFilter
+    SkillInstallFailed
+    SkillInstallLockBusy
+    SkillInstallRollbackFailed
+    SkillInstallTransactionCollision
+    InvalidSkillsDirectory
+    InvalidSkillName
+    FileNotFound
+    AccessDenied
+    NotDir
+    NoSpaceLeft
+    InputOutput
+    Cancelled
+}
+
+impl From<IoError> for InstallError {
+    fn from(move e: IoError) -> InstallError {
+        match e {
+            NotFound => FileNotFound
+            PermissionDenied => AccessDenied
+            NotADirectory => NotDir
+            AlreadyExists => NotDir
+            NoSpace => NoSpaceLeft
+            _ => InputOutput
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+struct Wanted {
+    source: String
+    filter: Option<String> = None
+}
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "install_skill",
+        description: "Install a skill into vouy's skill storage when the user asks. Pass the source as given; vouy checks it.",
+        schema: r#"{"type":"object","properties":{"source":{"type":"string","description":"GitHub repo, local path, skills.vo.uy URL, owner/repo@skill, or an `npx skills add` command."},"skill":{"type":"string","description":"Which skill to install from a source that has several."}},"required":["source"]}"#,
+        title: "Installing skill",
+        kind: "other",
+    }
+}
+
+fn read_arguments(arguments: str) -> Wanted
+    needs Alloc
+    fails String
+{
+    let tree = read_tree(arguments) else { fail "install_skill arguments must be valid JSON".to_string() }
+    if !tree.is_object() { fail "install_skill arguments must be an object".to_string() }
+    let given = tree.get("source") else { fail "install_skill field \"source\" is required".to_string() }
+    let source = given.text() else { fail "install_skill field \"source\" must be a string".to_string() }
+    let filter = match tree.get("skill") {
+        None => None
+        Some(value) => {
+            let name = value.text() else { fail "install_skill field \"skill\" must be a string".to_string() }
+            Some(name.to_string())
+        }
+    }
+    Wanted { source: source.to_string(), move filter }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc
+{
+    let detail = match try read_arguments(arguments) {
+        Ok(wanted) => wanted.source.clone()
+        Err(_) => ""
+    }
+    Named { tool: "install_skill", move detail }
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Io, Proc, Clock, Rand
+    fails Cancelled
+{
+    let wanted = read_arguments(arguments) catch { why => return refused(why) }
+    match try install(join(context.data_folder, "skills"), wanted.source, wanted.filter) {
+        Ok(names) => done(result_text(wanted.source, names))
+        Err(Cancelled) => fail Cancelled
+        Err(cause) => refused("install_skill failed: {cause:?}")
+    }
+}
+
+pub fn looks_like_install(command: str) -> bool {
+    let text = trim_edges(command)
+    (text.starts_with("npx ") || text.starts_with("bunx ")) && text.contains("skills add")
+}
+
+pub fn run_command(context: ToolContext, command: str) -> ToolOutput
+    needs Alloc, Fs, Io, Proc, Clock, Rand
+    fails Cancelled
+{
+    match try install(join(context.data_folder, "skills"), command, None) {
+        Ok(names) => done(result_text(command, names))
+        Err(Cancelled) => fail Cancelled
+        Err(cause) => refused("\{\"error\":\{\"type\":\"tool_execution_failed\",\"tool_name\":\"shell\",\"message\":\"Tool execution failed\",\"details\":\{\"error\":\"{cause:?}\"\}\}\}")
+    }
+}
+
+fn result_text(source: str, names: [String]) -> String
+    needs Alloc
+{
+    if names.is_empty() { return "No matching skills were installed into vouy from {scalar(source)}." }
+    var out: String = "Installed {names.len} skill(s) into vouy.\n"
+    for name in names { out.push_str("- {scalar(name)}\n") }
+    out
+}
+
+fn trim_edges(text: str) -> str {
+    text.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+}
+
+fn read_command(text: str) -> Option<Wanted>
+    needs Alloc
+{
+    if !looks_like_install(text) { return None }
+    var source: Option<String> = None
+    var filter: Option<String> = None
+    var takes_filter = false
+    for word in text.words() {
+        if takes_filter {
+            filter = Some(word.to_string())
+            takes_filter = false
+            continue
+        }
+        if ["npx", "bunx", "skills", "add"].contains(word) { continue }
+        if word == "--skill" {
+            takes_filter = true
+            continue
+        }
+        if word.strip_prefix("--skill=") is Some(name) {
+            filter = Some(name.to_string())
+            continue
+        }
+        if word.starts_with("-") || source is Some(_) { continue }
+        source = Some(word.to_string())
+    }
+    if takes_filter { return None }
+    Some(Wanted { source: (move source)?, move filter })
+}
+
+fn read_inline(text: str) -> Wanted
+    needs Alloc
+{
+    let site = "skills.vo.uy/"
+    if text.find(site) is Some(at) {
+        let rest = text[at + site.len..]
+        let parts: Vec<str> = rest.split("/").filter(|part| !part.is_empty()).collect()
+        if parts.len >= 2 {
+            return Wanted { source: "{parts[0]}/{parts[1]}", filter: match parts.at(2) { Some(name) => Some(name.to_string()), None => None } }
+        }
+    }
+    for start in ["http://", "https://", "git@", "/", "./", "../", "~/"] {
+        if text.starts_with(start) { return Wanted { source: text.to_string() } }
+    }
+    if text.rfind("@") is Some(at) && at + 1 < text.len && text[..at].rfind("/").or(0) > 0 {
+        return Wanted { source: text[..at].to_string(), filter: Some(text[at + 1..].to_string()) }
+    }
+    Wanted { source: text.to_string() }
+}
+
+fn understand(raw: str, asked: Option<String>) -> Wanted
+    needs Alloc
+    fails InstallError
+{
+    let text = trim_edges(raw)
+    if text.is_empty() { fail InvalidSkillInstallSource }
+    let command = read_command(text) else { Wanted { source: text.to_string() } }
+    let inner = read_inline(command.source)
+    var filter: Option<String> = None
+    for one in [command.filter.clone(), inner.filter.clone(), asked.clone()] {
+        let name = one.clone().or("")
+        if name.is_empty() { continue }
+        if filter is Some(before) && before != name { fail ConflictingSkillInstallFilter }
+        filter = Some(name.to_string())
+    }
+    Wanted { source: inner.source.clone(), move filter }
+}
+
+pub fn install(skills_folder: str, raw: str, asked: Option<String>) -> Vec<String>
+    needs Alloc, Fs, Io, Proc, Clock, Rand
+    fails InstallError
+{
+    let wanted = understand(raw, asked)?
+    if (try Fs.real_path(wanted.source)) is Ok(real) && Fs.is_dir(real) {
+        let folder = if is_absolute(wanted.source) { wanted.source.clone() } else { real.clone() }
+        return install_folder(skills_folder, folder, file_name(folder).or(""), wanted.filter)?
+    }
+    Fs.create_dirs(skills_folder)?
+    let place = Fs.create_temporary_dir("vouy-skill-install")?
+    defer remove_tree(place)
+    let copy = join(place, "source")
+    clone_repository(clone_address(wanted.source), copy)?
+    install_folder(skills_folder, copy, repository_name(wanted.source), wanted.filter)?
+}
+
+fn remove_tree(path: str)
+    needs Alloc, Fs
+{
+    let _ = try Fs.remove_all(path)
+}
+
+fn clone_address(source: str) -> String
+    needs Alloc
+{
+    if source.starts_with("http") || source.starts_with("git@") { return source.to_string() }
+    "https://github.com/{source}.git"
+}
+
+fn repository_name(source: str) -> str {
+    let name = source[source.rfind("/").map(|at| at + 1).or(0)..]
+    name.strip_suffix(".git").or(name)
+}
+
+fn clone_repository(address: str, folder: str)
+    needs Alloc, Io, Proc
+    fails InstallError
+{
+    var child = Proc.start(["git", "clone", "--depth", "1", "--", address, folder], input: Nothing, out: Nothing, err: Nothing, environment: With([("GIT_TERMINAL_PROMPT", "0")]), group: Own)?
+    loop {
+        let ended = Proc.wait_within(mut child, millis(10)) else { None }
+        if ended is Some(ending) {
+            Proc.leave(move child)
+            if !ending.is_good() { fail SkillInstallFailed }
+            return
+        }
+        if (try Io.sleep(millis(40))) is Err(_) {
+            let _ = Proc.stop(move child, seconds(1))
+            fail Cancelled
+        }
+    }
+}
+
+fn metadata_of(folder: str, fallback: str) -> Option<Metadata>
+    needs Alloc, Fs
+{
+    let found = open_plain(folder, "SKILL.md") else { return None }
+    let Candidate { folder: _, file, info } = move found
+    defer Fs.close(move file)
+    let metadata = read_identity(file, info, fallback) else { return None }
+    Some(metadata.clone())
+}
+
+fn install_folder(skills_folder: str, source: str, fallback: str, filter: Option<String>) -> Vec<String>
+    needs Alloc, Fs, Io, Clock, Rand
+    fails InstallError
+{
+    Fs.create_dirs(skills_folder)?
+    var installed: Vec<String> = []
+    if name_fault(fallback.bytes()) is None { install_one(skills_folder, source, fallback, filter, mut installed)? }
+    install_below(skills_folder, source, filter, 0, mut installed)?
+    installed
+}
+
+fn install_one(skills_folder: str, folder: str, name: str, filter: Option<String>, mut installed: Vec<String>)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails InstallError
+{
+    let metadata = metadata_of(folder, name) else { return }
+    if filter is Some(wanted) && wanted != name && wanted != metadata.name { return }
+    copy_skill(folder, skills_folder, name)?
+    installed.push(metadata.name.clone())
+}
+
+const MOST_DEPTH: usize = 128
+
+fn install_below(skills_folder: str, folder: str, filter: Option<String>, depth: usize, mut installed: Vec<String>)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails InstallError
+{
+    if depth > MOST_DEPTH { return }
+    if (try Io.share()) is Err(_) { fail Cancelled }
+    for name in folders_in(folder)? {
+        let below = join(folder, name)
+        if !name.starts_with(".") && name_fault(name.bytes()) is None { install_one(skills_folder, below, name, filter, mut installed)? }
+        install_below(skills_folder, below, filter, depth + 1, mut installed)?
+    }
+}
+
+fn folders_in(folder: str) -> Vec<String>
+    needs Alloc, Fs
+    fails InstallError
+{
+    var names: Vec<String> = []
+    for entry in Fs.entries_raw(folder.bytes())? {
+        if entry.kind != Directory { continue }
+        if str.from_utf8(entry.name) is Some(name) { names.push(name.to_string()) }
+    }
+    names.sort()
+    names
+}
+
+fn copy_tree(from: str, to: str, depth: usize)
+    needs Alloc, Fs
+    fails InstallError
+{
+    if depth > MOST_DEPTH { fail InputOutput }
+    Fs.create_dirs(to)?
+    for entry in Fs.entries_raw(from.bytes())? {
+        let name = str.from_utf8(entry.name) else { continue }
+        if name.starts_with(".git") { continue }
+        let (source, target) = (join(from, name), join(to, name))
+        match entry.kind {
+            Directory => copy_tree(source, target, depth + 1)?
+            Regular => Fs.copy(source, target)?
+            _ => {}
+        }
+    }
+}
+
+fn new_transaction(skills_folder: str) -> String
+    needs Alloc, Fs, Rand
+    fails InstallError
+{
+    for _ in 0..8 {
+        let root = "{skills_folder}/.skill-install-{Rand.next():016x}{Rand.next():016x}"
+        match try Fs.create_dir(root) {
+            Ok(_) => { return root.to_string() }
+            Err(AlreadyExists) => {}
+            Err(e) => fail InstallError.from(e)
+        }
+    }
+    fail SkillInstallTransactionCollision
+}
+
+fn take_lock(skills_folder: str, name: str) -> File
+    needs Alloc, Fs, Io, Clock
+    fails InstallError
+{
+    let above = parent(skills_folder) else { fail InvalidSkillsDirectory }
+    let folder = join(above, ".skill-install-locks")
+    match try Fs.create_dir(folder) {
+        Ok(_) => {}
+        Err(AlreadyExists) => {}
+        Err(e) => fail InstallError.from(e)
+    }
+    if Fs.link_info(folder)?.kind != Directory { fail AccessDenied }
+    Fs.set_mode(folder, 0o700)?
+    let path = join(folder, name)
+    if (try Fs.link_info(path)) is Ok(info) && info.kind != FileKind.Regular { fail AccessDenied }
+    let file = Fs.open_with(path, Append, 0o600)?
+    let started = Clock.now()
+    loop {
+        match try Fs.try_lock(file) {
+            Ok(true) => { return file }
+            Ok(false) => {}
+            Err(_) => {
+                Fs.close(move file)
+                fail InputOutput
+            }
+        }
+        if Clock.now() - started > seconds(2) {
+            Fs.close(move file)
+            fail SkillInstallLockBusy
+        }
+        if (try Io.sleep(millis(20))) is Err(_) {
+            Fs.close(move file)
+            fail Cancelled
+        }
+    }
+}
+
+fn copy_skill(from: str, skills_folder: str, name: str)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails InstallError
+{
+    if name_fault(name.bytes()) is Some(_) { fail InvalidSkillName }
+    let target = join(skills_folder, name)
+    let root = new_transaction(skills_folder)?
+    let (staged, backup) = (join(root, "staged"), join(root, "backup"))
+    copy_tree(from, staged, 0) catch {
+        cause => {
+            remove_tree(root)
+            fail cause.clone()
+        }
+    }
+    let lock = take_lock(skills_folder, name) catch {
+        cause => {
+            remove_tree(root)
+            fail cause.clone()
+        }
+    }
+    defer Fs.close(move lock)
+    let had_one = match try Fs.rename(target, backup) {
+        Ok(_) => true
+        Err(NotFound) => false
+        Err(e) => {
+            remove_tree(root)
+            fail InstallError.from(e)
+        }
+    }
+    Fs.rename(staged, target) catch {
+        e => {
+            if had_one && (try Fs.rename(backup, target)) is Err(_) { fail SkillInstallRollbackFailed }
+            remove_tree(root)
+            fail InstallError.from(e)
+        }
+    }
+    remove_tree(root)
+}
+
+fn context_at(base: str) -> ToolContext
+    needs Alloc
+{
+    ToolContext { workspace: base.to_string(), folder: base.to_string(), home: base.to_string(), data_folder: join(base, ".vouy"), session_folder: "", session_id: "", call_id: "" }
+}
+
+fn write_skill(folder: str, text: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.create_dirs(folder)?
+    Fs.write_text(join(folder, "SKILL.md"), text)?
+}
+
+test "sources are understood in every form" {
+    expect understand(" owner/repo ", None)? == Wanted { source: "owner/repo" }
+    expect understand("owner/repo@pick", None)? == Wanted { source: "owner/repo", filter: Some("pick") }
+    expect understand("https://skills.vo.uy/owner/repo/pick", None)? == Wanted { source: "owner/repo", filter: Some("pick") }
+    expect understand("npx skills add owner/repo --skill pick -g -y", None)? == Wanted { source: "owner/repo", filter: Some("pick") }
+    expect understand("bunx skills add owner/repo@pick --skill=pick", Some("pick"))? == Wanted { source: "owner/repo", filter: Some("pick") }
+    expect understand("git@example.com:a/b.git", None)? == Wanted { source: "git@example.com:a/b.git" }
+    expect understand("./a/b@c", None)? == Wanted { source: "./a/b@c" }
+    expect (try understand("owner/repo@one", Some("two"))) is Err(ConflictingSkillInstallFilter)
+    expect (try understand("  ", None)) is Err(InvalidSkillInstallSource)
+    expect looks_like_install(" npx -y skills add a/b") && !looks_like_install("echo npx skills add a/b")
+    expect clone_address("a/b") == "https://github.com/a/b.git" && clone_address("https://x/y") == "https://x/y"
+    expect repository_name("https://x/y.git") == "y" && repository_name("z") == "z"
+}
+
+test "bad arguments are told" {
+    let context = context_at("/none")
+    expect run(context, "\{")?.text == "install_skill arguments must be valid JSON"
+    expect run(context, "[]")?.text == "install_skill arguments must be an object"
+    expect run(context, "\{\}")?.text == "install_skill field \"source\" is required"
+    expect run(context, "\{\"source\":1\}")?.text == "install_skill field \"source\" must be a string"
+    expect run(context, "\{\"source\":\"a\",\"skill\":1\}")?.text == "install_skill field \"skill\" must be a string"
+}
+
+test "a local folder gives its skills, and an older copy is replaced whole" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let source = join(base, "source")
+        write_skill(join(source, "flow"), "---\nname: flow<x>\n---\nNEW")?
+        write_skill(join(source, "deep/other"), "---\nname: other\n---\n")?
+        write_skill(join(source, ".hidden"), "---\nname: hidden\n---\n")?
+        write_skill(join(source, "broken"), "---\ndescription: x\n---\n")?
+        Fs.write_text(join(source, "flow/.gitignore"), "x")?
+        Fs.create_link(join(source, "flow/link"), "/etc/passwd")?
+        Fs.create_dirs(join(source, "flow/part"))?
+        Fs.write_text(join(source, "flow/part/a.md"), "A")?
+        let skills = join(base, ".vouy/skills")
+        write_skill(join(skills, "flow"), "OLD")?
+        Fs.write_text(join(skills, "flow/old.md"), "OLD")?
+        let context = context_at(base)
+        let first = run(context, "\{\"source\":{quoted(source)},\"skill\":\"flow\"\}")?
+        expect first.text == "Installed 1 skill(s) into vouy.\n- flow&lt;x&gt;\n" && !first.failed
+        expect Fs.read_text(join(skills, "flow/SKILL.md"))?.ends_with("NEW")
+        expect Fs.read_text(join(skills, "flow/part/a.md"))? == "A"
+        for gone in ["flow/old.md", "flow/.gitignore", "flow/link"] { expect !Fs.exists(join(skills, gone)) }
+        expect Fs.list(skills)? == ["flow"]
+        expect run(context, "\{\"source\":{quoted(source)}\}")?.text == "Installed 2 skill(s) into vouy.\n- other\n- flow&lt;x&gt;\n"
+        expect run(context, "\{\"source\":{quoted(source)},\"skill\":\"missing\"\}")?.text == "No matching skills were installed into vouy from {source}."
+        expect load("", base, skills).skills.len == 2
+    })?
+}
+
+test "a folder that cannot take skills is an error with its name" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        write_skill(join(base, "source/flow"), "---\nname: flow\n---\n")?
+        Fs.write_text(join(base, ".vouy"), "a file")?
+        let out = run(context_at(base), "\{\"source\":{quoted(join(base, "source"))}\}")?
+        expect out.failed && out.text == "install_skill failed: NotDir"
+    })?
+}
+
+test "a repository is cloned, and a clone that fails is told" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let origin = join(base, "origin")
+        write_skill(join(origin, "flow"), "---\nname: flow\n---\n")?
+        let commands: [[str]; 3] = [["init", "-q"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]]
+        for command in commands {
+            var words: Vec<str> = ["git", "-C", origin.as_str()]
+            for word in command { words.push(word) }
+            expect Proc.run(words)?.code == 0
+        }
+        clone_repository("file://{origin}", join(base, "copy"))?
+        expect install_folder(join(base, ".vouy/skills"), join(base, "copy"), "copy", None)?.len == 1
+        expect (try clone_repository("file://{base}/none", join(base, "other"))) is Err(SkillInstallFailed)
+        expect Fs.list(join(base, ".vouy/skills"))? == ["flow"]
+    })?
+}

@@ -1,0 +1,236 @@
+use config.access.{Access, AccessError, open_access, refuse_token}
+use config.connections.{Auth, Connection, ModelFacts, Protocol, model_id_fault}
+use config.keep.{Shelf, new_shelf}
+use config.tree.{Node, put_string, read_tree}
+use provider.failure.Failure
+use provider.http.{Endpoint, Reply, ask_once}
+use provider.presets.route_name
+use std.address.Address
+use std.net.{Listener, Net}
+use std.os.FakeEnv
+use std.task.Cancelled
+use std.time.{millis, seconds}
+
+const MOST_BYTES: usize = 4194304
+const SHORT_REPLY_MS: i64 = 30000
+const FRESH_MS: i64 = 300000
+const RETRY_MS: i64 = 60000
+
+@derive(Clone, Debug, Eq)
+pub struct ModelInfo {
+    pub id: String
+    pub efforts: Vec<String> = []
+    pub fast: bool = false
+    pub ultrafast: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub enum ModelsTrouble {
+    Cancelled
+    NoCredential { text: String }
+    TimedOut
+    Unreachable
+    Unreadable
+    Refused { status: u16 }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum CredentialKind { SignIn, ApiKey, OidcToken, Other }
+
+impl From<Cancelled> for ModelsTrouble {
+    fn from(move e: Cancelled) -> ModelsTrouble { ModelsTrouble.Cancelled }
+}
+
+pub struct Listing {
+    pub models: Vec<ModelInfo> = []
+    pub trouble: Option<ModelsTrouble> = None
+}
+
+pub fn read_model_ids(body: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    let root = read_tree(body) else { return None }
+    var items = root.items()
+    if root.is_group() {
+        let data = root.get("data") else { return None }
+        if !(data is List(_)) { return None }
+        items = data.items()
+    } else if !(root is List(_)) {
+        return None
+    }
+    var seen: Map<String, bool> = Map.new()
+    var ids: Vec<String> = []
+    for item in items {
+        let named = item.get("id") else { continue }
+        let id = named.text() else { continue }
+        if model_id_fault(id) is Some(_) { continue }
+        if item.get("model_picker_enabled") is Some(shown) && shown.flag() == Some(false) { continue }
+        if seen.contains(id) { continue }
+        seen.insert(id.to_string(), true)
+        ids.push(id.to_string())
+    }
+    Some(move ids)
+}
+
+fn ask_server(connection: Connection, shelf: Shelf, home_folder: str, trust_problem: Option<str>) -> Vec<String>
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails ModelsTrouble
+{
+    let limit = if connection.timeouts.first_response_ms is Some(ms) { ms as i64 } else { SHORT_REPLY_MS }
+    let access = match try open_access(connection, shelf, home_folder, min(limit, SHORT_REPLY_MS)) {
+        Ok(one) => move one
+        Err(Cancelled) => fail ModelsTrouble.Cancelled
+        Err(e) => fail NoCredential { text: "{e}" }
+    }
+    var endpoint = Endpoint { url: connection.models_url(), authorization: access.authorization.clone(), headers: access.headers.clone(), connection: connection.id.clone() }
+    if connection.timeouts.connect_ms is Some(ms) { endpoint.connect_ms = ms as i64 }
+    if trust_problem is Some(text) { endpoint.trust_problem = Some(text.to_string()) }
+    let reply = match try ask_once(endpoint, None, most_bytes: MOST_BYTES, time_ms: limit) {
+        Ok(one) => move one
+        Err(Cancelled) => fail ModelsTrouble.Cancelled
+        Err(failure @ Failure) => {
+            if failure.name == "Timeout" { fail TimedOut }
+            if failure.kind is Dropped || failure.kind is Unreadable || failure.kind is Codec { fail Unreadable }
+            fail Unreachable
+        }
+    }
+    if reply.status == 401 { refuse_token(connection, access, shelf) }
+    if reply.status != 200 { fail Refused { status: reply.status } }
+    read_model_ids(reply.body) else { fail Unreadable }
+}
+
+fn info(connection: Connection, id: str) -> ModelInfo
+    needs Alloc
+{
+    ModelInfo { id: id.to_string(), efforts: connection.effort_names(id) }
+}
+
+pub fn declared_models(connection: Connection) -> Vec<ModelInfo>
+    needs Alloc
+{
+    var out: Vec<ModelInfo> = []
+    for facts in connection.models.iter() { if !facts.id.is_empty() { out.push(info(connection, facts.id)) } }
+    out
+}
+
+fn with_served(connection: Connection, ids: [String]) -> Vec<ModelInfo>
+    needs Alloc
+{
+    var out = declared_models(connection)
+    for id in ids { if connection.declared(id) is None { out.push(info(connection, id)) } }
+    out
+}
+
+pub fn list_models(connection: Connection, shelf: Shelf, home_folder: str, force: bool = false, trust_problem: Option<str> = None) -> Listing
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails Cancelled
+{
+    if !connection.fetch_models { return Listing { models: declared_models(connection) } }
+    let now = Clock.time().seconds * 1000
+    let good: String = "models {connection.binding()}"
+    let bad: String = "no models {connection.binding()}"
+    let held = shelf.get(good)
+    if held is Some(kept) && !force && now >= kept.1 && now - kept.1 < FRESH_MS { return Listing { models: with_served(connection, read_model_ids(kept.0).or([])) } }
+    if shelf.get(bad) is Some(kept) && !force && now >= kept.1 && now - kept.1 < RETRY_MS {
+        let ids = if held is Some(old) { read_model_ids(old.0).or([]) } else { [] }
+        return Listing { models: with_served(connection, ids) }
+    }
+    match try ask_server(connection, shelf, home_folder, trust_problem) {
+        Ok(ids) => {
+            var text: String = "["
+            for (i, id) in ids.iter().enumerate() {
+                text.push_str(if i == 0 { "\{\"id\":" } else { ",\{\"id\":" })
+                put_string(mut text, id)
+                text.push('}')
+            }
+            text.push(']')
+            shelf.put(good, text, now)
+            shelf.drop(bad)
+            Listing { models: with_served(connection, ids) }
+        }
+        Err(Cancelled) => fail Cancelled
+        Err(trouble) => {
+            shelf.put(bad, "", now)
+            let ids = if held is Some(old) { read_model_ids(old.0).or([]) } else { [] }
+            Listing { models: with_served(connection, ids), trouble: Some(trouble.clone()) }
+        }
+    }
+}
+
+pub fn trouble_text(provider: str, trouble: ModelsTrouble, kind: CredentialKind, how_to_sign_in: str = "Sign in again, then switch again.") -> String
+    needs Alloc
+{
+    let name = route_name(provider)
+    let busy = "so vouy could not load its model list. Try again in a moment."
+    match trouble {
+        Cancelled => "Provider switching was cancelled."
+        NoCredential { text } => text.clone()
+        TimedOut | Unreachable => {
+            let host = if provider == "gateway" { "AI Gateway" } else { "the model provider" }
+            "vouy couldn't connect to {host} to load the target provider catalog. Check your network connection or firewall."
+        }
+        Unreadable => "{name} sent a model list vouy could not read. Try again in a moment."
+        Refused { status } => match status {
+            403 => "{name} refused access to its model list (HTTP 403). Check that this account or team can use {name}, then switch again."
+            401 => {
+                let (noun, next) = match kind {
+                    SignIn => ("the sign-in", how_to_sign_in)
+                    ApiKey => ("the API key", "Check the API key, then switch again.")
+                    OidcToken => ("the Woozlit OIDC token", "Get a new Woozlit OIDC token, then switch again.")
+                    Other => ("the credentials", "Check the credentials, then switch again.")
+                }
+                "{name} did not accept {noun} for its model list (HTTP 401). {next}"
+            }
+            429 => "{name} is busy (HTTP 429), {busy}"
+            _ => if status >= 500 && status < 600 { "{name} did not answer (HTTP {status}), {busy}" } else { "{name} refused the model list request (HTTP {status})." }
+        }
+    }
+}
+
+test "a model list is read, whatever else it holds" {
+    let ids = read_model_ids(r#"{"data":[{"id":"one"},{"id":"two"},{"id":"one"},{"id":5},{"x":1},7,{"id":""},{"id":"a","model_picker_enabled":false},{"id":"b","model_picker_enabled":true}]}"#)
+    expect ids == Some(["one", "two", "b"])
+    expect read_model_ids(r#"[{"id":"x"}]"#) == Some(["x"])
+    expect read_model_ids(r#"{"data":[]}"#).unwrap().is_empty()
+    for wrong in ["", "5", r#"{"models":[]}"#, r#"{"data":{}}"#] { expect read_model_ids(wrong) is None }
+}
+
+test "failure texts" {
+    expect trouble_text("gateway", Unreachable, SignIn) == "vouy couldn't connect to AI Gateway to load the target provider catalog. Check your network connection or firewall."
+    expect trouble_text("codex", Refused { status: 401 }, SignIn) == "Codex subscription did not accept the sign-in for its model list (HTTP 401). Sign in again, then switch again."
+    expect trouble_text("mine", Refused { status: 503 }, Other) == "Configured provider did not answer (HTTP 503), so vouy could not load its model list. Try again in a moment."
+    expect trouble_text("google", Refused { status: 404 }, ApiKey) == "Google refused the model list request (HTTP 404)."
+}
+
+fn answer_one(listener: Listener, reply: str) -> String
+    needs Alloc, Net, Io
+{
+    let socket = Net.accept(listener) else { return "" }
+    var block = [0u8; 4096]
+    let count = Net.read(socket, mut block) else { 0 }
+    let _ = try Net.write_all(socket, reply.bytes())
+    Net.close(move socket)
+    str.from_utf8_lossy(block[..count]).to_string()
+}
+
+test "the server's list joins the declared models and is kept" {
+    provide Env = FakeEnv { entries: [("KEY", "k1")] }
+    let shelf = new_shelf()
+    let listener = Net.listen(Address.local(0))?
+    let port = Net.listens_at(listener)?.port
+    let connection = Connection { id: "mine", protocol: ChatCompletions, base_url: "http://127.0.0.1:{port}/v1", auth: Bearer { variable: "KEY" }, fetch_models: true, models: [ModelFacts { id: "own" }] }
+    let body = r#"{"data":[{"id":"own"},{"id":"far"}]}"#
+    let (asked, first) = Io.both(|| answer_one(listener, "HTTP/1.1 200 OK\r\nContent-Length: {body.len}\r\nConnection: close\r\n\r\n{body}"), || try list_models(connection, shelf, "/"))
+    expect asked.starts_with("GET /v1/models HTTP/1.1\r\n")
+    expect asked.contains("Bearer k1")
+    let listing = move first else { panic("cancelled") }
+    expect listing.trouble is None
+    expect listing.models.len == 2 && listing.models[1].id == "far"
+    let again = list_models(connection, shelf, "/")?
+    expect again.models.len == 2 && again.trouble is None
+    let (_, refused) = Io.both(|| answer_one(listener, "HTTP/1.1 401 No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), || try list_models(connection, shelf, "/", force: true))
+    let failed = move refused else { panic("cancelled") }
+    expect failed.trouble == Some(Refused { status: 401 })
+    expect failed.models.len == 2
+    Net.unlisten(move listener)
+}

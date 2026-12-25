@@ -1,0 +1,395 @@
+use acp.client.{Client, Reply}
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use json.tree.{Tree, quoted, read_tree}
+use tools.web.words.{inline_safe, put_safe, terminal_safe, text_as_tree, trimmed}
+
+const INVALID: str = "(ask_user_question: invalid arguments; provide \{questions\})"
+const CANCELLED: str = "(user cancelled the question)"
+pub const NOT_AVAILABLE: str = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)"
+const OLD_PERMISSION: str = "(ask_user_question: permission_request_id is no longer supported; use the safety review advice to choose a different action)"
+const TYPED: str = "__text__:"
+const TAB: usize = 4
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "ask_user_question"
+        description: "Ask the user 1-20 multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an \"Other\" option."
+        schema: r#"{"type":"object","properties":{"questions":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"object","properties":{"question":{"type":"string","description":"Markdown, on one or more lines."},"options":{"type":"array","minItems":2,"maxItems":6,"items":{"type":"object","properties":{"label":{"type":"string","description":"1-5 words of plain text."},"description":{"type":"string","description":"Markdown, on one or more lines."}},"required":["label"]}}},"required":["question","options"]}}},"required":["questions"]}"#
+        title: "Asking"
+        kind: "other"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need { Nothing }
+
+struct Choice {
+    label: String
+    description: String
+}
+
+struct Question {
+    text: String
+    choices: Vec<Choice>
+}
+
+enum QuestionTrouble { Wrong(String) }
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Client
+    fails Cancelled
+{
+    if has_old_permission(arguments) { return refused(OLD_PERMISSION) }
+    let questions = read_questions(arguments) catch { Wrong(text) => return done(text) }
+    var out: String = "["
+    for (i, question) in questions.iter().enumerate() {
+        let reply = match Client.request("session/request_permission", request_of(context, question, i, questions.len)) {
+            Result(text) => text
+            Error(_) => return done(CANCELLED)
+            Full => return refused("ask_user_question failed: PermissionRequestAlreadyPending")
+            Cancelled | Closed => fail Cancelled
+        }
+        let answer = answer_of(reply, question) else { return done(CANCELLED) }
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"question\":{quoted(question.text)},\"answer\":{quoted(answer)}\}")
+    }
+    out.push(']')
+    done(out)
+}
+
+fn has_old_permission(arguments: str) -> bool
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return false }
+    tree.get("permission_request_id") is Some(_)
+}
+
+fn request_of(context: ToolContext, question: Question, index: usize, count: usize) -> String
+    needs Alloc
+{
+    let id: String = "question-{context.call_id}-{index}"
+    var out: String = "\{\"sessionId\":{quoted(context.session_id)},\"toolCall\":\{\"toolCallId\":{quoted(id)},\"title\":{quoted(question.text)},\"kind\":\"other\",\"status\":\"pending\",\"_meta\":\{\"vouy\":\{\"question\":true,\"index\":{index},\"count\":{count}\}\}\},\"options\":["
+    for (i, choice) in question.choices.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"optionId\":\"q{i}\",\"name\":{quoted(choice.label)},\"kind\":\"allow_once\"\}")
+    }
+    out.push_str("]\}")
+    out
+}
+
+fn answer_of(reply: str, question: Question) -> Option<String>
+    needs Alloc
+{
+    let tree = read_tree(reply) else { return None }
+    let outcome = tree.get("outcome")?
+    if outcome.text_at("outcome") != Some("selected") { return None }
+    let id = outcome.text_at("optionId")?
+    if id.strip_prefix(TYPED) is Some(typed) { return Some(typed.to_string()) }
+    if id.strip_prefix("q") is Some(number) {
+        if number.to_usize() is Some(at) { if at < question.choices.len { return Some(question.choices[at].label.clone()) } }
+    }
+    Some(id.to_string())
+}
+
+pub enum ParentQuestion {
+    Ask { message: String }
+    Answer(ToolOutput)
+}
+
+pub fn for_parent(arguments: str) -> ParentQuestion
+    needs Alloc
+{
+    if has_old_permission(arguments) { return Answer(refused(OLD_PERMISSION)) }
+    let questions = read_questions(arguments) catch { Wrong(text) => return Answer(done(text)) }
+    var out: String = if questions.len == 1 { "I have a question for you. vouy sends it to you instead of the user.\n" } else { "I have questions for you. vouy sends them to you instead of the user.\n" }
+    for (i, question) in questions.iter().enumerate() {
+        out.push_str("\n{i + 1}. {question.text}\n")
+        for choice in question.choices {
+            out.push_str("   - {choice.label}")
+            if choice.description.len > 0 { out.push_str(": {choice.description}") }
+            out.push('\n')
+        }
+    }
+    out.push_str("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.")
+    Ask { message: move out }
+}
+
+pub fn sent_to_parent() -> ToolOutput
+    needs Alloc
+{
+    done("vouy sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.")
+}
+
+pub fn not_sent_to_parent(why: str) -> ToolOutput
+    needs Alloc
+{
+    done("vouy could not send your question to your parent: {why} Decide from your task, or end your turn with the question as your report.")
+}
+
+fn list_of(value: Tree) -> Option<Tree>
+    needs Alloc
+{
+    if value.is_list() { return Some(value.clone()) }
+    let inner = text_as_tree(value)?
+    if inner.is_list() { Some(move inner) } else { None }
+}
+
+fn wrong(question: usize, option: usize, reason: str) -> QuestionTrouble
+    needs Alloc
+{
+    if option > 0 { return Wrong("(ask_user_question: question {question}, option {option}: {reason})") }
+    Wrong("(ask_user_question: question {question}: {reason})")
+}
+
+fn read_questions(arguments: str) -> Vec<Question>
+    needs Alloc
+    fails QuestionTrouble
+{
+    let tree = read_tree(arguments) else { fail Wrong(INVALID.to_string()) }
+    if !tree.is_object() { fail Wrong(INVALID.to_string()) }
+    let given = tree.get("questions") else { fail Wrong("(ask_user_question: missing required array \"questions\")") }
+    let list = list_of(given) else { fail Wrong("(ask_user_question: \"questions\" must be an array)") }
+    let items = list.items()
+    if items.len < 1 || items.len > 20 { fail Wrong("(ask_user_question: provide 1 to 20 questions)") }
+    var questions: Vec<Question> = []
+    for (i, item) in items.iter().enumerate() { questions.push(read_question(item, i + 1)?) }
+    questions
+}
+
+fn read_question(item: Tree, number: usize) -> Question
+    needs Alloc
+    fails QuestionTrouble
+{
+    if !item.is_object() { fail wrong(number, 0, "must be an object with a \"question\" and \"options\"") }
+    let given = item.get("question") else { fail wrong(number, 0, "requires a \"question\" string") }
+    let raw = given.text() else { fail wrong(number, 0, "\"question\" must be a string") }
+    let text = trimmed(raw)
+    if text.len == 0 { fail wrong(number, 0, "question text must not be empty") }
+    let options = item.get("options") else { fail wrong(number, 0, "requires an \"options\" array") }
+    let list = list_of(options) else { fail wrong(number, 0, "\"options\" must be an array") }
+    let items = list.items()
+    if items.len < 2 || items.len > 6 { fail wrong(number, 0, "provide 2 to 6 options") }
+    var choices: Vec<Choice> = []
+    var has_other = false
+    for (i, option) in items.iter().enumerate() {
+        let at = i + 1
+        if !option.is_object() { fail wrong(number, at, "must be an object with a \"label\"") }
+        let named = option.get("label") else { fail wrong(number, at, "requires a \"label\" string") }
+        let raw_label = named.text() else { fail wrong(number, at, "\"label\" must be a string") }
+        let plain = trimmed(raw_label)
+        if plain.len == 0 { fail wrong(number, at, "label must not be empty") }
+        let label = if terminal_safe(plain) == plain { plain.to_string() } else { inline_safe(plain) }
+        let repeats = "label repeats an earlier option; labels must be unique within a question"
+        if label.eq_ignore_case("other") {
+            if has_other { fail wrong(number, at, repeats) }
+            has_other = true
+            continue
+        }
+        if choices.iter().any(|c| c.label.eq_ignore_case(label)) { fail wrong(number, at, repeats) }
+        choices.push(Choice { move label, description: described(option.text_at("description").or("")) })
+    }
+    Question { text: lines_of(text), move choices }
+}
+
+fn lines_of(text: str) -> String
+    needs Alloc
+{
+    let even = text.replace("\r\n", "\n").replace("\r", "\n")
+    var out: String = ""
+    for (i, line) in even.split('\n').enumerate() {
+        if i > 0 { out.push('\n') }
+        put_line(mut out, line)
+    }
+    out
+}
+
+fn described(text: str) -> String
+    needs Alloc
+{
+    let even = trimmed(text).replace("\r", "\n")
+    var out: String = ""
+    for raw in even.split('\n') {
+        var line = raw
+        while line.ends_with(" ") || line.ends_with("\t") { line = line[..line.len - 1] }
+        if line.len == 0 { continue }
+        if out.len > 0 { out.push('\n') }
+        put_line(mut out, line)
+    }
+    out
+}
+
+fn put_line(mut out: String, line: str)
+    needs Alloc
+{
+    var column = 0usize
+    for (i, piece) in line.split('\t').enumerate() {
+        if i > 0 {
+            let spaces = TAB - column % TAB
+            for _ in 0..spaces { out.push(' ') }
+            column += spaces
+        }
+        let start = out.len
+        put_safe(mut out, piece, false)
+        for c in out[start..].chars() { column += cells(c) }
+    }
+}
+
+fn cells(c: char) -> usize {
+    let n = c as u32
+    if n >= 0x300 && n <= 0x36F { return 0 }
+    let wide = (n >= 0x1100 && n <= 0x115F) || (n >= 0x2E80 && n <= 0xA4CF) || (n >= 0xAC00 && n <= 0xD7A3) || (n >= 0xF900 && n <= 0xFAFF)
+        || (n >= 0xFE30 && n <= 0xFE6F) || (n >= 0xFF00 && n <= 0xFF60) || (n >= 0xFFE0 && n <= 0xFFE6)
+        || (n >= 0x1F300 && n <= 0x1F64F) || (n >= 0x1F900 && n <= 0x1F9FF) || (n >= 0x20000 && n <= 0x3FFFD)
+    if wide { 2 } else { 1 }
+}
+
+struct FakeApp { replies: [str] }
+
+impl Client for FakeApp {
+    fn request(self, method: str, params: str) -> Reply
+        needs Alloc
+    {
+        if method != "session/request_permission" { return Error("no such method".to_string()) }
+        for (i, reply) in self.replies.iter().enumerate() {
+            if !params.contains("\"index\":{i},") { continue }
+            return if reply == "cancel" { Reply.Cancelled } else if reply == "error" { Error("bad".to_string()) } else { Result(reply.to_string()) }
+        }
+        Closed
+    }
+    fn notify(self, method: str, params: str) {}
+    fn update(self, session: str, update: str) {}
+    fn wants_notices(self) -> bool { false }
+}
+
+fn sample_context() -> ToolContext
+    needs Alloc
+{
+    ToolContext { workspace: "/w", folder: "/w", home: "/h", data_folder: "/h/.vouy", session_folder: "", session_id: "chat", call_id: "c7" }
+}
+
+fn asked_with(arguments: str, replies: [str]) -> ToolOutput
+    needs Alloc
+    fails Cancelled
+{
+    provide Client = FakeApp { replies }
+    run(sample_context(), arguments)?
+}
+
+fn picked(id: str) -> String
+    needs Alloc
+{
+    "\{\"outcome\":\{\"outcome\":\"selected\",\"optionId\":{quoted(id)}\}\}"
+}
+
+const TWO: str = r#"{"questions":[{"question":" First? ","options":[{"label":" Yes ","description":" Go ahead "},{"label":"No","description":3},{"label":" other "}]},{"question":"Second?","options":[{"label":"Other"},{"label":"Keep"}]}]}"#
+
+test "each question reaches the app and the answers come back in order" {
+    let output = asked_with(TWO, [picked("q0"), picked("__text__:my \"own\"")])?
+    expect output.text == r#"[{"question":"First?","answer":"Yes"},{"question":"Second?","answer":"my \"own\""}]"# && !output.failed
+    let questions = read_questions(TWO)?
+    expect request_of(sample_context(), questions[0], 0, 2) == r#"{"sessionId":"chat","toolCall":{"toolCallId":"question-c7-0","title":"First?","kind":"other","status":"pending","_meta":{"vouy":{"question":true,"index":0,"count":2}}},"options":[{"optionId":"q0","name":"Yes","kind":"allow_once"},{"optionId":"q1","name":"No","kind":"allow_once"}]}"#
+    expect request_of(sample_context(), questions[1], 1, 2).contains(r#""options":[{"optionId":"q0","name":"Keep","kind":"allow_once"}]"#)
+    expect asked_with(TWO, [picked("q9"), picked("q0")])?.text.contains(r#""answer":"q9""#)
+}
+
+test "a question that is not answered is cancelled" {
+    expect asked_with(TWO, [r#"{"outcome":{"outcome":"cancelled"}}"#])?.text == CANCELLED
+    expect asked_with(TWO, [picked("q0"), "\{\}"])?.text == CANCELLED
+    expect asked_with(TWO, ["error"])?.text == CANCELLED
+    expect try asked_with(TWO, [picked("q0"), "cancel"]) is Err(_)
+    expect try asked_with(TWO, []) is Err(_)
+}
+
+fn refusal(arguments: str) -> String
+    needs Alloc
+{
+    match try read_questions(arguments) {
+        Ok(_) => "accepted"
+        Err(Wrong(text)) => text.replace("(ask_user_question: ", "").trim_matches(|c| c == ')').to_string()
+    }
+}
+
+fn one(body: str) -> String
+    needs Alloc
+{
+    "\{\"questions\":[{body}]\}"
+}
+
+test "each thing wrong is named with its place" {
+    expect asked_with("not-json", [])?.text == INVALID
+    expect asked_with("[]", [])?.text == INVALID
+    expect asked_with(r#"{"permission_request_id":"x"}"#, [])?.failed
+    expect refusal("\{\}") == "missing required array \"questions\""
+    expect refusal(r#"{"questions":{}}"#) == "\"questions\" must be an array"
+    expect refusal(r#"{"questions":"{}"}"#) == "\"questions\" must be an array"
+    expect refusal(one("")) == "provide 1 to 20 questions"
+    expect refusal(one("1")) == "question 1: must be an object with a \"question\" and \"options\""
+    expect refusal(one("\{\}")) == "question 1: requires a \"question\" string"
+    expect refusal(one(r#"{"question":1}"#)) == "question 1: \"question\" must be a string"
+    expect refusal(one(r#"{"question":"  ","options":[]}"#)) == "question 1: question text must not be empty"
+    expect refusal(one(r#"{"question":"Q?"}"#)) == "question 1: requires an \"options\" array"
+    expect refusal(one(r#"{"question":"Q?","options":1}"#)) == "question 1: \"options\" must be an array"
+    expect refusal(one(r#"{"question":"Q?","options":[]}"#)) == "question 1: provide 2 to 6 options"
+    expect refusal(one(r#"{"question":"Q?","options":[1,2]}"#)) == "question 1, option 1: must be an object with a \"label\""
+    expect refusal(one(r#"{"question":"Q?","options":[{},{}]}"#)) == "question 1, option 1: requires a \"label\" string"
+    expect refusal(one(r#"{"question":"Q?","options":[{"label":1},{}]}"#)) == "question 1, option 1: \"label\" must be a string"
+    expect refusal(one(r#"{"question":"Q?","options":[{"label":""},{}]}"#)) == "question 1, option 1: label must not be empty"
+    expect refusal(one(r#"{"question":"Q?","options":[{"label":"Yes"},{"label":" yes "}]}"#)) == "question 1, option 2: label repeats an earlier option; labels must be unique within a question"
+    expect refusal(one(r#"{"question":"Q?","options":[{"label":"Other"},{"label":"other"}]}"#)) == "question 1, option 2: label repeats an earlier option; labels must be unique within a question"
+    let good = r#"{"question":"Q?","options":[{"label":"Yes"},{"label":"No"}]}"#
+    expect refusal(one("{good},{good},\{\"question\":\"Q?\",\"options\":[\{\"label\":\"Yes\"\}]\}")) == "question 3: provide 2 to 6 options"
+    var many: String = good.to_string()
+    for _ in 0..19 { many.push_str(",{good}") }
+    expect refusal(one(many)) == "accepted"
+    expect refusal(one("{many},{good}")) == "provide 1 to 20 questions"
+}
+
+fn with_options(text: str) -> String
+    needs Alloc
+{
+    one("\{\"question\":\"Choose?\",\"options\":{quoted(text)}\}")
+}
+
+test "lists may be JSON in a text, but only once" {
+    let options = r#"[{"label":" Yes "},{"label":"No"}]"#
+    expect refusal(with_options(options)) == "accepted"
+    let whole: String = "[\{\"question\":\"Choose?\",\"options\":{quoted(options)}\}]"
+    expect refusal("\{\"questions\":{quoted(whole)}\}") == "accepted"
+    let deep: String = "{"[".repeat(300)}{"]".repeat(300)}"
+    for text in ["not json", "\{\}", "2", "null", "", quoted(options).as_str(), deep.as_str()] {
+        expect refusal(with_options(text)) == "question 1: \"options\" must be an array"
+    }
+    expect refusal(with_options("[]")) == "question 1: provide 2 to 6 options"
+}
+
+fn first_of(question: str, label: str, description: str) -> (String, String, String)
+    needs Alloc
+    fails QuestionTrouble
+{
+    let list = read_questions(one("\{\"question\":{quoted(question)},\"options\":[\{\"label\":{quoted(label)},\"description\":{quoted(description)}\},\{\"label\":\"zz\"\}]\}"))?
+    (list[0].text.clone(), list[0].choices[0].label.clone(), list[0].choices[0].description.clone())
+}
+
+test "lines stay and control characters become text" {
+    let (q, l, d) = first_of("\n  Two ways:\r\n\r\n- **online**\r- `offline`\n\n```sh\n\tgo\n```\n\nWhich?  \n", "Online\nnow", " No downtime.\n \t\n  Takes two\thours. \rSlow writes.\r\n")?
+    expect q == "Two ways:\n\n- **online**\n- `offline`\n\n```sh\n    go\n```\n\nWhich?"
+    expect l == "Online now"
+    expect d == "No downtime.\n  Takes two hours.\nSlow writes."
+    let (q2, l2, d2) = first_of("First \u{1b}[2J line\nSecond \u{1b}]0;title\u{7} line\u{8}", "\u{1b}[31mRed", "Clear \u{1b}[2J\nscroll")?
+    expect q2 == "First \\x1b[2J line\nSecond \\x1b]0;title\\x07 line\\x08"
+    expect l2 == "\\x1b[31mRed" && d2 == "Clear \\x1b[2J\nscroll"
+    let (q3, l3, _) = first_of("Pay \u{202e}eteled\u{202c} now?\nSecond\u{2028}line with zero\u{200b}width and\u{feff} a mark", "Ok\u{202e}", "")?
+    expect q3 == "Pay \\u\{202e\}eteled\\u\{202c\} now?\nSecond\\u\{2028\}line with zero\\u\{200b\}width and\\u\{feff\} a mark"
+    expect l3 == "Ok\\u\{202e\}"
+    let (q4, l4, d4) = first_of("a\tb\n- item\n\t- nested\n\t\treturn\n| x\ty |\n\u{65e5}\u{672c}\t\u{8a9e}\n[^n]: A\tB\tC", "Go\tnow", "run\u{7}\tnow\n- one\n\t- two\n\t\t\n[^d]: A\tB")?
+    expect q4 == "a   b\n- item\n    - nested\n        return\n| x y |\n\u{65e5}\u{672c}    \u{8a9e}\n[^n]: A B   C"
+    expect l4 == "Go now" && d4 == "run\\x07 now\n- one\n    - two\n[^d]: A B"
+}
+
+test "a subagent asks its parent" {
+    let asked = for_parent(r#"{"questions":[{"question":"What should I inspect?","options":[{"label":"The open file","description":"Name it."},{"label":"The workspace"}]}]}"#)
+    expect asked is Ask { message } && message.starts_with("I have a question for you. vouy sends it to you instead of the user.\n\n1. What should I inspect?\n   - The open file: Name it.\n   - The workspace\n\nAnswer with the subagent tool: action \"message\" to me")
+    expect for_parent(one("1")) is Answer(output) && output.text.contains("question 1: must be an object")
+    expect not_sent_to_parent("this run has no way to reach it.").text == "vouy could not send your question to your parent: this run has no way to reach it. Decide from your task, or end your turn with the question as your report."
+}

@@ -1,0 +1,104 @@
+use acp.cell.Cell
+use agent.compaction_records.{RecordId, RecordTrouble, Records, parse_id}
+use agent.talk.Talk
+use json.tree.{quoted, read_tree}
+use session.store.Session
+
+
+pub struct TalkRecords { pub talk: view Cell<Talk> }
+
+pub fn file_id(name: str) -> Option<RecordId> { parse_id(name.strip_prefix("compacted-")?.strip_suffix(".txt")?) }
+
+fn put(mut talk: Talk, name: str, content: str) -> bool
+    needs Alloc, Fs, Rand
+{
+    let Some(mut session) = talk.session else { return false }
+    let hash = session.put_blob(content.bytes()) else { return false }
+    if talk.records.iter_mut().find(|r| r.0 == name) is Some(mut old) {
+        old.1 = move hash
+    } else {
+        talk.records.push((name.to_string(), move hash))
+    }
+    talk.records_new = true
+    true
+}
+
+pub fn read_saved(talk: Talk, name: str) -> Option<String>
+    needs Alloc, Fs
+{
+    let found = talk.records.iter().find(|r| r.0 == name)?
+    let session = talk.session.as_view()?
+    let bytes = session.read_blob(found.1)?
+    Some(str.from_utf8(bytes)?.to_string())
+}
+
+pub service RecordShelf {
+    fn keep(name: str, content: str) -> bool
+}
+
+pub struct TalkShelf { pub talk: view Cell<Talk> }
+
+impl RecordShelf for TalkShelf {
+    fn keep(self, name: str, content: str) -> bool
+        needs Alloc, Fs, Rand, Io
+    {
+        self.talk.with(|mut t| put(mut t, name, content))
+    }
+}
+
+impl Records for TalkRecords {
+    fn write(self, name: str, content: str)
+        needs Alloc, RecordShelf
+        fails RecordTrouble
+    {
+        let _ = file_id(name) else { fail Unsaved }
+        if !RecordShelf.keep(name, content) { fail Unsaved }
+    }
+    fn names(self) -> Vec<String>
+        needs Alloc, Io
+        fails RecordTrouble
+    {
+        self.talk.look(|t| {
+            var out: Vec<String> = []
+            for r in t.records { out.push(r.0.clone()) }
+            out
+        })
+    }
+    fn read(self, name: str, most: usize) -> String
+        needs Alloc, Fs, Io
+        fails RecordTrouble
+    {
+        let text = self.talk.look(|t| read_saved(t, name)) else { fail Missing }
+        if text.len > most { fail Missing }
+        text
+    }
+}
+
+pub fn note_records(mut talk: Talk)
+    needs Alloc, Fs, Rand, Io, Clock
+{
+    if !talk.records_new { return }
+    var rows: Vec<String> = []
+    for r in talk.records { rows.push("{quoted(r.0)}:{quoted(r.1)}") }
+    if talk.session is Some(mut session) {
+        let map = session.put_blob("\{{rows.join(",")}\}".bytes()) else { return }
+        session.set("compaction_records", "\{\"map\":\"{map}\"\}") else { return }
+        talk.records_new = false
+    }
+}
+
+pub fn saved_records(session: Session) -> Vec<(String, String)>
+    needs Alloc, Fs
+{
+    var out: Vec<(String, String)> = []
+    let setting = session.setting("compaction_records") else { return out }
+    let named = read_tree(setting) else { return out }
+    let hash = named.text_at("map") else { return out }
+    let bytes = session.read_blob(hash) else { return out }
+    let text = str.from_utf8(bytes) else { return out }
+    let map = read_tree(text) else { return out }
+    if map is Members(fields) {
+        for one in fields { if one.value.text() is Some(own) { out.push((one.name.clone(), own.to_string())) } }
+    }
+    out
+}

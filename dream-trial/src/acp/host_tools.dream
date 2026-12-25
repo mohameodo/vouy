@@ -1,0 +1,181 @@
+use acp.client.{Client, Reply}
+use core.toolkit.{ToolOutput, ToolPicture}
+use json.tree.{Tree, quoted, read_tree}
+
+const MOST_NAME: usize = 64
+const MOST_DESCRIPTION: usize = 64 * 1024
+const MOST_SCHEMA: usize = 64 * 1024
+const MOST_FRAME: usize = 8 * 1024 * 1024
+const KINDS: [str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+pub enum HostToolError { Bad }
+
+@derive(Clone)
+pub struct HostTool {
+    pub name: String
+    pub description: String
+    pub schema: String
+    pub approval: Option<Tree>
+    pub idempotent: bool
+    pub writes: bool
+}
+
+fn good_name(name: str) -> bool {
+    name.len > 0 && name.len <= MOST_NAME && name.bytes().iter().all(|c| {
+        let letter = c | 32
+        letter >= b'a' && letter <= b'z' || c >= b'0' && c <= b'9' || c == b'_' || c == b'-'
+    })
+}
+
+fn flag(tool: Tree, name: str) -> Option<bool>
+    fails HostToolError
+{
+    let value = tool.get(name) else { return None }
+    match value {
+        Truth(b) => Some(b)
+        _ => fail Bad
+    }
+}
+
+fn check_approval(value: Tree)
+    fails HostToolError
+{
+    if !value.is_object() { fail Bad }
+    for entry in value.members() {
+        let level = entry.value.text() else { fail Bad }
+        if level != "none" && level != "ask" && level != "review" { fail Bad }
+    }
+}
+
+pub fn read_host_tools(list: Tree) -> Vec<HostTool>
+    needs Alloc
+    fails HostToolError
+{
+    if !list.is_list() { fail Bad }
+    var tools: Vec<HostTool> = []
+    for entry in list.items() {
+        if !entry.is_object() { fail Bad }
+        if flag(entry, "providerExecuted")?.or(false) { fail Bad }
+        let name = entry.text_at("name") else { fail Bad }
+        if !good_name(name) || tools.iter().any(|t| t.name == name) { fail Bad }
+        let description = entry.text_at("description") else { fail Bad }
+        let schema = entry.get("inputSchema") else { fail Bad }
+        let idempotent = flag(entry, "idempotent")?.or(false)
+        let writes = flag(entry, "writes")?.or(!idempotent)
+        let approval = entry.get("approval")
+        if approval is Some(value) { check_approval(value)? }
+        if !schema.is_object() || description.len > MOST_DESCRIPTION { fail Bad }
+        let text = schema.compact()
+        if text.len > MOST_SCHEMA { fail Bad }
+        let kept: Option<Tree> = match approval { Some(value) => Some(value.clone()), None => None }
+        tools.push(HostTool { name: name.to_string(), description: description.to_string(), schema: move text, approval: move kept, idempotent, writes })
+    }
+    move tools
+}
+
+pub enum HostAnswer {
+    Answered(ToolOutput)
+    Stopped
+}
+
+fn failed(text: str) -> HostAnswer
+    needs Alloc
+{
+    Answered(ToolOutput { text: text.to_string(), failed: true })
+}
+
+fn rich(content: str, most: usize, bad: bool) -> HostAnswer
+    needs Alloc
+{
+    if content.len > MOST_FRAME { return failed("Host image result exceeded its bounded frame limit") }
+    let tree = read_tree(content) else { return failed("Host tool returned invalid image content") }
+    if !tree.is_object() { return failed("Host tool returned invalid image content") }
+    if tree.get("text") is None { return failed("Host image result requires text") }
+    let images = tree.get("images") else { return failed("Host image result requires images") }
+    let text = tree.text_at("text") else { return failed("Host tool returned invalid image content") }
+    if !images.is_list() { return failed("Host tool returned invalid image content") }
+    var pictures: Vec<ToolPicture> = []
+    for image in images.items() {
+        let data = image.text_at("data") else { return failed("Host tool image could not be used: InvalidImage") }
+        let media = image.text_at("mimeType") else { return failed("Host tool image could not be used: InvalidImage") }
+        if !KINDS.iter().any(|k| k == media) { continue }
+        pictures.push(ToolPicture { media_type: media.to_string(), base64: data.to_string() })
+    }
+    let head = if pictures.len < images.items().len { "[Unsupported tool images were omitted.]\n" } else { "" }
+    if head.len + text.len > most { return failed("Host tool result exceeded the configured limit") }
+    Answered(ToolOutput { text: "{head}{text}", failed: bad, move pictures })
+}
+
+pub fn call_host_tool(session: str, name: str, call_id: str, arguments: str, most: usize) -> HostAnswer
+    needs Alloc, Client
+{
+    let input = read_tree(arguments) else { return failed("Host tool request failed") }
+    let reply = Client.request("libvouy/tool_call", "\{\"sessionId\":{quoted(session)},\"name\":{quoted(name)},\"toolCallId\":{quoted(call_id)},\"input\":{input.compact()}\}")
+    let text = match move reply {
+        Reply.Result(text) => text
+        Reply.Error(_) => return failed("Host tool failed")
+        Reply.Cancelled => return Stopped
+        Reply.Closed => return Stopped
+        Reply.Full => return failed("Host tool request limit reached")
+    }
+    let result = read_tree(text) else { return failed("Host tool returned an invalid result") }
+    if !result.is_object() { return failed("Host tool returned an invalid result") }
+    if result.get("content") is None { return failed("Host tool returned an invalid result") }
+    let content = result.text_at("content") else { return failed("Host tool result exceeded the configured limit") }
+    let bad = result.truth_at("isError").or(false)
+    if result.text_at("contentType") is Some(kind) && kind == "rich" { return rich(content, most, bad) }
+    if content.len > most { return failed("Host tool result exceeded the configured limit") }
+    Answered(ToolOutput { text: content.to_string(), failed: bad })
+}
+
+struct Fixed { reply: str, bad: bool }
+
+impl Client for Fixed {
+    fn request(self, method: str, params: str) -> Reply
+        needs Alloc
+    {
+        if self.bad { Reply.Error("x".to_string()) } else { Reply.Result(self.reply.to_string()) }
+    }
+    fn notify(self, method: str, params: str) {}
+    fn update(self, session: str, update: str) {}
+    fn wants_notices(self) -> bool { true }
+}
+
+test "host tools are checked" {
+    let good = read_tree(r#"[{"name":"a-b_1","description":"d","inputSchema":{"type":"object"},"approval":{"*":"none","x":"review"}},{"name":"b","description":"","inputSchema":{},"idempotent":true}]"#)?
+    let tools = read_host_tools(good)?
+    expect tools.len == 2 && tools[0].writes && !tools[1].writes
+    for bad in [
+        r#"{}"#,
+        r#"[7]"#,
+        r#"[{"name":"a b","description":"d","inputSchema":{}}]"#,
+        r#"[{"name":"a","inputSchema":{}}]"#,
+        r#"[{"name":"a","description":"d","inputSchema":[]}]"#,
+        r#"[{"name":"a","description":"d","inputSchema":{},"approval":{"*":"maybe"}}]"#,
+        r#"[{"name":"a","description":"d","inputSchema":{},"writes":1}]"#,
+        r#"[{"name":"a","description":"d","inputSchema":{}},{"name":"a","description":"d","inputSchema":{}}]"#,
+    ] {
+        expect try read_host_tools(read_tree(bad)?) is Err(_)
+    }
+}
+
+fn outcome(reply: str, bad: bool = false) -> String
+    needs Alloc
+{
+    provide Client = Fixed { reply, bad }
+    match call_host_tool("s", "t", "c", "\{\}", 10) {
+        Answered(out) => "{out.failed} {out.text}"
+        Stopped => "stopped"
+    }
+}
+
+test "answers of the host are read with care" {
+    expect outcome(r#"{"content":"hi"}"#) == "false hi"
+    expect outcome(r#"{"content":"hi","isError":true}"#) == "true hi"
+    expect outcome(r#"{"content":7}"#) == "true Host tool result exceeded the configured limit"
+    expect outcome(r#"{"content":"01234567890"}"#) == "true Host tool result exceeded the configured limit"
+    expect outcome(r#"[]"#) == "true Host tool returned an invalid result"
+    expect outcome("", true) == "true Host tool failed"
+    expect outcome(r#"{"content":"{\"text\":\"ok\",\"images\":[]}","contentType":"rich"}"#) == "false ok"
+    expect outcome(r#"{"content":"[]","contentType":"rich"}"#) == "true Host tool returned invalid image content"
+}

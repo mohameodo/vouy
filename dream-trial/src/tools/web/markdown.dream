@@ -1,0 +1,365 @@
+use tools.web.words.{find_from, is_space, is_word, lower}
+
+pub fn to_markdown(html: str, most: usize) -> String
+    needs Alloc
+{
+    var page = Page { most }
+    page.read(html.bytes())
+    String.from_utf8_lossy(move page.out)
+}
+
+struct Page {
+    most: usize
+    out: Vec<u8> = []
+    title: Vec<u8> = []
+    link_text: Vec<u8> = []
+    link: Option<Vec<u8>> = None
+    hidden: usize = 0
+    in_title: bool = false
+    fenced: usize = 0
+    in_cell: bool = false
+    after_space: bool = true
+}
+
+const HIDDEN: [str; 7] = ["script", "style", "head", "noscript", "template", "svg", "canvas"]
+const BLOCKS: [str; 10] = ["p", "div", "section", "article", "main", "header", "footer", "blockquote", "ul", "ol"]
+
+impl Page {
+    fn read(mut self, html: [u8])
+        needs Alloc
+    {
+        var at = 0usize
+        while at < html.len && !self.is_full() {
+            if html[at] != b'<' {
+                let next = find_from(html, at, b'<').or(html.len)
+                self.text(html[at..next])
+                at = next
+                continue
+            }
+            if html[at..].starts_with(b"<!--") {
+                let Some(end) = html[at + 4..].find_bytes(b"-->") else { break }
+                at += end + 7
+                continue
+            }
+            let Some(end) = find_from(html, at, b'>') else {
+                self.text(html[at..])
+                break
+            }
+            self.tag(html[at + 1..end])
+            at = end + 1
+        }
+        self.cut_space()
+        self.put_title_first()
+        self.cut_space()
+        if self.out.len > 0 { self.byte(b'\n') }
+    }
+
+    fn tag(mut self, raw: [u8])
+        needs Alloc
+    {
+        var tag = trim(raw)
+        if tag.len == 0 || tag[0] == b'!' || tag[0] == b'?' { return }
+        let closing = tag[0] == b'/'
+        if closing { tag = trim(tag[1..]) }
+        let closes_itself = tag.len > 0 && tag[tag.len - 1] == b'/'
+        if closes_itself { tag = trim_end(tag[..tag.len - 1]) }
+        var name_end = 0usize
+        while name_end < tag.len && is_word(tag[name_end]) { name_end += 1 }
+        if name_end == 0 { return }
+        var lowered: String = ""
+        for b in tag[..name_end.min(32)] { lowered.push_byte(lower(b)) }
+        let name = lowered.as_str()
+        let attributes = tag[name_end..]
+        if name == "title" {
+            if closing { self.in_title = false } else if !closes_itself && self.title.len == 0 { self.in_title = true }
+            return
+        }
+        if HIDDEN.contains(name) {
+            if closing { self.hidden = self.hidden -| 1 } else if !closes_itself { self.hidden += 1 }
+            return
+        }
+        if self.hidden > 0 { return }
+        if name.len == 2 && name[0] == b'h' && name[1] >= b'1' && name[1] <= b'6' {
+            self.block()
+            if !closing {
+                for _ in b'0'..name[1] { self.byte(b'#') }
+                self.byte(b' ')
+            }
+            return
+        }
+        if BLOCKS.contains(name) { self.block(); return }
+        match name {
+            "br" => self.line()
+            "li" => {
+                self.block()
+                if !closing { self.put(b"- ") }
+            }
+            "a" => {
+                if closing {
+                    self.end_link()
+                } else if self.link is None {
+                    self.link = attribute(attributes, "href")
+                    self.link_text.clear()
+                }
+            }
+            "code" => if self.fenced == 0 { self.byte(b'`') }
+            "pre" => {
+                if closing {
+                    self.fenced = self.fenced -| 1
+                    self.cut_space()
+                    self.put(b"\n```")
+                    self.block()
+                } else {
+                    self.block()
+                    self.put(b"```\n")
+                    self.fenced += 1
+                }
+            }
+            "tr" => {
+                if closing {
+                    self.end_cell()
+                    self.byte(b'|')
+                }
+                self.block()
+            }
+            "th" | "td" => {
+                if closing {
+                    self.end_cell()
+                } else {
+                    self.put(b"| ")
+                    self.in_cell = true
+                }
+            }
+            "img" => if !closing { if attribute(attributes, "alt") is Some(alt) { self.text(alt) } }
+            _ => {}
+        }
+    }
+
+    fn end_cell(mut self)
+        needs Alloc
+    {
+        if self.in_cell { self.byte(b' '); self.in_cell = false }
+    }
+
+    fn text(mut self, raw: [u8])
+        needs Alloc
+    {
+        if self.in_title { self.title_text(raw); return }
+        if self.hidden > 0 { return }
+        var at = 0usize
+        while at < raw.len && !self.is_full() {
+            if raw[at] == b'&' {
+                if entity_end(raw, at) is Some(end) {
+                    self.put(entity(raw[at..end]))
+                    at = end
+                    continue
+                }
+            }
+            let b = raw[at]
+            at += 1
+            if self.fenced > 0 || !is_space(b) { self.byte(b) } else if !self.after_space { self.byte(b' ') }
+        }
+    }
+
+    fn title_text(mut self, raw: [u8])
+        needs Alloc
+    {
+        var at = 0usize
+        while at < raw.len && self.title.len < self.most {
+            var end = at + 1
+            var piece = raw[at..end].to_vec()
+            if raw[at] == b'&' {
+                if entity_end(raw, at) is Some(stop) {
+                    end = stop
+                    piece = entity(raw[at..end])
+                }
+            }
+            for b in piece {
+                if self.title.len >= self.most { break }
+                if !is_space(b) { self.title.push(b) } else if self.title.len > 0 && self.title[self.title.len - 1] != b' ' { self.title.push(b' ') }
+            }
+            at = end
+        }
+    }
+
+    fn block(mut self)
+        needs Alloc
+    {
+        self.cut_blanks()
+        if self.out.len == 0 || self.out.ends_with(b"\n\n") { return }
+        if self.out.ends_with(b"\n") { self.byte(b'\n') } else { self.put(b"\n\n") }
+    }
+
+    fn line(mut self)
+        needs Alloc
+    {
+        self.cut_blanks()
+        if self.out.len > 0 && !self.out.ends_with(b"\n") { self.byte(b'\n') }
+    }
+
+    fn end_link(mut self)
+        needs Alloc
+    {
+        let Some(link) = self.link.take() else { return }
+        let words = trim(self.link_text).to_vec()
+        self.link_text.clear()
+        if words.len == 0 { return }
+        self.byte(b'[')
+        self.put(words)
+        self.put(b"](")
+        self.put(link)
+        self.byte(b')')
+    }
+
+    fn byte(mut self, b: u8)
+        needs Alloc
+    {
+        self.put([b])
+    }
+
+    fn put(mut self, bytes: [u8])
+        needs Alloc
+    {
+        if bytes.len == 0 || self.is_full() { return }
+        let taken = bytes[..bytes.len.min(self.most - self.out.len)]
+        if self.link is Some(_) && self.fenced == 0 { self.link_text.extend(taken) } else { self.out.extend(taken) }
+        self.after_space = is_space(taken[taken.len - 1])
+    }
+
+    fn is_full(self) -> bool { self.out.len >= self.most }
+
+    fn cut_space(mut self) {
+        while self.out.len > 0 && is_space(self.out[self.out.len - 1]) { self.out.pop() }
+        self.after_space = true
+    }
+
+    fn cut_blanks(mut self) {
+        while self.out.ends_with(b" ") || self.out.ends_with(b"\t") { self.out.pop() }
+        self.after_space = self.out.len == 0 || is_space(self.out[self.out.len - 1])
+    }
+
+    fn put_title_first(mut self)
+        needs Alloc
+    {
+        let title = trim(self.title).to_vec()
+        if title.len == 0 || self.most == 0 { return }
+        var whole = b"# ".to_vec()
+        whole.extend(title)
+        if self.out.len > 0 {
+            whole.extend(b"\n\n")
+            whole.extend(self.out)
+        }
+        whole.truncate(self.most)
+        self.out = move whole
+    }
+}
+
+fn trim_end(bytes: [u8]) -> [u8] {
+    var end = bytes.len
+    while end > 0 && is_space(bytes[end - 1]) { end -= 1 }
+    bytes[..end]
+}
+
+fn trim(bytes: [u8]) -> [u8] {
+    var from = 0usize
+    while from < bytes.len && is_space(bytes[from]) { from += 1 }
+    trim_end(bytes[from..])
+}
+
+fn attribute(text: [u8], wanted: str) -> Option<Vec<u8>>
+    needs Alloc
+{
+    var at = 0usize
+    while at < text.len {
+        while at < text.len && is_space(text[at]) { at += 1 }
+        let name_from = at
+        while at < text.len && (is_word(text[at]) || text[at] == b'-' || text[at] == b'_') { at += 1 }
+        if at == name_from { at += 1; continue }
+        let name = text[name_from..at]
+        while at < text.len && is_space(text[at]) { at += 1 }
+        if at >= text.len || text[at] != b'=' { continue }
+        at += 1
+        while at < text.len && is_space(text[at]) { at += 1 }
+        if at >= text.len { return None }
+        var from = at
+        if text[at] == b'"' || text[at] == b'\'' {
+            from = at + 1
+            at = find_from(text, from, text[at]).or(text.len)
+        } else {
+            while at < text.len && !is_space(text[at]) { at += 1 }
+        }
+        let value = text[from..at]
+        if at < text.len && (text[at] == b'"' || text[at] == b'\'') { at += 1 }
+        if !name.eq_ignore_case(wanted.bytes()) { continue }
+        var plain = Page { most: value.len + 16 }
+        plain.text(value)
+        return Some(move plain.out)
+    }
+    None
+}
+
+fn entity_end(raw: [u8], at: usize) -> Option<usize> {
+    let end = find_from(raw[..raw.len.min(at + 32)], at, b';')?
+    Some(end + 1)
+}
+
+fn entity(whole: [u8]) -> Vec<u8>
+    needs Alloc
+{
+    let name = whole[1..whole.len - 1]
+    if numbered(name) is Some(c) { let text: String = "{c}"; return text.bytes().to_vec() }
+    for (known, text) in NAMES { if name == known.bytes() { return text.bytes().to_vec() } }
+    whole.to_vec()
+}
+
+fn numbered(name: [u8]) -> Option<char> {
+    if name.len < 2 || name[0] != b'#' { return None }
+    let text = str.from_utf8(name[1..])?
+    let n: u32 = if name.len > 2 && lower(name[1]) == b'x' { text[1..].to_int(16)? } else { text.to_u32()? }
+    if n == 0 { return None }
+    char.from_u32(n)
+}
+
+const NAMES: [(str, str); 30] = [
+    ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", " "), ("copy", "©"), ("reg", "®"),
+    ("trade", "™"), ("mdash", "—"), ("ndash", "–"), ("hellip", "…"), ("lsquo", "‘"), ("rsquo", "’"), ("ldquo", "“"),
+    ("rdquo", "”"), ("laquo", "«"), ("raquo", "»"), ("times", "×"), ("divide", "÷"), ("bull", "•"), ("middot", "·"),
+    ("sect", "§"), ("para", "¶"), ("deg", "°"), ("plusmn", "±"), ("euro", "€"), ("pound", "£"), ("yen", "¥"), ("cent", "¢")
+]
+
+test "a page becomes Markdown" {
+    let html = r##"<!doctype html>
+<html>
+<head><title>Ignored</title><style>.x{}</style><script>alert(1)</script></head>
+<body>
+<h1>Release &amp; Notes</h1>
+<p>Hello <a href="/docs">docs</a> and <code>vouy ask</code>.</p>
+<ul><li>One</li><li>Two&nbsp;items</li></ul>
+<pre><code>const x = 1 &lt; 2;</code></pre>
+<table><tr><th>Name</th><th>Value</th></tr><tr><td>A</td><td>42</td></tr></table>
+<img src="x.png" alt="diagram">
+<p>&#169; &#x00AE; &unknown;</p>
+</body></html>"##
+    expect to_markdown(html, 4096)
+        == "# Ignored\n\n# Release & Notes\n\nHello [docs](/docs) and `vouy ask`.\n\n- One\n\n- Two items\n\n```\nconst x = 1 < 2;\n```\n\n| Name | Value |\n\n| A | 42 |\n\ndiagram\n\n© ® &unknown;\n"
+}
+
+test "a title shows its entities" {
+    expect to_markdown("<html><head><title>News &amp; Updates &mdash; Site</title></head><body><p>Body</p></body></html>", 4096)
+        == "# News & Updates — Site\n\nBody\n"
+}
+
+test "broken HTML stays within the limit" {
+    let made = to_markdown("<div><span>unclosed &amp; text ".repeat(2048), 1024)
+    expect made.len <= 1024
+    expect made.contains("unclosed & text")
+    expect to_markdown("a <b", 100) == "a <b\n"
+    expect to_markdown("a<!-- never closed", 100) == "a\n"
+    expect to_markdown("", 100) == ""
+}
+
+test "any bytes are read without stopping"(html: [u8], most: u16) {
+    let text = str.from_utf8_lossy(html)
+    let made = to_markdown(text, most as usize)
+    expect made.len <= most as usize * 3 + 3
+}

@@ -1,0 +1,45 @@
+pub struct Shown {
+    pub text: String
+    pub whole: bool
+}
+
+fn is_hidden(code: u32) -> bool {
+    code < 0x20 || code >= 0x7f && code <= 0x9f || code == 0xad || code == 0x061c || code == 0x180e || code >= 0x200b && code <= 0x200f || code >= 0x2028 && code <= 0x202e
+        || code >= 0x2060 && code <= 0x206f || code == 0xfeff || code >= 0xe0000 && code <= 0xe007f || code >= 0xe0100 && code <= 0xe01ef
+}
+
+pub fn safe_text(raw: str, most: usize) -> Shown
+    needs Alloc
+{
+    var out = String.new()
+    var keep = 0usize
+    let limit = if most > 3 { most - 3 } else { 0 }
+    for c in raw.chars() {
+        let code = c as u32
+        if is_hidden(code) {
+            if code < 0x80 { out.push_str("\\x{code:02x}") } else { out.push_str("\\u\{{code:04x}\}") }
+        } else { out.push(c) }
+        if out.len > most {
+            out.truncate(keep)
+            out.push_str(if most >= 3 { "..." } else { "" })
+            return Shown { text: move out, whole: false }
+        }
+        if out.len <= limit { keep = out.len }
+    }
+    Shown { text: move out, whole: true }
+}
+
+test "text for a card shows what it hides" {
+    expect safe_text("a\nb\x1b[0m\x7f", 100).text == "a\\x0ab\\x1b[0m\\x7f"
+    expect safe_text("a\u{202e}b\u{200b}\u{9b}\u{e0041}", 100).text == "a\\u\{202e\}b\\u\{200b\}\\u\{009b\}\\u\{e0041\}"
+    expect safe_text("Grüße 你好", 100).text == "Grüße 你好"
+    expect safe_text("abcdefghij", 10).text == "abcdefghij" && safe_text("abcdefghijk", 10).text == "abcdefg..."
+    expect safe_text("你你你你", 10).text == "你你..." && !safe_text("你你你你", 10).whole
+    expect safe_text("abc", 2).text == ""
+}
+
+test "safe text never panics and keeps its limit"(raw: str, most: u16) {
+    let limit = most as usize
+    let shown = safe_text(raw, limit)
+    expect shown.text.len <= limit && !shown.text.contains("\n")
+}

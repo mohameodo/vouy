@@ -1,0 +1,139 @@
+use std.json.Json
+
+fn span_tokens(bytes: u64) -> u64 { bytes / 4 + (if bytes % 4 == 0 { 0 } else { 1 }) }
+
+fn is_blank(byte: u8) -> bool { byte == b' ' || (byte >= 9 && byte <= 13) }
+
+@derive(Clone, Debug, Eq)
+pub struct Estimator {
+    pub settled: u64 = 0
+    pub open_bytes: u64 = 0
+}
+
+impl Estimator {
+    pub fn consume(mut self, text: str) {
+        for byte in text.bytes() {
+            if is_blank(byte) {
+                self.settled = self.settled +| span_tokens(self.open_bytes)
+                self.open_bytes = 0
+            } else {
+                self.open_bytes = self.open_bytes +| 1
+            }
+        }
+    }
+
+    pub fn total(self) -> u64 { self.settled +| span_tokens(self.open_bytes) }
+}
+
+pub fn text_tokens(text: str) -> u64 {
+    var estimator = Estimator {}
+    estimator.consume(text)
+    estimator.total()
+}
+
+pub fn texts_tokens(texts: [str]) -> u64 {
+    var estimator = Estimator {}
+    for text in texts {
+        estimator.consume(text)
+        estimator.consume(" ")
+    }
+    estimator.total()
+}
+
+@derive(Clone, Debug, Eq, Json)
+pub struct RequestCost {
+    pub bytes: u64 = 0
+    pub text_tokens: u64 = 0
+    pub tokens: u64 = 0
+    pub pictures: String = ""
+}
+
+pub fn measure(body: str) -> RequestCost {
+    let tokens = text_tokens(body)
+    RequestCost { bytes: body.len as u64, text_tokens: tokens, tokens }
+}
+
+pub fn measure_with_pictures(body: str, payloads: [str], identity: str) -> RequestCost
+    needs Alloc
+{
+    var estimator = Estimator {}
+    var rest = body
+    for payload in payloads {
+        if payload.is_empty() { continue }
+        if rest.split_once(payload) is Some((before, after)) {
+            estimator.consume(before)
+            rest = after
+        }
+    }
+    estimator.consume(rest)
+    let tokens = estimator.total()
+    RequestCost { bytes: body.len as u64, text_tokens: tokens, tokens, pictures: identity.to_string() }
+}
+
+fn scaled(value: u64, times: u64, by: u64) -> u64 {
+    if by == 0 { return value }
+    let whole = (value / by).checked_mul(times) else { return u64.MAX }
+    let product = (value % by).checked_mul(times) else { return u64.MAX }
+    whole +| (product / by +| (if product % by == 0 { 0 } else { 1 }))
+}
+
+pub fn calibrate(cost: RequestCost, before: RequestCost, exact: u64) -> RequestCost
+    needs Alloc
+{
+    var result = cost.clone()
+    if before.bytes == 0 || exact == 0 || cost.pictures != before.pictures { return result }
+    if cost.pictures.is_empty() {
+        result.tokens = scaled(cost.bytes, exact, before.bytes).max(1)
+    } else {
+        let moved = if cost.text_tokens >= before.text_tokens {
+            exact +| (cost.text_tokens - before.text_tokens)
+        } else {
+            exact -| (before.text_tokens - cost.text_tokens)
+        }
+        result.tokens = moved.max(cost.text_tokens)
+    }
+    result
+}
+
+test "words are counted by their bytes" {
+    expect text_tokens("") == 0
+    expect text_tokens("a") == 1
+    expect text_tokens("abcd") == 1
+    expect text_tokens("abcde fg\n") == 3
+    expect text_tokens("   ") == 0
+}
+
+test "the parts of a stream do not change the count"(text: str, at: usize) {
+    var cut = at % (text.len + 1)
+    while !text.is_boundary(cut) { cut -= 1 }
+    var estimator = Estimator {}
+    estimator.consume(text[..cut])
+    estimator.consume(text[cut..])
+    expect estimator.total() == text_tokens(text)
+}
+
+test "provider usage corrects an estimate downward" {
+    let cost = RequestCost { bytes: 34210, text_tokens: 8892, tokens: 8892 }
+    let calibrated = calibrate(cost, cost, 6030)
+    expect calibrated.tokens == 6030
+    expect calibrated.text_tokens == 8892
+}
+
+test "usage of other pictures is not applied" {
+    let cost = RequestCost { bytes: 100, text_tokens: 20, tokens: 20, pictures: "a" }
+    let other = RequestCost { bytes: 100, text_tokens: 20, tokens: 20, pictures: "b" }
+    expect calibrate(cost, other, 900).tokens == 20
+    expect calibrate(RequestCost { bytes: 120, text_tokens: 25, tokens: 25, pictures: "b" }, other, 900).tokens == 905
+}
+
+test "picture data is not counted as text" {
+    let cost = measure_with_pictures("ab AAAAAAAAAAAAAAAA cd", ["AAAAAAAAAAAAAAAA"], "x")
+    expect cost.text_tokens == 2
+    expect cost.bytes == 22
+}
+
+test "a calibration never overflows" {
+    let small = RequestCost { bytes: 3, text_tokens: 1, tokens: 1 }
+    let huge = RequestCost { bytes: u64.MAX, text_tokens: 1, tokens: 1 }
+    expect calibrate(huge, small, u64.MAX).tokens == u64.MAX
+}

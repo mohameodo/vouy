@@ -1,0 +1,463 @@
+use json.tree.{Member, Tree, read_tree}
+
+const MOST_BYTES: usize = 1024 * 1024
+const MOST_DEPTH: usize = 64
+const ROUNDS: usize = 2
+const WRAPPERS: [str] = ["arguments", "args", "input", "parameters", "params", "tool_input"]
+const COMMENTS: [str] = ["description", "explanation", "reason", "rationale", "purpose", "thought", "thoughts", "summary", "prompt", "comment", "intent"]
+
+const OTHER_NAMES: [(str, [str])] = [
+    ("file_path", ["path"]),
+    ("filepath", ["path"]),
+    ("filePath", ["path"]),
+    ("filename", ["path"]),
+    ("file_name", ["path"]),
+    ("fileName", ["path"]),
+    ("file", ["path"]),
+    ("target_file", ["path"]),
+    ("targetFile", ["path"]),
+    ("absolute_path", ["path"]),
+    ("relative_path", ["path"]),
+    ("directory", ["path"]),
+    ("dir", ["path"]),
+    ("dir_path", ["path"]),
+    ("directory_path", ["path"]),
+    ("folder", ["path"]),
+    ("search_path", ["path"]),
+    ("contents", ["content"]),
+    ("file_content", ["content"]),
+    ("file_contents", ["content"]),
+    ("file_text", ["content"]),
+    ("fileContent", ["content"]),
+    ("text", ["content", "pattern"]),
+    ("old_str", ["old_string"]),
+    ("old_text", ["old_string"]),
+    ("oldString", ["old_string"]),
+    ("oldText", ["old_string"]),
+    ("original_text", ["old_string"]),
+    ("new_str", ["new_string"]),
+    ("new_text", ["new_string"]),
+    ("newString", ["new_string"]),
+    ("newText", ["new_string"]),
+    ("replacement", ["new_string"]),
+    ("replacement_text", ["new_string"]),
+    ("replaceAll", ["replace_all"]),
+    ("offset", ["start_line"]),
+    ("line_start", ["start_line"]),
+    ("startLine", ["start_line"]),
+    ("start", ["start_line"]),
+    ("limit", ["line_count", "head_limit"]),
+    ("lineCount", ["line_count"]),
+    ("num_lines", ["line_count"]),
+    ("max_lines", ["line_count"]),
+    ("max_results", ["head_limit"]),
+    ("max_count", ["head_limit"]),
+    ("query", ["pattern"]),
+    ("search", ["pattern"]),
+    ("search_pattern", ["pattern"]),
+    ("search_term", ["pattern", "query"]),
+    ("glob_pattern", ["pattern"]),
+    ("glob", ["include", "pattern"]),
+    ("file_pattern", ["include", "pattern"]),
+    ("include_pattern", ["include"]),
+    ("ignore_case", ["case_insensitive"]),
+    ("ignoreCase", ["case_insensitive"]),
+    ("caseInsensitive", ["case_insensitive"]),
+    ("-i", ["case_insensitive"]),
+    ("context", ["context_lines"]),
+    ("-C", ["context_lines"]),
+    ("q", ["query"]),
+    ("search_query", ["query"]),
+    ("uri", ["url"]),
+    ("link", ["url"]),
+    ("href", ["url"]),
+    ("cmd", ["command"]),
+]
+
+@derive(Clone, Debug, Eq)
+pub enum Expected {
+    Words
+    Path
+    Whole
+    Truth
+    Object
+    List
+    WordList
+}
+
+@derive(Clone, Debug)
+pub struct Slot {
+    pub name: String
+    pub expected: Expected
+    pub required: bool = false
+}
+
+@derive(Clone, Debug)
+pub struct Contract {
+    pub slots: Vec<Slot>
+    pub closed: bool = false
+}
+
+pub fn slot(name: str, expected: Expected, required: bool = false) -> Slot
+    needs Alloc
+{
+    Slot { name: name.to_string(), expected, required }
+}
+
+fn expected_of(name: str, about: Tree) -> Expected {
+    match about.text_at("type").or("") {
+        "integer" => Whole
+        "boolean" => Truth
+        "object" => Object
+        "array" => if about.get("items") is Some(items) && items.text_at("type") == Some("string") { WordList } else { List }
+        _ => if name == "path" || name == "cwd" || name.ends_with("_path") { Path } else { Words }
+    }
+}
+
+pub fn contract_of(schema: str) -> Option<Contract>
+    needs Alloc
+{
+    let tree = read_tree(schema) else { return None }
+    let properties = tree.get("properties")?.members()
+    if properties.is_empty() { return None }
+    var slots: Vec<Slot> = []
+    for p in properties {
+        let required = tree.get("required") is Some(names) && names.items().iter().any(|n| n.text() == Some(p.name.as_str()))
+        slots.push(slot(p.name, expected_of(p.name, p.value), required))
+    }
+    Some(Contract { move slots, closed: tree.truth_at("additionalProperties") == Some(false) })
+}
+
+fn place_of(object: [Member], name: str) -> Option<usize> { object.iter().position(|m| m.name == name) }
+
+fn knows(contract: Contract, name: str) -> bool { contract.slots.iter().any(|s| s.name == name) }
+
+fn plain(text: str) -> str { text.trim_matches(|c| c == ' ' || c >= '\t' && c <= '\r') }
+
+fn is_absent(value: Tree) -> bool {
+    match value {
+        Nothing => true
+        Text(t) => plain(t).eq_ignore_case("null") || plain(t).eq_ignore_case("none")
+        _ => false
+    }
+}
+
+struct SelfLink {
+    start: usize
+    end: usize
+    label: str
+}
+
+fn self_link(text: str, from: usize) -> Option<SelfLink> from text {
+    var at = from
+    while text[at..].find('[') is Some(step) {
+        let open = at + step
+        let close = open + 1 + text[open + 1..].find(']')?
+        let label = text[open + 1..close]
+        at = open + 1
+        if label.is_empty() || label.contains('[') { continue }
+        for mark in ["(http://", "(https://"] {
+            let rest = text[close + 1..].strip_prefix(mark) else { continue }
+            let after = rest.strip_prefix(label) else { continue }
+            if after.starts_with(")") {
+                return Some(SelfLink { start: open, end: close + 1 + mark.len + label.len + 1, label })
+            }
+        }
+    }
+    None
+}
+
+fn without_self_links(text: str) -> Option<String>
+    needs Alloc
+{
+    if self_link(text, 0) is None { return None }
+    var out: String = ""
+    var copied = 0usize
+    while self_link(text, copied) is Some(link) {
+        out.push_str(text[copied..link.start])
+        out.push_str(link.label)
+        copied = link.end
+    }
+    out.push_str(text[copied..])
+    Some(move out)
+}
+
+fn holds(value: Tree, expected: Expected) -> bool {
+    match expected {
+        Words => value.text() is Some(_)
+        Path => value.text() is Some(t) && self_link(t, 0) is None
+        Whole => value is Number(n) && !n.contains('.') && !n.contains('e') && !n.contains('E')
+        Truth => value.truth() is Some(_)
+        Object => value.is_object()
+        List => value.is_list()
+        WordList => value.is_list() && value.items().iter().all(|i| i.text() is Some(_))
+    }
+}
+
+struct Fault {
+    name: String
+    expected: Option<Expected>
+    required: bool
+}
+
+fn faults_of(contract: Contract, object: [Member]) -> Vec<Fault>
+    needs Alloc
+{
+    var faults: Vec<Fault> = []
+    for m in object {
+        let place = contract.slots.iter().position(|s| s.name == m.name)
+        if place is Some(i) {
+            let s = contract.slots[i]
+            if !holds(m.value, s.expected) { faults.push(Fault { name: m.name.clone(), expected: Some(s.expected.clone()), required: s.required }) }
+        } else if contract.closed {
+            faults.push(Fault { name: m.name.clone(), expected: None, required: false })
+        }
+    }
+    faults
+}
+
+pub fn fits(contract: Contract, arguments: Tree) -> bool
+    needs Alloc
+{
+    if !arguments.is_object() { return false }
+    let object = arguments.members()
+    faults_of(contract, object).is_empty() && contract.slots.iter().all(|s| !s.required || place_of(object, s.name) is Some(_))
+}
+
+fn rename(contract: Contract, mut object: Vec<Member>) -> bool
+    needs Alloc
+{
+    var changed = false
+    for s in contract.slots {
+        if place_of(object, s.name) is Some(i) { if !is_absent(object[i].value) { continue } }
+        var found: Option<usize> = None
+        var count = 0usize
+        for (other, targets) in OTHER_NAMES {
+            if knows(contract, other) { continue }
+            let i = place_of(object, other) else { continue }
+            if is_absent(object[i].value) { continue }
+            let target = targets.iter().find(|t| knows(contract, t)) else { continue }
+            if target != s.name { continue }
+            found = Some(i)
+            count += 1
+        }
+        let from = found else { continue }
+        if count != 1 { continue }
+        let taken = object.remove(from)
+        if place_of(object, s.name) is Some(i) { object.remove(i) }
+        object.push(Member { name: s.name.clone(), value: move taken.value })
+        changed = true
+    }
+    changed
+}
+
+fn whole_text(number: str) -> Option<str> from number {
+    let (whole, fraction) = number.split_once('.')?
+    let digits = whole.strip_prefix("-").or(whole)
+    if digits.is_empty() || fraction.is_empty() { return None }
+    if !digits.chars().all(|c| c.is_digit()) || !fraction.chars().all(|c| c == '0') { return None }
+    Some(whole)
+}
+
+fn from_words(text: str, expected: Expected) -> Option<Tree>
+    needs Alloc
+{
+    if expected == Words || expected == Path { return None }
+    if expected == Truth {
+        if plain(text).eq_ignore_case("true") { return Some(Truth(true)) }
+        if plain(text).eq_ignore_case("false") { return Some(Truth(false)) }
+        return None
+    }
+    if is_deep(text) { return None }
+    let tree = read_tree(text) else { return None }
+    if expected == Whole {
+        let Number(n) = tree else { return None }
+        if n != text { return None }
+        if whole_text(n) is Some(w) { return Some(Number(w.to_string())) }
+    }
+    if holds(tree, expected) { Some(move tree) } else { None }
+}
+
+fn mended(value: Tree, expected: Expected) -> Option<Tree>
+    needs Alloc
+{
+    if value.text() is Some(text) {
+        if from_words(text, expected) is Some(tree) { return Some(move tree) }
+        if expected == WordList { return Some(Items([Text(text.to_string())])) }
+        if expected == Path { return Some(Text(without_self_links(text)?)) }
+    }
+    if value is Number(n) && expected == Whole { return Some(Number(whole_text(n)?.to_string())) }
+    if value.is_object() && value.members().is_empty() && (expected == List || expected == WordList) { return Some(Items([])) }
+    None
+}
+
+fn mend(contract: Contract, mut object: Vec<Member>) -> bool
+    needs Alloc
+{
+    var changed = false
+    for fault in faults_of(contract, object) {
+        let i = place_of(object, fault.name) else { continue }
+        if !fault.required && is_absent(object[i].value) {
+            object.remove(i)
+            changed = true
+            continue
+        }
+        if fault.expected is Some(expected) {
+            let better = mended(object[i].value, expected) else { continue }
+            object[i].value = move better
+            changed = true
+        } else if object[i].value.text() is Some(_) && COMMENTS.contains(fault.name.as_str()) {
+            object.remove(i)
+            changed = true
+        }
+    }
+    changed
+}
+
+fn mend_items(inner: Contract, mut value: Tree) -> bool
+    needs Alloc
+{
+    var changed = false
+    if value is Items(mut all) {
+        for mut item in mut all {
+            if item is Members(mut object) {
+                if rename(inner, mut object) { changed = true }
+                if mend(inner, mut object) { changed = true }
+            }
+        }
+    }
+    changed
+}
+
+fn unwrapped(contract: Contract, object: [Member]) -> Option<Vec<Member>>
+    needs Alloc
+{
+    if object.len != 1 || knows(contract, object[0].name) || !WRAPPERS.contains(object[0].name.as_str()) { return None }
+    let inner = match object[0].value {
+        Text(t) => from_words(t, Object)?
+        other => other.clone()
+    }
+    if inner.is_object() { Some(inner.members().clone_all()) } else { None }
+}
+
+fn is_deep(text: str) -> bool {
+    var depth = 0usize
+    var (quoted, escaped) = (false, false)
+    for b in text.bytes() {
+        if escaped { escaped = false; continue }
+        if quoted {
+            if b == b'\\' { escaped = true }
+            if b == b'"' { quoted = false }
+            continue
+        }
+        if b == b'"' { quoted = true }
+        if b == b'[' || b == b'\{' { depth += 1 }
+        if b == b']' || b == b'\}' { depth = depth -| 1 }
+        if depth > MOST_DEPTH { return true }
+    }
+    false
+}
+
+pub fn has_double_names(tree: Tree) -> bool
+    needs Alloc
+{
+    match tree {
+        Items(all) => all.iter().any(|t| has_double_names(t))
+        Members(all) => {
+            var seen: Set<str> = Set.new()
+            for m in all { if !seen.insert(m.name) || has_double_names(m.value) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+fn paths_hold(contract: Contract, arguments: Tree) -> bool {
+    contract.slots.iter().all(|s| s.expected != Path || self_link(arguments.text_at(s.name).or(""), 0) is None)
+}
+
+pub fn repair(contract: Contract, arguments: str, accepts: fn(Tree) -> bool, items: Option<(String, Contract)> = None) -> Option<Tree>
+    needs Alloc
+{
+    if arguments.len > MOST_BYTES || is_deep(arguments) { return None }
+    var tree = read_tree(arguments) else { return None }
+    if has_double_names(tree) { return None }
+    let good = |t: Tree| paths_hold(contract, t) && accepts(t)
+    if tree.text() is Some(text) {
+        let inner = from_words(text, Object)?
+        tree = move inner
+        if good(tree) { return Some(move tree) }
+    } else if !tree.is_object() || good(tree) {
+        return None
+    }
+    if unwrapped(contract, tree.members()) is Some(inner) {
+        tree = Members(move inner)
+        if good(tree) { return Some(move tree) }
+    }
+    for _ in 0..ROUNDS {
+        var object = tree.members().clone_all()
+        var changed = rename(contract, mut object)
+        if mend(contract, mut object) { changed = true }
+        if items is Some((name, inner)) {
+            if place_of(object, name) is Some(i) { if mend_items(inner, mut object[i].value) { changed = true } }
+        }
+        if !changed { return None }
+        tree = Members(move object)
+        if good(tree) { return Some(move tree) }
+    }
+    None
+}
+
+fn sample() -> Contract
+    needs Alloc
+{
+    Contract {
+        closed: true
+        slots: [slot("path", Path, true), slot("limit", Whole), slot("patterns", WordList), slot("items", List), slot("verbose", Truth), slot("content", Words)]
+    }
+}
+
+fn after(arguments: str) -> String
+    needs Alloc
+{
+    let contract = sample()
+    let tree = repair(contract, arguments, |t| fits(contract, t)) else { return "as sent" }
+    tree.compact()
+}
+
+test "a good call is never changed" {
+    expect after(r#"{"path":"a","content":"none"}"#) == "as sent"
+}
+
+test "each repair does its work" {
+    expect after(r#"{"path":"a","limit":"40"}"#) == r#"{"path":"a","limit":40}"#
+    expect after(r#"{"path":"a","limit":"40.0"}"#) == r#"{"path":"a","limit":40}"#
+    expect after(r#"{"path":"a","limit":40.0}"#) == r#"{"path":"a","limit":40}"#
+    expect after(r#"{"path":"a","limit":null,"content":null}"#) == r#"{"path":"a"}"#
+    expect after(r#"{"path":"a","verbose":"True"}"#) == r#"{"path":"a","verbose":true}"#
+    expect after(r#"{"path":"a","items":{}}"#) == r#"{"path":"a","items":[]}"#
+    expect after(r#"{"path":"a","patterns":"x"}"#) == r#"{"path":"a","patterns":["x"]}"#
+    expect after(r#"{"path":"a","patterns":"[\"x\",\"y\"]"}"#) == r#"{"path":"a","patterns":["x","y"]}"#
+    expect after(r#"{"path":"a","description":"why"}"#) == r#"{"path":"a"}"#
+    expect after(r#"{"path":"src/[a.md](http://a.md)"}"#) == r#"{"path":"src/a.md"}"#
+    expect after(r#"{"file_path":"a"}"#) == r#"{"path":"a"}"#
+    expect after(r#"{"input":{"path":"a"}}"#) == r#"{"path":"a"}"#
+    expect after(r#"{"arguments":"{\"path\":\"a\"}"}"#) == r#"{"path":"a"}"#
+    expect after(r#""{\"path\":\"a\"}""#) == r#"{"path":"a"}"#
+}
+
+test "an unclear or hopeless call stays as sent" {
+    expect after(r#"{"file_path":"a","filename":"b"}"#) == "as sent"
+    expect after(r#"{"path":"a","limit":4.5}"#) == "as sent"
+    expect after(r#"{"path":"a","other":"x"}"#) == "as sent"
+    expect after(r#"{"path":"a","path":"b","limit":"1"}"#) == "as sent"
+    expect after("[1]") == "as sent"
+    expect after("\{") == "as sent"
+    expect after("{"[".repeat(300)}") == "as sent"
+}
+
+test "a schema gives its contract" {
+    let contract = contract_of(r#"{"type":"object","properties":{"path":{"type":"string"},"n":{"type":"integer"},"p":{"type":"array","items":{"type":"string"}}},"required":["path"],"additionalProperties":false}"#)?
+    expect contract.closed && contract.slots.len == 3 && contract.slots[0].required && contract.slots[0].expected == Path
+    expect contract.slots[1].expected == Whole && contract.slots[2].expected == WordList
+}

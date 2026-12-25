@@ -1,0 +1,792 @@
+use config.connections.model_id_fault
+use config.effort.parse_effort
+use config.home.{Home, home_from}
+use config.keys.{MOVABLE, UnknownPart, closest, current_names, current_path, describe_unknown, find_key, fits_resource_name, split_path, unknown_part}
+use config.schema.{PROJECT_SCHEMA, USER_SCHEMA}
+use config.settings.{Origin, Settings, at_path, is_built_in, load_settings, parse_switch, placement_word, plain_settings}
+use config.store.{Change, StoreError, change_settings, known_provider, parse_mode, valid_order}
+use config.tree.{Node, TreeError, put_node, put_string, read_tree, text_node}
+use std.path.join
+use std.os.FakeEnv
+use tools.web.words.terminal_safe
+
+const USAGE: str = "usage: vouy config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global|--workspace] [--show-origin] [--json]"
+const FILE: str = "~/.vouy/settings.json"
+const SHARED_FILE: str = ".vouy.json"
+const MOST_BYTES: u64 = 65536
+const REMOVAL: str = "0.0.24"
+const ENDPOINT_FIELDS: [str] = ["base_url", "key_file"]
+const THEMES: [str] = ["off", "vouy", "light", "dark", "geist", "breadbin", "dotmatrix", "beige"]
+const SWITCHES: [str] = ["auto_upgrade", "cache_warming", "collapse_tool_calls", "context", "experimental.hooks", "experimental.mods", "experimental.monitor", "experimental.sandbox_execution", "fast_mode", "message_background", "prompt_history.enabled", "provider_strict", "rex_resume_rule", "rex_session_rename", "session_titles", "slash_menu_categories", "sound.attention_required", "sound.max", "sound.turn_end", "status_line.context", "status_line.session", "status_line.workspace", "ultrafast_mode"]
+const OTHERS: [str] = ["auto_compact_percent", "effort", "max_agent_steps", "max_tool_result_bytes", "sandbox_project", "sandbox_team", "theme", "update_channel"]
+const RESOLVED: [str] = ["auto_compact_percent", "auto_upgrade", "cache_warming", "collapse_tool_calls", "context", "effort", "experimental.hooks", "experimental.monitor", "experimental.sandbox_execution", "experimental.workspace_capture", "fast_mode", "first_call_tool_choice", "max_agent_steps", "max_tool_result_bytes", "message_background", "permission_mode", "prompt_history.enabled", "provider", "provider_order", "provider_strict", "review_model", "rex_resume_rule", "rex_session_rename", "sandbox_project", "sandbox_team", "session_titles", "slash_menu_categories", "sound.attention_required", "sound.max", "sound.turn_end", "status_line.context", "status_line.session", "status_line.workspace", "theme", "ultrafast_mode", "update_channel"]
+
+@derive(Clone, Debug, Eq)
+enum Action { List, Get, Put, Unset, Schema }
+
+@derive(Clone, Debug, Eq)
+enum Reach { Everywhere, UserOnly, FolderOnly }
+
+struct Options {
+    action: Action = List
+    reach: Reach = Everywhere
+    key: String = ""
+    value: String = ""
+    show_origin: bool = false
+    json: bool = false
+    project: bool = false
+}
+
+struct Trouble {
+    message: String
+    code: String
+    usage: bool = false
+    status: i32 = 2
+    short: bool = false
+}
+
+@derive(Clone, Debug)
+struct Line {
+    key: String
+    value: Node
+    origin: Origin
+    variable: String = ""
+}
+
+struct Stray {
+    part: UnknownPart
+    file: String
+    workspace: String = ""
+}
+
+struct Loaded {
+    lines: Vec<Line> = []
+    strays: Vec<Stray> = []
+}
+
+fn misuse(text: str) -> Trouble
+    needs Alloc
+{
+    Trouble { message: text.to_string(), code: "InvalidConfigArgs", usage: true }
+}
+
+fn listed(name: str, names: [str]) -> bool {
+    for one in names { if one == name { return true } }
+    false
+}
+
+fn read_options(arguments: [str]) -> Options
+    needs Alloc
+    fails Trouble
+{
+    var options = Options {}
+    var words: Vec<str> = []
+    var only_words = false
+    for argument in arguments {
+        if only_words || !argument.starts_with("--") {
+            if words.len == 3 { fail misuse("takes at most a command, a key, and a value; quote a value with spaces") }
+            words.push(argument)
+            continue
+        }
+        match argument {
+            "--" => only_words = true
+            "--global" => options.reach = UserOnly
+            "--workspace" => options.reach = FolderOnly
+            "--show-origin" => options.show_origin = true
+            "--json" => options.json = true
+            "--project" => options.project = true
+            _ => {
+                let (name, _) = argument.split_once('=') else { (argument, "") }
+                if argument.contains("=") && listed(name, ["--global", "--workspace", "--show-origin", "--json", "--project"]) { fail misuse("{name} doesn't take a value") }
+                fail misuse("unknown flag {terminal_safe(argument)}")
+            }
+        }
+    }
+    if words.is_empty() {
+        if options.project { fail misuse("--project goes with vouy config schema") }
+        return options
+    }
+    options.action = match words[0] {
+        "list" => List
+        "get" => Get
+        "set" => Put
+        "unset" => Unset
+        "schema" => Schema
+        _ => fail misuse("the first word is list, get, set, unset, or schema")
+    }
+    if options.project && options.action != Schema { fail misuse("--project goes with vouy config schema") }
+    match options.action {
+        List | Schema => if words.len > 1 { fail misuse("list and schema take no key") }
+        Get | Unset => {
+            if words.len < 2 { fail misuse("get and unset need a key, as in vouy config get fast_mode") }
+            if words.len > 2 { fail misuse("get and unset take one key") }
+        }
+        Put => if words.len < 3 {
+            if words[words.len - 1].contains("=") { fail misuse("set takes the key and the value as two words, as in vouy config set fast_mode true") }
+            fail misuse("set needs a key and a value, as in vouy config set fast_mode true")
+        }
+    }
+    if options.action == List { return options }
+    if options.action == Schema {
+        if options.reach != Everywhere || options.show_origin || options.json { fail misuse("schema takes only --project") }
+        return options
+    }
+    options.key = current_path(words[1])
+    if options.key.is_empty() { fail misuse("the key is empty") }
+    if unknown_part(options.key) is Some(part) {
+        fail Trouble { message: terminal_safe(describe_unknown(part)), code: "UnknownConfigSetting", usage: true, short: true }
+    }
+    if options.action == Get { return options }
+    if options.show_origin { fail misuse("--show-origin goes with list and get") }
+    if options.reach == FolderOnly { fail Trouble { message: "preferences apply to every workspace, so set and unset don't take --workspace", code: "WorkspaceConfigWrite", usage: true } }
+    if options.action == Put { options.value = words[2].to_string() }
+    options
+}
+
+fn movable_tool(key: str) -> bool { key.starts_with("tool_placement.") && listed(key["tool_placement.".len..], MOVABLE) }
+
+fn owner_hint(key: str) -> String
+    needs Alloc
+{
+    let (head, _) = split_path(key)
+    if key == "experimental" { return "set experimental.hooks, experimental.monitor, or experimental.sandbox_execution" }
+    match head {
+        "model" | "models" | "codex_model" | "grok_model" => "use /model in a session"
+        "provider" => "use vouy provider <name>"
+        "permission_mode" => "use /permissions in a session, or --permission-mode for one run"
+        "permission" => "use /permissions in a session"
+        "credential_source" => "use vouy login"
+        "review_model" => "edit {FILE}, or set VOUY_REVIEW_MODEL for one run"
+        "workspaces" | "additional_directories" => "use vouy workspace"
+        "enabledMcpjsonServers" | "disabledMcpjsonServers" => "use vouy mcp approve or reject"
+        "enableAllProjectMcpServers" => "use /trust in a session"
+        "context_limits" => "use --context-limit for one run, or edit {FILE}"
+        "language" => "use --lang or VOUY_LANG for one run, or edit {FILE}"
+        "provider_order" => "use --provider-order for one run, or edit {FILE}"
+        "yolo_acknowledged" | "fast_mode_model_bound" | "skill_match_fuzzy" => "vouy manages it"
+        "status_line" => "set status_line.context, status_line.session, or status_line.workspace"
+        "sound" => "set sound.attention_required, sound.max, or sound.turn_end"
+        "prompt_history" => "set prompt_history.enabled"
+        "tool_placement" => "set tool_placement.<tool> to always or on_demand, for one of {MOVABLE.join(", ")}"
+        "shortcuts" => if key == "shortcuts" { "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" } else { "this build can't check a shortcut yet, so edit {FILE}" }
+        _ => "edit {FILE}"
+    }
+}
+
+fn refused(home: Home, key: str) -> Trouble
+    needs Alloc
+{
+    Trouble { message: "can't change {terminal_safe(key)} with vouy config; {home.shown(owner_hint(key))}", code: "RefusedConfigSetting" }
+}
+
+fn invalid(options: Options, expected: str) -> Trouble
+    needs Alloc
+{
+    Trouble { message: "invalid value for {terminal_safe(options.key)}: {terminal_safe(options.value)} (use {expected})", code: "InvalidConfigValue" }
+}
+
+fn plain_number(text: str) -> Option<i64> {
+    var total = 0i64
+    var digits = false
+    for b in text.bytes() {
+        if b == b'_' && digits { continue }
+        if b < b'0' || b > b'9' { return None }
+        digits = true
+        total = total * 10 + (b - b'0') as i64
+        if total > 4294967295 { return None }
+    }
+    if digits && !text.ends_with("_") { Some(total) } else { None }
+}
+
+fn read_value(home: Home, options: Options) -> Node
+    needs Alloc
+    fails Trouble
+{
+    let key = options.key.as_str()
+    let raw = options.value.as_str()
+    if movable_tool(key) {
+        let (word, older) = placement_word(raw) else { fail invalid(options, "always or on_demand") }
+        if !older { return text_node(word) }
+        return text_node(if word == "always" { "direct" } else { "toolbox" })
+    }
+    if listed(key, SWITCHES) {
+        if raw == "true" || raw == "on" { return Flag(true) }
+        if raw == "false" || raw == "off" { return Flag(false) }
+        fail invalid(options, "true or false")
+    }
+    match key {
+        "effort" => if parse_effort(raw) is Some(_) { text_node(raw) } else { fail invalid(options, "auto or an effort name such as high") }
+        "update_channel" => if raw == "stable" || raw == "dev" { text_node(raw) } else { fail invalid(options, "stable or dev") }
+        "sandbox_team" | "sandbox_project" => if fits_resource_name(raw) { text_node(raw) } else { fail invalid(options, "1 to 100 letters, digits, -, _, or .; the names . and .. are not allowed") }
+        "theme" => {
+            for (i, theme) in THEMES.iter().enumerate() { if raw == theme || i < 4 && raw.eq_ignore_case(theme) { return text_node(theme) } }
+            fail invalid(options, "off, vouy, light, dark, geist, breadbin, dotmatrix, or beige")
+        }
+        "max_agent_steps" => if plain_number(raw) is Some(n) { Whole(n) } else { fail invalid(options, "a whole number of steps; 0 means no limit") }
+        "max_tool_result_bytes" => {
+            let bytes = plain_number(raw) else { 0 }
+            if bytes < 1024 { fail invalid(options, "a whole number of bytes, at least 1024") }
+            Whole(bytes)
+        }
+        "auto_compact_percent" => {
+            let percent = plain_number(raw) else { 0 }
+            if percent < 10 || percent > 80 { fail invalid(options, "a whole number from 10 to 80") }
+            Whole(percent)
+        }
+        _ => fail refused(home, key)
+    }
+}
+
+fn plan_change(home: Home, options: Options) -> (Change, Node)
+    needs Alloc
+    fails Trouble
+{
+    let key = options.key.as_str()
+    if !movable_tool(key) && !listed(key, SWITCHES) && !listed(key, OTHERS) { fail refused(home, key) }
+    if options.action == Unset { return (Drop { path: key.to_string() }, Null) }
+    let value = read_value(home, options)?
+    (Put { path: key.to_string(), value: value.clone() }, move value)
+}
+
+fn store_code(problem: StoreError) -> str {
+    match problem {
+        Unsafe => "DurablePathUnsafe"
+        TooLarge => "SettingsPrimaryTooLarge"
+        WouldBeTooLarge => "SettingsTooLarge"
+        LockBusy => "SettingsLockBusy"
+        NotPrivate => "PrivateStatePermissionsUnsupported"
+        NotJson | BadChange => "InvalidSettingsFormat"
+        TooManyFolders => "TooManyDirectories"
+        ChangedMeanwhile => "SettingsConcurrentModification"
+        SnapshotFailed => "SettingsMigrationSnapshotFailed"
+        CommitFailed => "SettingsCommitFailed"
+        CommitUnclear => "SettingsCommitIndeterminate"
+        Io(PermissionDenied) => "AccessDenied"
+        Io(NoSpace) => "NoSpaceLeft"
+        Io(NotADirectory) => "NotDir"
+        Io(_) => "Unexpected"
+    }
+}
+
+fn put_shown(mut out: String, value: Node)
+    needs Alloc
+{
+    if value.text() is Some(text) { out.push_str(terminal_safe(text)); return }
+    var json: String = ""
+    put_node(mut json, value)
+    out.push_str(terminal_safe(json))
+}
+
+fn change_text(home: Home, options: Options, value: Node, changed: bool) -> String
+    needs Alloc
+{
+    var out: String = ""
+    let unset = options.action == Unset
+    let file = home.shown(FILE)
+    if options.json {
+        out.push_str("\{\"kind\":\"config\",\"action\":\"{if unset { "unset" } else { "set" }}\",\"key\":")
+        put_string(mut out, options.key)
+        out.push_str(",\"value\":")
+        put_node(mut out, value)
+        out.push_str(",\"changed\":{changed},\"file\":")
+        put_string(mut out, file)
+        out.push_str("\}\n")
+        return out
+    }
+    out.push_str(terminal_safe(options.key))
+    if unset {
+        out.push_str(if changed { " removed from {file}.\n" } else { " isn't set in {file}.\n" })
+        return out
+    }
+    out.push_str(if changed { " set to " } else { " is already " })
+    put_shown(mut out, value)
+    out.push_str(if changed { " in {file}.\n" } else { ".\n" })
+    out
+}
+
+fn read_file(path: str, shown: str) -> Option<Node>
+    needs Alloc, Fs
+    fails Trouble
+{
+    let info = match try Fs.link_info(path) {
+        Ok(info) => info
+        Err(NotFound) => return None
+        Err(e) => fail unreadable(shown, e)
+    }
+    if !(info.kind is Regular) || info.links != 1 { fail Trouble { message: "{shown} can't be read: {StoreError.Unsafe}", code: "DurablePathUnsafe", status: 1 } }
+    if info.size > MOST_BYTES { fail Trouble { message: "{shown} is larger than 64 KiB", code: "StreamTooLong", status: 1 } }
+    let text = match try Fs.read_text(path) {
+        Ok(text) => text
+        Err(NotText) => fail Trouble { message: "{shown} isn't valid JSON", code: "SyntaxError", status: 1 }
+        Err(e) => fail unreadable(shown, e)
+    }
+    match try read_tree(text) {
+        Ok(node) => Some(move node)
+        Err(Duplicate { .. }) => fail Trouble { message: "{shown} can't be read", code: "DuplicateField", status: 1 }
+        Err(e) => {
+            let ended = if e is Broken { at } { at >= text.trim_end().len } else { false }
+            fail Trouble { message: "{shown} isn't valid JSON", code: if ended { "UnexpectedEndOfInput" } else { "SyntaxError" }, status: 1 }
+        }
+    }
+}
+
+fn unreadable(shown: str, problem: IoError) -> Trouble
+    needs Alloc
+{
+    let (reason, code) = match problem {
+        PermissionDenied => (": permission denied", "AccessDenied")
+        NotADirectory => (": a folder in its path is a file", "NotDir")
+        _ => ("", "Unexpected")
+    }
+    Trouble { message: "{shown} can't be read{reason}", code: code.to_string(), status: 1 }
+}
+
+fn add_line(mut lines: Vec<Line>, key: str, value: Node, origin: Origin, children: [str])
+    needs Alloc
+{
+    if value.is_group() && !value.entries().is_empty() {
+        for child in value.entries() {
+            if !children.is_empty() && !listed(child.key, children) && !(key == "experimental" && child.key == "mods") { continue }
+            add_line(mut lines, "{key}.{child.key}", child.value, origin, [])
+        }
+        return
+    }
+    lines.push(Line { key: key.to_string(), value: value.clone(), origin: origin.clone() })
+}
+
+fn add_file(mut lines: Vec<Line>, node: Node, origin: Origin)
+    needs Alloc
+{
+    for entry in node.entries() {
+        let key = find_key(entry.key) else { continue }
+        if key.place is Retired || key.place is Editor || origin == Project && key.place is Profile || entry.key == "workspaces" { continue }
+        if key.renamed_to.is_empty() {
+            add_line(mut lines, entry.key, entry.value, origin, key.children)
+            continue
+        }
+        let current = node.get(key.renamed_to)
+        if !entry.value.is_group() {
+            if current is None { add_line(mut lines, key.renamed_to, entry.value, origin, []) }
+            continue
+        }
+        for child in entry.value.entries() {
+            if !key.has_child(child.key) || child.value.flag() is None { continue }
+            if current is Some(group) && group.has(child.key) { continue }
+            add_line(mut lines, "{key.renamed_to}.{child.key}", child.value, origin, [])
+        }
+    }
+}
+
+fn add_strays(mut strays: Vec<Stray>, node: Node, file: str, workspace: str)
+    needs Alloc
+{
+    for entry in node.entries() {
+        let key = find_key(entry.key) else {
+            strays.push(Stray { part: UnknownPart { name: entry.key.clone(), parent: "", suggestion: closest(entry.key, current_names()) }, file: file.to_string(), workspace: workspace.to_string() })
+            continue
+        }
+        let known = if key.name == "gateway_endpoint" { ENDPOINT_FIELDS } else { key.children }
+        if known.is_empty() { continue }
+        for child in entry.value.entries() {
+            if listed(child.key, known) || key.has_child(child.key) || key.had_child(child.key) { continue }
+            strays.push(Stray { part: UnknownPart { name: child.key.clone(), parent: key.name.to_string(), suggestion: closest(child.key, known) }, file: file.to_string(), workspace: workspace.to_string() })
+        }
+    }
+}
+
+fn word(name: str) -> String
+    needs Alloc, Env
+{
+    if Env.get(name) is Some(raw) { raw.trim().to_string() } else { "" }
+}
+
+fn add_variable(mut lines: Vec<Line>, variable: str, key: str, move value: Node)
+    needs Alloc
+{
+    lines.push(Line { key: key.to_string(), move value, origin: Process, variable: variable.to_string() })
+}
+
+fn add_variables(mut lines: Vec<Line>)
+    needs Alloc, Env
+{
+    var provider: String = "gateway"
+    for line in lines.iter() { if line.key == "provider" && line.value.text() is Some(name) { provider = if is_built_in(name) { name.to_string() } else { "gateway" } } }
+    if known_provider(word("VOUY_PROVIDER")) is Some(named) {
+        add_variable(mut lines, "VOUY_PROVIDER", "provider", text_node(named))
+        provider = move named
+    }
+    let model = word("VOUY_MODEL")
+    if !model.is_empty() { add_variable(mut lines, "VOUY_MODEL", "models.{provider}", text_node(model)) }
+    if parse_switch(word("VOUY_ULTRAFAST")) is Some(on) { add_variable(mut lines, "VOUY_ULTRAFAST", "ultrafast_mode", Flag(on)) }
+    let review = word("VOUY_REVIEW_MODEL")
+    if !review.is_empty() && model_id_fault(review) is None { add_variable(mut lines, "VOUY_REVIEW_MODEL", "review_model", text_node(review)) }
+    let order = word("VOUY_PROVIDER_ORDER")
+    if !order.is_empty() {
+        var slugs: Vec<str> = []
+        var nodes: Vec<Node> = []
+        for part in order.split(",") { slugs.push(part.trim()); nodes.push(text_node(part.trim())) }
+        if valid_order(slugs) { add_variable(mut lines, "VOUY_PROVIDER_ORDER", "provider_order", List(move nodes)) }
+    }
+    if parse_switch(word("VOUY_PROVIDER_STRICT")) is Some(on) { add_variable(mut lines, "VOUY_PROVIDER_STRICT", "provider_strict", Flag(on)) }
+    if parse_mode(word("VOUY_PERMISSION_MODE")) is Some(mode) { add_variable(mut lines, "VOUY_PERMISSION_MODE", "permission_mode", text_node(mode)) }
+    if word("VOUY_MAX_AGENT_STEPS").to_int<u32>(10) is Some(steps) { add_variable(mut lines, "VOUY_MAX_AGENT_STEPS", "max_agent_steps", Whole(steps as i64)) }
+    if word("VOUY_AUTO_COMPACT_PERCENT").to_int<u32>(10) is Some(percent) && percent >= 10 && percent <= 80 { add_variable(mut lines, "VOUY_AUTO_COMPACT_PERCENT", "auto_compact_percent", Whole(percent as i64)) }
+    let theme = word("VOUY_THEME")
+    if !theme.is_empty() { add_variable(mut lines, "VOUY_THEME", "theme", text_node(theme)) }
+    let sound = word("VOUY_SOUND")
+    if !sound.is_empty() {
+        let off = sound == "0" || sound.eq_ignore_case("false") || sound.eq_ignore_case("off")
+        add_variable(mut lines, "VOUY_SOUND", "sound.turn_end", Flag(!off))
+        add_variable(mut lines, "VOUY_SOUND", "sound.attention_required", Flag(!off))
+        add_variable(mut lines, "VOUY_SOUND", "sound.max", Flag(sound.eq_ignore_case("max")))
+    }
+    let upgrade = word("VOUY_AUTO_UPGRADE")
+    if upgrade == "0" || upgrade.eq_ignore_case("false") { add_variable(mut lines, "VOUY_AUTO_UPGRADE", "auto_upgrade", Flag(false)) }
+}
+
+fn load_lines(home: Home, workspace: str, reach: Reach) -> Loaded
+    needs Alloc, Fs, Env
+    fails Trouble
+{
+    var out = Loaded {}
+    let user = read_file(home.path("settings.json"), home.shown(FILE))?
+    let shared = if reach == Everywhere { read_file(join(workspace, SHARED_FILE), SHARED_FILE)? } else { None }
+    if shared is Some(node) { add_file(mut out.lines, node, Project) }
+    if user is Some(node) {
+        if reach != FolderOnly {
+            add_file(mut out.lines, node, Global)
+            add_strays(mut out.strays, node, FILE, "")
+        }
+        if node.get("workspaces") is Some(all) {
+            for entry in all.entries() {
+                let here = entry.key == workspace
+                if here && reach != UserOnly { add_file(mut out.lines, entry.value, Workspace) }
+                if reach == Everywhere && here || reach == FolderOnly && here { add_strays(mut out.strays, entry.value, FILE, entry.key) }
+            }
+        }
+    }
+    if shared is Some(node) { add_strays(mut out.strays, node, SHARED_FILE, "") }
+    if reach == Everywhere { add_variables(mut out.lines) }
+    out
+}
+
+fn same_value(key: str, raw: Node, value: Node) -> bool
+    needs Alloc
+{
+    if raw.text() is Some(a) && value.text() is Some(b) {
+        if key == "permission_mode" { return parse_mode(a) == Some(b) }
+        if key == "effort" { return if parse_effort(a) is Some(effort) { effort == b } else { false } }
+        if movable_tool(key) { return if placement_word(a) is Some(placed) { placed.0 == b } else { false } }
+        return a == b
+    }
+    raw == value
+}
+
+enum Effective { Unresolved, Nothing, Value(Node) }
+
+fn effective(settings: Settings, key: str) -> Effective
+    needs Alloc, Env
+{
+    match key {
+        "auto_compact_percent" => return Value(Whole(settings.auto_compact_percent as i64))
+        "effort" => return Value(text_node(settings.effort))
+        "first_call_tool_choice" => return Value(text_node(settings.first_call_tool_choice))
+        "max_agent_steps" => return Value(Whole(settings.max_agent_steps as i64))
+        "max_tool_result_bytes" => return Value(Whole(settings.max_tool_result_bytes as i64))
+        "permission_mode" => return Value(text_node(settings.permission_mode))
+        "provider" => return Value(text_node(settings.provider))
+        "provider_strict" => return Value(Flag(settings.provider_strict))
+        "ultrafast_mode" => return Value(Flag(settings.ultrafast_mode))
+        "provider_order" => {
+            if settings.provider_order.is_empty() { return Nothing }
+            var nodes: Vec<Node> = []
+            for slug in settings.provider_order.iter() { nodes.push(text_node(slug)) }
+            return Value(List(move nodes))
+        }
+        "review_model" => return if settings.review_model.is_empty() { Nothing } else { Value(text_node(settings.review_model)) }
+        "theme" => {
+            let named = word("VOUY_THEME")
+            if !named.is_empty() { return Value(text_node(named)) }
+            return if at_path(settings.merged, key) is Some(node) { Value(node.clone()) } else { Nothing }
+        }
+        "sandbox_project" | "sandbox_team" => return if at_path(settings.merged, key) is Some(node) { Value(node.clone()) } else { Nothing }
+        "update_channel" => return if at_path(settings.merged, key) is Some(node) { Value(node.clone()) } else { Value(text_node("stable")) }
+        _ => {}
+    }
+    if movable_tool(key) { return Value(text_node(if settings.on_demand(key["tool_placement.".len..]) { "on_demand" } else { "always" })) }
+    if listed(key, RESOLVED) { return Value(Flag(settings.switch(key))) }
+    Unresolved
+}
+
+fn labelled(lines: [Line], key: str, move value: Node) -> Line
+    needs Alloc
+{
+    var i = lines.len
+    while i > 0 {
+        i -= 1
+        if lines[i].key == key && same_value(key, lines[i].value, value) { return Line { key: key.to_string(), move value, origin: lines[i].origin.clone(), variable: lines[i].variable.clone() } }
+    }
+    Line { key: key.to_string(), move value, origin: Default }
+}
+
+fn resolved_lines(settings: Settings, lines: [Line]) -> Vec<Line>
+    needs Alloc, Env
+{
+    var out: Vec<Line> = []
+    var seen: Vec<String> = []
+    for line in lines {
+        if listed_text(line.key, seen) { continue }
+        seen.push(line.key.clone())
+        match effective(settings, line.key) {
+            Value(value) => out.push(labelled(lines, line.key, value.clone()))
+            Nothing => {}
+            Unresolved => {
+                var last = line.clone()
+                for other in lines { if other.key == line.key { last = other.clone() } }
+                out.push(move last)
+            }
+        }
+    }
+    for key in RESOLVED { if !listed_text(key, seen) && effective(settings, key) is Value(value) { out.push(Line { key: key.to_string(), value: value.clone(), origin: Default }) } }
+    for tool in MOVABLE {
+        let key: String = "tool_placement.{tool}"
+        if !listed_text(key, seen) && effective(settings, key) is Value(value) { out.push(Line { key: key.clone(), value: value.clone(), origin: Default }) }
+    }
+    out
+}
+
+fn listed_text(name: str, names: [String]) -> bool {
+    for one in names { if one == name { return true } }
+    false
+}
+
+fn matching(lines: [Line], key: str) -> Vec<Line>
+    needs Alloc
+{
+    var out: Vec<Line> = []
+    for (i, line) in lines.iter().enumerate() {
+        if !line.key.starts_with(key) || line.key.len != key.len && line.key.bytes()[key.len] != b'.' { continue }
+        var again = false
+        for later in lines[i + 1..] { if later.key == line.key { again = true } }
+        if !again { out.push(line.clone()) }
+    }
+    out
+}
+
+fn lines_text(home: Home, workspace: str, options: Options, lines: [Line], only_value: bool) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for line in lines {
+        if options.show_origin {
+            match line.origin {
+                Project => out.push_str("file:.vouy.json")
+                Global => out.push_str(home.shown("file:~/.vouy/settings.json"))
+                Workspace => out.push_str("workspace:{terminal_safe(workspace)}")
+                Process => out.push_str("env:{line.variable}")
+                Default => out.push_str("default")
+            }
+            out.push('\t')
+        }
+        if !only_value { out.push_str("{terminal_safe(line.key)}=") }
+        put_shown(mut out, line.value)
+        out.push('\n')
+    }
+    out
+}
+
+fn lines_json(home: Home, workspace: str, lines: [Line], strays: [Stray]) -> String
+    needs Alloc
+{
+    var out: String = "\{\"kind\":\"config\",\"entries\":["
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"key\":")
+        put_string(mut out, line.key)
+        out.push_str(",\"value\":")
+        put_node(mut out, line.value)
+        match line.origin {
+            Project => out.push_str(",\"origin\":\"project\",\"file\":\".vouy.json\"")
+            Global => out.push_str(",\"origin\":\"global\",\"file\":\"{home.shown(FILE)}\"")
+            Workspace => {
+                out.push_str(",\"origin\":\"workspace\",\"file\":\"{home.shown(FILE)}\",\"workspace\":")
+                put_string(mut out, workspace)
+            }
+            Process => out.push_str(",\"origin\":\"env\",\"variable\":\"{line.variable}\"")
+            Default => out.push_str(",\"origin\":\"default\"")
+        }
+        out.push('}')
+    }
+    out.push_str("],\"unknown\":[")
+    for (i, stray) in strays.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"key\":")
+        put_string(mut out, if stray.part.parent.is_empty() { stray.part.name.clone() } else { "{stray.part.parent}.{stray.part.name}" })
+        out.push_str(",\"file\":\"{home.shown(stray.file)}\",\"workspace\":")
+        if stray.workspace.is_empty() { out.push_str("null") } else { put_string(mut out, stray.workspace) }
+        out.push_str(",\"suggestion\":")
+        if stray.part.suggestion.is_empty() { out.push_str("null") } else { put_string(mut out, stray.part.suggestion) }
+        out.push('}')
+    }
+    out.push_str("]\}\n")
+    out
+}
+
+fn stray_text(home: Home, stray: Stray) -> String
+    needs Alloc
+{
+    let before: String = if stray.part.parent.is_empty() { "" } else { "{stray.part.parent}." }
+    let place: String = if stray.workspace.is_empty() { "" } else { " for workspace {terminal_safe(stray.workspace)}" }
+    let hint: String = if stray.part.suggestion.is_empty() { "" } else { " (did you mean {before}{stray.part.suggestion}?)" }
+    "unknown setting {terminal_safe(before)}{terminal_safe(stray.part.name)} in {home.shown(stray.file)}{place}{hint}"
+}
+
+fn show(home: Home, workspace: str, options: Options) -> i32
+    needs Alloc, Fs, Env, Out, Err
+    fails Trouble
+{
+    let loaded = load_lines(home, workspace, options.reach)?
+    var lines = loaded.lines.clone()
+    if options.action == Get {
+        if options.reach == Everywhere && try load_settings(home, workspace) is Ok(settings) {
+            if !options.json { for note in settings.notes.iter() { Err.print("vouy: {terminal_safe(note)}\n") } }
+            if settings.first_model() is Some(_) {
+                let resolved = resolved_lines(settings, lines)
+                lines = move resolved
+            }
+        }
+        let found = matching(lines, options.key)
+        lines = move found
+        if lines.is_empty() {
+            if !options.json { return 1 }
+            fail Trouble { message: "{options.key} isn't set", code: "ConfigKeyNotSet", status: 1 }
+        }
+    }
+    if options.json {
+        Out.print(lines_json(home, workspace, lines, if options.action == List { loaded.strays } else { [] }))
+        return 0
+    }
+    if options.action == List { for stray in loaded.strays.iter() { Err.print("vouy config: {stray_text(home, stray)}\n") } }
+    let only_value = options.action == Get && lines.len == 1 && lines[0].key == options.key
+    Out.print(lines_text(home, workspace, options, lines, only_value))
+    0
+}
+
+fn save(home: Home, options: Options) -> i32
+    needs Alloc, Fs, Out, Err, Rand, Clock
+    fails Trouble
+{
+    let (change, value) = plan_change(home, options)?
+    let changed = match try change_settings(home, [change.clone()], by_command: true) {
+        Ok(changed) => changed
+        Err(e) => fail Trouble { message: "failed to save {home.shown(FILE)}: {home.shown("{e}")}", code: store_code(e).to_string(), status: 1 }
+    }
+    Out.print(change_text(home, options, value, changed))
+    if movable_tool(options.key) && placement_word(options.value) is Some(placed) && placed.1 {
+        let older = if placed.0 == "always" { "direct" } else { "toolbox" }
+        Err.print("vouy config: {older} is now {placed.0}; vouy {REMOVAL} stops taking the older word\n")
+    }
+    0
+}
+
+fn run_parsed(arguments: [str], home: Home, workspace: str) -> i32
+    needs Alloc, Fs, Env, Out, Err, Rand, Clock
+    fails Trouble
+{
+    let options = read_options(arguments)?
+    match options.action {
+        Schema => {
+            Out.print(if options.project { PROJECT_SCHEMA } else { USER_SCHEMA })
+            0
+        }
+        List | Get => show(home, workspace, options)?
+        Put | Unset => save(home, options)?
+    }
+}
+
+pub fn run_config(arguments: [str], home: Home, workspace: str) -> i32
+    needs Alloc, Fs, Env, Out, Err, Rand, Clock
+{
+    let trouble = match try run_parsed(arguments, home, workspace) {
+        Ok(status) => return status
+        Err(trouble) => trouble
+    }
+    var json = false
+    for argument in arguments {
+        if argument == "--" { break }
+        if argument == "--json" { json = true }
+    }
+    if json {
+        var out: String = "\{\"kind\":\"config\",\"error\":"
+        put_string(mut out, if trouble.short { "unknown setting" } else { trouble.message.as_str() })
+        out.push_str(",\"code\":\"{trouble.code}\"\}\n")
+        Out.print(out)
+    } else {
+        Err.print("vouy config: {trouble.message}\n")
+        if trouble.usage { Err.print("{USAGE}\n") }
+    }
+    trouble.status
+}
+
+fn words_problem(arguments: [str]) -> String
+    needs Alloc
+{
+    match try read_options(arguments) {
+        Ok(_) => "fine"
+        Err(trouble) => trouble.message.clone()
+    }
+}
+
+fn value_problem(key: str, value: str) -> String
+    needs Alloc
+{
+    let home = home_from("/home/someone", "") else { return "no home" }
+    match try plan_change(home, Options { action: Put, key: key.to_string(), value: value.to_string() }) {
+        Ok(_) => "fine"
+        Err(trouble) => trouble.message.clone()
+    }
+}
+
+test "the words of a call are checked" {
+    expect words_problem([]) == "fine"
+    expect words_problem(["list", "extra"]) == "list and schema take no key"
+    expect words_problem(["get"]) == "get and unset need a key, as in vouy config get fast_mode"
+    expect words_problem(["set", "fast_mode=true"]) == "set takes the key and the value as two words, as in vouy config set fast_mode true"
+    expect words_problem(["set", "effort", "--high"]) == "unknown flag --high"
+    expect words_problem(["set", "--", "effort", "high"]) == "fine"
+    expect words_problem(["--json=1"]) == "--json doesn't take a value"
+    expect words_problem(["schema", "--json"]) == "schema takes only --project"
+    expect words_problem(["set", "fast_mode", "true", "--workspace"]) == "preferences apply to every workspace, so set and unset don't take --workspace"
+    expect words_problem(["get", "fast_mdoe"]) == "unknown setting fast_mdoe (did you mean fast_mode?)"
+}
+
+test "values are checked in plain words" {
+    expect value_problem("fast_mode", "on") == "fine"
+    expect value_problem("fast_mode", "maybe") == "invalid value for fast_mode: maybe (use true or false)"
+    expect value_problem("max_agent_steps", "-1") == "invalid value for max_agent_steps: -1 (use a whole number of steps; 0 means no limit)"
+    expect value_problem("max_agent_steps", "99999999999999999999999") != "fine"
+    expect value_problem("auto_compact_percent", "81") == "invalid value for auto_compact_percent: 81 (use a whole number from 10 to 80)"
+    expect value_problem("model", "x") == "can't change model with vouy config; use /model in a session"
+    expect value_problem("tool_placement.shell", "toolbox") == "fine"
+    expect value_problem("tool_placement.nope", "always").starts_with("can't change tool_placement.nope with vouy config; set tool_placement.<tool>")
+}
+
+test "each value shows where it comes from" {
+    provide Env = FakeEnv { entries: [("VOUY_MAX_AGENT_STEPS", "9")] }
+    Fs.with_temporary_dir(|folder| {
+        let home = home_from(folder, "") else { return }
+        Fs.create_dir(home.root)?
+        Fs.write_text(home.path("settings.json"), "\{\"effort\":\"high\",\"status_line\":\{\"context\":true\},\"workspaces\":\{\"{folder}\":\{\"permission_mode\":\"yolo\"\}\},\"efort\":1\}")?
+        Fs.write_text(join(folder, ".vouy.json"), "\{\"max_agent_steps\":3,\"model\":\"m\"\}")?
+        let loaded = load_lines(home, folder, Everywhere) else { expect false; return }
+        let options = Options { show_origin: true }
+        expect lines_text(home, folder, options, loaded.lines, false) == "file:.vouy.json\tmax_agent_steps=3\nfile:~/.vouy/settings.json\teffort=high\nfile:~/.vouy/settings.json\tstatus_line.context=true\nworkspace:{folder}\tpermission_mode=yolo\nenv:VOUY_MAX_AGENT_STEPS\tmax_agent_steps=9\n"
+        expect loaded.strays.len == 1
+        expect stray_text(home, loaded.strays[0]) == "unknown setting efort in ~/.vouy/settings.json (did you mean effort?)"
+        let settings = load_settings(home, folder) else { expect false; return }
+        let all = resolved_lines(settings, loaded.lines)
+        expect lines_text(home, folder, options, matching(all, "max_agent_steps"), true) == "env:VOUY_MAX_AGENT_STEPS\t9\n"
+        expect lines_text(home, folder, options, matching(all, "permission_mode"), true) == "workspace:{folder}\tfull-access\n"
+        expect lines_text(home, folder, options, matching(all, "status_line"), false).contains("default\tstatus_line.session=false\n")
+    })?
+}

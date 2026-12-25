@@ -1,0 +1,103 @@
+@trusted
+
+use std.os.File
+use std.sys
+
+pub const KILL: i32 = 9
+pub const TERMINATE: i32 = 15
+
+pub fn signal_group(leader: u32, signal: i32) -> bool {
+    if leader <= 1 || signal <= 0 { return false }
+    sys.tell_process(leader as usize, true, signal as usize) == 0
+}
+
+pub fn group_lives(leader: u32) -> bool { leader > 1 && sys.tell_process(leader as usize, true, 0) == 0 }
+
+pub fn signal_process(process: u32, signal: i32) -> bool {
+    if process <= 1 || signal <= 0 { return false }
+    sys.tell_process(process as usize, false, signal as usize) == 0
+}
+
+pub fn ignore_broken_pipes() { let _ = sys.write_quietly(0, 0, 0) }
+
+pub fn number_of(move file: File) -> i32 { file.into_number() }
+
+pub fn file_of(number: i32) -> File { File.of_number(number) }
+
+@derive(Clone, Debug)
+pub struct Running {
+    pub id: u32
+    pub parent: u32
+    pub group: u32
+    pub session: u32
+    pub ticks: u64
+}
+
+fn running_in(line: str) -> Running? {
+    let (head, tail) = line.rsplit_once(')')?
+    let id = head.split_once(' ')?.0.to_u32()?
+    var found = Running { id, parent: 0, group: 0, session: 0, ticks: 0 }
+    for (i, word) in tail.trim().split(' ').enumerate() {
+        match i {
+            1 => found.parent = word.to_u32()?
+            2 => found.group = word.to_u32()?
+            3 => found.session = word.to_u32()?
+            11 | 12 => found.ticks +|= word.to_u64()?
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
+pub fn all_running() -> Vec<Running>
+    needs Alloc, Fs
+{
+    var all: Vec<Running> = []
+    let names = Fs.list("/proc") else { return all }
+    for name in names {
+        if name.to_u32() is None { continue }
+        let line = Fs.read_text("/proc/{name}/stat") else { continue }
+        if running_in(line) is Some(found) { all.push(found) }
+    }
+    all
+}
+
+pub fn family_of(leader: u32) -> Vec<Running>
+    needs Alloc, Fs
+{
+    let all = all_running()
+    var family: Vec<Running> = []
+    for one in all {
+        if one.id == leader || one.session == leader || one.group == leader { family.push(one.clone()) }
+    }
+    var grew = true
+    while grew {
+        grew = false
+        for one in all {
+            let is_known = family.iter().any(|f| f.id == one.id)
+            if !is_known && family.iter().any(|f| f.id == one.parent) {
+                family.push(one.clone())
+                grew = true
+            }
+        }
+    }
+    family
+}
+
+pub fn signal_family(leader: u32, signal: i32)
+    needs Alloc, Fs
+{
+    let family = family_of(leader)
+    signal_group(leader, signal)
+    for one in family { if one.group != leader { signal_process(one.id, signal) } }
+}
+
+test "a process line with spaces and brackets in the name is read" {
+    let found = running_in("77 (a ) b) S 5 6 7 0 -1 4194304 1 2 3 4 11 22 0 0") else { panic("not read") }
+    expect found.id == 77 && found.parent == 5 && found.group == 6 && found.session == 7 && found.ticks == 33
+    expect running_in("nonsense") is None
+}
+
+test "the first process and nothing are never signalled" {
+    expect !signal_group(0, 9) && !signal_group(1, 9) && !signal_process(1, 9) && !signal_group(5, 0)
+}

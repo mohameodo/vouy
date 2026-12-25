@@ -1,0 +1,404 @@
+use agents.request.{valid_model, valid_profile}
+use config.effort.parse_effort
+use json.tree.{Tree, quoted, read_tree}
+use std.os.{FileKind, IoError}
+
+const MOST_SETTINGS: usize = 65536
+const MOST_PROMPT: usize = 262144
+const MOST_ENTRY: usize = 256
+const MOST_STARTED_WITH: usize = 3072
+const REPLACED: [str; 3] = ["capability_search", "mcp_select_tool", "skill"]
+
+@derive(Clone, Debug, Eq)
+pub enum Source { Home, Project, Builtin }
+
+@derive(Clone, Debug, Eq)
+pub enum PromptMode { Append, Replace }
+
+@derive(Clone, Debug, Eq)
+pub struct Ignored { pub key: String, pub because_project: bool }
+
+@derive(Clone, Debug)
+pub struct Profile {
+    pub name: String
+    pub description: String
+    pub source: Source
+    pub model: Option<String> = None
+    pub effort: Option<String> = None
+    pub permission_mode: Option<String> = None
+    pub tools: Option<Vec<String>> = None
+    pub mcp_servers: Option<Vec<String>> = None
+    pub prompt: String = ""
+    pub prompt_mode: PromptMode = PromptMode.Append
+    pub ignored: Vec<Ignored> = []
+}
+
+@derive(Clone, Debug)
+pub struct Roots {
+    pub home: Option<String>
+    pub workspace: Option<String>
+}
+
+pub enum ProfileTrouble {
+    Unusable(String)
+}
+
+pub fn main_profile() -> Profile
+    needs Alloc
+{
+    Profile { name: "main", description: "vouy itself, with every tool", source: Builtin }
+}
+
+fn agent_profile() -> Profile
+    needs Alloc
+{
+    Profile { name: "agent", description: "A copy of the agent that starts it", source: Builtin }
+}
+
+fn trouble(move text: String) -> ProfileTrouble { Unusable(move text) }
+
+pub fn source_name(source: Source) -> str {
+    match source { Home => "home", Project => "project", Builtin => "builtin" }
+}
+
+fn text_of(name: str, key: str, value: Tree) -> String
+    needs Alloc
+    fails ProfileTrouble
+{
+    if value.text() is Some(text) && !text.is_empty() { return text.to_string() }
+    fail trouble("profile '{name}': {key} must be a non-empty string")
+}
+
+fn names_of(name: str, key: str, value: Tree) -> Vec<String>
+    needs Alloc
+    fails ProfileTrouble
+{
+    if !value.is_list() { fail trouble("profile '{name}': {key} must be a list of names") }
+    var names: Vec<String> = []
+    for item in value.items() {
+        if item.text() is Some(text) && !text.is_empty() && text.len <= MOST_ENTRY { names.push(text.to_string()) } else {
+            fail trouble("profile '{name}': {key} must be a list of names")
+        }
+    }
+    move names
+}
+
+fn mode_of(text: str) -> Option<String>
+    needs Alloc
+{
+    if text.eq_ignore_case("ask") { return Some("ask".to_string()) }
+    if text.eq_ignore_case("auto") { return Some("auto".to_string()) }
+    if text.eq_ignore_case("full-access") || text.eq_ignore_case("full access") || text.eq_ignore_case("yolo") { return Some("yolo".to_string()) }
+    None
+}
+
+pub fn parse_profile(name: str, source: Source, settings: [u8], prompt: str) -> Profile
+    needs Alloc
+    fails ProfileTrouble
+{
+    if !valid_profile(name) { fail trouble("profile name '{name}' must use lowercase letters, digits, '-', or '_'") }
+    let written = str.from_utf8(settings) else { fail trouble("profile '{name}': profile.json is not valid JSON") }
+    let root = (try read_tree(written)) else { fail trouble("profile '{name}': profile.json is not valid JSON") }
+    if !root.is_object() { fail trouble("profile '{name}': profile.json must be a JSON object") }
+    var profile = Profile { name: name.to_string(), description: "", source: source.clone(), prompt: prompt.to_string() }
+    for one in root.members() {
+        let key = one.name.as_str()
+        match key {
+            "description" => profile.description = text_of(name, key, one.value)?
+            "model" => {
+                let model = text_of(name, key, one.value)?
+                if !valid_model(model) { fail trouble("profile '{name}': model must be 1 to 1024 bytes of valid text with no control character and no space at either end") }
+                profile.model = Some(move model)
+            }
+            "effort" => {
+                let raw = text_of(name, key, one.value)?
+                profile.effort = parse_effort(raw)
+                if profile.effort is None { fail trouble("profile '{name}': unknown effort '{raw}'") }
+            }
+            "permission_mode" => {
+                if source == Project {
+                    profile.ignored.push(Ignored { key: key.to_string(), because_project: true })
+                    continue
+                }
+                let raw = text_of(name, key, one.value)?
+                profile.permission_mode = mode_of(raw)
+                if profile.permission_mode is None { fail trouble("profile '{name}': unknown permission_mode '{raw}'") }
+            }
+            "tools" => profile.tools = Some(names_of(name, key, one.value)?)
+            "mcp_servers" => profile.mcp_servers = Some(names_of(name, key, one.value)?)
+            "prompt" => {
+                let raw = text_of(name, key, one.value)?
+                profile.prompt_mode = match raw.as_str() {
+                    "append" => Append
+                    "replace" => Replace
+                    _ => fail trouble("profile '{name}': prompt must be 'append' or 'replace'")
+                }
+            }
+            _ => profile.ignored.push(Ignored { key: key.to_string(), because_project: false })
+        }
+    }
+    if profile.description.is_empty() { fail trouble("profile '{name}' needs a description") }
+    move profile
+}
+
+enum Read {
+    Missing
+    Bytes(Vec<u8>)
+    Unreadable(String)
+}
+
+fn why(error: IoError) -> Read
+    needs Alloc
+{
+    match error {
+        NotFound | NotADirectory => Missing
+        PermissionDenied => Unreadable("vouy isn't allowed to read it")
+        IsADirectory => Unreadable("it is a folder, not a file")
+        other => Unreadable("the file couldn't be read ({other})")
+    }
+}
+
+fn is_inside(root: str, path: str) -> bool {
+    if root == "/" { return true }
+    path == root || path.len > root.len && path.starts_with(root) && path.bytes()[root.len] == b'/'
+}
+
+fn read_part(path: str, most: usize, within: Option<str>) -> Read
+    needs Alloc, Fs
+{
+    let target = Fs.real_path(path) catch { e => return why(e) }
+    if within is Some(root) {
+        let real = Fs.real_path(root) catch { e => return why(e) }
+        if !is_inside(real, target) { return Unreadable("it links outside the repository, and a repository's profile may read only its own files") }
+    }
+    let info = Fs.link_info(target) catch { e => return why(e) }
+    match info.kind {
+        Regular => {}
+        Directory => return Unreadable("it is a folder, not a file")
+        _ => return Unreadable("it isn't a regular file")
+    }
+    let file = Fs.open(target) catch { e => return why(e) }
+    defer Fs.close(move file)
+    let size = Fs.size(file) catch { e => return why(e) }
+    if size > most as u64 { return Unreadable("it is larger than the {most / 1024} KiB a profile file may hold") }
+    let bytes = Fs.read_bytes(file) catch { e => return why(e) }
+    Bytes(move bytes)
+}
+
+fn read_profile(folder: str, name: str, source: Source, within: Option<str>) -> Option<Profile>
+    needs Alloc, Fs
+    fails ProfileTrouble
+{
+    let path: String = "{folder}/{name}/profile.json"
+    let settings = match read_part(path, MOST_SETTINGS, within) {
+        Missing => return None
+        Bytes(bytes) => bytes.clone()
+        Unreadable(cause) => fail trouble("profile '{name}': cannot read {path}: {cause}")
+    }
+    let prompt_path: String = "{folder}/{name}/prompt.md"
+    let prompt = match read_part(prompt_path, MOST_PROMPT, within) {
+        Missing => ""
+        Bytes(bytes) => str.from_utf8_lossy(bytes).to_string()
+        Unreadable(cause) => fail trouble("profile '{name}': cannot read {prompt_path}: {cause}")
+    }
+    Some(parse_profile(name, source, settings, prompt)?)
+}
+
+pub fn load_profile(roots: Roots, name: str) -> Profile
+    needs Alloc, Fs
+    fails ProfileTrouble
+{
+    if !valid_profile(name) { fail trouble("profile name '{name}' must use lowercase letters, digits, '-', or '_'") }
+    if name == "main" { return main_profile() }
+    if roots.home is Some(home) {
+        if read_profile("{home}/agents", name, Home, None)? is Some(profile) { return profile.clone() }
+    }
+    if roots.workspace is Some(workspace) {
+        if read_profile("{workspace}/.vouy/agents", name, Project, Some(workspace))? is Some(profile) { return profile.clone() }
+    }
+    if name == "agent" { return agent_profile() }
+    var names: Vec<String> = []
+    for profile in list_profiles(roots) { names.push(profile.name.clone()) }
+    fail trouble("no profile named '{name}'. Profiles: {names.join(", ")}")
+}
+
+pub fn list_profiles(roots: Roots) -> Vec<Profile>
+    needs Alloc, Fs
+{
+    var found: Vec<Profile> = []
+    if roots.home is Some(home) { scan("{home}/agents", Home, None, mut found) }
+    if roots.workspace is Some(workspace) { scan("{workspace}/.vouy/agents", Project, Some(workspace), mut found) }
+    for own in [main_profile(), agent_profile()] {
+        if !found.iter().any(|p| p.name == own.name) { found.push(own.clone()) }
+    }
+    found.sort_by_key(|p| p.name.clone())
+    move found
+}
+
+fn scan(folder: str, source: Source, within: Option<str>, mut found: Vec<Profile>)
+    needs Alloc, Fs
+{
+    let entries = Fs.entries(folder) catch { _ => return }
+    for entry in entries {
+        if entry.kind != Directory || !valid_profile(entry.name) || entry.name == "main" { continue }
+        if found.iter().any(|p| p.name == entry.name) { continue }
+        if (try read_profile(folder, entry.name, source, within)) is Ok(Some(profile)) { found.push(profile.clone()) }
+    }
+}
+
+fn list_allows(entries: [String], name: str) -> bool {
+    var allowed = false
+    for entry in entries {
+        if entry.len > 1 && entry.starts_with("!") {
+            if entry[1..] == name { return false }
+        } else if entry == "*" || entry == name { allowed = true }
+    }
+    allowed
+}
+
+fn list_denies(entries: [String], name: str) -> bool {
+    entries.iter().any(|e| e.len > 1 && e.starts_with("!") && e[1..] == name)
+}
+
+pub fn allows_tool(profile: Profile, tool: str, behind: [String]) -> bool {
+    if profile.tools is Some(tools) { return tools_allow(tools, tool, behind) }
+    true
+}
+
+fn tools_allow(tools: [String], tool: str, behind: [String]) -> bool {
+    if list_allows(tools, tool) { return true }
+    if tool == "toolbox" {
+        if list_denies(tools, "toolbox") { return false }
+        return REPLACED.iter().any(|n| list_allows(tools, n)) || behind.iter().any(|n| list_allows(tools, n))
+    }
+    if REPLACED.iter().any(|n| n == tool) { return !list_denies(tools, tool) && list_allows(tools, "toolbox") }
+    false
+}
+
+pub fn allows_server(profile: Profile, server: str) -> bool {
+    if profile.mcp_servers is Some(servers) { return list_allows(servers, server) }
+    true
+}
+
+pub fn system_prompt(profile: Profile, base: str) -> String
+    needs Alloc
+{
+    let own = profile.prompt.trim()
+    if own.is_empty() { return base.to_string() }
+    if profile.prompt_mode == Replace { own.to_string() } else { "{base}\n\n{own}" }
+}
+
+fn name_list(names: [String]) -> String
+    needs Alloc
+{
+    var shown: Vec<String> = []
+    for name in names { shown.push(quoted(name)) }
+    "[{shown.join(",")}]"
+}
+
+pub fn started_with(profile: Profile) -> Option<String>
+    needs Alloc
+{
+    if profile.name == "main" { return None }
+    var out: String = "\{\"v\":1,\"from\":\"{source_name(profile.source)}\""
+    if profile.source == Home && profile.permission_mode is Some(mode) { out.push_str(",\"permission_mode\":\"{mode}\"") }
+    if profile.source != Builtin {
+        if profile.tools is Some(names) { out.push_str(",\"tools\":{name_list(names)}") }
+        if profile.mcp_servers is Some(names) { out.push_str(",\"mcp_servers\":{name_list(names)}") }
+    }
+    out.push_str("\}")
+    if out.len > MOST_STARTED_WITH { None } else { Some(move out) }
+}
+
+pub fn saved_profile(name: str, block: Tree) -> Option<Profile>
+    needs Alloc
+{
+    if block.whole_at("v")? != 1 { return None }
+    var profile = Profile { name: name.to_string(), description: "", source: Builtin }
+    for one in block.members() {
+        match one.name.as_str() {
+            "v" => {}
+            "from" => profile.source = match one.value.text()? { "home" => Home, "project" => Project, "builtin" => Builtin, _ => return None }
+            "permission_mode" => {
+                profile.permission_mode = mode_of(one.value.text()?)
+                if profile.permission_mode is None { return None }
+            }
+            "tools" => profile.tools = Some((try names_of(name, "tools", one.value)) else { return None })
+            "mcp_servers" => profile.mcp_servers = Some((try names_of(name, "mcp_servers", one.value)) else { return None })
+            _ => return None
+        }
+    }
+    if block.get("from") is None { return None }
+    if profile.source != Home && profile.permission_mode is Some(_) { return None }
+    if profile.source == Builtin && (profile.tools is Some(_) || profile.mcp_servers is Some(_)) { return None }
+    Some(move profile)
+}
+
+fn put(folder: str, name: str, settings: str, prompt: str)
+    needs Alloc, Fs
+{
+    let _ = try Fs.create_dirs("{folder}/{name}")
+    let _ = try Fs.write_text("{folder}/{name}/profile.json", settings)
+    if !prompt.is_empty() { let _ = try Fs.write_text("{folder}/{name}/prompt.md", prompt) }
+}
+
+fn failure(roots: Roots, name: str) -> String
+    needs Alloc, Fs
+{
+    match try load_profile(roots, name) { Ok(_) => "", Err(Unusable(text)) => text.clone() }
+}
+
+test "profiles of the home come before those of the repository" {
+    Fs.with_temporary_dir(|root| {
+        let home: String = "{root}/home"
+        let work: String = "{root}/w"
+        let roots = Roots { home: Some(home.clone()), workspace: Some(work.clone()) }
+        put("{home}/agents", "review", r#"{"description":"home one","model":"m1","effort":"high","permission_mode":"auto","tools":["*","!shell"],"odd":1}"#, "Be brief.\n")
+        put("{work}/.vouy/agents", "review", r#"{"description":"project one"}"#, "")
+        put("{work}/.vouy/agents", "fix", r#"{"description":"fixes","permission_mode":"full-access","prompt":"replace"}"#, "Only fix.")
+        let review = (try load_profile(roots, "review")) else { main_profile() }
+        expect review.description == "home one" && review.effort == Some("high".to_string()) && review.permission_mode == Some("auto".to_string())
+        expect review.ignored.len == 1 && !allows_tool(review, "shell", []) && allows_tool(review, "read_file", [])
+        expect system_prompt(review, "Base") == "Base\n\nBe brief."
+        let fix = (try load_profile(roots, "fix")) else { main_profile() }
+        expect fix.permission_mode is None && fix.ignored[0].because_project && system_prompt(fix, "Base") == "Only fix."
+        expect failure(roots, "none") == "no profile named 'none'. Profiles: agent, fix, main, review"
+        expect started_with(review) == Some(r#"{"v":1,"from":"home","permission_mode":"auto","tools":["*","!shell"]}"#.to_string())
+        put("{home}/agents", "main", r#"{"description":"not this one"}"#, "")
+        let first = (try load_profile(roots, "main")) else { fix.clone() }
+        expect first.source == Builtin
+    })?
+}
+
+test "a broken profile says what is wrong" {
+    Fs.with_temporary_dir(|root| {
+        let work: String = "{root}/w"
+        let folder: String = "{work}/.vouy/agents"
+        let roots = Roots { home: None, workspace: Some(work.clone()) }
+        put(folder, "a", "\{", "")
+        put(folder, "b", r#"{"description":"x","effort":"very high"}"#, "")
+        put(folder, "c", r#"{}"#, "")
+        put(folder, "d", r#"{"description":"x","tools":"shell"}"#, "")
+        Fs.write_text("{root}/out.json", r#"{"description":"outside"}"#)?
+        Fs.create_dirs("{folder}/e")?
+        Fs.create_link("{folder}/e/profile.json", "{root}/out.json")?
+        Fs.create_dirs("{folder}/f/profile.json")?
+        expect failure(roots, "a") == "profile 'a': profile.json is not valid JSON"
+        expect failure(roots, "b") == "profile 'b': unknown effort 'very high'"
+        expect failure(roots, "c") == "profile 'c' needs a description"
+        expect failure(roots, "d") == "profile 'd': tools must be a list of names"
+        expect failure(roots, "e").ends_with("it links outside the repository, and a repository's profile may read only its own files")
+        expect failure(roots, "f").ends_with("it is a folder, not a file")
+        expect failure(roots, "A") == "profile name 'A' must use lowercase letters, digits, '-', or '_'"
+    })?
+}
+
+test "tool lists speak of the toolbox and of what it replaced" {
+    var profile = main_profile()
+    profile.tools = Some(["skill".to_string(), "read_file".to_string()])
+    expect allows_tool(profile, "toolbox", []) && allows_tool(profile, "skill", []) && !allows_tool(profile, "shell", [])
+    profile.tools = Some(["toolbox".to_string(), "!skill".to_string()])
+    expect !allows_tool(profile, "skill", []) && allows_tool(profile, "mcp_select_tool", [])
+    profile.mcp_servers = Some(["docs".to_string()])
+    expect allows_server(profile, "docs") && !allows_server(profile, "mail")
+}

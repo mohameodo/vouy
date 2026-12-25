@@ -1,0 +1,692 @@
+use cli.arguments.{Flag, Item, Reader, closest}
+use config.home.Home
+use config.store.{Change, ServerStep, StoreError, change_settings}
+use json.tree.quoted
+use mcp.config.{Pair, ServerSpec, load_files}
+use mcp.credentials.{CredentialFault, find, forget, key_of, why_gone}
+use mcp.dropped.{error_text, row_words}
+use mcp.edit.{Entry, add_server, defines, misspelled_holding, read_file, remove_server}
+use mcp.host.Report
+use mcp.hub.{ServerView, SessionSetup, Start, keep, open_session, read_servers, stop_all, view}
+use mcp.login.{LoginFault, SLACK_URL, sign_in, sign_out}
+use mcp.post.{Hub, new_hub}
+use std.calendar.Zone
+use tools.web.words.inline_safe
+
+const VERBS: [str] = ["list", "show", "add", "remove", "login", "logout", "approve", "reject", "call"]
+const P: str = "vouy mcp"
+const PROFILE: str = "~/.vouy/mcp.json"
+const STORE: str = "~/.vouy/mcp-credentials/credentials-v3.json"
+const PROJECT: str = ".mcp.json"
+const CALL_HELP: str = "usage: vouy mcp call TOOL [JSON | -]\n       vouy mcp call list SERVER\n       vouy mcp call search QUERY...\n       vouy mcp call help TOOL\n  Runs the MCP tool TOOL, such as mcp_linear_list_issues, with the JSON\n  object of arguments, or with the object on stdin for -. Prints just\n  the tool's data, so a command can save it to a file or filter it.\n  The data comes whole, up to 16 MiB; past that none of it comes.\n  When stdout is not a terminal, one line on stderr gives the data's\n  size and shape, with the values of short fields that repeat.\n  list prints every tool of SERVER and search the tools that best\n  match QUERY, one per line: the name, a tab, and the description.\n  help prints the arguments TOOL takes and what it does.\n  Works only in a command that vouy's shell tool runs, until that command\n  ends, also after its shell call returns. Asks permission as a\n  direct call of TOOL would at that moment; in an editor that asks\n  only during a prompt, a call that needs an answer waits up to 2\n  minutes for the next one. list, search, and help need no permission\n  and show only the tools that agent may use.\n  Exits 0 on success, 1 when the call fails, 2 for a usage mistake,\n  3 outside a command vouy's shell tool runs, after that command or its\n  agent ends, after 2 minutes with no prompt to ask in, or against\n  another vouy version, 4 when too many calls are running, 5 when\n  permission is not granted, 6 when the tool returns an error, and 7\n  when the tool ran and returned more than 16 MiB.\n"
+const MOST_SHOWN: usize = 240
+
+pub struct McpSetup {
+    pub home: Home
+    pub workspace: String
+    pub version: String
+    pub agent_is_vouy: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+enum Verb {
+    Help(String)
+    List { json: bool }
+    Show { name: String, json: bool }
+    Add { name: String, project: bool, entry: Entry, login: bool }
+    Remove { name: String, place: Option<bool> }
+    Login { name: String, browser: bool }
+    Logout(String)
+    Approve(Option<String>)
+    Reject(String)
+    Call
+}
+
+@derive(Clone, Debug, Eq)
+enum Misuse {
+    Usage { verb: String, text: String }
+    Moved(String)
+}
+
+fn safe(text: str) -> String
+    needs Alloc
+{
+    let clean = inline_safe(text)
+    var end = min(clean.len, MOST_SHOWN)
+    while end > 0 && !clean.is_boundary(end) { end -= 1 }
+    clean[..end].to_string()
+}
+
+pub fn valid_server_name(name: str) -> bool {
+    !name.is_empty() && name.bytes().iter().all(|b| b.is_alnum() || b == b'-' || b == b'_')
+}
+
+fn flags_of(verb: str) -> Vec<Flag>
+    needs Alloc
+{
+    match verb {
+        "list" => [Flag { name: "--json" }, Flag { name: "--connect" }]
+        "show" => [Flag { name: "--json" }]
+        "add" => [Flag { name: "--global" }, Flag { name: "--project" }, Flag { name: "--no-login" }, Flag { name: "--header", takes_value: true }, Flag { name: "--env", takes_value: true }]
+        "remove" => [Flag { name: "--global" }, Flag { name: "--project" }]
+        "login" => [Flag { name: "--no-browser" }]
+        "approve" => [Flag { name: "--all" }]
+        _ => []
+    }
+}
+
+fn read_verb(words: [str]) -> Verb
+    needs Alloc
+    fails Misuse
+{
+    fn is_help(w: str) -> bool { w == "-h" || w == "--help" }
+    let first = words.first() else { return Help("") }
+    if is_help(first) || first == "help" { return Help("") }
+    if !VERBS.contains(first) {
+        match first {
+            "auth" => fail Moved("{P} auth is now {P} login NAME.")
+            "trust" => fail Moved("{P} trust is now {P} approve NAME and {P} reject NAME.")
+            "path" => fail Moved("{P} path is gone: {P} list shows each server's file.")
+            "reload" => fail Moved("{P} reload is gone: vouy loads MCP config changes at your next prompt or /mcp command.")
+            "resource" | "prompt" => fail Moved("{P} {first} is gone: vouy doesn't support MCP resources and prompts yet.")
+            _ => {}
+        }
+        let hint: String = if closest(first, VERBS) is Some(near) { "; did you mean {near}?" } else { "." }
+        fail Usage { verb: "", text: "'{safe(first)}' isn't an {P} command{hint}" }
+    }
+    fn misuse(verb: str, text: str) -> Misuse
+        needs Alloc
+    {
+        Usage { verb: verb.to_string(), text: text.to_string() }
+    }
+    let verb = first
+    let rest = words[1..]
+    let dash = rest.iter().position(|w| w == "--").or(rest.len)
+    if rest[..dash].iter().any(|w| is_help(w)) { return Help(verb.to_string()) }
+    let flags = flags_of(verb)
+    var reader = Reader { words: rest[..dash], flags }
+    var names: Vec<String> = []
+    var pairs: Vec<Pair> = []
+    var pair_flag = ""
+    var on: Vec<str> = []
+    loop {
+        let item = reader.next() catch { problem => fail misuse(verb, "{P} {verb}: {problem}") }
+        let got = item else { break }
+        match got {
+            Word(w) => names.push(w.to_string())
+            Option { name, value } => {
+                if name == "--connect" { fail Moved("{P} list --connect is now {P} show NAME.") }
+                if name != "--env" && name != "--header" { on.push(name); continue }
+                if !pair_flag.is_empty() && pair_flag != name { fail misuse(verb, "--env is for stdio servers and --header for HTTP ones.") }
+                pair_flag = name
+                let at = value.find("=").or(0)
+                if at == 0 { fail misuse(verb, "{name} needs KEY=VALUE.") }
+                pairs.push(Pair { name: value[..at].to_string(), value: value[at + 1..].to_string() })
+            }
+        }
+    }
+    let project = on.contains("--project")
+    let profile = on.contains("--global")
+    let json = on.contains("--json")
+    if dash < rest.len && verb != "add" { fail misuse(verb, "{P} {verb} takes no command after --.") }
+    match verb {
+        "list" => {
+            if !names.is_empty() { fail misuse(verb, "{P} list takes no server name.") }
+            return List { json }
+        }
+        "add" => {
+            if names.is_empty() { fail misuse(verb, "{P} add needs a NAME.") }
+            let name = names[0].clone()
+            if !valid_server_name(name) { fail misuse(verb, "'{name}' can't be a server name: use letters, digits, '-' and '_'.") }
+            if project && profile { fail misuse(verb, "Use --project or --global, not both.") }
+            if dash < rest.len {
+                if names.len > 1 { fail misuse(verb, "{P} add takes a URL or a command after --, not both.") }
+                let command = rest[dash + 1..]
+                if command.is_empty() { fail misuse(verb, "{P} add needs a command after --.") }
+                if pair_flag == "--header" { fail misuse(verb, "--header is for HTTP servers; use --env for a command.") }
+                var arguments: Vec<String> = []
+                for a in command[1..] { arguments.push(a.to_string()) }
+                return Add { move name, project, entry: Command { command: command[0].to_string(), move arguments, environment: move pairs }, login: false }
+            }
+            let url = if names.len == 1 && name == "slack" { SLACK_URL.to_string() } else {
+                if names.len != 2 { fail misuse(verb, "{P} add needs a URL, or -- and a command.") }
+                names[1].clone()
+            }
+            if !url.starts_with("https://") && !url.starts_with("http://") { fail misuse(verb, "'{url}' isn't a URL. A stdio server's command goes after --.") }
+            if pair_flag == "--env" { fail misuse(verb, "--env is for stdio servers; use --header for HTTP.") }
+            return Add { move name, project, entry: Address { move url, headers: move pairs }, login: !on.contains("--no-login") }
+        }
+        "call" => return Call
+        "approve" => {
+            let all = on.contains("--all")
+            if all && !names.is_empty() { fail misuse(verb, "{P} approve takes a NAME or --all, not both.") }
+            if all { return Approve(None) }
+        }
+        _ => {}
+    }
+    if names.len != 1 { fail misuse(verb, "{P} {verb} needs one server NAME.") }
+    let name = names[0].clone()
+    match verb {
+        "show" => Show { move name, json }
+        "remove" => {
+            if project && profile { fail misuse(verb, "Use --project or --global, not both.") }
+            Remove { move name, place: if project { Some(true) } else if profile { Some(false) } else { None } }
+        }
+        "login" => Login { move name, browser: !on.contains("--no-browser") }
+        "logout" => Logout(move name)
+        "approve" => Approve(Some(move name))
+        _ => Reject(move name)
+    }
+}
+
+fn usage_text(verb: str) -> String
+    needs Alloc
+{
+    match verb {
+        "list" => "usage: {P} list [--json]\n"
+        "show" => "usage: {P} show NAME [--json]\n"
+        "add" => "usage: {P} add [--global | --project] [--no-login] [--header K=V]... NAME URL\n       {P} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]\n       {P} add [--global | --project] [--no-login] slack\n  --global    write mcp.json in the vouy profile (~/.vouy, or $VOUY_HOME), the default\n  --project   write ./.mcp.json\n  --no-login  don't sign in to an HTTP server that needs a login\n"
+        "remove" => "usage: {P} remove [--global | --project] NAME\n"
+        "login" => "usage: {P} login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n"
+        "logout" => "usage: {P} logout NAME\n"
+        "approve" => "usage: {P} approve NAME | --all\n"
+        "reject" => "usage: {P} reject NAME\n"
+        "call" => CALL_HELP.to_string()
+        _ => {
+            var out: String = "usage: {P} COMMAND\n\n"
+            let rows = [
+                ("list [--json]", "configured servers; starts none"), ("show NAME [--json]", "connect to NAME: status, version, tools"), ("add NAME URL", "add an HTTP server"),
+                ("add NAME -- CMD [ARGS...]", "add a stdio server"), ("add slack", "add Slack's server"), ("remove NAME", "remove a server and its login"), ("login NAME", "sign in to an HTTP server"),
+                ("logout NAME", "sign out and delete the login"), ("approve NAME | --all", "approve project servers from .mcp.json"), ("reject NAME", "reject a project server"),
+                ("call TOOL [JSON | -]", "run an MCP tool from a command vouy runs"), ("call list | search | help", "find MCP tools and their arguments")
+            ]
+            for (left, right) in rows { out.push_str("  {left:<28}{right}\n") }
+            out.push_str("\nRun '{P} COMMAND -h' for a command's flags.\n")
+            out
+        }
+    }
+}
+
+fn label(setup: McpSetup, source: str) -> String
+    needs Alloc
+{
+    if source == "project" { PROJECT.to_string() } else { setup.home.shown(PROFILE) }
+}
+
+pub fn command_line(spec: ServerSpec) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var words: Vec<str> = [spec.command.as_str()]
+    for a in spec.arguments { words.push(a.as_str()) }
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 { out.push(' ') }
+        let plain = !w.is_empty() && !w.bytes().iter().any(|b| b == b' ' || (b >= 9 && b <= 13) || b == b'\'' || b == b'"' || b == b'$' || b == b'`' || b == b'\\')
+        if plain { out.push_str(w) } else { out.push_str("'{w.replace("'", "'\\''")}'") }
+    }
+    out
+}
+
+pub fn status_token(s: ServerView) -> String
+    needs Alloc
+{
+    match s.state.as_str() {
+        "unsupported" => "not_supported"
+        _ => s.state.replace(" ", "_")
+    }
+}
+
+fn is_temporary(why: str) -> bool { why.ends_with(", which is temporary") }
+
+fn list_fault(why: str, lead: str) -> String
+    needs Alloc
+{
+    if !is_temporary(why) { return "{lead} refused" }
+    if why.contains("HTTP 429") { "{lead} unavailable (HTTP 429)" } else if why.contains("HTTP 503") { "{lead} unavailable (HTTP 503)" } else { "{lead} unavailable" }
+}
+
+fn count_words(n: usize) -> String
+    needs Alloc
+{
+    "{n} tool{if n == 1 { "" } else { "s" }}"
+}
+
+pub fn status_row(s: ServerView, saved: bool) -> String
+    needs Alloc
+{
+    let known = !s.report.tools.is_empty()
+    match s.state.as_str() {
+        "ready" => {
+            if s.report.list_problem.is_empty() { return "ready · {count_words(s.report.tools.len)}" }
+            if !known { return "ready · {list_fault(s.report.list_problem, "tool list")}" }
+            "ready · {count_words(s.report.tools.len)} · {list_fault(s.report.list_problem, "newer list")}"
+        }
+        "idle" => "idle{if known { " · {count_words(s.report.tools.len)}" } else { "" }}{if s.kind == "stdio" { " · starts on demand" } else { "" }}{if saved { " · saved login" } else { "" }}"
+        "missing_env" => "needs ${s.missing}"
+        "invalid_env" => "can't use ${s.missing}"
+        "waiting_for_approval" => "waiting for approval"
+        "unsupported" => "not supported"
+        "needs login" => "needs login{if s.report.login.kind.is_empty() { "" } else { " · {row_words(s.report.login.kind)}" }}"
+        _ => s.state.clone()
+    }
+}
+
+fn dropped_why(r: Report) -> String
+    needs Alloc
+{
+    let first = r.dropped[0].why.clone()
+    if r.dropped.iter().all(|d| d.why == first) { first } else { "more than one reason" }
+}
+
+fn or_null(text: str) -> String
+    needs Alloc
+{
+    if text.is_empty() { "null" } else { quoted(text) }
+}
+
+fn error_of(s: ServerView, setup: McpSetup) -> String
+    needs Alloc, Fs, Env
+{
+    match s.state.as_str() {
+        "failed" | "retrying" => setup.home.shown(s.report.why)
+        "needs login" => error_text(s.name, s.report.login, Zone.local())
+        _ => ""
+    }
+}
+
+fn status_fields(s: ServerView, saved: bool, setup: McpSetup) -> String
+    needs Alloc, Fs, Env
+{
+    let file: String = if s.source == "project" { "{setup.workspace}/{PROJECT}" } else { setup.home.path("mcp.json") }
+    let left = if s.report.dropped.is_empty() { "null" } else { "\{\"count\":{s.report.dropped.len},\"reason\":{quoted(dropped_why(s.report))}\}" }
+    let login = if saved && s.state == "idle" { "\"saved\"" } else { "null" }
+    "\"name\":{quoted(s.name)},\"source\":{quoted(s.source)},\"file\":{quoted(file)},\"transport\":{quoted(s.kind)},\"status\":{quoted(status_token(s))},\"login\":{login},\"error\":{or_null(error_of(s, setup))},\"tools_error\":{or_null(s.report.list_problem)},\"tools_left_out\":{left}"
+}
+
+fn is_readable(setup: McpSetup, notes: bool) -> bool
+    needs Alloc, Fs, Env, Err
+{
+    let all = load_files(setup.home.root, setup.workspace)
+    if !all.broken.is_empty() { Err.println("{P}: {setup.home.shown(all.broken)}"); return false }
+    if notes { for n in all.notes { Err.println("note: {setup.home.shown(n)}") } }
+    true
+}
+
+fn setup_of(setup: McpSetup, session: str) -> SessionSetup
+    needs Alloc
+{
+    SessionSetup { session: session.to_string(), workspace: setup.workspace.clone(), home: setup.home.root.clone(), user_home: setup.home.home.clone() }
+}
+
+fn specs(setup: McpSetup) -> Vec<ServerSpec>
+    needs Alloc, Fs, Env
+{
+    read_servers(setup_of(setup, "")) else { [] }
+}
+
+fn is_saved(setup: McpSetup, s: ServerSpec) -> bool
+    needs Alloc, Fs
+{
+    if s.kind != "http" { return false }
+    let found = find(setup.home.root, key_of(s.name, s.url, s.source, setup.workspace)) else { return false }
+    found is Some(_)
+}
+
+fn run_list(setup: McpSetup, json: bool) -> i32
+    needs Alloc, Fs, Env, Out, Err
+{
+    let all = specs(setup)
+    var parts: Vec<String> = []
+    var rows: Vec<[String; 4]> = [["NAME", "SOURCE", "TRANSPORT", "STATUS"]]
+    for s in all {
+        let state = if s.held.is_empty() { "idle".to_string() } else { s.held.clone() }
+        let saved = is_saved(setup, s)
+        var one = ServerView { name: s.name.clone(), source: s.source.clone(), kind: s.kind.clone(), move state, missing: s.missing.clone() }
+        if s.kind == "http" && s.held.is_empty() && !saved {
+            one.report.login = why_gone(setup.home.root, key_of(s.name, s.url, s.source, setup.workspace))
+            if !one.report.login.kind.is_empty() { one.state = "needs login" }
+        }
+        parts.push("\{{status_fields(one, saved, setup)},\"tools\":null\}")
+        rows.push([safe(s.name), label(setup, s.source), s.kind.clone(), status_row(one, saved)])
+    }
+    if json { Out.println("\{\"servers\":[{parts.join(",")}]\}"); return 0 }
+    if all.is_empty() { Out.println("No MCP servers configured. Add one with: {P} add NAME URL"); return 0 }
+    var wide = [0usize; 3]
+    for r in rows { for i in 0..3 { wide[i] = max(wide[i], r[i].chars().count()) } }
+    for r in rows {
+        var line: String = ""
+        for i in 0..3 {
+            line.push_str(r[i])
+            for _ in 0..wide[i] + 2 - r[i].chars().count() { line.push(' ') }
+        }
+        Out.println("{line}{r[3]}")
+    }
+    0
+}
+
+fn missing(name: str) -> i32
+    needs Alloc, Err
+{
+    Err.println("No MCP server named {safe(name)}. {P} list shows them.")
+    1
+}
+
+fn look_at(setup: McpSetup, name: str) -> Option<ServerView>
+    needs Alloc, Io, Proc, Fs, Net, Clock, Env
+{
+    let hub = new_hub()
+    let home = setup.home.root.clone()
+    let version = setup.version.clone()
+    let keeper = Io.spawn(|| { keep(hub, home, version) else {} })
+    defer { Io.cancel(keeper); Io.wait(move keeper) }
+    let mine = setup_of(setup, "cli")
+    open_session(hub, mine) else { return None }
+    let seen = view(hub, "cli", One, name) else { return None }
+    stop_all(hub) else {}
+    for s in seen.servers { if s.name == name { return Some(s.clone()) } }
+    None
+}
+
+fn run_show(setup: McpSetup, name: str, json: bool) -> i32
+    needs Alloc, Io, Proc, Fs, Net, Clock, Env, Out, Err
+{
+    let all = specs(setup)
+    let at = all.iter().position(|s| s.name == name) else { return missing(name) }
+    let spec = all[at]
+    let s = look_at(setup, name) else { return missing(name) }
+    let saved = is_saved(setup, spec)
+    let is_ready = s.state == "ready"
+    let url = if spec.kind == "http" { spec.url.clone() } else { "" }
+    let command = if spec.kind == "stdio" { command_line(spec) } else { "" }
+    if json {
+        var tools: Vec<String> = []
+        for t in s.report.tools { tools.push("\{\"name\":{quoted(t.name)},\"description\":{if t.description.is_empty() { "null" } else { quoted(first_line(t.description)) }}\}") }
+        Out.println("\{{status_fields(s, saved, setup)},\"version\":{or_null(s.report.version)},\"url\":{or_null(url)},\"command\":{or_null(command)},\"tools\":[{tools.join(",")}]\}")
+        return if is_ready { 0 } else { 1 }
+    }
+    Out.println(safe(name))
+    Out.println("  status     {status_row(s, saved)}")
+    if !s.report.list_problem.is_empty() {
+        let kind = if is_temporary(s.report.list_problem) { "unavailable" } else { "refused" }
+        if s.report.tools.is_empty() { Out.println("  tool list  {kind}: {s.report.list_problem}") } else { Out.println("  tool list  newer list {kind}: {s.report.list_problem}. vouy still uses the older list of {count_words(s.report.tools.len)}.") }
+    }
+    if !s.report.dropped.is_empty() { Out.println("  left out   {count_words(s.report.dropped.len)}: {dropped_why(s.report)}") }
+    if !s.report.version.is_empty() { Out.println("  version    {safe(s.report.version)}") }
+    Out.println("  transport  {spec.kind}")
+    if !url.is_empty() { Out.println("  url        {safe(url)}") }
+    if !command.is_empty() { Out.println("  command    {safe(command)}") }
+    Out.println("  source     {label(setup, spec.source)}")
+    let error = error_of(s, setup)
+    if !error.is_empty() { Out.println("  error      {safe(error)}") }
+    if s.state == "needs login" { Out.println("  next       {P} login {safe(name)}") }
+    if s.state == "waiting_for_approval" { Out.println("  next       {P} approve {safe(name)}") }
+    if !s.report.tools.is_empty() {
+        Out.println("  tools      {s.report.tools.len}")
+        var wide = 0usize
+        for t in s.report.tools { wide = max(wide, safe(t.name).chars().count()) }
+        for t in s.report.tools {
+            var line: String = "    {safe(t.name)}"
+            let what = safe(first_line(t.description))
+            if !what.is_empty() {
+                for _ in 0..wide + 2 - safe(t.name).chars().count() { line.push(' ') }
+                line.push_str(what)
+            }
+            Out.println(line)
+        }
+    }
+    if is_ready { 0 } else { 1 }
+}
+
+fn first_line(text: str) -> str from text { text.split("\n").next().or("").trim() }
+
+fn can_open_browser() -> bool
+    needs Env
+{
+    if Env.get("VOUY_NO_OPEN_BROWSER") is Some(_) || Env.get("SSH_CONNECTION") is Some(_) { return false }
+    Env.get("DISPLAY") is Some(_) || Env.get("WAYLAND_DISPLAY") is Some(_)
+}
+
+fn log_in(setup: McpSetup, spec: ServerSpec, opens: bool) -> i32
+    needs Alloc, Io, Proc, Fs, Net, Clock, Env, Rand, Out, Err
+{
+    let name = safe(spec.name)
+    if !spec.held.is_empty() {
+        let view = ServerView { name: spec.name.clone(), state: spec.held.clone(), missing: spec.missing.clone(), kind: spec.kind.clone() }
+        let more: String = if spec.held == "waiting_for_approval" { ": {P} approve {name}" } else { "" }
+        Err.println("{name} is {status_row(view, false)}{more}.")
+        return 1
+    }
+    let done = try sign_in(spec, setup.home.root, setup.version, opens, |page| {
+        if opens { Out.println("Approve in your browser. If it didn't open, go to:\n  {page}") } else { Out.println("Open this address in a browser and approve:\n  {page}\nThen paste the address the browser ends on here, or wait if it comes back on its own.") }
+        let _ = Out.flush()
+    })
+    match done {
+        Ok(got) => {
+            if got.unchecked { Out.println("Signed in to {name}, but vouy couldn't check the login with it.") } else { Out.println("Signed in to {name}.") }
+            0
+        }
+        Err(Stopped) => 130
+        Err(Unreadable) => unreadable(setup, "sign in to", name)
+        Err(PortInUse(port)) => { Err.println("Couldn't sign in to {name}: port {port} is in use, maybe by another app signing in. Try again once it's free."); 1 }
+        Err(NotSaved(why)) => { Err.println("Signed in to {name}, but couldn't save the login: {why}. Sign in again once that's fixed."); 1 }
+        Err(Failed(why)) => { Err.println("Couldn't sign in to {name}: {why}."); 1 }
+    }
+}
+
+fn unreadable(setup: McpSetup, doing: str, name: str) -> i32
+    needs Alloc, Err
+{
+    Err.println("Can't {doing} {name}: vouy can't read the saved MCP sign-ins in {setup.home.shown(STORE)}. A newer vouy saved them, or they're damaged; fix or delete them, then try again.")
+    1
+}
+
+fn find_spec(setup: McpSetup, name: str) -> Option<ServerSpec>
+    needs Alloc, Fs, Env
+{
+    for s in specs(setup) { if s.name == name { return Some(s.clone()) } }
+    None
+}
+
+fn run_add(setup: McpSetup, name: str, project: bool, entry: Entry, login: bool) -> i32
+    needs Alloc, Io, Proc, Fs, Net, Clock, Env, Rand, Out, Err
+{
+    let profile_path = setup.home.path("mcp.json")
+    let project_path: String = "{setup.workspace}/{PROJECT}"
+    let profile_label = setup.home.shown(PROFILE)
+    let (mine, other) = if project { (PROJECT, profile_label.as_str()) } else { (profile_label.as_str(), PROJECT) }
+    if try add_server(setup.home.root, if project { project_path } else { profile_path }, project, name, entry) is Err(why) {
+        Err.println("Couldn't add {name} to {mine}: {why}.")
+        return 1
+    }
+    Out.println("Added {name} to {mine}.")
+    if defines(if project { profile_path } else { project_path }, !project, name) else { false } {
+        Out.println("{name} is also in {other}; the one in {profile_label} is used.")
+    }
+    let _ = Out.flush()
+    if !login || project || !(entry is Address { .. }) { return 0 }
+    let spec = find_spec(setup, name) else { return 0 }
+    if !spec.held.is_empty() { return 0 }
+    let seen = look_at(setup, name) else { return 0 }
+    if seen.state != "needs login" { return 0 }
+    if !can_open_browser() {
+        Out.println("{name} needs a login. Sign in with: {P} login {name}")
+        return 0
+    }
+    Out.println("{name} needs a login.")
+    if log_in(setup, spec, true) != 0 { Err.println("{name} is added. Sign in later with: {P} login {name}") }
+    0
+}
+
+fn run_remove(setup: McpSetup, name: str, only: Option<bool>) -> i32
+    needs Alloc, Io, Fs, Clock, Out, Err
+{
+    let profile_path = setup.home.path("mcp.json")
+    let project_path: String = "{setup.workspace}/{PROJECT}"
+    let in_profile = only != Some(true) && (defines(profile_path, false, name) else { false })
+    let in_project = only != Some(false) && (defines(project_path, true, name) else { false })
+    if in_profile && in_project {
+        Err.println("{safe(name)} is in both {setup.home.shown(PROFILE)} and .mcp.json. Add --global or --project.")
+        return 2
+    }
+    if !in_profile && !in_project {
+        let scope = match only { Some(true) => PROJECT, Some(false) => PROFILE, None => "~/.vouy/mcp.json or .mcp.json" }
+        Err.println("No MCP server named {safe(name)} in {setup.home.shown(scope)}.")
+        if only != Some(true) {
+            let text = read_file(profile_path) else { None }
+            if misspelled_holding(text, name) is Some(why) { Err.println("{safe(name)} is in {setup.home.shown(PROFILE)}, but {why}.") }
+        }
+        return 1
+    }
+    let file = if in_profile { setup.home.shown(PROFILE) } else { PROJECT.to_string() }
+    let url = remove_server(setup.home.root, if in_profile { profile_path } else { project_path }, in_project, name) catch {
+        why => { Err.println("Couldn't remove {safe(name)} from {file}: {why}."); return 1 }
+    }
+    var forgot = false
+    if url is Some(u) {
+        forgot = forget(setup.home.root, key_of(name, u, if in_project { "project" } else { "profile" }, setup.workspace)) catch {
+            e => {
+                Err.println("Removed {safe(name)} from {file}, but couldn't delete its saved login: {fault_words(setup, e)}. Once that's fixed, add it back and run {P} logout {safe(name)} to delete it.")
+                return 1
+            }
+        }
+    }
+    Out.println("Removed {name} from {file}{if forgot { ", and deleted its login" } else { "" }}.")
+    0
+}
+
+fn fault_words(setup: McpSetup, e: CredentialFault) -> String
+    needs Alloc
+{
+    match e {
+        NotSaved(why) => why.clone()
+        Unreadable => "{setup.home.shown(STORE)} couldn't be written: a newer vouy saved it, or it's damaged"
+        Stopped => "it was stopped"
+    }
+}
+
+fn run_logout(setup: McpSetup, name: str) -> i32
+    needs Alloc, Io, Fs, Net, Clock, Env, Out, Err
+{
+    let spec = find_spec(setup, name) else { return missing(name) }
+    let shown = safe(name)
+    if spec.kind == "stdio" { Err.println("{shown} runs a command, so it has no login."); return 1 }
+    let done = sign_out(spec, setup.home.root) catch {
+        Unreadable => return unreadable(setup, "sign out of", shown)
+        e => { Err.println("Couldn't sign out of {shown}: {fault_words(setup, e)}. Try again once that's fixed."); return 1 }
+    }
+    match done {
+        WasNot => Out.println("{shown} wasn't signed in.")
+        Confirmed => Out.println("Signed out of {shown}.")
+        NotRevoked => Out.println("Signed out of {shown} here, but the login wasn't revoked at its server, so its tokens stay valid until they expire.")
+        Unconfirmed => Out.println("Signed out of {shown} here, but its server didn't confirm the revocation, so its tokens may stay valid until they expire.")
+    }
+    0
+}
+
+pub fn approve_all(home: Home, workspace: str)
+    needs Alloc, Fs, Rand, Clock
+    fails StoreError
+{
+    let _ = change_settings(home, [ServerChoice { workspace: workspace.to_string(), step: ApproveAll }])?
+}
+
+pub fn revoke_all(home: Home, workspace: str) -> bool
+    needs Alloc, Fs, Rand, Clock
+    fails StoreError
+{
+    change_settings(home, [ServerChoice { workspace: workspace.to_string(), step: RevokeAll }])?
+}
+
+fn run_trust(setup: McpSetup, name: Option<String>, rejects: bool) -> i32
+    needs Alloc, Fs, Rand, Clock, Env, Out, Err
+{
+    var targets: Vec<ServerSpec> = []
+    for s in specs(setup) {
+        if s.source != "project" { continue }
+        if name is Some(n) { if s.name == n { targets.push(s.clone()) } } else if s.held != "rejected" { targets.push(s.clone()) }
+    }
+    if targets.is_empty() {
+        if name is Some(n) { Err.println("No project server named {safe(n)} in .mcp.json.") } else { Err.println("No project servers are waiting for approval.") }
+        return 1
+    }
+    for t in targets {
+        let step: ServerStep = if rejects { Reject(t.name.clone()) } else { Approve(t.name.clone()) }
+        if try change_settings(setup.home, [ServerChoice { workspace: setup.workspace.clone(), move step }]) is Err(why) {
+            Err.println("Couldn't save that choice: {why}.")
+            return 1
+        }
+    }
+    for t in targets {
+        if rejects { Out.println("Rejected {safe(t.name)}. vouy won't start it in this project."); continue }
+        if t.kind == "stdio" { Out.println("Approved {safe(t.name)}, which runs: {safe(command_line(t))}") } else { Out.println("Approved {safe(t.name)}, which connects to: {safe(t.url)}") }
+    }
+    0
+}
+
+pub fn run_mcp(words: [str], setup: McpSetup) -> i32
+    needs Alloc, Io, Proc, Fs, Net, Clock, Env, Rand, Out, Err
+{
+    let verb = read_verb(words) catch {
+        Moved(text) => { Err.println(text); return 2 }
+        Usage { verb, text } => {
+            let wants_json = (verb == "list" || verb == "show") && words[1..].iter().take_while(|w| w != "--").any(|w| w == "--json")
+            if wants_json {
+                let start: String = "{P} {verb}: "
+                let plain = text.strip_prefix(start).or(text.as_str())
+                Out.println("\{\"kind\":\"mcp_{verb}\",\"error\":{quoted(plain)},\"code\":\"InvalidLocalSurfaceArgs\"\}")
+                return 2
+            }
+            Err.print("{text}\n{usage_text(verb)}")
+            return 2
+        }
+    }
+    if setup.agent_is_vouy && verb is Approve(_) {
+        Err.println("{P} approve needs a person, so it does not run inside vouy's own agent.")
+        return 1
+    }
+    let reads = match verb { List { .. } | Show { .. } | Login { .. } | Logout(_) | Approve(_) | Reject(_) => true, _ => false }
+    let tells = match verb { List { .. } | Show { .. } => true, _ => false }
+    if reads { if !is_readable(setup, tells) { return 1 } }
+    match verb {
+        Help(which) => { Out.print(usage_text(which)); 0 }
+        List { json } => run_list(setup, json)
+        Show { name, json } => run_show(setup, name, json)
+        Add { name, project, entry, login } => run_add(setup, name, project, entry, login)
+        Remove { name, place } => run_remove(setup, name, place)
+        Login { name, browser } => {
+            let spec = find_spec(setup, name) else { return missing(name) }
+            if spec.kind == "stdio" { Err.println("{safe(name)} runs a command, so it has no login."); return 1 }
+            log_in(setup, spec, browser && can_open_browser())
+        }
+        Logout(name) => run_logout(setup, name)
+        Approve(name) => run_trust(setup, name, false)
+        Reject(name) => run_trust(setup, Some(name.clone()), true)
+        Call => { Err.println("{P} call isn't in this engine yet."); 3 }
+    }
+}
+
+test "command lines are read like the real ones" {
+    fn told(words: [str]) -> String
+        needs Alloc
+    {
+        match try read_verb(words) {
+            Ok(v) => "{v:?}"
+            Err(Moved(t)) => t
+            Err(Usage { verb, text }) => "{verb}|{text}"
+        }
+    }
+    expect told(["lst"]) == "|'lst' isn't an vouy mcp command; did you mean list?"
+    expect told(["zzzzzz"]) == "|'zzzzzz' isn't an vouy mcp command."
+    expect told(["list", "x"]) == "list|vouy mcp list takes no server name."
+    expect told(["list", "--connect"]) == "vouy mcp list --connect is now vouy mcp show NAME."
+    expect told(["add", "a b", "https://x"]) == "add|'a b' can't be a server name: use letters, digits, '-' and '_'."
+    expect told(["add", "a", "--", "run"]).starts_with("Add")
+    expect told(["add", "a", "--"]) == "add|vouy mcp add needs a command after --."
+    expect told(["add", "a", "ftp://x"]) == "add|'ftp://x' isn't a URL. A stdio server's command goes after --."
+    expect told(["add", "--header", "=x", "a", "https://x"]) == "add|--header needs KEY=VALUE."
+    expect told(["add", "--env", "A=1", "a", "https://x"]) == "add|--env is for stdio servers; use --header for HTTP."
+    expect told(["add", "slack"]).contains("https://mcp.slack.com/mcp")
+    expect told(["show"]) == "show|vouy mcp show needs one server NAME."
+    expect told(["approve", "--all", "x"]) == "approve|vouy mcp approve takes a NAME or --all, not both."
+    expect told(["show", "a", "--jsn"]) == "show|vouy mcp show: unknown flag --jsn (did you mean --json?)"
+}

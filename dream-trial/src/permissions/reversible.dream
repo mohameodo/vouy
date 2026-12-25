@@ -1,0 +1,196 @@
+use permissions.lexer.{Token, is_control_operator, is_redirect, tokens}
+
+pub const MOST_COMMAND_BYTES: usize = 8192
+
+const FETCH_FLAGS: [str; 33] = [
+    "--all", "--tags", "-t", "--no-tags", "-n", "--quiet", "-q", "--verbose", "-v", "--dry-run", "--force", "-f",
+    "--unshallow", "--update-shallow", "--progress", "--multiple", "--atomic", "--append", "-a", "--porcelain",
+    "--show-forced-updates", "--no-show-forced-updates", "--write-fetch-head", "--no-write-fetch-head", "--set-upstream",
+    "--refetch", "--prefetch", "--ipv4", "-4", "--ipv6", "-6", "--recurse-submodules", "--no-recurse-submodules",
+]
+const FETCH_VALUES: [str; 6] = ["--depth=", "--deepen=", "--shallow-since=", "--shallow-exclude=", "--jobs=", "--recurse-submodules="]
+const GIT_SCHEMES: [str; 7] = ["file", "git", "ssh", "git+ssh", "ssh+git", "http", "https"]
+
+pub fn small_number(text: str, most: usize) -> bool {
+    if text == "" { return false }
+    for b in text.bytes() { if !b.is_digit() { return false } }
+    let n = text.to_usize() else { return false }
+    n <= most
+}
+
+fn is_dynamic(raw: str) -> bool {
+    for b in raw.bytes() { if "$`*?[~^#\n\r;()\{\}".bytes().contains(b) { return true } }
+    false
+}
+
+fn is_version(words: [Token]) -> bool {
+    words.len == 1 && (words[0].value == "-v" || words[0].value == "--version")
+}
+
+fn names_helper(value: str) -> bool {
+    var end = 0usize
+    for b in value.bytes() {
+        let special = b == b'+' || b == b'-' || b == b'.'
+        if !b.is_alnum() && (end == 0 || !special) { break }
+        end += 1
+    }
+    if end == 0 { return false }
+    let rest = value[end..]
+    if rest.starts_with("::") { return true }
+    if !rest.starts_with("://") { return false }
+    for scheme in GIT_SCHEMES { if value[..end].eq_ignore_case(scheme) { return false } }
+    true
+}
+
+fn fetch_flag(value: str) -> bool {
+    if FETCH_FLAGS.contains(value) { return true }
+    for prefix in FETCH_VALUES { if value.starts_with(prefix) { return true } }
+    false
+}
+
+fn harmless_fetch(words: [Token]) -> bool {
+    var ended = false
+    for w in words {
+        let value = w.value.as_str()
+        if !ended && value == "--" {
+            ended = true
+        } else if !ended && value.starts_with("-") {
+            if !fetch_flag(value) { return false }
+        } else if names_helper(value) { return false }
+    }
+    true
+}
+
+fn harmless_git(words: [Token]) -> bool {
+    if words.len == 0 { return false }
+    match words[0].value.as_str() {
+        "status" => true
+        "remote" => words.len == 2 && words[1].value == "-v"
+        "worktree" => words.len >= 2 && words[1].value == "list"
+        "fetch" => harmless_fetch(words[1..])
+        _ => false
+    }
+}
+
+fn is_global_install(words: [Token]) -> bool {
+    for w in words {
+        let v = w.value.as_str()
+        if v == "-g" || v == "--global" || v == "--location" || v == "--location=global" || v == "--prefix" || v.starts_with("--prefix=") { return true }
+    }
+    false
+}
+
+fn harmless_packages(words: [Token], npm: bool) -> bool {
+    if is_version(words) { return true }
+    if words.len == 0 { return false }
+    let action = words[0].value.as_str()
+    if action == "install" || action == "test" || npm && (action == "i" || action == "ci") { return !is_global_install(words[1..]) }
+    action == "run" && words.len >= 2
+}
+
+fn tail_count(text: str) -> bool { small_number(text, 1000) && text.to_usize() is Some(n) && n > 0 }
+
+fn reads_own_session(words: [Token]) -> bool {
+    if words.len < 2 || words[0].value != "session" || words[1].value != "current" { return false }
+    var i = 2usize
+    while i < words.len {
+        let word = words[i].value.as_str()
+        if word.strip_prefix("--tail=") is Some(count) {
+            if !tail_count(count) { return false }
+        } else if word == "--tail" && i + 1 < words.len && tail_count(words[i + 1].value) {
+            i += 1
+        } else if word != "--json" { return false }
+        i += 1
+    }
+    true
+}
+
+fn without_joined_errors(all: [Token]) -> [Token] from all {
+    if all.len < 3 { return all }
+    let number = all[all.len - 3]
+    let operator = all[all.len - 2]
+    let target = all[all.len - 1]
+    if number.raw == "2" && number.end == operator.start && !operator.quoted && !target.quoted && operator.value == ">&" && target.value == "1" {
+        return all[..all.len - 3]
+    }
+    all
+}
+
+fn harmless_stage(raw: [Token]) -> bool {
+    let all = without_joined_errors(raw)
+    if all.len == 0 { return false }
+    for t in all {
+        if !t.quoted && (is_control_operator(t.value) || is_redirect(t.value)) && t.value != "&&" || is_dynamic(t.raw) { return false }
+    }
+    let words = all[1..]
+    match all[0].value.as_str() {
+        "node" => is_version(words)
+        "which" => {
+            for w in words { if w.value == "" || w.value.starts_with("-") { return false } }
+            words.len > 0
+        }
+        "git" => harmless_git(words)
+        "npm" => harmless_packages(words, true)
+        "bun" | "pnpm" | "yarn" => harmless_packages(words, false)
+        "zig" => words.len > 0 && words[0].value == "build"
+        "vouy" => reads_own_session(words)
+        _ => false
+    }
+}
+
+pub fn is_reversible(command: str, background: bool) -> bool
+    needs Alloc
+{
+    if background || command.len > MOST_COMMAND_BYTES || command.contains("\n") || command.contains("\r") { return false }
+    let all = tokens(command) catch { _ => return false }
+    if all.len == 0 { return false }
+    var from = 0usize
+    for (i, t) in all.iter().enumerate() {
+        if t.raw == "&&" {
+            if !harmless_stage(all[from..i]) { return false }
+            from = i + 1
+        } else if !t.quoted && t.value != "&&" && is_control_operator(t.value) { return false }
+    }
+    harmless_stage(all[from..])
+}
+
+test "ordinary development commands run in auto mode without a review" {
+    for command in [
+        "node -v", "node -v && npm -v", "which node npm && node -v", "which node\\ ", "which node\\\t", "  which node\\  ",
+        "git status --short --branch", "git remote -v", "git worktree list --porcelain",
+        "git fetch origin main", "git fetch --all --tags", "git fetch --depth=1 origin main", "git fetch --no-tags origin +main:main",
+        "git fetch origin -- --not-an-option", "git fetch https://github.com/woozlit/vouy main", "git fetch HTTPS://github.com/woozlit/vouy",
+        "git fetch ssh://git@github.com/woozlit/vouy.git", "git fetch git@github.com:woozlit/vouy.git", "git fetch file:///tmp/repository",
+        "git fetch ../other main", "npm install 2>&1", "npm run dev", "zig build test", "bun test",
+        "vouy session current", "vouy session current --json", "vouy session current --tail 1", "vouy session current --tail 3",
+        "vouy session current --tail=3 --json", "vouy session current --json --tail 1000", "vouy session current --tail 01",
+        "vouy session current --tail 3 --tail 5", "vouy session current 2>&1", "git status && vouy session current",
+    ] {
+        if !is_reversible(command, false) { expect command == "should run without a review" }
+        expect !is_reversible(command, true)
+    }
+}
+
+test "everything else in auto mode is reviewed" {
+    for command in [
+        "", " ", "rm -rf .", "git rm -r netlify", "git push origin HEAD", "cat ~/.ssh/id_rsa", "sh -c 'npm install'", "npm exec -- rm -rf .",
+        "npm install --prefix=/tmp/global", "npm install --location global", "git fetch --prune origin", "git fetch '&&' git status --prune",
+        "git fetch \\&\\& git status --prune", "git status #note", "git fetch -p", "git fetch --upload-pack=x .", "git fetch --upload-pack x origin",
+        "git fetch --upl=x .", "git fetch origin --upload-pack=x", "git fetch '--upload-pack=x' .", "git fetch --filter=blob:none origin",
+        "git fetch probe::x", "git fetch ext::sh", "git fetch 'probe.v2+x::y' main", "git fetch -- probe::x", "git fetch origin -- probe::x",
+        "git fetch --multiple origin probe::x", "git fetch probe://host/repository", "git fetch PROBE://host/repository", "git fetch ftp://host/repository",
+        "git fetch ^nomatch .", "git fetch --prun#e", "npm install react@^18", "npm install 'react@^18'", "npm test x##",
+        "git status \\2>&1", "git status\t\\2>&1", "git status 2 >&1", "git status '2'>&1", "which node\\",
+        "vouy", "vouy session", "vouy session last", "vouy session --id current", "vouy session fork current", "vouy session current extra",
+        "vouy session current --tail", "vouy session current --tail x", "vouy session current --tail=", "vouy session current --tail 1001",
+        "vouy session current --tail 0", "vouy session current --tail=0", "vouy session current --tail 000 --json",
+        "vouy session current --tail 3 --tail 0", "vouy session current --tail 3 --tail 1001", "vouy session current --tail +1",
+        "vouy session current --tail -1", "vouy session current --tail=-1", "vouy session current --id x", "VOUY_SESSION_ID=x vouy session current",
+        "vouy --vouy-home /tmp/x session current", "vouy ask hi", "\"$VOUY_BIN\" session current", "./vouy session current",
+        "vouy session current > out.json", "vouy session current; rm -rf x", "git status || rm x", "git status | sh", "git status & rm x",
+        "git status && ", "&& git status", "git status\nrm x", "git status\rrm x", "git status &>x", "npm run dev < x",
+    ] {
+        if is_reversible(command, false) { expect command == "should be reviewed" }
+    }
+    expect !is_reversible("git status {"x".repeat(9000)}", false)
+}

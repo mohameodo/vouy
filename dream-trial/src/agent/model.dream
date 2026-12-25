@@ -1,0 +1,120 @@
+use agent.compaction_notes.CompactTrouble
+use acp.updates.Card
+use core.conversation.{Item, ModelRequest, Picture, StreamEvent, TokenUsage, ToolCall}
+use core.toolkit.{ToolFace, ToolContext, ToolOutput, Need, Progress}
+use hooks.moments.ToolMoment
+use permissions.decide.HookWish
+use std.task.Cancelled
+
+pub enum ModelEnd {
+    Whole
+    Refused { text: String, too_long: bool }
+    Broken { name: String, text: String }
+}
+
+pub service Hear {
+    fn event(event: StreamEvent)
+    fn failed(name: str)
+    fn again()
+}
+
+pub service Model {
+    fn stream(request: ModelRequest) -> ModelEnd
+        needs Alloc, Hear
+        fails Cancelled
+}
+
+pub enum Fit {
+    Fine
+    Rebuilt
+    Stuck(CompactTrouble)
+}
+
+pub service Room {
+    fn fit(request: ModelRequest, overflow: bool) -> Fit
+        needs Net, Env
+        fails Cancelled
+    fn counted(input: u64)
+}
+
+pub struct DoneCall {
+    pub call: ToolCall
+    pub output: ToolOutput
+}
+
+pub struct DoneStep {
+    pub text: String
+    pub reasoning: String
+    pub replay: Option<String>
+    pub calls: Vec<DoneCall>
+}
+
+pub struct CallNote {
+    pub started_ms: i64
+    pub elapsed_ms: i64
+    pub failure: Option<String>
+    pub shown: bool
+    pub outcome: String
+    pub served_model: Option<String>
+    pub generation: Option<String>
+    pub finish: Option<String>
+    pub usage: TokenUsage
+}
+
+pub service Book {
+    fn items() -> Vec<Item>
+        needs Alloc
+    fn partial(text: str)
+    fn running(text: str, replay: Option<str>, calls: [ToolCall])
+    fn step(step: DoneStep)
+    fn remark(text: str)
+    fn steer() -> bool
+    fn called(note: CallNote)
+    fn fault(name: str)
+    fn failed(name: str, arguments: str) -> u32
+}
+
+pub struct Carried {
+    pub name: String
+    pub arguments: String
+}
+
+pub service Bench {
+    fn faces() -> Vec<ToolFace>
+        needs Alloc
+    fn face(name: str) -> Option<ToolFace>
+        needs Alloc
+    fn tidy(name: str, arguments: str) -> String
+        needs Alloc
+    fn card(id: str, name: str, arguments: str) -> Card
+        needs Alloc
+    fn carried(name: str, arguments: str) -> Option<Carried>
+        needs Alloc
+    fn stamp(context: ToolContext, name: str, arguments: str) -> Option<String>
+        needs Alloc
+    fn check(context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
+        needs Alloc
+    fn need(context: ToolContext, name: str, arguments: str) -> Need
+        needs Alloc
+    fn capped(context: ToolContext, name: str, text: str) -> String
+        needs Alloc
+    fn run(context: ToolContext, name: str, arguments: str) -> ToolOutput
+        needs Alloc, Progress
+        fails Cancelled
+}
+
+pub enum Admission {
+    Run { arguments: String }
+    Refuse { text: String, feedback: Option<String>, retry: bool }
+}
+
+pub service Gate {
+    fn admit(call: ToolCall, need: Need, wish: HookWish, moment: ToolMoment) -> Admission
+        needs Alloc
+        fails Cancelled
+}
+
+pub service Outline {
+    fn request(greeting: bool, items: [Item], faces: [ToolFace]) -> ModelRequest
+        needs Alloc
+}

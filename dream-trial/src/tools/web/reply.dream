@@ -1,0 +1,703 @@
+use std.deflate.deflate
+use std.gzip.{Gunzip, gzip}
+use std.zstd.Unzstd
+use tools.web.address_rules.AddressTrouble
+use tools.web.words.{find_from, is_digit, is_hex, is_word}
+
+pub const MOST_BODY_BYTES: usize = 10 * 1024 * 1024
+const MOST_HEAD_BYTES: usize = 64 * 1024
+const MOST_INTERIM: usize = 16
+
+@derive(Clone, Debug, Eq)
+pub enum FetchTrouble {
+    AmbiguousHttpFraming
+    BodyTooLarge
+    HttpHeadersOversize
+    HttpTrailersOversize
+    InvalidHttpResponse
+    TooManyInterimResponses
+    UnexpectedClose
+    UnsupportedProtocolUpgrade
+    UnsupportedTransferEncoding
+    MissingRedirectLocation
+    RedirectLimitExceeded
+    NoAddressReturned
+    NonPublicDnsAnswer
+    UnknownHostName
+    ConnectionRefused
+    ConnectionResetByPeer
+    NetworkUnreachable
+    ConnectionFailed
+    CertificateNotTrusted
+    TlsFailed
+    Timeout
+    Refused(AddressTrouble)
+    Stopped
+}
+
+impl Display for FetchTrouble {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            Refused(why) => out.write("{why}")
+            _ => out.write("{self:?}")
+        }
+    }
+}
+
+pub struct Reply {
+    pub status: u16
+    pub location: Option<String> = None
+    pub content_type: Option<String> = None
+    pub encoding: Option<String> = None
+    pub body: Vec<u8> = []
+}
+
+enum Framing {
+    NoBody
+    Chunked
+    Sized(usize)
+    UntilClose
+}
+
+struct Head {
+    reply: Reply
+    framing: Framing
+}
+
+pub service Source {
+    fn more(mut into: [u8]) -> usize
+        fails FetchTrouble
+}
+
+pub fn read_reply(most: usize) -> Reply
+    needs Alloc, Source
+    fails FetchTrouble
+{
+    var held: Vec<u8> = []
+    var spent = 0usize
+    var interim = 0usize
+    loop {
+        let budget = MOST_HEAD_BYTES - spent
+        var end = 0usize
+        var searched = 0usize
+        loop {
+            if held[searched..].find_bytes(b"\r\n\r\n") is Some(at) {
+                end = searched + at + 4
+                if end > budget { fail FetchTrouble.HttpHeadersOversize }
+                break
+            }
+            if held.len >= budget { fail FetchTrouble.HttpHeadersOversize }
+            searched = held.len -| 3
+            if !read_more(mut held)? { fail FetchTrouble.UnexpectedClose }
+        }
+        let head = parse_head(held[..end - 4])?
+        held.drain_front(end)
+        if head.reply.status >= 200 { return with_body(move head, move held, most)? }
+        if head.reply.status == 101 { fail FetchTrouble.UnsupportedProtocolUpgrade }
+        if interim >= MOST_INTERIM { fail FetchTrouble.TooManyInterimResponses }
+        interim += 1
+        spent += end
+    }
+}
+
+fn read_more(mut held: Vec<u8>) -> bool
+    needs Alloc, Source
+    fails FetchTrouble
+{
+    var room = [0u8; 16384]
+    let n = Source.more(mut room)?
+    held.extend(room[..n])
+    n > 0
+}
+
+fn with_body(move head: Head, move held: Vec<u8>, most: usize) -> Reply
+    needs Alloc, Source
+    fails FetchTrouble
+{
+    let Head { reply, framing } = move head
+    var whole = move reply
+    var body = move held
+    match framing {
+        NoBody => body.clear()
+        Sized(len) => {
+            if len > most { fail FetchTrouble.BodyTooLarge }
+            while body.len < len { if !read_more(mut body)? { fail FetchTrouble.UnexpectedClose } }
+            body.truncate(len)
+        }
+        UntilClose => {
+            loop {
+                if body.len > most { fail FetchTrouble.BodyTooLarge }
+                if !read_more(mut body)? { break }
+            }
+        }
+        Chunked => body = Chunks { held: move body }.read(most)?
+    }
+    whole.body = move body
+    whole
+}
+
+struct Chunks {
+    held: Vec<u8>
+    at: usize = 0
+}
+
+impl Chunks {
+    fn read(move self, most: usize) -> Vec<u8>
+        needs Alloc, Source
+        fails FetchTrouble
+    {
+        var inbox = move self
+        var body: Vec<u8> = []
+        loop {
+            let size = chunk_size(inbox.line()?)?
+            if size == 0 { break }
+            if size > most - body.len { fail FetchTrouble.BodyTooLarge }
+            var left = size
+            while left > 0 {
+                if inbox.at == inbox.held.len { inbox.fill()? }
+                let taken = left.min(inbox.held.len - inbox.at)
+                body.extend(inbox.held[inbox.at..inbox.at + taken])
+                inbox.at += taken
+                left -= taken
+            }
+            if inbox.byte()? != b'\r' || inbox.byte()? != b'\n' { fail bad() }
+        }
+        var trailers: Vec<u8> = []
+        var spent = 0usize
+        loop {
+            let line = inbox.line()?
+            spent += line.len + 2
+            if spent > MOST_HEAD_BYTES { fail FetchTrouble.HttpTrailersOversize }
+            if line.len == 0 { break }
+            if trailers.len > 0 { trailers.extend(b"\r\n") }
+            trailers.extend(line)
+        }
+        let _ = fields_of(trailers)?
+        body
+    }
+    fn fill(mut self)
+        needs Alloc, Source
+        fails FetchTrouble
+    {
+        self.held.clear()
+        self.at = 0
+        if !read_more(mut self.held)? { fail FetchTrouble.UnexpectedClose }
+    }
+    fn byte(mut self) -> u8
+        needs Alloc, Source
+        fails FetchTrouble
+    {
+        if self.at == self.held.len { self.fill()? }
+        self.at += 1
+        self.held[self.at - 1]
+    }
+    fn line(mut self) -> Vec<u8>
+        needs Alloc, Source
+        fails FetchTrouble
+    {
+        var line: Vec<u8> = []
+        loop {
+            let b = self.byte()?
+            if b == b'\r' {
+                if self.byte()? != b'\n' { fail bad() }
+                return line
+            }
+            if b == b'\n' || line.len >= 4096 { fail bad() }
+            line.push(b)
+        }
+    }
+}
+
+fn bad() -> FetchTrouble { FetchTrouble.InvalidHttpResponse }
+
+fn chunk_size(line: [u8]) -> usize
+    fails FetchTrouble
+{
+    var at = 0usize
+    var size = 0usize
+    while at < line.len && is_hex(line[at]) {
+        if size > usize.MAX >> 4 { fail bad() }
+        size = size * 16 + (if is_digit(line[at]) { line[at] - b'0' } else { (line[at] | 0x20) - b'a' + 10 }) as usize
+        at += 1
+    }
+    if at == 0 { fail bad() }
+    var scan = Scan { bytes: line, at }
+    while scan.at < line.len {
+        scan.blanks()
+        if scan.look() != b';' { fail bad() }
+        scan.at += 1
+        scan.blanks()
+        scan.token()?
+        let after = scan.at
+        scan.blanks()
+        if scan.look() == b'=' {
+            scan.at += 1
+            scan.blanks()
+            scan.value()?
+        } else if scan.at == line.len && scan.at != after {
+            fail bad()
+        }
+    }
+    size
+}
+
+fn is_token(b: u8) -> bool { is_word(b) || b"!#$%&'*+-.^_`|~".contains(b) }
+
+struct Scan {
+    bytes: [u8]
+    at: usize
+}
+
+impl Scan {
+    fn look(self) -> u8 { if self.at < self.bytes.len { self.bytes[self.at] } else { 0 } }
+    fn blanks(mut self) { while self.look() == b' ' || self.look() == b'\t' { self.at += 1 } }
+    fn token(mut self) -> [u8]
+        fails FetchTrouble
+    {
+        let from = self.at
+        while is_token(self.look()) { self.at += 1 }
+        if self.at == from { fail bad() }
+        self.bytes[from..self.at]
+    }
+    fn value(mut self)
+        fails FetchTrouble
+    {
+        if self.look() != b'"' { let _ = self.token()?; return }
+        self.at += 1
+        loop {
+            if self.at >= self.bytes.len { fail bad() }
+            let b = self.look()
+            self.at += 1
+            if b == b'"' { return }
+            if b == b'\\' {
+                if self.at >= self.bytes.len || !is_shown(self.look()) { fail bad() }
+                self.at += 1
+            } else if !is_shown(b) {
+                fail bad()
+            }
+        }
+    }
+}
+
+fn is_shown(b: u8) -> bool { b == b'\t' || (b >= 0x20 && b != 0x7f) }
+
+struct Field {
+    name: String
+    value: Vec<u8>
+}
+
+fn fields_of(raw: [u8]) -> Vec<Field>
+    needs Alloc
+    fails FetchTrouble
+{
+    var fields: Vec<Field> = []
+    var at = 0usize
+    while at < raw.len {
+        let end = match raw[at..].find_bytes(b"\r\n") {
+            Some(found) => at + found
+            None => raw.len
+        }
+        let line = raw[at..end]
+        at = end + 2
+        if line.len > 0 && (line[0] == b' ' || line[0] == b'\t') {
+            let last = mut fields.last_mut() else { fail bad() }
+            if trim_blanks(line).len > 0 {
+                if last.value.len > 0 { last.value.push(b' ') }
+                last.value.extend(checked(trim_blanks(line))?)
+            }
+            continue
+        }
+        let colon = find_from(line, 0, b':') else { fail bad() }
+        if colon == 0 { fail bad() }
+        var name: String = ""
+        for b in line[..colon] {
+            if !is_token(b) { fail bad() }
+            name.push_byte(b)
+        }
+        fields.push(Field { move name, value: checked(trim_blanks(line[colon + 1..]))?.to_vec() })
+    }
+    fields
+}
+
+fn checked(value: [u8]) -> [u8]
+    fails FetchTrouble
+{
+    for b in value { if !is_shown(b) { fail bad() } }
+    value
+}
+
+fn trim_blanks(bytes: [u8]) -> [u8] {
+    let is_blank = |b: u8| b == b' ' || b == b'\t'
+    var from = 0usize
+    var end = bytes.len
+    while from < end && is_blank(bytes[from]) { from += 1 }
+    while end > from && is_blank(bytes[end - 1]) { end -= 1 }
+    bytes[from..end]
+}
+
+fn parse_head(raw: [u8]) -> Head
+    needs Alloc
+    fails FetchTrouble
+{
+    let line_end = raw.find_bytes(b"\r\n").or(raw.len)
+    let line = raw[..line_end]
+    if line.len < 13 { fail bad() }
+    let is_old = line.starts_with(b"HTTP/1.0")
+    if !is_old && !line.starts_with(b"HTTP/1.1") { fail bad() }
+    if line[8] != b' ' || line[12] != b' ' { fail bad() }
+    let status = str.from_utf8(line[9..12]).or("").to_u16() else { fail bad() }
+    if status < 100 || status > 599 || !line[9..12].iter().all(is_digit) { fail bad() }
+    let _ = checked(line[13..])?
+    var reply = Reply { status }
+    var length: Option<usize> = None
+    var has_length = false
+    var has_coding = false
+    var codings = 0usize
+    var is_chunked = false
+    for field in fields_of(raw[(line_end + 2).min(raw.len)..])? {
+        let text = str.from_utf8_lossy(field.value)
+        match field.name.to_lower().as_str() {
+            "location" => reply.location = Some(text.to_string())
+            "content-type" => reply.content_type = Some(text.to_string())
+            "content-encoding" => {
+                reply.encoding = match reply.encoding {
+                    Some(before) => Some("{before}, {text}")
+                    None => Some(text.to_string())
+                }
+            }
+            "content-length" => {
+                has_length = true
+                for part in text.split(',') {
+                    let digits = part.trim_matches(|c| c == ' ' || c == '\t')
+                    if digits.len == 0 || !digits.bytes().iter().all(is_digit) { fail bad() }
+                    let n = digits.to_usize() else { fail bad() }
+                    if length is Some(before) { if before != n { fail FetchTrouble.AmbiguousHttpFraming } }
+                    length = Some(n)
+                }
+            }
+            "transfer-encoding" => {
+                has_coding = true
+                for one in codings_of(field.value)? {
+                    codings += 1
+                    is_chunked = codings == 1 && one
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_coding && (codings == 0 || is_old) { fail bad() }
+    let framing = if status < 200 || status == 204 || status == 304 {
+        NoBody
+    } else if has_coding && has_length {
+        fail FetchTrouble.AmbiguousHttpFraming
+    } else if has_coding {
+        if !is_chunked || codings != 1 { fail FetchTrouble.UnsupportedTransferEncoding }
+        Chunked
+    } else if length is Some(n) {
+        Sized(n)
+    } else {
+        UntilClose
+    }
+    Head { move reply, framing }
+}
+
+fn codings_of(value: [u8]) -> Vec<bool>
+    needs Alloc
+    fails FetchTrouble
+{
+    var found: Vec<bool> = []
+    var scan = Scan { bytes: value, at: 0 }
+    loop {
+        scan.blanks()
+        while scan.look() == b',' { scan.at += 1; scan.blanks() }
+        if scan.at >= value.len { return found }
+        let is_chunked = scan.token()?.eq_ignore_case(b"chunked")
+        scan.blanks()
+        while scan.look() == b';' {
+            scan.at += 1
+            scan.blanks()
+            let _ = scan.token()?
+            scan.blanks()
+            if scan.look() != b'=' { fail bad() }
+            scan.at += 1
+            scan.blanks()
+            scan.value()?
+            scan.blanks()
+            if is_chunked { fail bad() }
+        }
+        if scan.at < value.len && scan.look() != b',' { fail bad() }
+        found.push(is_chunked)
+    }
+}
+
+pub enum DecodeTrouble {
+    Unknown
+    Damaged
+    TooLarge
+}
+
+@derive(Eq)
+enum Coding {
+    Gzip
+    Deflate
+    Zstd
+}
+
+pub fn decoded(body: [u8], encoding: Option<str>, most: usize) -> Vec<u8>
+    needs Alloc
+    fails DecodeTrouble
+{
+    var codings: Vec<Coding> = []
+    for part in encoding.or("identity").split(',') {
+        let name = part.trim().to_lower()
+        codings.push(match name.as_str() {
+            "" | "identity" => continue
+            "gzip" | "x-gzip" => Gzip
+            "deflate" => Deflate
+            "zstd" => Zstd
+            _ => fail Unknown
+        })
+    }
+    if codings.len > 8 { fail Unknown }
+    var bytes = body.to_vec()
+    while codings.pop() is Some(coding) {
+        bytes = match coding {
+            Gzip => gunzipped(bytes, most, false)?
+            Deflate => inflated(bytes, most)?
+            Zstd => unzstded(bytes, most)?
+        }
+    }
+    bytes
+}
+
+fn gunzipped(bytes: [u8], most: usize, ignores_sum: bool) -> Vec<u8>
+    needs Alloc
+    fails DecodeTrouble
+{
+    if bytes.len == 0 { return [] }
+    var out: Vec<u8> = []
+    var stream = Gunzip.new(bytes)
+    loop {
+        let part = match try stream.next() {
+            Ok(part) => part
+            Err(BadChecksum) if ignores_sum => { return out }
+            Err(_) => fail Damaged
+        }
+        if part.len == 0 { return out }
+        if part.len > most - out.len { fail TooLarge }
+        out.extend(part)
+    }
+}
+
+fn unzstded(bytes: [u8], most: usize) -> Vec<u8>
+    needs Alloc
+    fails DecodeTrouble
+{
+    if bytes.len == 0 { return [] }
+    var out: Vec<u8> = []
+    var stream = Unzstd.new(bytes)
+    loop {
+        let part = stream.next() else { fail Damaged }
+        if part.len == 0 { return out }
+        if part.len > most - out.len { fail TooLarge }
+        out.extend(part)
+    }
+}
+
+fn inflated(bytes: [u8], most: usize) -> Vec<u8>
+    needs Alloc
+    fails DecodeTrouble
+{
+    if bytes.len == 0 { return [] }
+    let is_zlib = bytes.len >= 6 && bytes[0] & 15 == 8 && bytes[0] >> 4 <= 7 && bytes[1] & 32 == 0
+        && (bytes[0] as u32 * 256 + bytes[1] as u32) % 31 == 0
+    var wrapped = [0x1fu8, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255].to_vec()
+    wrapped.extend(if is_zlib { bytes[2..bytes.len - 4] } else { bytes })
+    wrapped.extend([0u8; 8])
+    gunzipped(wrapped, most, true)?
+}
+
+const REFUSED_REPLIES: [(str, FetchTrouble); 55] = [
+    ("HTTP/1.2 200 OK\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("http/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 0200 OK\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1  200 OK\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 600 Invalid\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 999 Invalid\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 Bad\u{1}Reason\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nBad Name: value\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nBad\u{1}Name: value\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nMissing-Colon\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\n continuation\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nX-Test: bad\u{1}value\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nX-Test: bad\u{7f}value\r\nContent-Length: 0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: ,\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5,,5\r\n\r\nhello", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: ,5\r\n\r\nhello", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5,\r\n\r\nhello", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\nhello", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5 5\r\n\r\nhello", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 999999999999999999999999999999999999\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!", AmbiguousHttpFraming),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5, 6\r\n\r\nhello!", AmbiguousHttpFraming),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: , ,\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chun ked\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked; foo=bar\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip; foo\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip; foo=\"unterminated\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", UnsupportedTransferEncoding),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", UnsupportedTransferEncoding),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip; foo=\"a,b\", chunked\r\n\r\n", UnsupportedTransferEncoding),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n", UnsupportedTransferEncoding),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n A\r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA \r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;\r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;foo=\r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;foo=\"bad\u{1}\"\r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;foo=\"bad\\\u{1}\"\r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;foo=\"unterminated\r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA trailing\r\n0123456789\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\nx\r\n0\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest", UnexpectedClose),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n", UnexpectedClose),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n continuation\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad Name: value\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nMissing-Colon\r\n\r\n", InvalidHttpResponse),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n", AmbiguousHttpFraming),
+    ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n", UnsupportedProtocolUpgrade),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort", UnexpectedClose),
+    ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n", TooManyInterimResponses)
+]
+
+const GOOD_REPLIES: [(str, u16, str); 18] = [
+    ("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello", 200, "hello"),
+    ("HTTP/1.1 599 Edge Status\r\nContent-Length: 0\r\n\r\n", 599, ""),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", 200, "hello"),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello", 200, "hello"),
+    ("HTTP/1.1 200 OK\r\nContent-Length:\t5 ,\t5 \r\n\r\nhello", 200, "hello"),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n", 200, "0123456789"),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n", 200, "0123456789"),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;foo=bar\r\n0123456789\r\n0\r\n\r\n", 200, "0123456789"),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA ;foo=bar; quoted=\"a,b\\\"c\";flag\r\n0123456789\r\n0\r\n\r\n", 200, "0123456789"),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA;\tfoo = \"bar\"\r\n0123456789\r\n0\r\n\r\n", 200, "0123456789"),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 200, ""),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n", 200, ""),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: , chunked,\r\n\r\n0\r\n\r\n", 200, ""),
+    ("HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip\r\nContent-Length: 99\r\n\r\nextra", 204, ""),
+    ("HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\nContent-Length: 99\r\n\r\n", 304, ""),
+    ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\nX-Trailer: one\r\n\t two\r\n\r\n", 200, "test"),
+    ("HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\n\r\nuntil the end", 200, "until the end"),
+    ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokextra", 200, "ok")
+]
+
+struct Pieces {
+    bytes: [u8]
+    size: usize
+    at: usize = 0
+}
+
+impl Source for Pieces {
+    fn more(mut self, mut into: [u8]) -> usize {
+        let n = self.size.min(into.len).min(self.bytes.len - self.at)
+        into[..n].copy_from(self.bytes[self.at..self.at + n])
+        self.at += n
+        n
+    }
+}
+
+fn read_in_pieces(text: str, size: usize, most: usize = MOST_BODY_BYTES) -> Reply
+    needs Alloc
+    fails FetchTrouble
+{
+    provide Source = Pieces { bytes: text.bytes(), size }
+    read_reply(most)?
+}
+
+test "replies are read the same however they are cut" {
+    for size in [1usize, 2, 3, 7, 4096] {
+        for (text, status, body) in GOOD_REPLIES {
+            let reply = read_in_pieces(text, size)?
+            expect reply.status == status && reply.body == body.bytes()
+        }
+        for (text, wanted) in REFUSED_REPLIES {
+            let got = try read_in_pieces(text, size)
+            expect got is Err(e) && e == wanted
+        }
+    }
+}
+
+test "head fields are joined, folded and the last one wins" {
+    let reply = read_in_pieces("HTTP/1.1 301 Moved\r\nLocation: /a\r\nContent-Type: text/\r\n\t html; charset=utf-8\r\nLocation: /b\r\nContent-Encoding: gzip\r\nContent-Encoding: identity\r\n\r\n", 5)?
+    expect reply.location == Some("/b")
+    expect reply.content_type == Some("text/ html; charset=utf-8")
+    expect reply.encoding == Some("gzip, identity")
+}
+
+test "limits hold to the byte" {
+    let sized: String = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd"
+    expect read_in_pieces(sized, 9, 4)?.body.len == 4
+    expect try read_in_pieces(sized, 9, 3) is Err(BodyTooLarge)
+    expect read_in_pieces("HTTP/1.1 200 OK\r\n\r\nabcd", 1, 4)?.body.len == 4
+    expect try read_in_pieces("HTTP/1.1 200 OK\r\n\r\nabcd", 1, 3) is Err(BodyTooLarge)
+    expect try read_in_pieces("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\nffff\r\n", 1, 3) is Err(BodyTooLarge)
+    let head = "HTTP/1.1 200 OK\r\nX: \r\n\r\n"
+    let fits: String = "HTTP/1.1 200 OK\r\nX: {"a".repeat(MOST_HEAD_BYTES - head.len)}\r\n\r\n"
+    expect read_in_pieces(fits, 4096)?.status == 200
+    let over: String = "HTTP/1.1 200 OK\r\nX: {"a".repeat(MOST_HEAD_BYTES - head.len + 1)}\r\n\r\n"
+    expect try read_in_pieces(over, 4096) is Err(HttpHeadersOversize)
+    let start = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    expect read_in_pieces("{start}1;{"a".repeat(4094)}\r\nx\r\n0\r\n\r\n", 4096)?.body == b"x"
+    expect try read_in_pieces("{start}1;{"a".repeat(4095)}\r\nx\r\n0\r\n\r\n", 4096) is Err(InvalidHttpResponse)
+    let lines: String = "X:{"a".repeat(4094)}\r\n".repeat(15)
+    expect read_in_pieces("{start}0\r\n{lines}X:{"a".repeat(4060)}\r\n\r\n", 4096)?.status == 200
+    expect try read_in_pieces("{start}0\r\n{lines}X:{"a".repeat(4061)}\r\n\r\n", 4096) is Err(HttpTrailersOversize)
+}
+
+const HELLO_GZIP: [u8; 25] = [31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16, 54, 5, 0, 0, 0]
+const HELLO_ZLIB: [u8; 13] = [120, 156, 203, 72, 205, 201, 201, 7, 0, 6, 44, 2, 21]
+const HELLO_ZSTD: [u8; 18] = [40, 181, 47, 253, 4, 88, 41, 0, 0, 104, 101, 108, 108, 111, 163, 109, 159, 136]
+
+fn undone(body: [u8], encoding: str) -> String
+    needs Alloc
+{
+    match try decoded(body, Some(encoding), 100000) {
+        Ok(bytes) => str.from_utf8_lossy(bytes).to_string()
+        Err(Unknown) => "unknown"
+        Err(Damaged) => "damaged"
+        Err(TooLarge) => "too large"
+    }
+}
+
+test "each content coding is undone" {
+    expect undone(HELLO_GZIP, "gzip") == "hello"
+    expect undone(HELLO_GZIP, " x-gzip ") == "hello"
+    expect undone(HELLO_GZIP, "gzip, identity") == "hello"
+    expect undone(HELLO_ZLIB, "deflate") == "hello"
+    expect undone(HELLO_ZLIB[2..9], "deflate") == "hello"
+    expect undone(HELLO_ZSTD, "zstd") == "hello"
+    expect undone(deflate(HELLO_GZIP), "gzip, deflate") == "hello"
+    expect undone([], "gzip") == ""
+    expect undone(HELLO_GZIP, ", gzip,") == "hello"
+    expect undone(b"hello", "") == "hello"
+    expect undone(b"hello", "identity, ".repeat(20)) == "hello"
+    expect undone(b"hello", "gzip, ".repeat(9)) == "unknown"
+    expect undone(b"hello", "br") == "unknown"
+    expect undone(b"hello", "gzip, br") == "unknown"
+    expect undone(b"hello", "gzip, identity") == "damaged"
+    expect undone(HELLO_ZLIB[..6], "deflate") == "damaged"
+    expect undone(b"hello", "zstd") == "damaged"
+}
+
+test "the limit counts bytes after decompression" {
+    let plain = [97u8; 300000].to_vec()
+    for (body, encoding) in [(gzip(plain), "gzip"), (deflate(plain), "deflate")] {
+        expect decoded(body, Some(encoding), 300000)?.len == 300000
+        expect try decoded(body, Some(encoding), 299999) is Err(TooLarge)
+    }
+}

@@ -1,0 +1,12 @@
+trap '' HUP INT TERM
+all=' '
+while read -r sign id; do
+  if [ "$sign" = + ]; then
+    all="$all$id "
+  else
+    next=' '
+    for one in $all; do [ "$one" = "$id" ] || next="$next$one "; done
+    all=$next
+  fi
+done
+for one in $all; do kill -s KILL -- "-$one" 2>/dev/null; done

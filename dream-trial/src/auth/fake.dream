@@ -1,0 +1,50 @@
+use auth.encoding.base64_url
+use auth.web.{Web, WebAnswer, WebFault, WebRequest}
+
+pub fn fake_token(claims: str) -> String
+    needs Alloc
+{
+    "head.{base64_url(claims.bytes())}.sign"
+}
+
+pub struct Asked {
+    room: [u8; 16384] = [0; 16384]
+    used: usize = 0
+    pub count: usize = 0
+}
+
+impl Asked {
+    fn put(mut self, text: str) {
+        for b in text.bytes() {
+            if self.used < self.room.len {
+                self.room[self.used] = b
+                self.used += 1
+            }
+        }
+        if self.used < self.room.len {
+            self.room[self.used] = b'\n'
+            self.used += 1
+        }
+    }
+    pub fn text(self) -> str { str.from_utf8(self.room[..self.used]) else { "" } }
+}
+
+pub struct FakeWeb {
+    pub answers: [WebAnswer]
+    pub asked: mut Asked
+}
+
+impl Web for FakeWeb {
+    fn send(mut self, request: WebRequest) -> WebAnswer
+        needs Alloc
+        fails WebFault
+    {
+        self.asked.put(request.method)
+        self.asked.put(request.url)
+        for h in request.headers { self.asked.put(h.name); self.asked.put(h.value) }
+        self.asked.put(request.body)
+        self.asked.count += 1
+        if self.asked.count > self.answers.len { fail WebFault.Unreachable }
+        self.answers[self.asked.count - 1].clone()
+    }
+}

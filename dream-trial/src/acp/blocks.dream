@@ -1,0 +1,132 @@
+use core.conversation.Picture
+use json.tree.{Tree, read_tree}
+
+const MOST_PICTURE_BYTES: usize = 20 * 1024 * 1024
+const PICTURE_KINDS: [str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+
+pub enum BlockError {
+    BadPicture
+    PictureTooLarge
+}
+
+impl Display for BlockError {
+    fn fmt(self, mut out: Fmt) {
+        out.write(match self {
+            BadPicture => "Invalid image prompt block"
+            PictureTooLarge => "Image prompt exceeds size limit"
+        })
+    }
+}
+
+pub struct Prompt {
+    pub text: String = ""
+    pub pictures: Vec<Picture> = []
+    pub files: Vec<String> = []
+    pub blocks: usize = 0
+    pub only_text: bool = true
+}
+
+fn begin_line(mut text: String)
+    needs Alloc
+{
+    if !text.is_empty() { text.push('\n') }
+}
+
+fn is_base64(data: str) -> bool {
+    let b = data.bytes()
+    if b.len == 0 || b.len % 4 != 0 { return false }
+    var end = b.len
+    if b[end - 1] == b'=' { end -= 1 }
+    if b[end - 1] == b'=' { end -= 1 }
+    for c in b[..end] {
+        let letter = c | 32
+        if !(letter >= b'a' && letter <= b'z') && !(c >= b'0' && c <= b'9') && c != b'+' && c != b'/' { return false }
+    }
+    true
+}
+
+pub fn file_of(uri: str) -> String?
+    needs Alloc
+{
+    let rest = uri.strip_prefix("file://")?
+    if !rest.starts_with("/") || rest.contains("?") || rest.contains("#") { return None }
+    let b = rest.bytes()
+    var bytes: Vec<u8> = []
+    var at = 0usize
+    while at < b.len {
+        if b[at] == b'%' {
+            if b.len - at < 3 { return None }
+            let digits = str.from_utf8(b[at + 1..at + 3])?
+            let value: u8 = digits.to_int(16)?
+            if value == 0 { return None }
+            bytes.push(value)
+            at += 3
+        } else {
+            bytes.push(b[at])
+            at += 1
+        }
+    }
+    let path = String.from_utf8(move bytes)?
+    if path.split('/').any(|part| part == "..") { return None }
+    Some(move path)
+}
+
+pub fn read_prompt(params: Tree, first_picture: usize) -> Prompt
+    needs Alloc
+    fails BlockError
+{
+    var out = Prompt {}
+    let list = params.get("prompt") else { return move out }
+    for block in list.items() {
+        let kind = block.text_at("type") else { continue }
+        out.blocks += 1
+        if kind != "text" { out.only_text = false }
+        if kind == "text" {
+            let text = block.text_at("text") else { continue }
+            begin_line(mut out.text)
+            out.text.push_str(text)
+        } else if kind == "image" {
+            let media = block.text_at("mimeType") else { fail BadPicture }
+            let data = block.text_at("data") else { fail BadPicture }
+            if !PICTURE_KINDS.iter().any(|k| k == media) || !is_base64(data) { fail BadPicture }
+            if data.len / 4 * 3 > MOST_PICTURE_BYTES { fail PictureTooLarge }
+            begin_line(mut out.text)
+            out.text.push_str("[Image #{first_picture + out.pictures.len}]")
+            out.pictures.push(Picture { media_type: media.to_string(), base64: data.to_string() })
+        } else if kind == "resource" {
+            let resource = block.get("resource") else { continue }
+            let uri = resource.text_at("uri") else { "" }
+            if file_of(uri) is Some(path) { out.files.push(move path) }
+            if resource.text_at("text") is Some(text) {
+                begin_line(mut out.text)
+                if !uri.is_empty() { out.text.push_str("File: {uri}\n") }
+                out.text.push_str(text)
+            }
+        }
+    }
+    move out
+}
+
+test "blocks join to one prompt" {
+    let params = read_tree(r#"{"prompt":[{"type":"text","text":"a"},{"type":"resource","resource":{"uri":"file:///x%20y","text":"body"}},{"type":"image","mimeType":"image/png","data":"aGk="},7,{"type":"other"}]}"#)?
+    let prompt = read_prompt(params, 1)?
+    expect prompt.text == "a\nFile: file:///x%20y\nbody\n[Image #1]"
+    expect prompt.files.len == 1 && prompt.files[0] == "/x y"
+    expect prompt.pictures.len == 1
+    expect !prompt.only_text
+}
+
+test "bad pictures are refused" {
+    for bad in [r#"{"type":"image"}"#, r#"{"type":"image","mimeType":"image/png","data":"a"}"#, r#"{"type":"image","mimeType":"text/html","data":"aGk="}"#, r#"{"type":"image","mimeType":"image/png","data":"a==="}"#] {
+        let params = read_tree("\{\"prompt\":[{bad}]\}")?
+        expect try read_prompt(params, 1) is Err(BadPicture)
+    }
+}
+
+test "only plain local addresses name files" {
+    expect file_of("file:///a/../b") is None
+    expect file_of("http://x/a") is None
+    expect file_of("file://host/a") is None
+    expect file_of("file:///a%00") is None
+    expect file_of("file:///a?x") is None
+}

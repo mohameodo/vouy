@@ -1,0 +1,70 @@
+@trusted
+
+use session.files.{create_file, read_pid, write_whole}
+use std.os.{File, IoError}
+use std.path.join
+use std.time.millis
+
+pub fn take_lock(path: str, tries: u32, pause_ms: i64) -> Option<i32>
+    needs Fs, Io
+    fails IoError
+{
+    let file = Fs.open(path, ReadWrite)?
+    var left = tries
+    loop {
+        let taken = Fs.try_lock(file) catch {
+            e => {
+                Fs.close(move file)
+                fail e
+            }
+        }
+        if taken { return Some(file.into_number()) }
+        if left == 0 {
+            Fs.close(move file)
+            return None
+        }
+        left -= 1
+        match try Io.sleep(millis(pause_ms)) {
+            Ok(_) => {}
+            Err(_) => {
+                Fs.close(move file)
+                fail IoError.Cancelled
+            }
+        }
+    }
+}
+
+pub fn note_pid(lock: i32, pid: u32)
+    needs Alloc, Fs
+{
+    if pid == 0 { return }
+    let file = File.of_number(lock)
+    let text: String = "{pid}\n"
+    if try write_whole(file, 0, text.bytes()) is Ok(_) { let _ = try Fs.cut(file, text.len as u64) }
+    let _ = file.into_number()
+}
+
+pub fn free_lock(lock: i32, clear_pid: bool)
+    needs Fs
+{
+    let file = File.of_number(lock)
+    if clear_pid { let _ = try Fs.cut(file, 0) }
+    let _ = try Fs.unlock(file)
+    Fs.close(move file)
+}
+
+test "a lock is held by one owner at a time" {
+    let folder = Fs.create_temporary_dir("session")?
+    defer Fs.remove_all(folder) else {}
+    let path = join(folder, "lock")
+    create_file(path, 0o600, [])?
+    let first = take_lock(path, 0, 1)? else { panic("free") }
+    note_pid(first, 1234567)
+    note_pid(first, 42)
+    expect read_pid(path) == Some(42)
+    expect take_lock(path, 2, 1)? is None
+    free_lock(first, true)
+    let second = take_lock(path, 0, 1)? else { panic("free again") }
+    expect read_pid(path) is None
+    free_lock(second, false)
+}

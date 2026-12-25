@@ -1,0 +1,591 @@
+use core.toolkit.{Need, Progress, ToolFace, ToolOutput, ToolPicture, refused}
+use mcp.config.{Pair, ServerSpec, load_files, read_editor_servers, repeated_name, resolve}
+use mcp.host.{Reply, Report, login_text, run_host, send_final, unavailable_text}
+use mcp.names.{alias, permission_name}
+use mcp.post.{Hub, Letter, MOST_CALLS, MOST_PIPES, signal_group}
+use skills.escape.scalar
+use std.alloc.Heap
+use std.checksum.{sha256, to_hex}
+use std.json.parse
+use std.task.{Cancelled, Task}
+use std.time.millis
+
+const MOST_SELECTED: usize = 65536
+const MOST_INSTRUCTIONS: usize = 2048
+const RETRY_MS: i64 = 30000
+
+pub struct SessionSetup {
+    pub session: String
+    pub workspace: String
+    pub home: String
+    pub user_home: String
+    pub servers: String = ""
+    pub reserved: Vec<String> = []
+}
+
+@derive(Clone, Debug)
+pub enum McpError {
+    Params(String)
+    Stopped
+}
+
+@derive(Clone, Json)
+struct Opening {
+    session: String
+    reserved: Vec<String> = []
+    servers: Vec<ServerSpec> = []
+}
+
+@derive(Clone, Debug, Json)
+pub struct ServerView {
+    pub name: String
+    pub source: String = ""
+    pub kind: String = ""
+    pub state: String = ""
+    pub missing: String = ""
+    pub always_loaded: bool = false
+    pub stores_login: bool = false
+    pub report: Report = Report {}
+    pub url: String = ""
+    pub command: String = ""
+}
+
+@derive(Clone, Debug, Json)
+pub struct View {
+    pub known: bool = false
+    pub servers: Vec<ServerView> = []
+}
+
+@derive(Clone, Json)
+struct Found {
+    known: bool = false
+    server: String = ""
+    tool: String = ""
+}
+
+struct Alias {
+    name: String
+    host: u64
+    server: String
+    tool: String
+}
+
+struct Seat {
+    spec: ServerSpec
+    host: u64
+}
+
+struct Room {
+    session: String
+    reserved: Vec<String>
+    seats: Vec<Seat>
+    aliases: Vec<Alias>
+}
+
+struct Parked {
+    ticket: usize
+    session: String
+    how: i64
+    name: String
+}
+
+linear struct Place {
+    key: u64
+    mark: String
+    inbox: usize
+    outbox: usize
+    report: Report
+    settled: bool
+    failed_at: i64
+    work: Task<(), never>
+}
+
+struct Desk {
+    hub: Hub
+    home: String
+    version: String
+    rooms: Vec<Room> = []
+    parked: Vec<Parked> = []
+    free: Vec<usize> = []
+    routes: Vec<u64> = []
+    next_key: u64 = 1
+    stopping: bool = false
+    stop_ticket: Option<usize> = None
+    now_ms: i64 = 0
+}
+
+fn mark_of(spec: ServerSpec, session: str) -> String
+    needs Alloc
+{
+    let text: String = "{spec.to_json()}\n{if spec.shared { "" } else { session }}"
+    to_hex(sha256(text.bytes()))
+}
+
+fn place_at(places: Vec<Place>, key: u64) -> Option<usize> { places.iter().position(|p| p.key == key) }
+
+fn start_place(mut desk: Desk, mut places: Vec<Place>, spec: ServerSpec, session: str) -> u64
+    needs Alloc, Io, Proc, Fs, Net, Clock
+{
+    let mark = mark_of(spec, session)
+    if places.iter().position(|p| p.mark == mark) is Some(at) { return places[at].key }
+    if desk.free.len < 2 { return 0 }
+    let inbox = desk.free.pop().or(0)
+    let outbox = desk.free.pop().or(0)
+    let key = desk.next_key
+    desk.next_key += 1
+    let hub = desk.hub
+    let job = Letter { kind: Open, key, a: hub.pack(spec.to_json()), b: hub.pack(desk.home), c: hub.pack(desk.version) }
+    places.push(Place { key, move mark, inbox, outbox, report: Report { state: "connecting" }, settled: false, failed_at: 0, work: Io.spawn(move || run_host(hub, job, inbox, outbox)) })
+    key
+}
+
+fn close_unused(desk: Desk, mut places: Vec<Place>)
+    needs Io
+{
+    for i in 0..places.len {
+        let key = places[i].key
+        if places[i].mark.is_empty() || desk.rooms.iter().any(|r| r.seats.iter().any(|s| s.host == key)) { continue }
+        places[i].mark = ""
+        desk.hub.push(places[i].inbox, Letter { kind: Close })
+    }
+}
+
+fn name_tools(mut desk: Desk, places: Vec<Place>)
+    needs Alloc
+{
+    for mut room in desk.rooms.iter_mut() {
+        var trusted: Vec<String> = []
+        for s in room.seats { if s.spec.held != "waiting_for_approval" && s.spec.held != "rejected" { trusted.push(s.spec.name.clone()) } }
+        var all: Vec<Alias> = []
+        for s in room.seats {
+            let at = place_at(places, s.host) else { continue }
+            for t in places[at].report.tools {
+                let name = alias(s.spec.name, t.name, trusted, room.reserved)
+                if all.iter().any(|a| a.name == name) || room.reserved.iter().any(|r| r == name) { continue }
+                all.push(Alias { move name, host: s.host, server: s.spec.name.clone(), tool: t.name.clone() })
+            }
+        }
+        room.aliases = move all
+    }
+}
+
+fn view_of(desk: Desk, places: Vec<Place>, session: str) -> View
+    needs Alloc
+{
+    let at = desk.rooms.iter().position(|r| r.session == session) else { return View {} }
+    let room = desk.rooms[at]
+    var out = View { known: true }
+    for s in room.seats {
+        var one = ServerView {
+            name: s.spec.name.clone(), source: s.spec.source.clone(), kind: s.spec.kind.clone(), state: s.spec.held.clone(), missing: s.spec.missing.clone(),
+            always_loaded: s.spec.always_loaded, stores_login: s.spec.stores_login, url: s.spec.url.clone(), command: s.spec.command.clone()
+        }
+        if s.spec.held.is_empty() {
+            one.state = "idle"
+            if place_at(places, s.host) is Some(p) {
+                var report = places[p].report.clone()
+                for mut t in report.tools.iter_mut() {
+                    if room.aliases.iter().position(|a| a.host == s.host && a.tool == t.name) is Some(i) { t.alias = room.aliases[i].name.clone() }
+                }
+                report.tools.retain(|t| !t.alias.is_empty())
+                one.state = report.state.clone()
+                one.report = move report
+            }
+        }
+        out.servers.push(move one)
+    }
+    out
+}
+
+fn wants(seat: Seat, how: i64, name: str) -> bool {
+    seat.spec.held.is_empty() && (how == 2 || (how == 1 && seat.spec.always_loaded) || ((how == 3 || how == 4) && seat.spec.name == name))
+}
+
+fn reply_text(hub: Hub, ticket: usize, text: str)
+    needs Io
+{
+    hub.reply(ticket, Letter { kind: Final, ticket, a: hub.pack(text) })
+}
+
+fn settle(mut desk: Desk, places: Vec<Place>)
+    needs Alloc, Io
+{
+    var at = 0usize
+    while at < desk.parked.len {
+        let p = desk.parked[at]
+        let busy = desk.rooms.iter().any(|r| r.session == p.session && r.seats.iter().any(|s| wants(s, p.how, p.name) && is_busy(places, s.host)))
+        if busy { at += 1; continue }
+        let done = desk.parked.remove(at)
+        let text = view_of(desk, places, done.session).to_json()
+        reply_text(desk.hub, done.ticket, text)
+    }
+}
+
+fn is_busy(places: Vec<Place>, key: u64) -> bool {
+    let at = place_at(places, key) else { return false }
+    !places[at].settled
+}
+
+fn wake(mut desk: Desk, mut places: Vec<Place>, session: str, how: i64, name: str)
+    needs Alloc, Io, Proc, Fs, Net, Clock
+{
+    let r = desk.rooms.iter().position(|r| r.session == session) else { return }
+    for i in 0..desk.rooms[r].seats.len {
+        if !wants(desk.rooms[r].seats[i], how, name) { continue }
+        let spec = desk.rooms[r].seats[i].spec.clone()
+        let key = start_place(mut desk, mut places, spec, session)
+        desk.rooms[r].seats[i].host = key
+        let at = place_at(places, key) else { continue }
+        let state = places[at].report.state.clone()
+        let old = desk.now_ms - places[at].failed_at > RETRY_MS
+        if (state == "failed" && (old || how == 4)) || state == "needs login" {
+            places[at].settled = false
+            desk.hub.push(places[at].inbox, Letter { kind: Look })
+        }
+    }
+}
+
+fn open_room(mut desk: Desk, mut places: Vec<Place>, letter: Letter)
+    needs Alloc, Io, Proc, Fs, Net, Clock
+{
+    let text = letter.a.open()
+    let read = parse<Opening>(text) else { reply_text(desk.hub, letter.ticket, ""); return }
+    var room = Room { session: read.session.clone(), reserved: read.reserved.clone(), seats: [], aliases: [] }
+    for spec in read.servers {
+        let mark = mark_of(spec, read.session)
+        let host = if places.iter().position(|p| p.mark == mark) is Some(at) { places[at].key } else { 0 }
+        room.seats.push(Seat { spec: spec.clone(), host: if spec.held.is_empty() { host } else { 0 } })
+    }
+    desk.rooms.retain(|r| r.session != room.session)
+    let session = room.session.clone()
+    desk.rooms.push(move room)
+    wake(mut desk, mut places, session, 1, "")
+    close_unused(desk, mut places)
+    name_tools(mut desk, places)
+    reply_text(desk.hub, letter.ticket, "ok")
+}
+
+fn route_call(mut desk: Desk, places: Vec<Place>, letter: Letter)
+    needs Alloc, Io
+{
+    let session = letter.a.open()
+    let name = letter.b.open()
+    var target: Option<(u64, String)> = None
+    for r in desk.rooms { if r.session == session { for a in r.aliases { if a.name == name { target = Some((a.host, a.tool.clone())) } } } }
+    let sent = {
+        if target is Some((key, tool)) {
+            if place_at(places, key) is Some(at) {
+                desk.routes[min(letter.ticket, MOST_CALLS - 1)] = key
+                desk.hub.push(places[at].inbox, Letter { kind: Call, ticket: letter.ticket, limit: letter.limit, a: desk.hub.pack(tool), b: desk.hub.pack(name), c: letter.c })
+                true
+            } else { false }
+        } else { false }
+    }
+    if sent { return }
+    letter.c.free()
+    send_final(desk.hub, letter.ticket, refused("No tool named {scalar(name)} is in the toolbox. Use toolbox search to find it."))
+}
+
+fn cancel_ticket(mut desk: Desk, places: Vec<Place>, ticket: usize)
+    needs Alloc, Io
+{
+    desk.parked.retain(|p| p.ticket != ticket)
+    let key = desk.routes[min(ticket, MOST_CALLS - 1)]
+    desk.routes[min(ticket, MOST_CALLS - 1)] = 0
+    if key != 0 {
+        if place_at(places, key) is Some(at) { desk.hub.push(places[at].inbox, Letter { kind: Cancel, ticket }); return }
+    }
+    desk.hub.give_ticket(ticket)
+}
+
+fn end_place(mut desk: Desk, mut places: Vec<Place>, key: u64)
+    needs Alloc, Io
+{
+    let at = place_at(places, key) else { return }
+    let Place { inbox, outbox, work, .. } = places.remove(at)
+    Io.wait(move work)
+    while desk.hub.fed_now(inbox) is Some(l) {
+        match l.kind {
+            Call => { l.free(); send_final(desk.hub, l.ticket, refused(unavailable_text("", "it was stopped"))) }
+            Cancel => { l.free(); desk.hub.give_ticket(l.ticket) }
+            _ => l.free()
+        }
+    }
+    desk.hub.clear_pipe(outbox)
+    desk.free.push(inbox)
+    desk.free.push(outbox)
+    for mut r in desk.rooms.iter_mut() { for mut s in r.seats.iter_mut() { if s.host == key { s.host = 0 } } }
+}
+
+fn take(mut desk: Desk, mut places: Vec<Place>, letter: Letter)
+    needs Alloc, Io, Proc, Fs, Net, Clock
+{
+    match letter.kind {
+        Open => if desk.stopping { letter.free(); reply_text(desk.hub, letter.ticket, "") } else { open_room(mut desk, mut places, letter) }
+        Close => {
+            let session = letter.a.open()
+            desk.rooms.retain(|r| r.session != session)
+            close_unused(desk, mut places)
+        }
+        List => {
+            let session = letter.a.open()
+            let name = letter.b.open()
+            if letter.count > 0 && !desk.stopping { wake(mut desk, mut places, session, letter.count, name) }
+            desk.parked.push(Parked { ticket: letter.ticket, move session, how: letter.count, move name })
+        }
+        Look => {
+            let session = letter.a.open()
+            let name = letter.b.open()
+            var found = Found {}
+            for r in desk.rooms { if r.session == session { for a in r.aliases { if a.name == name { found = Found { known: true, server: a.server.clone(), tool: a.tool.clone() } } } } }
+            reply_text(desk.hub, letter.ticket, found.to_json())
+        }
+        Call => route_call(mut desk, places, letter)
+        Cancel => cancel_ticket(mut desk, places, letter.ticket)
+        Note => {
+            let text = letter.a.open()
+            let at = place_at(places, letter.key) else { return }
+            let report = parse<Report>(text) else { return }
+            places[at].settled = report.state != "connecting"
+            if report.state == "failed" { places[at].failed_at = desk.now_ms }
+            let keeps = report.tools.is_empty() && report.state != "ready"
+            let tools = replace(mut places[at].report.tools, [])
+            places[at].report = move report
+            if keeps { places[at].report.tools = move tools }
+            name_tools(mut desk, places)
+        }
+        Signed => {
+            letter.free()
+            for p in places { if p.report.state == "needs login" { desk.hub.push(p.inbox, Letter { kind: Signed }) } }
+        }
+        Ended => { letter.free(); end_place(mut desk, mut places, letter.key) }
+        Finished => {
+            desk.stopping = true
+            desk.stop_ticket = Some(letter.ticket)
+            desk.rooms = []
+            close_unused(desk, mut places)
+        }
+        _ => letter.free()
+    }
+    settle(mut desk, places)
+}
+
+pub fn keep(hub: Hub, home: str, version: str)
+    needs Io, Proc, Fs, Net, Clock
+    fails Cancelled
+{
+    provide Alloc = Heap {}
+    var desk = Desk { hub, home: home.to_string(), version: version.to_string() }
+    for i in 0..MOST_PIPES { desk.free.push(MOST_PIPES - 1 - i) }
+    for _ in 0..MOST_CALLS { desk.routes.push(0) }
+    var places: Vec<Place> = []
+    defer {
+        for p in move places {
+            let Place { work, report, .. } = move p
+            Io.cancel(work)
+            Io.wait(move work)
+            if report.leader > 1 { signal_group(report.leader as u32, 9) }
+        }
+    }
+    let began = Io.now()
+    loop {
+        let letter = hub.next()? else { return }
+        desk.now_ms = (Io.now() - began).as_millis() + RETRY_MS + 1
+        take(mut desk, mut places, letter)
+        if desk.stopping && places.is_empty() {
+            if desk.stop_ticket is Some(t) { reply_text(hub, t, "ok") }
+            return
+        }
+    }
+}
+
+fn wait_text(hub: Hub, ticket: usize) -> String
+    needs Alloc, Io
+    fails Cancelled
+{
+    var is_done = false
+    defer { if is_done { hub.give_ticket(ticket) } else { hub.post(Letter { kind: Cancel, ticket }) } }
+    loop {
+        let got = hub.wait_reply(ticket)? else { is_done = true; return "" }
+        if got.kind is Final {
+            is_done = true
+            return got.a.open()
+        }
+        got.free()
+    }
+}
+
+pub fn read_servers(setup: SessionSetup) -> Vec<ServerSpec>
+    needs Alloc, Fs, Env
+    fails McpError
+{
+    var all: Vec<ServerSpec> = []
+    let own = read_editor_servers(if setup.servers.is_empty() { "[]" } else { setup.servers.as_str() }) catch { e => fail Params(e.text.clone()) }
+    if repeated_name(own) is Some(name) { fail Params("MCP server names must be unique: {name} appears more than once") }
+    for s in move own { all.push(move s) }
+    let loaded = load_files(setup.home, setup.workspace)
+    for s in loaded.servers { if !all.iter().any(|o| o.name == s.name) { all.push(s.clone()) } }
+    for mut s in all.iter_mut() {
+        s.workspace = setup.workspace.clone()
+        resolve(mut s, setup.workspace, setup.user_home)
+        s.idle_ms = Env.get("VOUY_TEST_MCP_IDLE_MS").or("0").to_i64().or(0)
+    }
+    move all
+}
+
+pub fn open_session(hub: Hub, setup: SessionSetup)
+    needs Alloc, Io, Fs, Env
+    fails McpError
+{
+    let servers = read_servers(setup)?
+    let opening = Opening { session: setup.session.clone(), reserved: setup.reserved.clone(), move servers }
+    let ticket = hub.take_ticket() catch { _ => fail Stopped }
+    hub.post(Letter { kind: Open, ticket, a: hub.pack(opening.to_json()) })
+    let answer = wait_text(hub, ticket) catch { _ => fail Stopped }
+    if answer != "ok" { fail Stopped }
+}
+
+pub fn close_session(hub: Hub, session: str)
+    needs Io
+{
+    hub.post(Letter { kind: Close, a: hub.pack(session) })
+}
+
+pub fn stop_all(hub: Hub)
+    needs Alloc, Io
+    fails Cancelled
+{
+    let ticket = hub.take_ticket()?
+    hub.post(Letter { kind: Finished, ticket })
+    wait_text(hub, ticket)?
+}
+
+pub fn logins_changed(hub: Hub)
+    needs Io
+{
+    hub.post(Letter { kind: Signed })
+}
+
+pub enum Start { Nothing, Always, Everything, One, Again }
+
+pub fn view(hub: Hub, session: str, start: Start, name: str) -> View
+    needs Alloc, Io
+    fails Cancelled
+{
+    let ticket = hub.take_ticket()?
+    let how = match start { Nothing => 0i64, Always => 1, Everything => 2, One => 3, Again => 4 }
+    hub.post(Letter { kind: List, ticket, count: how, a: hub.pack(session), b: hub.pack(name) })
+    let text = wait_text(hub, ticket)?
+    parse<View>(text) else { View {} }
+}
+
+fn found(hub: Hub, session: str, tool: str) -> Found
+    needs Alloc, Io
+    fails Cancelled
+{
+    if !tool.starts_with("mcp_") { return Found {} }
+    let ticket = hub.take_ticket()?
+    hub.post(Letter { kind: Look, ticket, a: hub.pack(session), b: hub.pack(tool) })
+    let text = wait_text(hub, ticket)?
+    parse<Found>(text) else { Found {} }
+}
+
+pub fn owns(hub: Hub, session: str, tool: str) -> bool
+    needs Alloc, Io
+    fails Cancelled
+{
+    found(hub, session, tool)?.known
+}
+
+pub fn need_for(hub: Hub, session: str, tool: str, arguments: str) -> Need
+    needs Alloc, Io
+    fails Cancelled
+{
+    let it = found(hub, session, tool)?
+    Named { tool: if it.known { permission_name(it.server, it.tool) } else { tool.to_string() }, detail: arguments.to_string() }
+}
+
+pub fn described_text(description: str, instructions: str) -> String
+    needs Alloc
+{
+    let own = if description.is_empty() { "MCP tool" } else { description }
+    if instructions.is_empty() { return scalar(own) }
+    var end = min(instructions.len, MOST_INSTRUCTIONS)
+    while end > 0 && !instructions.is_boundary(end) { end -= 1 }
+    if end < instructions.len { if instructions[..end].rfind("\n") is Some(at) { end = at + 1 } }
+    let kept: String = "{scalar(own.trim_end())}\n\nServer instructions: {scalar(instructions[..end])}"
+    if end == instructions.len { return kept }
+    "{kept}\n<context_limit name=\"mcp_server_instructions_bytes\" action=\"truncated\" observed_bytes=\"{instructions.len}\" effective_bytes=\"{MOST_INSTRUCTIONS}\" source=\"default\" override=\"--context-limit mcp_server_instructions_bytes=BYTES|off\" />"
+}
+
+pub fn tools_for_model(hub: Hub, session: str) -> Vec<ToolFace>
+    needs Alloc, Io
+    fails Cancelled
+{
+    let seen = view(hub, session, Always, "")?
+    var out: Vec<ToolFace> = []
+    var left = MOST_SELECTED
+    for s in seen.servers {
+        if !s.always_loaded { continue }
+        for t in s.report.tools {
+            let description = described_text(t.description, s.report.instructions)
+            let size = description.len + t.schema.len + t.alias.len
+            if size > left { return move out }
+            left -= size
+            out.push(ToolFace { name: t.alias.clone(), move description, schema: t.schema.clone(), title: if t.title.is_empty() { t.name.clone() } else { t.title.clone() }, kind: "other" })
+        }
+    }
+    move out
+}
+
+pub fn call(hub: Hub, session: str, tool: str, arguments: str, cap: usize) -> ToolOutput
+    needs Alloc, Io, Progress
+    fails Cancelled
+{
+    let ticket = hub.take_ticket()?
+    hub.post(Letter { kind: Call, ticket, limit: cap, a: hub.pack(session), b: hub.pack(tool), c: hub.pack(arguments) })
+    var is_done = false
+    defer { if is_done { hub.give_ticket(ticket) } else { hub.post(Letter { kind: Cancel, ticket }) } }
+    loop {
+        let got = hub.wait_reply(ticket)? else { is_done = true; return refused("the MCP hub is not running") }
+        if got.kind is Progress {
+            let text = got.a.open()
+            Progress.output(text)
+            continue
+        }
+        is_done = true
+        let text = got.a.open()
+        let reply = parse<Reply>(text) else { return refused("MCP protocol failure: InvalidEnvelope") }
+        var pictures: Vec<ToolPicture> = []
+        for p in reply.pictures { pictures.push(ToolPicture { media_type: p.name.clone(), base64: p.value.clone() }) }
+        return ToolOutput { text: reply.text.clone(), failed: reply.failed, move pictures }
+    }
+}
+
+fn sample_setup(home: str, servers: str) -> SessionSetup
+    needs Alloc
+{
+    SessionSetup { session: "s", workspace: "{home}/w", home: "{home}/.vouy", user_home: home.to_string(), servers: servers.to_string() }
+}
+
+test "servers come from the profile, the project and the editor" {
+    Fs.with_temporary_dir(|home| {
+        Fs.create_dirs("{home}/.vouy")?
+        Fs.create_dirs("{home}/w")?
+        Fs.write_text("{home}/.vouy/mcp.json", "\{\"mcp\":\{\"mine\":\{\"command\":\"/bin/a\"\},\"both\":\{\"command\":\"/bin/b\"\}\}\}")?
+        Fs.write_text("{home}/w/.mcp.json", "\{\"mcpServers\":\{\"both\":\{\"command\":\"/bin/c\"\},\"theirs\":\{\"command\":\"/bin/d\"\}\}\}")?
+        let all = read_servers(sample_setup(home, "[\{\"name\":\"ed\",\"command\":\"/bin/e\",\"args\":[],\"env\":[]\}]")) else { expect false; return }
+        expect all.iter().any(|s| s.name == "theirs" && s.held == "waiting_for_approval" && s.source == "project")
+        expect all.iter().any(|s| s.name == "both" && s.command == "/bin/b")
+        expect all.iter().any(|s| s.name == "ed" && s.source == "editor")
+        expect all.iter().filter(|s| s.name == "mine").count() == 1
+        expect (try read_servers(sample_setup(home, "\{\}"))) is Err(Params(_))
+    })?
+}
+
+test "a description carries the server's instructions, cut at a line" {
+    expect described_text("", "") == "MCP tool"
+    expect described_text("Reads <a>.", "Be kind.") == "Reads &lt;a&gt;.\n\nServer instructions: Be kind."
+    let long: String = "first\n{"x".repeat(MOST_INSTRUCTIONS)}"
+    expect described_text("a", long).contains("Server instructions: first&#x0a;\n<context_limit name=\"mcp_server_instructions_bytes\"")
+}

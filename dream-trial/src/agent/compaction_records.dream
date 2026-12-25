@@ -1,0 +1,183 @@
+use agent.compaction_checkpoint.{MOST_NUMBER, is_digit}
+
+pub enum RecordTrouble {
+    Missing
+    Unsaved
+}
+
+pub service Records {
+    fn write(name: str, content: str)
+        needs Alloc
+        fails RecordTrouble
+    fn names() -> Vec<String>
+        needs Alloc
+        fails RecordTrouble
+    fn read(name: str, most: usize) -> String
+        needs Alloc
+        fails RecordTrouble
+}
+
+@derive(Clone, Debug, Eq)
+pub enum RecordKind {
+    ToolRecord
+    TurnRecord
+    LedgerRecord
+    PartRecord
+}
+
+@derive(Clone, Debug, Eq)
+pub struct RecordId {
+    pub kind: RecordKind
+    pub number: usize
+}
+
+impl RecordId {
+    fn letter(self) -> str {
+        match self.kind {
+            ToolRecord => "T"
+            TurnRecord => "M"
+            LedgerRecord => "L"
+            PartRecord => "P"
+        }
+    }
+    pub fn file_name(self) -> String
+        needs Alloc
+    {
+        "compacted-{self.letter()}{self.number}.txt"
+    }
+}
+
+pub fn parse_id(text: str) -> Option<RecordId> {
+    let kind: RecordKind = match text.at(0)? {
+        b'T' | b't' => ToolRecord
+        b'M' | b'm' => TurnRecord
+        b'L' | b'l' => LedgerRecord
+        b'P' | b'p' => PartRecord
+        _ => return None
+    }
+    let digits = text.bytes()[1..]
+    if digits.is_empty() || !digits.iter().all(is_digit) { return None }
+    let number = text[1..].to_usize()?
+    if number == 0 { None } else { Some(RecordId { kind, number }) }
+}
+
+pub fn record_file(text: str) -> Option<String>
+    needs Alloc
+{
+    Some(parse_id(text)?.file_name())
+}
+
+fn parse_file(name: str) -> Option<RecordId> {
+    let id = name.strip_prefix("compacted-")?.strip_suffix(".txt")?
+    let first = id.at(0)?
+    if first < b'A' || first > b'Z' { return None }
+    parse_id(id)
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Highest {
+    pub turns: usize = 0
+    pub tools: usize = 0
+    pub ledgers: usize = 0
+    pub parts: usize = 0
+}
+
+pub fn highest_saved() -> Highest
+    needs Alloc, Records
+    fails RecordTrouble
+{
+    var highest = Highest {}
+    for name in Records.names()? {
+        let id = parse_file(name) else { continue }
+        if id.number > MOST_NUMBER { continue }
+        match id.kind {
+            TurnRecord => { highest.turns = highest.turns.max(id.number) }
+            ToolRecord => { highest.tools = highest.tools.max(id.number) }
+            LedgerRecord => { highest.ledgers = highest.ledgers.max(id.number) }
+            PartRecord => { highest.parts = highest.parts.max(id.number) }
+        }
+    }
+    highest
+}
+
+pub fn save_record(kind: RecordKind, number: usize, content: str)
+    needs Alloc, Records
+    fails RecordTrouble
+{
+    let id = RecordId { kind, number }
+    Records.write(id.file_name(), content)?
+}
+
+pub struct FolderRecords {
+    pub folder: String
+}
+
+impl Records for FolderRecords {
+    fn write(self, name: str, content: str)
+        needs Alloc, Fs
+        fails RecordTrouble
+    {
+        let _ = parse_file(name) else { fail Unsaved }
+        let target = "{self.folder}/{name}"
+        let fresh = "{target}.new"
+        Fs.create_dirs(self.folder) else { fail Unsaved }
+        Fs.write_text(fresh, content) else { fail Unsaved }
+        Fs.rename(fresh, target) else { fail Unsaved }
+    }
+    fn names(self) -> Vec<String>
+        needs Alloc, Fs
+        fails RecordTrouble
+    {
+        match try Fs.list(self.folder) {
+            Ok(found) => {
+                var out: Vec<String> = []
+                for entry in found { out.push(entry.clone()) }
+                out
+            }
+            Err(NotFound) => []
+            Err(_) => fail Unsaved
+        }
+    }
+    fn read(self, name: str, most: usize) -> String
+        needs Alloc, Fs
+        fails RecordTrouble
+    {
+        let _ = parse_file(name) else { fail Missing }
+        let path = "{self.folder}/{name}"
+        let info = Fs.link_info(path) else { fail Missing }
+        if info.kind != Regular || info.size > most as u64 { fail Missing }
+        let text = Fs.read_text(path) else { fail Missing }
+        text.to_string()
+    }
+}
+
+test "record ids and names" {
+    expect record_file("t12")? == "compacted-T12.txt"
+    expect record_file("M3")? == "compacted-M3.txt"
+    expect parse_id("T0") is None
+    expect parse_id("T") is None
+    expect parse_id("X1") is None
+    expect parse_id("T1a") is None
+    expect parse_file("compacted-t1.txt") is None
+}
+
+fn folder_round(root: str)
+    needs Alloc, Fs
+    fails RecordTrouble
+{
+    provide Records = FolderRecords { folder: "{root}/results" }
+    expect highest_saved()? == Highest {}
+    save_record(ToolRecord, 7, "seven")?
+    save_record(TurnRecord, 2, "two")?
+    save_record(ToolRecord, 7, "seven again")?
+    expect highest_saved()? == Highest { turns: 2, tools: 7 }
+    expect Records.read("compacted-T7.txt", 100)? == "seven again"
+    expect try Records.read("compacted-T7.txt", 3) is Err(Missing)
+    expect try Records.read("../x", 100) is Err(Missing)
+}
+
+test "the folder gives back what was saved and its highest numbers" {
+    let root = Fs.create_temporary_dir()?
+    folder_round(root)?
+    Fs.remove_all(root)?
+}

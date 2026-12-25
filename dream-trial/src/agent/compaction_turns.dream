@@ -1,0 +1,547 @@
+use agent.compaction_checkpoint.{OpenPart, PARTIAL_TURN, Payload, ShownTurn, ToolLine, render_turn, render_with}
+use agent.compaction_ledger.{Heading, Known, Note, UsedCall, UserMessage, note_for}
+use agent.compaction_records.{RecordTrouble, Records}
+use agent.compaction_window.PastTurn
+use agent.context_text.{head_of, is_space, tail_start}
+use agent.estimate.{Estimator, text_tokens}
+use core.conversation.{Item, ToolCall}
+use json.tree.{Tree, read_tree}
+
+const MOST_INDEX: usize = 240
+const MOST_LINE: usize = 120
+const MOST_BEGINS: usize = 80
+const MOST_FINDABLE: usize = 60
+pub const LEAST_CLIP: usize = 256
+
+@derive(Clone, Debug)
+pub struct Pending {
+    pub number: usize
+    pub name: String
+    pub call_id: String
+    pub arguments: Option<String> = None
+    pub output: Option<String> = None
+    pub handle: String
+    pub failed: bool = false
+}
+
+pub struct Prepared {
+    pub source: PastTurn
+    pub number: usize
+    pub numbers: Vec<usize>
+    pub tools: Vec<Pending>
+    pub first_tool: usize
+    pub last_tool: usize
+    pub users: Vec<String>
+    pub final_text: String
+    pub has_work: bool
+    pub continued: Option<OpenPart>
+    pub text: String
+}
+
+fn append_flat(mut line: String, text: str)
+    needs Alloc
+{
+    if !line.is_empty() && !line.ends_with(" ") { line.push_str(" ") }
+    for c in text.chars() {
+        if line.len > MOST_INDEX { return }
+        if is_space(c) {
+            if line.is_empty() || line.ends_with(" ") { continue }
+            line.push_str(" ")
+        } else {
+            line.push(c)
+        }
+    }
+}
+
+fn append_values(mut line: String, value: Tree, depth: usize)
+    needs Alloc
+{
+    if line.len >= MOST_INDEX || depth > 4 { return }
+    match value {
+        Text(text) => append_flat(mut line, text)
+        Items(all) => for item in all { append_values(mut line, item, depth + 1) }
+        Members(all) => for member in all { append_values(mut line, member.value, depth + 1) }
+        _ => {}
+    }
+}
+
+fn unspaced(text: str) -> str { text.trim_matches(|c| c == ' ') }
+
+pub fn index_line(arguments: str) -> String
+    needs Alloc
+{
+    var line: String = ""
+    match try read_tree(arguments) {
+        Ok(tree) => append_values(mut line, tree, 0)
+        Err(_) => append_flat(mut line, arguments)
+    }
+    unspaced(head_of(line, MOST_INDEX)).to_string()
+}
+
+fn short_line(text: str, most: usize) -> String
+    needs Alloc
+{
+    var line: String = ""
+    append_flat(mut line, text)
+    let flat = unspaced(line)
+    if flat.len <= most { return flat.to_string() }
+    var head = head_of(flat, most)
+    while head.ends_with(" ") { head = head[..head.len - 1] }
+    "{head}\u{2026}"
+}
+
+pub fn exit_code(output: str) -> Option<i64> {
+    if !output.starts_with("\{") { return None }
+    let key = "\"exit_code\":"
+    let rest = output[output.find(key)? + key.len..]
+    var end = 0usize
+    while end < rest.len && (rest.bytes()[end] == b'-' || (rest.bytes()[end] >= b'0' && rest.bytes()[end] <= b'9')) { end += 1 }
+    rest[..end].to_i64()
+}
+
+pub fn failed_call(tool: Pending) -> bool {
+    if tool.output is Some(output) { tool.failed || exit_code(output).or(0) != 0 } else { false }
+}
+
+pub fn code_line(tool: Pending) -> String
+    needs Alloc
+{
+    var line: String = tool.name.clone()
+    if tool.arguments is Some(arguments) {
+        let index = index_line(arguments)
+        if !index.is_empty() {
+            let head = head_of(index, MOST_LINE)
+            line.push_str(" {head}")
+            if head.len < index.len { line.push_str("\u{2026}") }
+        }
+    }
+    let output = tool.output.clone() else {
+        line.push_str(" (no result)")
+        return line
+    }
+    line.push_str(" (")
+    if tool.failed { line.push_str("failed, ") }
+    if exit_code(output) is Some(code) { line.push_str("exit {code}, ") }
+    let lines = output.count('\n') + (if !output.is_empty() && !output.ends_with("\n") { 1 } else { 0 })
+    if lines > 1 { line.push_str("{lines} lines)") } else { line.push_str("{output.len} bytes)") }
+    line
+}
+
+fn final_index(turn: PastTurn) -> Option<usize> {
+    var at: Option<usize> = None
+    for (i, item) in turn.items.iter().enumerate() {
+        match item {
+            Assistant { text, .. } => if !text.is_empty() { at = Some(i) }
+            Call(_) => { at = None }
+            _ => {}
+        }
+    }
+    at
+}
+
+fn handle_of(turn: PastTurn, call_id: str) -> String
+    needs Alloc
+{
+    for (id, handle) in turn.handles { if id == call_id { return handle.clone() } }
+    ""
+}
+
+pub fn prepare(turn: PastTurn, continued: Option<OpenPart>, running: bool, mut next_tool: usize) -> Prepared
+    needs Alloc
+{
+    var numbers: Vec<usize> = []
+    var tools: Vec<Pending> = []
+    for item in turn.items {
+        match item {
+            Call(call) => {
+                numbers.push(next_tool)
+                tools.push(Pending { number: next_tool, name: call.name.clone(), call_id: call.id.clone(), arguments: Some(call.arguments.clone()), handle: "" })
+                next_tool += 1
+            }
+            Result { call_id, name, text, failed, .. } => {
+                var matched = 0usize
+                var place: Option<usize> = None
+                for (at, tool) in tools.iter().enumerate() { if tool.call_id == call_id && tool.output is None { place = Some(at) } }
+                if place is Some(at) {
+                    tools[at].output = Some(text.clone())
+                    tools[at].failed = failed
+                    tools[at].handle = handle_of(turn, call_id)
+                    matched = tools[at].number
+                }
+                if matched == 0 {
+                    matched = next_tool
+                    tools.push(Pending { number: next_tool, name: name.clone(), call_id: call_id.clone(), output: Some(text.clone()), failed, handle: handle_of(turn, call_id) })
+                    next_tool += 1
+                }
+                numbers.push(matched)
+            }
+            _ => numbers.push(0)
+        }
+    }
+    let last_reply = if running { None } else { final_index(turn) }
+    var users: Vec<String> = []
+    var has_work = false
+    var text: String = ""
+    var first_earlier = 0usize
+    var last_earlier = 0usize
+    if !running { users.push(turn.user.clone()) }
+    if continued is Some(part) {
+        for user in part.users { users.push(user.clone()) }
+        has_work = !part.work.is_empty() || !part.text.is_empty() || part.last_part > 0
+        if part.last_part == 0 { text.push_str(part.text) }
+        first_earlier = part.first_tool
+        last_earlier = part.last_tool
+    }
+    var final_text: String = ""
+    for (i, item) in turn.items.iter().enumerate() {
+        match item {
+            User { text: said, .. } => {
+                users.push(said.clone())
+                text.push_str("User, added while the assistant worked:\n{said}\n\n")
+            }
+            Assistant { text: said, .. } => {
+                if said.is_empty() { continue }
+                if last_reply == Some(i) {
+                    final_text = said.clone()
+                    text.push_str("Assistant, final reply:\n{said}\n\n")
+                } else {
+                    has_work = true
+                    text.push_str("Assistant:\n{said}\n\n")
+                }
+            }
+            Reasoning { .. } => {}
+            System { text: note } => {
+                if note.is_empty() { continue }
+                has_work = true
+                text.push_str("From vouy, not the user:\n{note}\n\n")
+            }
+            Call(call) => {
+                has_work = true
+                let line = index_line(call.arguments)
+                let gap = if line.is_empty() { "" } else { ": " }
+                text.push_str("[T{numbers[i]} {call.name}{gap}{line}]\n\n")
+            }
+            Result { name, .. } => {
+                has_work = true
+                let orphan = tools.iter().any(|t| t.number == numbers[i] && t.arguments is None)
+                if orphan { text.push_str("[T{numbers[i]} {name}, result only]\n\n") }
+            }
+        }
+    }
+    let first_own = if tools.is_empty() { 0 } else { tools[0].number }
+    let last_own = if tools.is_empty() { 0 } else { tools[tools.len - 1].number }
+    Prepared {
+        source: turn.clone()
+        number: 0
+        move numbers
+        move tools
+        first_tool: if first_earlier > 0 { first_earlier } else { first_own }
+        last_tool: if last_own > 0 { last_own } else { last_earlier }
+        move users
+        move final_text
+        has_work
+        continued: continued.clone()
+        move text
+    }
+}
+
+fn handle_note(handle: str) -> String
+    needs Alloc
+{
+    "The whole result is saved as {handle}; open it with read_tool_result."
+}
+
+pub fn tool_file(tool: Pending) -> String
+    needs Alloc
+{
+    var out: String = "T{tool.number} {tool.name}"
+    if tool.arguments is Some(arguments) {
+        let line = index_line(arguments)
+        if !line.is_empty() { out.push_str(": {line}") }
+        out.push_str("\nCall ID: {tool.call_id}\n\nArguments:\n{arguments}\n")
+    } else {
+        out.push_str("\nCall ID: {tool.call_id}\n\nArguments: (not recorded)\n")
+    }
+    if tool.output is Some(output) {
+        out.push_str("\nResult:\n{output}\n")
+        if !tool.handle.is_empty() { out.push_str("\n{handle_note(tool.handle)}\n") }
+    } else {
+        out.push_str("\nResult: (not recorded)\n")
+    }
+    out
+}
+
+pub struct SavedCall {
+    pub tool: String
+    pub arguments: String
+}
+
+pub fn saved_call(head: str) -> Option<SavedCall>
+    needs Alloc
+{
+    let (line, rest) = head.split_once('\n')?
+    let (number, named) = line.strip_prefix("T")?.split_once(' ')?
+    if number.is_empty() || !number.bytes().iter().all(|b| b >= b'0' && b <= b'9') { return None }
+    let tool = if named.split_once(": ") is Some((name, _)) { name } else { named }
+    if tool.is_empty() { return None }
+    let start = "\n\nArguments:\n"
+    let body = rest[rest.find(start)? + start.len..]
+    Some(SavedCall { tool: tool.to_string(), arguments: body[..body.find("\n\nResult:\n")?].to_string() })
+}
+
+pub fn turn_file(turn: Prepared) -> String
+    needs Alloc
+{
+    var out: String = "M{turn.number} turn"
+    var line: String = ""
+    append_flat(mut line, turn.source.user)
+    let shown = unspaced(head_of(line, MOST_INDEX))
+    if !shown.is_empty() { out.push_str(": {shown}") }
+    out.push_str("\nUser {turn.number}:\n{turn.source.user}\n\n{turn.text}")
+    out
+}
+
+fn part_before(content: str) -> Option<(usize, str)> {
+    let (line, body) = content.split_once('\n')?
+    let mark = "; follows P"
+    let number = line[line.find(mark)? + mark.len..].to_usize()?
+    Some((number, body))
+}
+
+pub fn read_parts(last: usize) -> String
+    needs Alloc, Records
+{
+    var bodies: Vec<String> = []
+    var number = last
+    while number > 0 {
+        let content = Records.read("compacted-P{number}.txt", 1073741824) else { return PARTIAL_TURN.to_string() }
+        let (before, body) = part_before(content) else { return PARTIAL_TURN.to_string() }
+        if before >= number { return PARTIAL_TURN.to_string() }
+        bodies.push(body.to_string())
+        number = before
+    }
+    var out: String = ""
+    while bodies.pop() is Some(body) { out.push_str(body) }
+    out
+}
+
+pub fn heading(turn: Prepared, findable: bool) -> Heading
+    needs Alloc
+{
+    var out = Heading { number: turn.number, begins: "" }
+    if turn.tools.len > 0 {
+        out.first_tool = turn.tools[0].number
+        out.last_tool = turn.tools[turn.tools.len - 1].number
+    }
+    if !findable { return out }
+    out.begins = short_line(if turn.users.is_empty() { turn.source.user } else { turn.users[0] }, MOST_BEGINS)
+    for tool in turn.tools {
+        let index: String = if tool.arguments is Some(arguments) { index_line(arguments) } else { "" }
+        out.tools.push("T{tool.number} {tool.name}: {short_line(index, MOST_FINDABLE)}")
+    }
+    out
+}
+
+pub fn clipped(text: str, limit: usize, saved_in: str) -> String
+    needs Alloc
+{
+    if text.len <= limit { return text.to_string() }
+    let head = head_of(text, limit / 2)
+    let tail = tail_start(text, text.len - limit / 2)
+    let gone = tail - head.len
+    let note: String = if saved_in.is_empty() { "[{gone} bytes left out here]" } else { "[{gone} bytes left out here; the whole text is saved in {saved_in}]" }
+    if note.len + 2 >= gone { return text.to_string() }
+    "{head}\n{note}\n{text[tail..]}"
+}
+
+pub fn shorter_clip(clip: usize, longest: usize) -> usize {
+    let next = clip.min(longest) / 2
+    if next < LEAST_CLIP { 0 } else { next }
+}
+
+fn clipped_turn(turn: ShownTurn, saved: bool, clip: usize) -> ShownTurn
+    needs Alloc
+{
+    let saved_in: String = if saved && turn.number > 0 { "M{turn.number}" } else { "" }
+    var shown = turn.clone()
+    shown.users = []
+    for user in turn.users { shown.users.push(clipped(user, clip, saved_in)) }
+    shown.work = clipped(turn.work, clip, saved_in)
+    shown.final_text = clipped(turn.final_text, clip, saved_in)
+    shown
+}
+
+fn rendered_tokens(payload: Payload, clip: Option<usize>) -> u64
+    needs Alloc
+{
+    var estimator = Estimator {}
+    estimator.consume(render_with(payload, false))
+    for turn in payload.turns {
+        var text: String = ""
+        if clip is Some(limit) { render_turn(mut text, clipped_turn(turn, payload.saved, limit)) } else { render_turn(mut text, turn) }
+        estimator.consume(text)
+    }
+    estimator.total()
+}
+
+pub fn fit_within(payload: Payload, limit: u64) -> Payload
+    needs Alloc
+{
+    if rendered_tokens(payload, None) <= limit { return payload.clone() }
+    var longest = 0usize
+    for turn in payload.turns {
+        for user in turn.users { longest = longest.max(user.len) }
+        longest = longest.max(turn.work.len).max(turn.final_text.len)
+    }
+    var clip = usize.MAX
+    loop {
+        let next = clip.min(longest) / 2
+        if next < LEAST_CLIP { break }
+        clip = next
+        if rendered_tokens(payload, Some(clip)) <= limit { break }
+    }
+    var out = payload.clone()
+    if clip == usize.MAX { return out }
+    out.turns = []
+    for turn in payload.turns { out.turns.push(clipped_turn(turn, payload.saved, clip)) }
+    out
+}
+
+pub fn result_note(tool: Pending) -> String
+    needs Alloc
+{
+    if tool.handle.is_empty() { "" } else { "{handle_note(tool.handle)}\n" }
+}
+
+pub fn turn_tokens(turn: PastTurn) -> u64 {
+    var estimator = Estimator {}
+    estimator.consume(turn.user)
+    for item in turn.items {
+        estimator.consume(" ")
+        match item {
+            User { text, .. } => estimator.consume(text)
+            Assistant { text, .. } => estimator.consume(text)
+            System { text } => estimator.consume(text)
+            Reasoning { .. } => {}
+            Call(call) => {
+                estimator.consume(call.name)
+                estimator.consume(" ")
+                estimator.consume(call.arguments)
+            }
+            Result { name, text, call_id, .. } => {
+                estimator.consume(name)
+                estimator.consume(" ")
+                estimator.consume(text)
+                estimator.consume(" ")
+                for (id, handle) in turn.handles { if id == call_id { estimator.consume(handle) } }
+            }
+        }
+    }
+    estimator.total() +| (turn.items.len as u64 +| 2) * 8
+}
+
+pub fn earlier_tokens(earlier: Payload) -> u64 {
+    var estimator = Estimator {}
+    for entry in earlier.entries {
+        estimator.consume(entry.text)
+        estimator.consume(" ")
+    }
+    estimator.consume(earlier.earlier)
+    if earlier.open is Some(open) {
+        for user in open.users {
+            estimator.consume(" ")
+            estimator.consume(user)
+        }
+        estimator.consume(" ")
+        estimator.consume(open.work)
+        estimator.consume(" ")
+        estimator.consume(open.text)
+    }
+    estimator.total() +| (earlier.entries.len as u64 +| 1) * 8
+}
+
+pub fn tool_lines(turn: Prepared, notes: [Note]) -> Vec<ToolLine>
+    needs Alloc
+{
+    var out: Vec<ToolLine> = []
+    if turn.continued is Some(part) { for tool in part.tools { out.push(tool.clone()) } }
+    for tool in turn.tools { out.push(ToolLine { number: tool.number, line: code_line(tool), why: note_for(notes, tool.number).to_string() }) }
+    out
+}
+
+pub fn turn_work(turn: Prepared, fresh: str) -> String
+    needs Alloc
+{
+    let before = if turn.continued is Some(part) { part.work.as_str() } else { "" }
+    if before.is_empty() { return fresh.to_string() }
+    if fresh.is_empty() { return before.to_string() }
+    "{before}\n{fresh}"
+}
+
+pub fn worked_sample(user: str, id: str, output: str) -> PastTurn
+    needs Alloc
+{
+    PastTurn {
+        user: user.to_string()
+        items: [
+            Item.Assistant { text: "Checking.", replay: None },
+            Item.Call(ToolCall { id: id.to_string(), name: "shell", arguments: "\{\"command\":\"make\"\}" }),
+            Item.Result { call_id: id.to_string(), name: "shell", text: output.to_string(), failed: false, pictures: [] },
+            Item.Assistant { text: "Done.", replay: None },
+        ]
+    }
+}
+
+test "the index line is built the same way for any tool" {
+    expect index_line("\{\"command\":\"zig  build\\n test\",\"n\":3,\"list\":[\"a\",\{\"b\":\"c\"\}]\}") == "zig build test a c"
+    expect index_line("not  json") == "not json"
+    expect index_line("\{\}") == ""
+    expect index_line("\{\"a\":\"{"é".repeat(300)}\"\}") == "é".repeat(120)
+}
+
+test "the tool line says how the call ended and its size" {
+    var tool = Pending { number: 1, name: "shell", call_id: "c", arguments: Some("\{\"command\":\"zig build\"\}".to_string()), output: Some("\{\"exit_code\":1,\"output\":\"x\"\}\nb\nc".to_string()), handle: "", failed: true }
+    expect code_line(tool) == "shell zig build (failed, exit 1, 3 lines)"
+    expect failed_call(tool)
+    tool.output = Some("ok")
+    tool.failed = false
+    expect code_line(tool) == "shell zig build (2 bytes)"
+    tool.output = None
+    expect code_line(tool) == "shell zig build (no result)"
+}
+
+test "a saved tool call reads back from its record" {
+    var next = 4usize
+    var turn = prepare(worked_sample("go", "c1", "built"), None, false, mut next)
+    expect next == 5
+    let file = tool_file(turn.tools[0])
+    expect file == "T4 shell: make\nCall ID: c1\n\nArguments:\n\{\"command\":\"make\"\}\n\nResult:\nbuilt\n"
+    let back = saved_call(file)?
+    expect back.tool == "shell" && back.arguments == "\{\"command\":\"make\"\}"
+    turn.number = 2
+    expect turn_file(turn) == "M2 turn: go\nUser 2:\ngo\n\nAssistant:\nChecking.\n\n[T4 shell: make]\n\nAssistant, final reply:\nDone.\n\n"
+    expect turn.final_text == "Done." && turn.has_work && turn.users == ["go"]
+}
+
+test "a result without a call and a call without a result" {
+    var next = 1usize
+    let turn = PastTurn {
+        user: "go"
+        items: [
+            Item.Result { call_id: "a", name: "old", text: "x", failed: false, pictures: [] },
+            Item.Call(ToolCall { id: "b", name: "new", arguments: "\{\}" }),
+        ]
+    }
+    let ready = prepare(turn, None, true, mut next)
+    expect ready.numbers == [1, 2]
+    expect ready.text == "[T1 old, result only]\n\n[T2 new]\n\n"
+    expect tool_file(ready.tools[0]) == "T1 old\nCall ID: a\n\nArguments: (not recorded)\n\nResult:\nx\n"
+    expect tool_file(ready.tools[1]).ends_with("\nResult: (not recorded)\n")
+}
+
+test "long texts keep their start and end" {
+    let text = "a".repeat(1000)
+    expect clipped(text, 1000, "") == text
+    expect clipped(text, 400, "T3") == "{"a".repeat(200)}\n[600 bytes left out here; the whole text is saved in T3]\n{"a".repeat(200)}"
+    expect clipped("b".repeat(420), 400, "T3") == "b".repeat(420)
+}

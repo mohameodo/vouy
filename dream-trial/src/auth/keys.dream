@@ -1,0 +1,42 @@
+use auth.storage.{Removed, StoreFault, delete_secret, open_folder, write_secret}
+use auth.storage.read_secret
+use std.path.join
+
+pub const GATEWAY_KEY: str = "api-key"
+pub const GEMINI_KEY: str = "gemini-api-key"
+const MOST_KEY: usize = 8192
+
+pub fn save_key(folder: str, name: str, key: str)
+    needs Fs, Alloc
+    fails StoreFault
+{
+    let plain = key.trim()
+    if plain.is_empty() { fail Unavailable }
+    if plain.len > MOST_KEY { fail TooLarge }
+    open_folder(folder, true)?
+    write_secret(folder, name, plain)?
+}
+
+pub fn drop_key(folder: str, name: str) -> bool
+    needs Fs, Alloc
+    fails StoreFault
+{
+    match delete_secret(folder, name)? {
+        Deleted => true
+        Missing => false
+        NotDurable => fail Unavailable
+    }
+}
+
+test "a pasted key is kept without spaces around it and can be dropped" {
+    Fs.with_temporary_dir(|home| {
+        let folder = join(home, ".vouy")
+        save_key(folder, GEMINI_KEY, "  key-1\n")?
+        expect read_secret(folder, GEMINI_KEY, 100)? == Some("key-1")
+        expect Fs.info(join(folder, GEMINI_KEY))?.mode & 0o777 == 0o600
+        expect try save_key(folder, GEMINI_KEY, "  ") is Err(Unavailable)
+        expect try save_key(folder, GEMINI_KEY, "k".repeat(8193)) is Err(TooLarge)
+        expect drop_key(folder, GEMINI_KEY)?
+        expect !drop_key(folder, GEMINI_KEY)?
+    })?
+}

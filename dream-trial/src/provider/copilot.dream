@@ -1,0 +1,294 @@
+use core.conversation.Item
+use provider.codec_parts.{Node, check_model, prefix_within, put_text, read_json}
+
+const EXPIRY_MARGIN: i64 = 300
+const MAX_LISTED: usize = 256
+const MAX_PROMPT_BYTES: usize = 16 * 1024
+const MAX_TOKEN_BYTES: usize = 16 * 1024
+
+pub const AUTO_MODEL: str = "auto"
+pub const AUTO_PATH: str = "/auto"
+pub const SESSION_PATH: str = "/models/session"
+pub const MODELS_PATH: str = "/models"
+pub const SESSION_BODY: str = r#"{"auto_mode":{"model_hints":["auto"]}}"#
+
+@derive(Clone, Debug, Eq)
+pub enum Protocol { ChatCompletions, Responses, Messages }
+
+@derive(Clone, Debug, Eq)
+pub struct Listed {
+    pub id: String
+    pub protocol: Protocol
+}
+
+@derive(Clone)
+pub struct Chosen {
+    pub model: String
+    pub token: String
+    pub protocol: Option<Protocol>
+    pub vision: Option<bool>
+    pub expires_at: i64
+}
+
+@derive(Clone, Eq)
+pub struct Header {
+    pub name: String
+    pub value: String
+}
+
+pub fn serves(base_url: str, has_auth_command: bool) -> bool
+    needs Alloc
+{
+    if !has_auth_command { return false }
+    let (scheme, rest) = base_url.split_once("://") else { return false }
+    if scheme.to_lower() != "https" { return false }
+    var end = rest.len
+    for (at, byte) in rest.bytes().iter().enumerate() {
+        if byte == b'/' || byte == b'?' || byte == b'#' {
+            end = at
+            break
+        }
+    }
+    let authority = rest[..end]
+    var name = authority
+    if authority.split_once(":") is Some((host, port)) {
+        if !port.bytes().iter().all(|byte| byte.is_digit()) { return false }
+        name = host
+    }
+    if !name.bytes().iter().all(|byte| byte.is_alnum() || byte == b'.' || byte == b'-') { return false }
+    let host = name.to_lower()
+    host == "githubcopilot.com" || host.ends_with(".githubcopilot.com")
+}
+
+fn protocol_of(entry: Node) -> Option<Protocol> {
+    let listed = entry.present("supported_endpoints") else { return Some(ChatCompletions) }
+    let List(paths) = listed else { return Some(ChatCompletions) }
+    var responses = false
+    var messages = false
+    for item in paths {
+        let path = item.as_text() else { continue }
+        if path == "/chat/completions" { return Some(ChatCompletions) }
+        if path == "/responses" { responses = true }
+        if path == "/v1/messages" { messages = true }
+    }
+    if responses { return Some(Responses) }
+    if messages { Some(Messages) } else { None }
+}
+
+pub fn listed_models(body: str) -> Option<Vec<Listed>>
+    needs Alloc
+{
+    let root = read_json(body) else { return None }
+    let data = root.present("data")?
+    let List(entries) = data else { return None }
+    var models: Vec<Listed> = []
+    for entry in entries {
+        if models.len == MAX_LISTED { break }
+        let id = entry.text_of("id") else { continue }
+        let protocol = protocol_of(entry) else { continue }
+        models.push(Listed { id: id.to_string(), protocol })
+    }
+    Some(move models)
+}
+
+fn flag_of(entry: Node, name: str) -> Option<bool> { entry.present(name)?.as_flag() }
+
+fn supports(entry: Node, name: str) -> Option<bool> { flag_of(entry.present("capabilities")?.present("supports")?, name) }
+
+fn is_chat(entry: Node) -> bool {
+    let capabilities = entry.present("capabilities") else { return false }
+    capabilities.text_of("type") == Some("chat")
+}
+
+fn is_zero(entry: Node, name: str) -> bool {
+    let value = entry.present(name) else { return false }
+    let Number(digits) = value else { return false }
+    let (whole, _) = digits.split_once("e") else { (digits, "") }
+    let (part, _) = whole.split_once("E") else { (whole, "") }
+    part.bytes().iter().all(|byte| byte == b'0' || byte == b'.' || byte == b'-')
+}
+
+fn costs_nothing(entry: Node) -> bool {
+    let billing = entry.present("billing") else { return false }
+    if billing.present("restricted_to") is Some(plans) {
+        let List(names) = plans else { return false }
+        if names.len > 0 { return false }
+    }
+    if is_zero(billing, "multiplier") { return true }
+    let prices = billing.present("token_prices") else { return false }
+    is_zero(prices, "input_price") && is_zero(prices, "output_price")
+}
+
+pub fn included_model(body: str) -> Option<Listed>
+    needs Alloc
+{
+    let root = read_json(body) else { return None }
+    let data = root.present("data")?
+    let List(entries) = data else { return None }
+    var pickable: Option<Listed> = None
+    var free: Option<Listed> = None
+    for entry in entries {
+        let id = entry.text_of("id") else { continue }
+        if !is_chat(entry) || supports(entry, "tool_calls") != Some(true) { continue }
+        let protocol = protocol_of(entry) else { continue }
+        let policy = if entry.present("policy") is Some(rules) { rules.text_of("state") } else { None }
+        let enabled = policy == Some("enabled")
+        let found = Listed { id: id.to_string(), protocol }
+        if flag_of(entry, "model_picker_enabled") == Some(true) {
+            if policy is Some(_) && !enabled { continue }
+            if flag_of(entry, "is_chat_default") == Some(true) { return Some(move found) }
+            if pickable is None { pickable = Some(move found) }
+        } else if enabled && free is None && costs_nothing(entry) {
+            free = Some(move found)
+        }
+    }
+    if pickable is Some(_) { pickable } else { free }
+}
+
+pub fn base_url_for(base_url: str, protocol: Protocol) -> String
+    needs Alloc
+{
+    if protocol == Messages && !base_url.ends_with("/v1") { return "{base_url}/v1" }
+    base_url.to_string()
+}
+
+pub fn has_pictures(items: [Item]) -> bool {
+    items.iter().any(|item| match item {
+        User { pictures, .. } => pictures.len > 0
+        Result { pictures, .. } => pictures.len > 0
+        _ => false
+    })
+}
+
+pub fn auto_body(items: [Item]) -> Option<String>
+    needs Alloc
+{
+    var prompt = ""
+    for item in items {
+        let User { text, .. } = item else { continue }
+        let trimmed = text.trim()
+        if trimmed.len > 0 { prompt = trimmed }
+    }
+    if prompt.len == 0 { return None }
+    var out: String = r#"{"tier":"balance","prompt":"#
+    put_text(mut out, prefix_within(prompt, MAX_PROMPT_BYTES))
+    if has_pictures(items) { out.push_str(r#","has_image":true"#) }
+    out.push('\}')
+    Some(move out)
+}
+
+pub fn chosen_in(body: str) -> Option<Chosen>
+    needs Alloc
+{
+    let root = read_json(body) else { return None }
+    let token = root.text_of("session_token")?
+    if token.len == 0 || token.len > MAX_TOKEN_BYTES { return None }
+    if token.bytes().iter().any(|byte| byte <= 0x20 || byte >= 0x7f) { return None }
+    let selected = root.present("selected_model")?
+    let named = selected.as_text()
+    let model = if named is Some(text) { text } else { selected.text_of("id")? }
+    if try check_model(model) is Err(_) { return None }
+    let expires_at = root.present("expires_at")?.as_whole()?
+    Some(Chosen {
+        model: model.to_string(),
+        token: token.to_string(),
+        protocol: if selected.present("supported_endpoints") is Some(_) { protocol_of(selected) } else { None },
+        vision: supports(selected, "vision"),
+        expires_at,
+    })
+}
+
+pub fn request_headers(items: [Item], starts_user_turn: bool, session_token: Option<str>) -> Vec<Header>
+    needs Alloc
+{
+    var headers: Vec<Header> = []
+    if session_token is Some(token) { headers.push(Header { name: "Copilot-Session-Token", value: token.to_string() }) }
+    headers.push(Header { name: "X-Initiator", value: if starts_user_turn { "user" } else { "agent" } })
+    if has_pictures(items) { headers.push(Header { name: "Copilot-Vision-Request", value: "true" }) }
+    headers
+}
+
+pub fn session_usable(chosen: Chosen, now: i64, images: bool) -> bool {
+    let left = chosen.expires_at.checked_sub(now) else { return chosen.expires_at > now }
+    left > EXPIRY_MARGIN && !(images && chosen.vision == Some(false))
+}
+
+pub fn drops_session(status: u32) -> bool { status >= 400 && status < 500 && status != 429 }
+
+use provider.codec_probe.{assistant, pixel, system, user}
+
+test "only the hosts of GitHub are Copilot" {
+    for url in ["https://api.githubcopilot.com", "https://api.individual.githubcopilot.com", "HTTPS://API.GitHubCopilot.com:443/x", "https://githubcopilot.com?a"] {
+        expect serves(url, true)
+        expect !serves(url, false)
+    }
+    for url in ["http://api.githubcopilot.com", "https://githubcopilot.com.example.org", "https://evilgithubcopilot.com", "https://api.example.org", "https://example.org/.githubcopilot.com", "https://example.org#.githubcopilot.com", "https://api.githubcopilot.com:x@example.org", "https://example.org\\.githubcopilot.com", "", "https://"] {
+        expect !serves(url, true)
+    }
+}
+
+test "a model goes to the endpoint Copilot lists for it" {
+    let models = listed_models(r#"{"data":[{"id":"chat"},{"id":"both","supported_endpoints":["/v1/messages","/chat/completions"]},{"id":"resp","supported_endpoints":["/responses","ws:/responses"]},{"id":"msgs","supported_endpoints":["/v1/messages"]},{"id":"other","supported_endpoints":["/v1/decisions"]}]}"#) else { [] }
+    expect models.len == 4
+    for (at, wanted) in [Protocol.ChatCompletions, ChatCompletions, Responses, Messages].iter().enumerate() { expect models[at].protocol == wanted }
+    expect listed_models("\{\}") is None && listed_models("no") is None
+    let many: String = "\{\"data\":[\{\"id\":\"m\"\}{",\{\"id\":\"m\"\}".repeat(300)}]\}"
+    expect listed_models(many) is Some(all) && all.len == 256
+}
+
+test "Claude models live one folder down" {
+    expect base_url_for("https://api.githubcopilot.com", Messages) == "https://api.githubcopilot.com/v1"
+    expect base_url_for("https://api.githubcopilot.com/v1", Messages) == "https://api.githubcopilot.com/v1"
+    expect base_url_for("https://api.githubcopilot.com", Responses) == "https://api.githubcopilot.com"
+}
+
+test "both Auto replies name the model and its session" {
+    let current = chosen_in(r#"{"session_token":"t","expires_at":1000,"selected_model":{"id":"m","supported_endpoints":["/responses"],"capabilities":{"supports":{"vision":false}}}}"#) else { expect false; return }
+    expect current.model == "m" && current.token == "t" && current.protocol == Some(Protocol.Responses) && current.vision == Some(false)
+    expect session_usable(current, 699, false) && !session_usable(current, 700, false) && !session_usable(current, 1, true)
+    let older = chosen_in(r#"{"session_token":"t","expires_at":1000,"selected_model":"m","available_models":["m"]}"#) else { expect false; return }
+    expect older.protocol is None && older.vision is None && session_usable(older, 1, true)
+    for body in [
+        r#"{"session_token":"a b","expires_at":9,"selected_model":"m"}"#,
+        r#"{"session_token":"a\r\nX: y","expires_at":9,"selected_model":"m"}"#,
+        r#"{"session_token":"","expires_at":9,"selected_model":"m"}"#,
+        r#"{"session_token":"t","expires_at":"9","selected_model":"m"}"#,
+        r#"{"session_token":"t","expires_at":9,"selected_model":""}"#,
+        r#"{"session_token":"t","expires_at":9}"#,
+        "[]",
+    ] {
+        expect chosen_in(body) is None
+    }
+}
+
+test "without Auto only a model the plan includes is picked" {
+    let student = r#"{"data":[{"id":"default","is_chat_default":true,"policy":{"state":"disabled"},"supported_endpoints":["/responses"],"capabilities":{"type":"chat","supports":{"tool_calls":true}}},
+        {"id":"fallback","is_chat_fallback":true,"billing":{"restricted_to":["edu"],"token_prices":{"input_price":1,"output_price":1}},"capabilities":{"type":"chat","supports":{"tool_calls":true}}},
+        {"id":"paid","policy":{"state":"enabled"},"billing":{"token_prices":{"input_price":1,"output_price":1}},"capabilities":{"type":"chat","supports":{"tool_calls":true}}},
+        {"id":"included","policy":{"state":"enabled"},"billing":{"token_prices":{"input_price":0,"output_price":0.0}},"capabilities":{"type":"chat","supports":{"tool_calls":true}}}]}"#
+    expect included_model(student) is Some(pick) && pick.id == "included"
+    let paid = r#"{"data":[{"id":"first","model_picker_enabled":true,"capabilities":{"type":"chat","supports":{"tool_calls":true}}},
+        {"id":"usual","model_picker_enabled":true,"is_chat_default":true,"policy":{"state":"enabled"},"capabilities":{"type":"chat","supports":{"tool_calls":true}}}]}"#
+    expect included_model(paid) is Some(pick) && pick.id == "usual"
+    expect included_model(r#"{"data":[]}"#) is None
+}
+
+test "Auto is asked about the newest message" {
+    let shown = Item.User { text: " fix \"it\" ", pictures: [pixel()] }
+    expect auto_body([user("old"), move shown, assistant("ok")]) == Some(r#"{"tier":"balance","prompt":"fix \"it\"","has_image":true}"#.to_string())
+    expect auto_body([]) is None && auto_body([system("rules"), user("  ")]) is None
+    let long = auto_body([user("é".repeat(10000))]) else { "" }
+    expect long.len == r#"{"tier":"balance","prompt":""}"#.len + 16384
+}
+
+test "the headers of a request" {
+    let plain = request_headers([user("hi")], false, None)
+    expect plain.len == 1 && plain[0].name == "X-Initiator" && plain[0].value == "agent"
+    let shown = Item.User { text: "", pictures: [pixel()] }
+    let full = request_headers([move shown], true, Some("token"))
+    expect full.len == 3 && full[0].value == "token" && full[1].value == "user" && full[2].name == "Copilot-Vision-Request"
+}
+
+test "which refusals end a session" {
+    for (status, drops) in [(200u32, false), (400, true), (401, true), (429, false), (499, true), (500, false)] { expect drops_session(status) == drops }
+}

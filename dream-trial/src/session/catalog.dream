@@ -1,0 +1,451 @@
+use session.files.{create_file, is_plain_folder, load_plain, make_folder, now_ms, stamp_of, StoreTrouble, valid_id, write_whole}
+use session.lines.{checked_part, close_line, Fields, elements_of, members_of, quoted, text_of, write_quoted}
+use session.locks.{free_lock, take_lock}
+use session.log.{load, Loaded}
+use std.os.{File, IoError}
+use std.path.join
+use std.task.TaskIo
+
+pub const HOSTS: [str; 5] = ["app", "ask", "acp", "sdk", "child"]
+const LOCK_TRIES: u32 = 400
+const LOCK_PAUSE_MS: i64 = 5
+const COMPACT_OVER: u64 = 1 << 20
+const LEFTOVER_MS: u64 = 3_600_000
+
+@derive(Clone, Debug, Eq)
+pub struct Row {
+    pub id: String
+    pub is_child: bool = false
+    pub host: String
+    pub workspace: String
+    pub origin: Option<String> = None
+    pub title: Option<String> = None
+    pub language: Option<String> = None
+    pub parent: Option<String> = None
+    pub created: u64 = 0
+    pub updated: u64 = 0
+    pub turns: u64 = 0
+    pub opened: [u64; 5] = [0; 5]
+    pub log: u64 = 0
+    pub log_mtime: u64 = 0
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Cursor {
+    pub updated: u64
+    pub id: String
+}
+
+pub struct Listing {
+    pub rows: Vec<Row>
+    pub next: Option<Cursor>
+}
+
+pub struct Index {
+    pub rows: Map<String, Row>
+    pub gone: Set<String>
+    pub damaged: bool
+    pub bytes: u64
+}
+
+fn number(fields: Fields, name: str) -> u64 { fields.number(name).or(0) }
+
+fn write_text_field(mut out: String, name: str, value: Option<String>)
+    needs Alloc
+{
+    if value is Some(text) {
+        out.push_str(",\"{name}\":")
+        write_quoted(mut out, text)
+    }
+}
+
+pub fn put_line(row: Row) -> String
+    needs Alloc
+{
+    var out: String = "\{\"op\":\"put\",\"id\":{quoted(row.id)},\"role\":\"{if row.is_child { "child" } else { "root" }}\",\"host\":{quoted(row.host)},\"workspace\":{quoted(row.workspace)}"
+    write_text_field(mut out, "origin", row.origin)
+    write_text_field(mut out, "title", row.title)
+    write_text_field(mut out, "language", row.language)
+    write_text_field(mut out, "parent", row.parent)
+    let o = row.opened
+    out.push_str(",\"created\":{row.created},\"updated\":{row.updated},\"turns\":{row.turns},\"opened\":[{o[0]},{o[1]},{o[2]},{o[3]},{o[4]}]")
+    out.push_str(",\"log\":{row.log},\"log_mtime\":{row.log_mtime},\"updated_key\":\"message\",\"turns_key\":\"ended\"")
+    close_line(mut out, 0)
+    out
+}
+
+pub fn gone_line(id: str, time: u64) -> String
+    needs Alloc
+{
+    var out: String = "\{\"op\":\"del\",\"id\":{quoted(id)},\"ts\":{time}"
+    close_line(mut out, 0)
+    out
+}
+
+fn host_place(host: str) -> Option<usize> { HOSTS.iter().position(|name| name == host) }
+
+pub fn opened_at(host: str, time: u64) -> [u64; 5] {
+    var opened = [0u64; 5]
+    if host_place(host) is Some(at) { opened[at] = time }
+    opened
+}
+
+fn later(a: [u64; 5], b: [u64; 5]) -> [u64; 5] {
+    var out = a
+    for i in 0..5 {
+        if b[i] > out[i] { out[i] = b[i] }
+    }
+    out
+}
+
+fn row_of(fields: Fields) -> Option<Row>
+    needs Alloc
+{
+    var opened = [0u64; 5]
+    if fields.raw("opened") is Some(raw) && elements_of(raw) is Some(parts) {
+        for (i, part) in parts.iter().enumerate() {
+            if i < 5 { opened[i] = part.to_u64().or(0) }
+        }
+    }
+    let is_message_time = fields.raw("updated_key") == Some("\"message\"") && fields.raw("turns_key") == Some("\"ended\"")
+    Some(Row {
+        id: fields.text("id")?,
+        is_child: fields.raw("role") == Some("\"child\""),
+        host: fields.text("host").or("app"),
+        workspace: fields.text("workspace")?,
+        origin: fields.text("origin"),
+        title: fields.text("title"),
+        language: fields.text("language"),
+        parent: fields.text("parent"),
+        created: number(fields, "created"),
+        updated: number(fields, "updated"),
+        turns: number(fields, "turns"),
+        opened,
+        log: if is_message_time { number(fields, "log") } else { 0 },
+        log_mtime: number(fields, "log_mtime"),
+    })
+}
+
+pub fn read_index(bytes: [u8]) -> Index
+    needs Alloc
+{
+    var index = Index { rows: Map.new(), gone: Set.new(), damaged: false, bytes: bytes.len as u64 }
+    for line in bytes.split(b'\n') {
+        if line.is_empty() { continue }
+        if !apply_line(mut index, line) { index.damaged = true }
+    }
+    index
+}
+
+fn apply_line(mut index: Index, line: [u8]) -> bool
+    needs Alloc
+{
+    let Some(part) = checked_part(line) else { return false }
+    let whole: String = "{part}\}"
+    let Some(fields) = members_of(whole) else { return false }
+    let Some(id) = fields.text("id") else { return false }
+    if !valid_id(id) { return false }
+    match fields.raw("op").or("") {
+        "\"put\"" => {
+            let Some(row) = row_of(fields) else { return false }
+            if index.gone.contains(id) { return true }
+            var newest = row.clone()
+            if index.rows.get(id) is Some(before) { newest.opened = later(before.opened, row.opened) }
+            index.rows.insert(id.clone(), move newest)
+        }
+        "\"del\"" => {
+            index.rows.remove(id)
+            index.gone.insert(id.clone())
+        }
+        "\"opened\"" => {
+            let host = fields.text("host").or("")
+            let time = number(fields, "ts")
+            if index.rows.get_mut(id) is Some(mut row) { row.opened = later(row.opened, opened_at(host, time)) }
+        }
+        _ => return false
+    }
+    true
+}
+
+fn under_lock<T, E>(root: str, body: once fn() -> T fails E) -> Option<T>
+    needs Alloc, Fs, Io
+    fails E, IoError
+{
+    let path = join(root, "index.lock")
+    if !Fs.exists(path) {
+        match try create_file(path, 0o600, []) {
+            Ok(_) => {}
+            Err(AlreadyExists) => {}
+            Err(e) => fail e
+        }
+    }
+    let Some(lock) = take_lock(path, LOCK_TRIES, LOCK_PAUSE_MS)? else { return None }
+    defer free_lock(lock, false)
+    Some(body()?)
+}
+
+fn whole_lines_end(file: File, size: u64) -> u64
+    needs Fs
+    fails IoError
+{
+    var end = size
+    var part = [0u8; 4096]
+    while end > 0 {
+        let from = end -| 4096
+        let count = Fs.read_from(file, from, mut part)?
+        let used = if (end - from) as usize < count { (end - from) as usize } else { count }
+        if used == 0 { return 0 }
+        if part[..used].rfind(b'\n') is Some(at) { return from + at as u64 + 1 }
+        end = from
+    }
+    0
+}
+
+fn append_now(path: str, line: str) -> u64
+    needs Alloc, Fs
+    fails IoError
+{
+    if !Fs.exists(path) { create_file(path, 0o600, [])? }
+    let file = Fs.open(path, ReadWrite)?
+    defer Fs.close(move file)
+    let size = Fs.size(file)?
+    let end = whole_lines_end(file, size)?
+    if end != size { Fs.cut(file, end)? }
+    write_whole(file, end, line.bytes())?
+    end + line.len as u64
+}
+
+pub fn append(root: str, line: str)
+    needs Alloc, Fs, Io
+{
+    let path = join(root, "index.jsonl")
+    let _ = try under_lock(root, || {
+        let size = append_now(path, line)?
+        if size > COMPACT_OVER {
+            let index = read_index(Fs.load(path)?)
+            let text = whole_text(index)
+            if size >= text.len as u64 * 2 { replace_index(root, text)? }
+        }
+    })
+}
+
+fn whole_text(index: Index) -> String
+    needs Alloc
+{
+    var ids: Vec<str> = index.rows.keys().map(|k| k.as_str()).collect()
+    ids.sort()
+    var out: String = ""
+    for id in ids {
+        if index.rows.get(id) is Some(row) { out.push_str(put_line(row)) }
+    }
+    out
+}
+
+fn replace_index(root: str, text: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    let pending = join(root, "index.jsonl.tmp")
+    if Fs.exists(pending) { Fs.remove(pending)? }
+    create_file(pending, 0o600, text.bytes())?
+    Fs.rename(pending, join(root, "index.jsonl"))?
+    Fs.sync_folder(root)?
+}
+
+pub fn summary(loaded: Loaded, stamp: (u64, u64), opened: [u64; 5]) -> Row
+    needs Alloc
+{
+    let identity = loaded.identity
+    let state = loaded.state
+    Row {
+        id: identity.id.clone(),
+        is_child: identity.is_child,
+        host: identity.host.clone(),
+        workspace: setting_text(state.setting("workspace")).or(identity.workspace.clone()),
+        origin: Some(identity.workspace.clone()),
+        title: setting_text(state.setting("title")),
+        language: setting_text(state.setting("language")),
+        parent: identity.parent.clone(),
+        created: loaded.created,
+        updated: loaded.updated,
+        turns: state.listed_turns(),
+        opened,
+        log: stamp.0,
+        log_mtime: stamp.1,
+    }
+}
+
+fn setting_text(raw: Option<str>) -> Option<String>
+    needs Alloc
+{
+    text_of(raw?)
+}
+
+fn fresh_row(root: str, id: str, opened: [u64; 5]) -> Row
+    needs Alloc, Fs
+    fails StoreTrouble
+{
+    let path = join(join(root, id), "log.jsonl")
+    let stamp = stamp_of(path) catch { _ => fail StoreTrouble.NotFound }
+    let loaded = load(load_plain(path)?) catch {
+        NewerVersion => fail StoreTrouble.NewerVersion
+        Damaged { why, .. } => fail Corrupt { why: why.clone() }
+    }
+    if loaded.identity.id != id { fail Corrupt { why: "the log belongs to another session" } }
+    summary(loaded, stamp, opened)
+}
+
+pub fn list(root: str, workspace: Option<str>, limit: usize, after: Option<Cursor>) -> Listing
+    needs Alloc, Fs, Io, Clock
+{
+    let path = join(root, "index.jsonl")
+    if !Fs.exists(path) && Fs.is_dir(root) { rebuild(root) }
+    let index = match try load_plain(path) {
+        Ok(bytes) => read_index(bytes)
+        Err(_) => return Listing { rows: [], next: None }
+    }
+    if index.damaged {
+        let _ = try under_lock(root, || {
+            let again = read_index(Fs.load(path)?)
+            if again.damaged { replace_index(root, whole_text(again))? }
+        })
+    }
+    var rows: Vec<Row> = []
+    for row in index.rows.values() {
+        if row.is_child { continue }
+        let folder = join(root, row.id)
+        let log = join(folder, "log.jsonl")
+        let current = match try stamp_of(log) {
+            Ok(stamp) => stamp
+            Err(_) => {
+                if !Fs.exists(folder) { append(root, gone_line(row.id, now_ms())) }
+                continue
+            }
+        }
+        if current == (row.log, row.log_mtime) {
+            rows.push(row.clone())
+            continue
+        }
+        match try fresh_row(root, row.id, row.opened) {
+            Ok(fresh) => {
+                append(root, put_line(fresh))
+                rows.push(move fresh)
+            }
+            Err(_) => rows.push(row.clone())
+        }
+    }
+    page_of(move rows, workspace, limit, after)
+}
+
+fn page_of(move all: Vec<Row>, workspace: Option<str>, limit: usize, after: Option<Cursor>) -> Listing
+    needs Alloc
+{
+    var rows = move all
+    if workspace is Some(wanted) { rows.retain(|row| row.workspace == wanted) }
+    if after is Some(last) { rows.retain(|row| row.updated < last.updated || (row.updated == last.updated && row.id > last.id)) }
+    rows.sort_by(|a, b| b.updated.cmp(a.updated).then(a.id.cmp(b.id)))
+    if rows.len <= limit { return Listing { rows: move rows, next: None } }
+    rows.truncate(limit)
+    let next = match rows.last() {
+        Some(row) => Some(Cursor { updated: row.updated, id: row.id.clone() })
+        None => None
+    }
+    Listing { rows: move rows, next: move next }
+}
+
+pub fn rebuild(root: str)
+    needs Alloc, Fs, Io, Clock
+{
+    let entries = Fs.entries(root) else { return }
+    let before = match try load_plain(join(root, "index.jsonl")) {
+        Ok(bytes) => read_index(bytes)
+        Err(_) => read_index([])
+    }
+    var index = Index { rows: Map.new(), gone: Set.new(), damaged: false, bytes: 0 }
+    for entry in entries {
+        if entry.kind != Directory || !valid_id(entry.name) { continue }
+        let opened = match before.rows.get(entry.name) {
+            Some(row) => row.opened
+            None => [0u64; 5]
+        }
+        if try fresh_row(root, entry.name, opened) is Ok(row) { index.rows.insert(entry.name.clone(), move row) }
+    }
+    let _ = try under_lock(root, || replace_index(root, whole_text(index))?)
+    sweep(join(root, ".trash"))
+    sweep(join(root, ".tmp"))
+}
+
+fn sweep(folder: str)
+    needs Alloc, Fs, Clock
+{
+    if !is_plain_folder(folder) { return }
+    let entries = Fs.entries(folder) else { return }
+    for entry in entries {
+        let path = join(folder, entry.name)
+        let old = match try stamp_of(path) {
+            Ok((_, changed)) => now_ms() -| changed > LEFTOVER_MS
+            Err(_) => false
+        }
+        if old { let _ = try Fs.remove_all(path) }
+    }
+}
+
+fn sample(id: str, updated: u64) -> Row
+    needs Alloc
+{
+    Row { id: id.to_string(), host: "acp".to_string(), workspace: "/w".to_string(), updated, created: 1 }
+}
+
+test "an index line has the exact bytes of the real engine" {
+    let row = Row {
+        id: "OVpxUbwaUlL5".to_string(), host: "acp".to_string(), workspace: "/w s".to_string(), origin: Some("/w s".to_string()),
+        title: Some("Read".to_string()), language: Some("und-Latn".to_string()), created: 5, updated: 6, turns: 1,
+        opened: opened_at("acp", 6), log: 10, log_mtime: 11,
+    }
+    let line = put_line(row)
+    expect line.starts_with("\{\"op\":\"put\",\"id\":\"OVpxUbwaUlL5\",\"role\":\"root\",\"host\":\"acp\",\"workspace\":\"/w s\",\"origin\":\"/w s\",\"title\":\"Read\",\"language\":\"und-Latn\",\"created\":5,\"updated\":6,\"turns\":1,\"opened\":[0,0,6,0,0],\"log\":10,\"log_mtime\":11,\"updated_key\":\"message\",\"turns_key\":\"ended\",\"crc\":\"")
+    let index = read_index(line.bytes())
+    expect !index.damaged && index.rows.get("OVpxUbwaUlL5") is Some(back) && back == row
+}
+
+test "the newest line wins, opened times only grow, and a deleted session stays deleted" {
+    var a = sample("a", 5)
+    a.opened = opened_at("acp", 9)
+    let b = sample("a", 7)
+    var text: String = "{put_line(a)}{put_line(b)}"
+    let index = read_index(text.bytes())
+    expect index.rows.get("a") is Some(row) && row.updated == 7 && row.opened == [0, 0, 9, 0, 0]
+    text.push_str(gone_line("a", 3))
+    text.push_str(put_line(b))
+    expect read_index(text.bytes()).rows.is_empty()
+}
+
+test "damaged lines are dropped and reported" {
+    var text = put_line(sample("a", 5))
+    text.push_str("\{\"op\":\"put\"\}\n")
+    text.push_str(put_line(sample("b", 6)))
+    let index = read_index(text.bytes())
+    expect index.damaged && index.rows.len == 2
+}
+
+test "a torn last line is cut before the next one is added" {
+    let root = Fs.create_temporary_dir("catalog")?
+    defer Fs.remove_all(root) else {}
+    provide Io = TaskIo.new()
+    append(root, put_line(sample("a", 5)))
+    let path = join(root, "index.jsonl")
+    Fs.append_text(path, "x".repeat(9000))?
+    append(root, put_line(sample("b", 6)))
+    let index = read_index(Fs.load(path)?)
+    expect !index.damaged && index.rows.len == 2
+    expect Fs.info(path)?.mode & 0o777 == 0o600
+}
+
+test "pages of the list go on where the last one ended" {
+    let rows = [sample("c", 5), sample("a", 5), sample("b", 9), sample("d", 1)]
+    let first = page_of(rows.clone_all(), None, 2, None)
+    expect first.rows[0].id == "b" && first.rows[1].id == "a"
+    let second = page_of(rows.clone_all(), None, 2, first.next)
+    expect second.rows[0].id == "c" && second.rows[1].id == "d" && second.next is None
+    expect page_of(rows.clone_all(), Some("/other"), 2, None).rows.is_empty()
+}

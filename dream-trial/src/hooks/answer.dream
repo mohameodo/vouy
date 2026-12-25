@@ -1,0 +1,108 @@
+@derive(Clone, Debug, Eq)
+pub enum Decision { Proceed, Allow, Ask, Deny }
+
+impl Decision {
+    pub fn strictness(self) -> u8 {
+        match self {
+            Proceed => 0
+            Allow => 1
+            Ask => 2
+            Deny => 3
+        }
+    }
+    pub fn name(self) -> str {
+        match self {
+            Proceed => "proceed"
+            Allow => "allow"
+            Ask => "ask"
+            Deny => "deny"
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Answer {
+    pub decision: Decision = Proceed
+    pub reason: Option<String> = None
+    pub updated_input: Option<String> = None
+    pub additional_context: Option<String> = None
+    pub continue_reason: Option<String> = None
+    pub stop_reason: Option<String> = None
+    pub system_message: Option<String> = None
+    pub updated_output: Option<String> = None
+    pub retry: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub enum OnFailure { Go, Block }
+
+@derive(Clone, Debug, Eq)
+pub enum Failure {
+    SpawnFailed(String)
+    TimedOut
+    Cancelled
+    ExitCode { code: i32, detail: String }
+    Signaled { signal: i32, detail: String }
+    InvalidOutput(String)
+    OutputTooLarge
+}
+
+@derive(Clone, Debug)
+pub enum HookResult {
+    Answered(Answer)
+    Failed(Failure)
+    Changed
+}
+
+@derive(Clone, Debug)
+pub struct HandlerResult {
+    pub hook_id: String
+    pub on_failure: OnFailure = Go
+    pub result: HookResult
+}
+
+@derive(Clone, Debug, Eq)
+pub enum NoticeKind { Message, Failed, Cut, Dropped, Changed }
+
+impl NoticeKind {
+    pub fn name(self) -> str {
+        match self {
+            Message => "message"
+            Failed => "failure"
+            Cut => "cut"
+            Dropped => "dropped"
+            Changed => "changed"
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Notice {
+    pub kind: NoticeKind
+    pub hook_id: String
+    pub text: String
+}
+
+@derive(Clone, Debug)
+pub struct Outcome {
+    pub decision: Decision = Proceed
+    pub reason: Option<String> = None
+    pub decided_by: Option<String> = None
+    pub updated_input: Option<String> = None
+    pub additional_context: Option<String> = None
+    pub continue_reason: Option<String> = None
+    pub stop_reason: Option<String> = None
+    pub updated_output: Option<String> = None
+    pub retry: bool = false
+    pub notices: Vec<Notice> = []
+    pub ran: usize = 0
+    pub changed: usize = 0
+    pub cancelled: bool = false
+}
+
+impl Outcome {
+    pub fn decision_name(self) -> str {
+        if self.decision == Proceed && self.continue_reason is Some(_) { return "continue" }
+        self.decision.name()
+    }
+}

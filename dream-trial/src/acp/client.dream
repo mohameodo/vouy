@@ -1,0 +1,17 @@
+pub enum Reply {
+    Result(String)
+    Error(String)
+    Cancelled
+    Closed
+    Full
+}
+
+pub service Client {
+    fn request(method: str, params: str) -> Reply
+        needs Alloc
+    fn notify(method: str, params: str)
+        needs Alloc
+    fn update(session: str, update: str)
+        needs Alloc
+    fn wants_notices() -> bool
+}

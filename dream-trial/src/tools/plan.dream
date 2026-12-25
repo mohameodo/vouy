@@ -1,0 +1,187 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use json.tree.{Tree, quoted, read_tree}
+use tools.web.words.{terminal_safe, trimmed}
+
+const MOST_STEPS: usize = 50
+const MOST_STEP_BYTES: usize = 400
+const MOST_EXPLANATION_BYTES: usize = 2000
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "update_plan"
+        description: "Keep a short checklist for a multi-step task: send every step with its status (pending, in_progress, completed) each time, with at most one in_progress. Skip it for simple tasks."
+        schema: r#"{"type":"object","properties":{"plan":{"type":"array","minItems":1,"maxItems":50,"items":{"type":"object","properties":{"step":{"type":"string","description":"A short action, such as Add the Windows path test."},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"additionalProperties":false,"required":["step","status"]}},"explanation":{"type":"string","description":"Optional: what changed in the plan, in one line."}},"additionalProperties":false,"required":["plan"]}"#
+        title: "Planning"
+        kind: "think"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need { Nothing }
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc
+{
+    match try read_plan(arguments) {
+        Ok(plan) => done(checklist(plan))
+        Err(Refused(text)) => refused(text)
+    }
+}
+
+pub fn plan_update(arguments: str) -> Option<String>
+    needs Alloc
+{
+    let plan = read_plan(arguments) else { return None }
+    var out: String = "\{\"sessionUpdate\":\"plan\",\"entries\":["
+    for (i, step) in plan.steps.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"content\":{quoted(step.text)},\"priority\":\"medium\",\"status\":\"{step.state.name()}\"\}")
+    }
+    out.push_str("]\}")
+    Some(move out)
+}
+
+@derive(Clone, Debug, Eq)
+enum State {
+    Pending
+    InProgress
+    Completed
+}
+
+impl State {
+    fn name(self) -> str {
+        match self {
+            Pending => "pending"
+            InProgress => "in_progress"
+            Completed => "completed"
+        }
+    }
+    fn mark(self) -> str {
+        match self {
+            Pending => "[ ] "
+            InProgress => "[>] "
+            Completed => "[x] "
+        }
+    }
+    fn named(name: str) -> Option<State> {
+        match name {
+            "pending" => Some(Pending)
+            "in_progress" => Some(InProgress)
+            "completed" => Some(Completed)
+            _ => None
+        }
+    }
+}
+
+struct Step {
+    text: String
+    state: State
+}
+
+struct Plan {
+    explanation: Option<String> = None
+    steps: Vec<Step> = []
+}
+
+enum PlanTrouble { Refused(String) }
+
+fn read_plan(arguments: str) -> Plan
+    needs Alloc
+    fails PlanTrouble
+{
+    let tree = read_tree(arguments) else { fail Refused("update_plan arguments must be valid JSON") }
+    if !tree.is_object() { fail Refused("update_plan arguments must be an object") }
+    var plan = Plan {}
+    match tree.get("explanation") {
+        None => {}
+        Some(Nothing) => {}
+        Some(Text(t)) => {
+            let words = trimmed(t)
+            if words.len > MOST_EXPLANATION_BYTES { fail Refused("update_plan field \"explanation\" must be at most 2000 bytes") }
+            if words.len > 0 { plan.explanation = Some(words.to_string()) }
+        }
+        Some(_) => fail Refused("update_plan field \"explanation\" must be a string")
+    }
+    let listed = tree.get("plan") else { fail Refused("update_plan requires array field \"plan\"") }
+    if !listed.is_list() { fail Refused("update_plan field \"plan\" must be an array of \{step, status\}") }
+    let items = listed.items()
+    if items.len == 0 { fail Refused("update_plan field \"plan\" must list at least one step") }
+    if items.len > MOST_STEPS { fail Refused("update_plan field \"plan\" must list at most 50 steps; group smaller ones") }
+    var active = 0usize
+    for (i, item) in items.iter().enumerate() {
+        let number = i + 1
+        if !item.is_object() { fail Refused("update_plan step {number} must be an object with step and status") }
+        let given = item.get("step") else { fail Refused("update_plan step {number} needs a \"step\" string") }
+        let text = trimmed(given.text().or(""))
+        if text.len == 0 { fail Refused("update_plan step {number} needs a non-empty \"step\" string") }
+        if text.len > MOST_STEP_BYTES { fail Refused("update_plan step {number} must be at most 400 bytes") }
+        let status = item.get("status") else { fail Refused("update_plan step {number} needs a \"status\": pending, in_progress, or completed") }
+        let state = State.named(status.text().or("")) else { fail Refused("update_plan step {number} \"status\" must be pending, in_progress, or completed") }
+        if state == InProgress { active += 1 }
+        plan.steps.push(Step { text: text.to_string(), state })
+    }
+    if active > 1 { fail Refused("update_plan allows at most one step in_progress at a time; {active} are") }
+    plan
+}
+
+fn checklist(plan: Plan) -> String
+    needs Alloc
+{
+    let finished = plan.steps.iter().filter(|s| s.state == Completed).count()
+    var out: String = "Plan updated: {finished}/{plan.steps.len} done\n"
+    if plan.explanation is Some(why) { out.push_str("{terminal_safe(why)}\n") }
+    for step in plan.steps { out.push_str("{step.state.mark()}{terminal_safe(step.text)}\n") }
+    if finished == plan.steps.len {
+        out.push_str("Every step is done.\n")
+    } else if !plan.steps.iter().any(|s| s.state == InProgress) {
+        out.push_str("No step is in_progress; mark the one you start next.\n")
+    }
+    out
+}
+
+fn told(arguments: str) -> String
+    needs Alloc
+{
+    match try read_plan(arguments) {
+        Ok(plan) => checklist(plan)
+        Err(Refused(text)) => text.clone()
+    }
+}
+
+test "a plan becomes a checklist" {
+    expect told(r#"{"explanation":" Tests\nfirst ","plan":[{"step":"Read","status":"completed"},{"step":" Write ","status":"in_progress"},{"step":"Check","status":"pending"}]}"#)
+        == "Plan updated: 1/3 done\nTests\\x0afirst\n[x] Read\n[>] Write\n[ ] Check\n"
+    expect told(r#"{"plan":[{"step":"A","status":"completed"}]}"#) == "Plan updated: 1/1 done\n[x] A\nEvery step is done.\n"
+    expect told(r#"{"explanation":null,"plan":[{"step":"A","status":"pending"}]}"#)
+        == "Plan updated: 0/1 done\n[ ] A\nNo step is in_progress; mark the one you start next.\n"
+}
+
+test "a plan that is not right is refused with its place" {
+    expect told("x") == "update_plan arguments must be valid JSON"
+    expect told("[]") == "update_plan arguments must be an object"
+    expect told("\{\}") == "update_plan requires array field \"plan\""
+    expect told(r#"{"plan":{}}"#) == "update_plan field \"plan\" must be an array of \{step, status\}"
+    expect told(r#"{"plan":[]}"#) == "update_plan field \"plan\" must list at least one step"
+    expect told(r#"{"explanation":4,"plan":[]}"#) == "update_plan field \"explanation\" must be a string"
+    expect told(r#"{"plan":["a"]}"#) == "update_plan step 1 must be an object with step and status"
+    expect told(r#"{"plan":[{"status":"pending"}]}"#) == "update_plan step 1 needs a \"step\" string"
+    expect told(r#"{"plan":[{"step":"  ","status":"pending"}]}"#) == "update_plan step 1 needs a non-empty \"step\" string"
+    expect told(r#"{"plan":[{"step":"a"}]}"#) == "update_plan step 1 needs a \"status\": pending, in_progress, or completed"
+    expect told(r#"{"plan":[{"step":"a","status":"done"}]}"#) == "update_plan step 1 \"status\" must be pending, in_progress, or completed"
+    expect told(r#"{"plan":[{"step":"a","status":"in_progress"},{"step":"b","status":"in_progress"}]}"#)
+        == "update_plan allows at most one step in_progress at a time; 2 are"
+    let long: String = r#"{"plan":[{"step":"LONG","status":"pending"}]}"#.replace("LONG", "a".repeat(401))
+    expect told(long) == "update_plan step 1 must be at most 400 bytes"
+    let one = r#"{"step":"a","status":"pending"}"#
+    var many: String = "\{\"plan\":["
+    for i in 0..51 { if i > 0 { many.push(',') }; many.push_str(one) }
+    many.push_str("]\}")
+    expect told(many) == "update_plan field \"plan\" must list at most 50 steps; group smaller ones"
+}
+
+test "a plan can be written as an ACP plan update" {
+    expect plan_update(r#"{"plan":[{"step":"A \"b\"","status":"in_progress"}]}"#)
+        == Some("\{\"sessionUpdate\":\"plan\",\"entries\":[\{\"content\":\"A \\\"b\\\"\",\"priority\":\"medium\",\"status\":\"in_progress\"\}]\}")
+    expect plan_update("\{\}") is None
+}

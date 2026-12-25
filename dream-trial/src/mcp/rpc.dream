@@ -1,0 +1,145 @@
+use json.tree.{Member, Tree, quoted, read_tree}
+use std.checksum.to_base64
+
+pub const MODERN: str = "2026-07-28"
+pub const LEGACY: [str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"]
+pub const PROBE_MS: i64 = 10000
+
+fn field(name: str, move value: Tree) -> Member
+    needs Alloc
+{
+    Member { name: name.to_string(), move value }
+}
+
+pub fn text_field(name: str, value: str) -> Member
+    needs Alloc
+{
+    field(name, Text(value.to_string()))
+}
+
+pub fn request(id: i64, method: str, fields: [Member], modern: bool, version: str, with_progress: bool) -> String
+    needs Alloc
+{
+    var params: Vec<Member> = []
+    for f in fields { params.push(f.clone()) }
+    var meta: Vec<Member> = []
+    if with_progress { meta.push(field("progressToken", Number("{id}"))) }
+    if modern {
+        meta.push(text_field("io.modelcontextprotocol/protocolVersion", MODERN))
+        meta.push(field("io.modelcontextprotocol/clientCapabilities", Members([])))
+        meta.push(field("io.modelcontextprotocol/clientInfo", Members([text_field("name", "vouy"), text_field("version", version)])))
+    }
+    if !meta.is_empty() { params.push(field("_meta", Members(move meta))) }
+    let shown = if params.is_empty() { "".to_string() } else { ",\"params\":{Tree.Members(move params).compact()}" }
+    "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":{quoted(method)}{shown}\}"
+}
+
+pub fn notice(method: str, params: str) -> String
+    needs Alloc
+{
+    if params.is_empty() { "\{\"jsonrpc\":\"2.0\",\"method\":{quoted(method)}\}" } else { "\{\"jsonrpc\":\"2.0\",\"method\":{quoted(method)},\"params\":{params}\}" }
+}
+
+pub enum Got {
+    Answer { id: i64 }
+    Asked { id: String, method: String }
+    Told { method: String }
+    Refused
+}
+
+pub fn sort_message(message: Tree) -> Got
+    needs Alloc
+{
+    if !message.is_object() || message.text_at("jsonrpc") != Some("2.0") { return Refused }
+    let id = message.get("id")
+    if message.get("method") is Some(m) {
+        let method = m.text() else { return Refused }
+        if id is Some(i) {
+            if !(i is Number(_)) && !(i is Text(_)) { return Refused }
+            return Asked { id: i.compact(), method: method.to_string() }
+        }
+        return Told { method: method.to_string() }
+    }
+    let number = message.whole_at("id") else { return Refused }
+    let (result, error) = (message.get("result"), message.get("error"))
+    if (result is Some(_)) == (error is Some(_)) { return Refused }
+    if error is Some(e) { if e.whole_at("code") is None || e.text_at("message") is None { return Refused } }
+    Answer { id: number }
+}
+
+pub fn reply_to(id: str, method: str) -> String
+    needs Alloc
+{
+    if method == "ping" { return "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\{\}\}" }
+    "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":-32601,\"message\":\"Method not found\"\}\}"
+}
+
+pub enum Next { Modern, Initialize, Fail }
+
+fn lists(tree: Tree, version: str) -> bool { tree.items().iter().any(|t| t.text() == Some(version)) }
+
+fn from_versions(list: Tree) -> Next {
+    if lists(list, MODERN) { return Modern }
+    if LEGACY.iter().any(|v| lists(list, v)) { return Initialize }
+    Fail
+}
+
+pub fn after_probe(message: Tree, status: i64) -> Next {
+    if message.get("result") is Some(result) {
+        let versions = result.get("supportedVersions") else { return Initialize }
+        if !versions.is_list() { return Initialize }
+        return from_versions(versions)
+    }
+    let error = message.get("error") else { return Initialize }
+    match error.whole_at("code").or(0) {
+        -32022 => {
+            let data = error.get("data") else { return Initialize }
+            let supported = data.get("supported") else { return Initialize }
+            match from_versions(supported) { Modern => Fail, other => other }
+        }
+        -32020 => Fail
+        -32021 => Fail
+        -32601 => if status == 404 { Modern } else { Initialize }
+        _ => Initialize
+    }
+}
+
+pub fn header_value(value: str) -> String
+    needs Alloc
+{
+    let plain = value.trim().len == value.len && value.bytes().iter().all(|b| b >= 32 && b < 127) && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    if plain { value.to_string() } else { "=?base64?{to_base64(value.bytes())}?=" }
+}
+
+test "requests have the fields of their time" {
+    expect request(1, "tools/list", [], false, "1", false) == r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+    let modern = request(3, "tools/call", [text_field("name", "x")], true, "0.1", true)
+    expect modern == r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"x","_meta":{"progressToken":3,"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"vouy","version":"0.1"}}}}"#
+}
+
+test "messages are sorted and broken ones refused" {
+    expect sort_message(read_tree(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#)?) is Answer { id: 4 }
+    expect sort_message(read_tree(r#"{"jsonrpc":"2.0","id":4,"result":{},"error":{"code":1,"message":""}}"#)?) is Refused
+    expect sort_message(read_tree(r#"{"id":4,"result":{}}"#)?) is Refused
+    expect sort_message(read_tree(r#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#)?) is Asked { .. }
+    expect sort_message(read_tree(r#"{"jsonrpc":"2.0","method":"x"}"#)?) is Told { .. }
+}
+
+test "the probe decides between the new and the old start" {
+    let cases = [
+        (r#"{"result":{"supportedVersions":["2026-07-28"]}}"#, 200i64, "m"), (r#"{"result":{"supportedVersions":["2025-06-18"]}}"#, 200, "i"),
+        (r#"{"result":{"supportedVersions":["1999-01-01"]}}"#, 200, "f"), (r#"{"error":{"code":-32601,"message":"x"}}"#, 200, "i"),
+        (r#"{"error":{"code":-32601,"message":"x"}}"#, 404, "m"), (r#"{"error":{"code":-32022,"message":"x","data":{"supported":["2025-11-25"]}}}"#, 400, "i"),
+        (r#"{"error":{"code":-32020,"message":"x"}}"#, 400, "f"), (r#"{"error":{"code":-32600,"message":"x"}}"#, 400, "i")
+    ]
+    for (json, status, want) in cases {
+        let got = match after_probe(read_tree(json)?, status) { Modern => "m", Initialize => "i", Fail => "f" }
+        expect got == want
+    }
+}
+
+test "header values that are not plain are wrapped" {
+    expect header_value("us-west1") == "us-west1"
+    expect header_value(" a") == "=?base64?IGE=?="
+    expect header_value("é") == "=?base64?w6k=?="
+}

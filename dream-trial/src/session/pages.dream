@@ -1,0 +1,518 @@
+use acp.updates
+use acp.updates.Card
+use core.conversation.{Picture, ToolCall}
+use json.tree.{read_tree, Tree}
+use session.files.StoreTrouble
+use session.fold.{Reason, Record}
+use session.journal.{begin_turn, CallRecord, finish_turn, interrupt_turn, note_running, Opening, Reply, save_steering, save_step}
+use session.lines.{fields_of, members_of}
+use session.log.{entry_at, entry_before}
+use session.replay.{is_frame, passage, PARENT_LABEL, recovery_words, RESUME_NOTICE, RESUME_PROMPT, SavedPicture, SavedReplay, SavedResult, Steering, Step, Turn, TurnEnding}
+use session.store.{Host, Session, Store}
+use std.checksum.{sha256, to_hex}
+use std.os.IoError
+use std.task.TaskIo
+
+pub const PAGE_UPDATES: usize = 256
+pub const MOST_SHOWN_BYTES: usize = 4000
+const RESUMING: str = "Resuming the interrupted request"
+const OMITTED: str = "binary or non-utf8 tool output omitted"
+const EXITED: str = "vouy stopped before this turn finished"
+
+pub service CallFaces {
+    fn card(id: str, name: str, arguments: str) -> Card
+        needs Alloc
+}
+
+pub struct PlainFaces {}
+
+impl CallFaces for PlainFaces {
+    fn card(self, id: str, name: str, arguments: str) -> Card
+        needs Alloc
+    {
+        Card { id: id.to_string(), name: name.to_string(), title: name.to_string(), kind: "other".to_string(), input: arguments.to_string() }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct PageCursor {
+    pub offset: u64
+    pub seq: u64
+    pub part: u64
+    pub end: u64
+    pub end_seq: u64
+}
+
+@derive(Clone, Debug)
+pub struct Page {
+    pub updates: Vec<String> = []
+    pub above: Option<PageCursor> = None
+    pub damaged: bool = false
+    pub continues: bool = false
+}
+
+@derive(Clone, Debug)
+struct Shown {
+    json: String
+    message: String
+    joins: bool = false
+}
+
+struct Place {
+    offset: u64
+    seq: u64
+}
+
+enum PageStart {
+    Top
+    At(Place)
+    Broken
+}
+
+impl PageCursor {
+    pub fn json(self) -> String
+        needs Alloc
+    {
+        "\{\"offset\":{self.offset},\"seq\":{self.seq},\"part\":{self.part},\"end\":{self.end},\"endSeq\":{self.end_seq}\}"
+    }
+    pub fn read(text: str) -> Option<PageCursor>
+        needs Alloc
+    {
+        let fields = members_of(text)?
+        if fields.all.len != 5 { return None }
+        let cursor = PageCursor {
+            offset: fields.number("offset")?, seq: fields.number("seq")?, part: fields.number("part")?,
+            end: fields.number("end")?, end_seq: fields.number("endSeq")?,
+        }
+        if cursor.seq == 0 || cursor.end_seq < cursor.seq || cursor.end < cursor.offset { return None }
+        Some(cursor)
+    }
+}
+
+struct Sheet {
+    all: Vec<Shown> = []
+    base: String
+    count: usize = 0
+}
+
+impl Sheet {
+    fn message(mut self) -> String
+        needs Alloc
+    {
+        self.count += 1
+        to_hex(sha256("{self.base}:{self.count}".bytes()))[..32].to_string()
+    }
+    fn say(mut self, text: str)
+        needs Alloc
+    {
+        if text.is_empty() { return }
+        let id = self.message()
+        self.all.push(Shown { json: updates.agent_text(id, text), message: move id })
+    }
+    fn think(mut self, text: str)
+        needs Alloc
+    {
+        if !text.is_empty() { self.all.push(Shown { json: updates.agent_thought(text), message: "" }) }
+    }
+    fn plain(mut self, move json: String)
+        needs Alloc
+    {
+        self.all.push(Shown { move json, message: "" })
+    }
+}
+
+fn first_bytes(text: str, most: usize) -> str {
+    var end = if text.len < most { text.len } else { most }
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+fn is_plain_text(text: str) -> bool {
+    for byte in text.bytes() {
+        if byte == 0 { return false }
+    }
+    true
+}
+
+fn is_kept_whole(tree: Tree) -> bool {
+    let Some(error) = tree.get("error") else { return false }
+    let kind = error.text_at("type").or("")
+    kind == "tool_permission_denied" || kind == "tool_review_held"
+}
+
+fn shell_output(tree: Tree) -> Option<String>
+    needs Alloc
+{
+    let _ = tree.text_at("state")?
+    let output = tree.text_at("output_delta")?
+    var shown: String = ""
+    if tree.text_at("notice") is Some(notice) { shown = "{notice}\n" }
+    if !is_plain_text(output) { return Some("{shown}{OMITTED}") }
+    let start = first_bytes(output, MOST_SHOWN_BYTES)
+    shown.push_str(start)
+    if start.len < output.len || tree.truth_at("output_truncated") == Some(true) {
+        if !start.is_empty() && !start.ends_with("\n") { shown.push('\n') }
+        shown.push_str("... output truncated ...")
+    }
+    Some(move shown)
+}
+
+pub fn result_text(name: str, result: SavedResult) -> String
+    needs Alloc
+{
+    let text = result.text
+    if !is_plain_text(text) { return OMITTED.to_string() }
+    if text.starts_with("\{") && (result.failed || name == "shell") {
+        if try read_tree(text) is Ok(tree) {
+            if name == "shell" && shell_output(tree) is Some(output) { return output }
+            if result.failed && is_kept_whole(tree) { return text.clone() }
+        }
+    }
+    first_bytes(text, MOST_SHOWN_BYTES).to_string()
+}
+
+fn show_call(mut sheet: Sheet, call: ToolCall, result: Option<SavedResult>)
+    needs Alloc, CallFaces
+{
+    sheet.plain(updates.tool_started(CallFaces.card(call.id, call.name, call.arguments)))
+    if result is Some(done) { sheet.plain(updates.tool_ended(call.id, done.failed, result_text(call.name, done))) }
+}
+
+fn show_steering(mut sheet: Sheet, one: Steering, agent: bool)
+    needs Alloc
+{
+    if one.prefix is Some(prefix) { sheet.say(prefix) }
+    if one.text == RESUME_NOTICE {
+        sheet.say(RESUMING)
+        return
+    }
+    if one.text.is_empty() || is_frame(one.text) || recovery_words(one.text) is Some(_) { return }
+    let own = if agent && one.text.strip_prefix(PARENT_LABEL) is Some(rest) { rest } else { one.text.as_str() }
+    let id = sheet.message()
+    sheet.all.push(Shown { json: updates.user_text(id, own, "null"), message: move id })
+}
+
+fn show_thoughts(mut sheet: Sheet, replay: Option<SavedReplay>)
+    needs Alloc
+{
+    let Some(saved) = replay else { return }
+    let Ok(parts) = try read_tree(saved.parts) else { return }
+    let Some(words) = parts.text_at("reasoning_content") else { return }
+    var rest = words
+    while rest.find("\u{1e}") is Some(open) {
+        let inside = rest[open + 1..]
+        let Some(length) = inside.find("\u{1e}") else { return }
+        sheet.think(rest[open..open + length + 2])
+        rest = inside[length + 1..]
+    }
+}
+
+fn show_turn(mut sheet: Sheet, turn: Turn, agent: bool)
+    needs Alloc, CallFaces
+{
+    if turn.text == RESUME_PROMPT {
+        sheet.say(RESUMING)
+    } else if turn.author is None || agent {
+        let id = sheet.message()
+        if !turn.text.is_empty() { sheet.all.push(Shown { json: updates.user_text(id, turn.text), message: id.clone() }) }
+        for one in turn.pictures {
+            let json = match one.picture {
+                Some(picture) => updates.user_picture(id, picture)
+                None => updates.user_text(id, "Image #{one.id} unavailable")
+            }
+            sheet.all.push(Shown { move json, message: id.clone() })
+        }
+    }
+    var steer = 0usize
+    for at in 0..turn.steps.len + 1 {
+        let last = at == turn.steps.len
+        while steer < turn.steering.len && (last || turn.steering[steer].after_steps <= at) {
+            show_steering(mut sheet, turn.steering[steer], agent)
+            steer += 1
+        }
+        if last { break }
+        let step = turn.steps[at]
+        if step.text is Some(text) { sheet.say(text) }
+        for call in step.calls {
+            var found: Option<SavedResult> = None
+            for result in step.results { if result.call_id == call.id { found = Some(result.clone()) } }
+            show_call(mut sheet, call, found)
+        }
+        for result in step.results {
+            if step.calls.iter().any(|call| call.id == result.call_id) { continue }
+            show_call(mut sheet, ToolCall { id: result.call_id.clone(), name: result.name.clone(), arguments: "\{\}" }, Some(result.clone()))
+        }
+    }
+    if turn.ending == TurnEnding.Completed { show_thoughts(mut sheet, turn.replay) }
+    sheet.say(turn.reply)
+    match turn.ending {
+        Completed => {}
+        Cancelled => sheet.say("Cancelled")
+        Failed => sheet.say("Failed")
+        Exited => sheet.say(EXITED)
+    }
+}
+
+struct Region {
+    shown: Vec<Shown>
+    damaged: bool
+}
+
+fn region_of(folder: str, bytes: [u8], from: u64, stop: u64, agent: bool) -> Region
+    needs Alloc, Fs, CallFaces
+{
+    let end = if stop as usize > bytes.len { bytes.len } else { stop as usize }
+    let read = passage(folder, bytes, from as usize, end)
+    var shown: Vec<Shown> = []
+    for turn in read.turns {
+        var sheet = Sheet { base: "{folder}:{turn.number}" }
+        show_turn(mut sheet, turn, agent)
+        for one in sheet.all { shown.push(one.clone()) }
+    }
+    for at in 1..shown.len {
+        if !shown[at].message.is_empty() && shown[at - 1].message == shown[at].message { shown[at - 1].joins = true }
+    }
+    Region { move shown, damaged: read.damaged }
+}
+
+fn page_start(bytes: [u8], before: u64) -> PageStart
+    needs Alloc
+{
+    var candidate: Option<Place> = None
+    var end = before as usize
+    while end > 0 {
+        let found = match try entry_before(bytes, end) {
+            Ok(entry) => move entry
+            Err(_) => return Broken
+        }
+        let Some(entry) = found else { return Top }
+        match entry.line.kind {
+            "turn_started" => candidate = Some(Place { offset: entry.offset, seq: entry.line.seq })
+            "item" => {
+                let kind = if fields_of(entry.line.body) is Some(fields) { fields.text("type").or("") } else { "" }
+                match kind {
+                    "turn_end" | "interruption" => {
+                        if candidate is Some(place) { return At(place) }
+                    }
+                    "recovery" | "turn_closing" | "model_recovery" | "workspace_capture" | "child_report" => {}
+                    _ => candidate = None
+                }
+            }
+            _ => {}
+        }
+        end = entry.offset as usize
+    }
+    Top
+}
+
+fn line_is_at(bytes: [u8], offset: u64, seq: u64) -> Option<String>
+    needs Alloc
+{
+    if offset as usize >= bytes.len || (offset > 0 && bytes[offset as usize - 1] != b'\n') { return None }
+    match try entry_at(bytes, offset as usize) {
+        Ok(Some(entry)) => if entry.line.seq == seq { Some(entry.line.kind.to_string()) } else { None }
+        _ => None
+    }
+}
+
+fn gather(folder: str, bytes: [u8], end: Place, from: Option<PageCursor>, limit: usize, agent: bool) -> Page
+    needs Alloc, Fs, CallFaces
+{
+    var regions: Vec<Vec<Shown>> = []
+    var page = Page {}
+    var start = Place { offset: 0, seq: 1 }
+    var stop = end.offset + 1
+    if try entry_at(bytes, end.offset as usize) is Ok(Some(entry)) { stop = entry.end }
+    var total = 0usize
+    var top = false
+    if from is Some(cursor) {
+        start = Place { offset: cursor.offset, seq: cursor.seq }
+        if cursor.part > 0 {
+            let region = region_of(folder, bytes, cursor.offset, stop, agent)
+            var shown = region.shown.clone()
+            if (shown.len as u64) < cursor.part { return Page { damaged: true } }
+            shown.truncate(cursor.part as usize)
+            total = shown.len
+            regions.push(move shown)
+        }
+        stop = cursor.offset
+        top = cursor.offset == 0
+    }
+    while !top && total < limit {
+        match page_start(bytes, stop) {
+            Broken => {
+                page.damaged = true
+                break
+            }
+            Top => {
+                start = Place { offset: 0, seq: 1 }
+                top = true
+            }
+            At(place) => start = place
+        }
+        let region = region_of(folder, bytes, start.offset, stop, agent)
+        if region.damaged {
+            page.damaged = true
+            top = false
+            break
+        }
+        total += region.shown.len
+        regions.push(region.shown.clone())
+        stop = start.offset
+    }
+    var all: Vec<Shown> = []
+    while regions.pop() is Some(shown) { for one in shown { all.push(one.clone()) } }
+    let cut = all.len -| limit
+    if cut > 0 || (!page.damaged && !top) {
+        page.above = Some(PageCursor { offset: start.offset, seq: start.seq, part: cut as u64, end: end.offset, end_seq: end.seq })
+    }
+    if all.len > cut && all.last() is Some(one) { page.continues = one.joins }
+    for one in all.iter().skip(cut) { page.updates.push(one.json.clone()) }
+    page
+}
+
+pub fn newest_of(folder: str, bytes: [u8], limit: usize = PAGE_UPDATES, agent: bool = false) -> Page
+    needs Alloc, Fs, CallFaces
+{
+    if bytes.is_empty() { return Page {} }
+    match try entry_before(bytes, bytes.len) {
+        Ok(Some(entry)) => gather(folder, bytes, Place { offset: entry.offset, seq: entry.line.seq }, None, limit, agent)
+        Ok(None) => Page {}
+        Err(_) => Page { damaged: true }
+    }
+}
+
+pub fn older_of(folder: str, bytes: [u8], cursor: PageCursor, limit: usize = PAGE_UPDATES, agent: bool = false) -> Page
+    needs Alloc, Fs, CallFaces
+{
+    if line_is_at(bytes, cursor.end, cursor.end_seq) is None { return Page { damaged: true } }
+    if cursor.offset > 0 && line_is_at(bytes, cursor.offset, cursor.seq) != Some("turn_started") { return Page { damaged: true } }
+    gather(folder, bytes, Place { offset: cursor.end, seq: cursor.end_seq }, Some(cursor.clone()), limit, agent)
+}
+
+pub fn newest(session: Session, limit: usize = PAGE_UPDATES) -> Page
+    needs Alloc, Fs, CallFaces
+    fails StoreTrouble
+{
+    newest_of(session.folder(), session.log()?, limit)
+}
+
+pub fn older(session: Session, cursor: PageCursor, limit: usize = PAGE_UPDATES) -> Page
+    needs Alloc, Fs, CallFaces
+    fails StoreTrouble
+{
+    older_of(session.folder(), session.log()?, cursor, limit)
+}
+
+fn sample() -> (Store, Session)
+    needs Alloc, Fs, Rand
+    fails StoreTrouble, IoError
+{
+    let store = Store.at(Fs.create_temporary_dir("pages")?, 7)
+    let session = store.create("/w", Host.Acp)?
+    (move store, move session)
+}
+
+fn clean(store: Store)
+    needs Alloc, Fs
+{
+    if store.root.strip_suffix("/.vouy/sessions/v2") is Some(home) { let _ = try Fs.remove_all(home) }
+}
+
+fn told(updates: [String]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for one in updates {
+        let Ok(tree) = try read_tree(one) else { continue }
+        out.push_str(tree.text_at("sessionUpdate").or("?"))
+        if tree.text_at("name") is Some(name) { out.push_str(" {name}") }
+        if tree.text_at("status") is Some(status) { out.push_str(" {status}") }
+        if tree.get("content") is Some(content) && content.text_at("text") is Some(text) { out.push_str(" {text}") }
+        out.push('\n')
+    }
+    out
+}
+
+test "a page shows a turn as it was shown live" {
+    provide Io = TaskIo.new()
+    provide CallFaces = PlainFaces {}
+    var (store, session) = sample()?
+    defer clean(store)
+    let _ = begin_turn(mut session, Opening { text: "Go" })?
+    let call = ToolCall { id: "c", name: "shell", arguments: "\{\"command\":\"ls\"\}" }
+    save_step(mut session, Reply { text: "Look" }, [CallRecord { call: call.clone(), text: "\{\"state\":\"completed\",\"output_delta\":\"a\\nb\"\}" }])?
+    save_steering(mut session, "more")?
+    finish_turn(mut session, Reply { text: "done" }, [], None)?
+    let _ = begin_turn(mut session, Opening { text: "Again" })?
+    interrupt_turn(mut session, false, "half", [], None)?
+    let page = newest(session)?
+    expect told(page.updates) == "user_message_chunk Go\nagent_message_chunk Look\ntool_call shell pending\ntool_call_update completed\nuser_message_chunk more\nagent_message_chunk done\nuser_message_chunk Again\nagent_message_chunk half\nagent_message_chunk Cancelled\n"
+    expect page.updates[3].contains("\"text\":\"a\\nb\"") && page.updates[4].contains("\"steering\":\{\"requestId\":null\}")
+    expect page.above is None && !page.damaged
+    session.close()?
+}
+
+test "pages of any size give the same history" {
+    provide Io = TaskIo.new()
+    provide CallFaces = PlainFaces {}
+    var (store, session) = sample()?
+    defer clean(store)
+    for at in 0..7 {
+        let _ = begin_turn(mut session, Opening { text: "ask {at}" })?
+        finish_turn(mut session, Reply { text: "reply {at}" }, [], None)?
+    }
+    let whole = newest(session)?.updates
+    expect whole.len == 14
+    for limit in 1..16 {
+        var page = newest(session, limit)?
+        var all = page.updates.clone()
+        while page.above is Some(cursor) {
+            let text = cursor.json()
+            expect PageCursor.read(text) == Some(cursor.clone())
+            page = older(session, cursor, limit)?
+            expect !page.damaged && !page.updates.is_empty()
+            var more = page.updates.clone()
+            for one in all { more.push(one.clone()) }
+            all = move more
+        }
+        expect all.join("\n") == whole.join("\n")
+    }
+    session.close()?
+}
+
+test "a cursor that does not fit is refused" {
+    provide Io = TaskIo.new()
+    provide CallFaces = PlainFaces {}
+    var (store, session) = sample()?
+    defer clean(store)
+    let _ = begin_turn(mut session, Opening { text: "ask" })?
+    finish_turn(mut session, Reply { text: "reply" }, [], None)?
+    expect older(session, PageCursor { offset: 0, seq: 1, part: 1, end: 5, end_seq: 3 })?.damaged
+    expect PageCursor.read("\{\"offset\":0,\"seq\":0,\"part\":0,\"end\":0,\"endSeq\":0\}") is None
+    session.close()?
+}
+
+test "damage keeps what came after it" {
+    provide Io = TaskIo.new()
+    provide CallFaces = PlainFaces {}
+    var (store, session) = sample()?
+    defer clean(store)
+    for at in 0..3 {
+        let _ = begin_turn(mut session, Opening { text: "ask {at}" })?
+        finish_turn(mut session, Reply { text: "reply {at}" }, [], None)?
+    }
+    let bytes = session.log()?
+    let text = str.from_utf8(bytes).or("").replace("reply 0", "REPLY 0")
+    let page = newest_of(session.folder(), text.bytes())
+    expect page.damaged && page.above is None
+    expect told(page.updates) == "user_message_chunk ask 1\nagent_message_chunk reply 1\nuser_message_chunk ask 2\nagent_message_chunk reply 2\n"
+    session.close()?
+}
+
+test "long output is cut and refusals are not" {
+    let long = SavedResult { call_id: "c", name: "x", text: "é".repeat(3000), shown: "", failed: false }
+    expect result_text("grep_files", long) == "é".repeat(2000)
+    let held: String = "\{\"error\":\{\"type\":\"tool_review_held\",\"message\":\"{"m".repeat(5000)}\"\}\}"
+    expect result_text("shell", SavedResult { call_id: "c", name: "x", text: held.clone(), shown: "", failed: true }) == held
+}

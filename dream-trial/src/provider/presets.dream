@@ -1,0 +1,84 @@
+pub struct Preset {
+    pub id: str
+    pub slug: str
+    pub aliases: [str] = []
+    pub name: str
+    pub route_name: str
+    pub description: str
+    pub subscription: bool = false
+    pub login_source: str
+    pub default_model: str = ""
+    pub no_credential: str
+}
+
+pub const PRESETS: [Preset] = [
+    Preset {
+        id: "gateway",
+        slug: "woozlit",
+        aliases: ["gateway", "ai-gateway"],
+        name: "Woozlit AI Gateway",
+        route_name: "Woozlit AI Gateway",
+        description: "Woozlit account or AI Gateway billing",
+        login_source: "vouy_login",
+        default_model: "google/gemini-4-neon",
+        no_credential: "vouy needs access to Woozlit AI Gateway. Run vouy login to sign in, vouy login woozlit --api-key to use an API key, or set AI_GATEWAY_API_KEY."
+    },
+    Preset {
+        id: "google",
+        slug: "google",
+        name: "Google",
+        route_name: "Google",
+        description: "Google AI Ultra plan or Gemini API key",
+        login_source: "gemini_api_key",
+        default_model: "gemini-4-hydrogen",
+        no_credential: "vouy needs a Google login or Gemini API key for this model. Run vouy login google, vouy login google --api-key, or set GEMINI_API_KEY."
+    },
+    Preset {
+        id: "codex",
+        slug: "codex",
+        name: "Codex",
+        route_name: "Codex subscription",
+        description: "ChatGPT Plus, Pro, Business, Enterprise, or Edu subscription",
+        subscription: true,
+        login_source: "chatgpt_subscription",
+        no_credential: "vouy needs a Codex subscription login for this model. Run vouy login codex."
+    },
+    Preset {
+        id: "grok",
+        slug: "grok",
+        name: "Grok",
+        route_name: "Grok subscription",
+        description: "SuperGrok or X Premium subscription",
+        subscription: true,
+        login_source: "grok_subscription",
+        no_credential: "vouy needs a Grok subscription login for this model. Run vouy login grok."
+    }
+]
+
+pub const NO_CONNECTION_KEY: str = "Configured provider authentication is unavailable"
+
+pub fn preset(id: str) -> Option<view Preset> {
+    for one in PRESETS { if one.id == id { return Some(one) } }
+    None
+}
+
+pub fn preset_for(word: str) -> Option<view Preset> {
+    for one in PRESETS {
+        if word.eq_ignore_case(one.slug) { return Some(one) }
+        for alias in one.aliases { if word.eq_ignore_case(alias) { return Some(one) } }
+    }
+    None
+}
+
+pub fn route_name(id: str) -> str { if preset(id) is Some(one) { one.route_name } else { "Configured provider" } }
+
+pub fn no_credential_text(id: str) -> str { if preset(id) is Some(one) { one.no_credential } else { NO_CONNECTION_KEY } }
+
+test "presets are found by name and alias" {
+    expect PRESETS[0].id == "gateway" && PRESETS[1].id == "google" && PRESETS[2].id == "codex" && PRESETS[3].id == "grok"
+    expect preset_for("Woozlit").unwrap().id == "gateway"
+    expect preset_for("AI-Gateway").unwrap().id == "gateway"
+    expect preset_for("GOOGLE").unwrap().id == "google"
+    for wrong in ["openai-codex", "chatgpt", "unknown"] { expect preset_for(wrong) is None }
+    expect route_name("mine") == "Configured provider"
+}

@@ -1,0 +1,429 @@
+use core.conversation.StreamEvent
+use provider.codec_parts.{CodecError, Node, masked, nests_too_deep, node_text, read_json}
+use std.os.IoError
+
+pub const MOST_ERROR_BYTES: usize = 64 * 1024
+const MOST_SECRET_BYTES: usize = 16 * 1024
+const MOST_TURN_TEXT: usize = 1024
+const TOO_LONG_NOTE: str = "Provider rejected the prompt as too large. Latest local tool evidence remains in session history/result handles; no local tool actions were replayed."
+
+@derive(Clone, Debug, Eq)
+pub struct CodecTrouble {
+    pub name: String
+    pub resend: bool = false
+    pub status: Option<u16> = None
+    pub reply: String = ""
+}
+
+impl Display for CodecTrouble {
+    fn fmt(self, mut out: Fmt) { out.write("{self.name}") }
+}
+
+pub fn trouble(name: str) -> CodecTrouble
+    needs Alloc
+{
+    CodecTrouble { name: name.to_string() }
+}
+
+pub fn trouble_of(error: CodecError) -> CodecTrouble
+    needs Alloc
+{
+    let resend = match error {
+        MalformedMessagesEvent | MalformedInteractionsEvent | MalformedResponsesEvent => true
+        _ => false
+    }
+    CodecTrouble { name: "{error}", resend }
+}
+
+pub trait Codec {
+    fn begin(mut self) -> String
+        needs Alloc
+        fails CodecTrouble
+    fn accept(mut self, data: str) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecTrouble
+    fn done(self) -> bool
+    fn finish(mut self) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecTrouble
+}
+
+@derive(Clone, Debug, Eq)
+pub enum FailureKind {
+    Http
+    Provider
+    Codec
+    Offline
+    Dropped
+    Unreadable
+    Setup
+}
+
+@derive(Clone, Debug, Eq)
+pub enum RetryCause {
+    Offline
+    Dropped
+    Server
+    RateLimited
+    Unreadable
+}
+
+@derive(Clone, Debug)
+pub struct Failure {
+    pub kind: FailureKind
+    pub name: String
+    pub status: Option<u16> = None
+    pub detail: String = ""
+    pub retry_after_s: Option<u64> = None
+    pub status_cause: Option<String> = None
+}
+
+impl Display for Failure {
+    fn fmt(self, mut out: Fmt) {
+        if self.status is Some(status) { out.write("HTTP {status}: ") } else { out.write("{self.name}: ") }
+        out.write(if self.detail.len > 0 { self.detail.as_str() } else { self.name.as_str() })
+    }
+}
+
+pub fn failure_kind(status: u16) -> str {
+    match status {
+        400 => "invalid_request"
+        401 => "unauthorized"
+        403 => "forbidden"
+        413 => "request_too_large"
+        429 => "rate_limited"
+        500 => "server_error"
+        501 | 505 => "provider_error"
+        502 => "bad_gateway"
+        503 => "unavailable"
+        504 => "gateway_timeout"
+        _ => if status >= 500 && status < 600 { "server_error" } else { "provider_error" }
+    }
+}
+
+fn is_out_of_credits(code: str) -> bool { code == "insufficient_quota" || code == "credit_card_required" }
+
+fn code_in(node: Node, depth: usize) -> str? {
+    if depth > 4 { return None }
+    for name in ["code", "type"] {
+        if depth == 0 && name == "type" { continue }
+        if node.text_of(name) is Some(code) && code.len > 0 && code != "error" && code != "AI_APICallError" { return Some(code) }
+    }
+    for name in ["error", "providerError"] {
+        if node.get(name) is Some(inner) && inner.is_object() {
+            if code_in(inner, depth + 1) is Some(code) { return Some(code) }
+        }
+    }
+    None
+}
+
+pub fn code_of(detail: str) -> Option<String>
+    needs Alloc
+{
+    let node = read_json(detail) else { return None }
+    let code = code_in(node, 0)?
+    Some(code.to_string())
+}
+
+pub fn http_failure(status: u16, detail: String, retry_after_s: Option<u64>) -> Failure
+    needs Alloc
+{
+    var name = failure_kind(status).to_string()
+    if status == 429 && code_of(detail) is Some(code) && is_out_of_credits(code) { name = "quota_exhausted" }
+    Failure { kind: Http, name: move name, status: Some(status), detail: detail.clone(), retry_after_s }
+}
+
+pub fn codec_failure(error: CodecTrouble) -> Failure
+    needs Alloc
+{
+    Failure { kind: if error.resend { Unreadable } else { Codec }, name: error.name.clone(), detail: spoken(error.name) }
+}
+
+pub fn reply_failure(error: CodecTrouble, secrets: [String]) -> Failure
+    needs Alloc
+{
+    let Some(status) = error.status else { return codec_failure(error) }
+    Failure { kind: Http, name: error.name.clone(), status: Some(status), detail: safe_detail(error.reply.bytes(), secrets) }
+}
+
+fn provider_class(code: str) -> RetryCause? {
+    match code {
+        "server_error" | "internal_server_error" | "api_error" | "provider_error" | "provider_down" => Some(Server)
+        "provider_unavailable" | "no_available_providers" | "service_unavailable" | "bad_gateway" => Some(Server)
+        "overloaded" | "overloaded_error" | "timeout_error" | "gateway_timeout" | "gateway_stream_terminated" => Some(Server)
+        "rate_limit_exceeded" | "rate_limit_error" | "rate_limited" | "too_many_requests" => Some(RateLimited)
+        _ => None
+    }
+}
+
+pub fn provider_failure(code: Option<str>, message: str, retryable: bool) -> Failure
+    needs Alloc
+{
+    let known = if code is Some(word) { provider_class(word) } else { None }
+    let name = match known {
+        Some(RateLimited) => "rate_limited"
+        Some(_) => "server_error"
+        None => if retryable { "server_error" } else if code == Some("ModelError") { "ModelError" } else { "ProviderError" }
+    }
+    Failure { kind: Provider, name: name.to_string(), detail: message.to_string() }
+}
+
+pub fn setup_failure(name: str, detail: str) -> Failure
+    needs Alloc
+{
+    Failure { kind: Setup, name: name.to_string(), detail: detail.to_string() }
+}
+
+pub fn network_failure(name: str) -> Failure
+    needs Alloc
+{
+    let kind: FailureKind = match name {
+        "UnknownHostName" | "NameServerFailure" | "AddressUnavailable" | "ConnectionRefused" => Offline
+        "ConnectionTimedOut" | "ConnectionSetupTimedOut" | "HostUnreachable" | "NetworkUnreachable" => Offline
+        "ProxyAuthenticationRequired" => Setup
+        _ => Dropped
+    }
+    Failure { kind, name: name.to_string(), detail: short_text(name) }
+}
+
+pub fn io_failure(error: IoError, opening: bool) -> Failure
+    needs Alloc
+{
+    let name = match error {
+        ConnectionRefused => "ConnectionRefused"
+        ConnectionReset => "ConnectionResetByPeer"
+        NotFound => if opening { "UnknownHostName" } else { "ReadFailed" }
+        Unreachable => "NetworkUnreachable"
+        AddressNotAvailable => "AddressUnavailable"
+        TimedOut => if opening { "ConnectionSetupTimedOut" } else { "ConnectionTimedOut" }
+        NotTrusted(_) => "TlsInitializationFailed"
+        Garbled(_) => if opening { "TlsInitializationFailed" } else { "ReadFailed" }
+        BrokenPipe => "WriteFailed"
+        UnexpectedEnd => "HttpConnectionClosing"
+        _ => if opening { "Unexpected" } else { "ReadFailed" }
+    }
+    var failure = network_failure(name)
+    if error is NotTrusted(_) || error is Garbled(_) { failure.detail = "{failure.detail}: {error}" }
+    if name == "Unexpected" {
+        failure.kind = Unreadable
+        failure.detail = "{error}"
+    }
+    failure
+}
+
+pub fn short_text(name: str) -> String
+    needs Alloc
+{
+    let known = match name {
+        "ReadFailed" | "WriteFailed" => "connection dropped"
+        "EndOfStream" | "HttpConnectionClosing" => "connection closed"
+        "ConnectionResetByPeer" => "connection reset"
+        "ConnectionRefused" => "connection refused"
+        "ConnectionTimedOut" => "connection timed out"
+        "ConnectionSetupTimedOut" => "connection took too long to open"
+        "TlsInitializationFailed" => "couldn't make a secure connection"
+        "ProxyAuthenticationRequired" => "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY"
+        "ProxyConnectFailed" => "the proxy refused the connection"
+        "Timeout" => "timed out"
+        "StreamStalled" => "stream stalled"
+        "UnknownHostName" => "cannot resolve host"
+        "NameServerFailure" => "DNS lookup failed"
+        "NetworkUnreachable" => "network unreachable"
+        "NetworkDown" => "network is down"
+        "HostUnreachable" => "host unreachable"
+        _ => if name.starts_with("Malformed") { "unreadable reply" } else { "" }
+    }
+    if known.len > 0 { known.to_string() } else { spoken(name) }
+}
+
+fn spoken(name: str) -> String
+    needs Alloc
+{
+    var words: String = ""
+    for letter in name.chars() {
+        if letter >= 'A' && letter <= 'Z' {
+            if words.len > 0 { words.push(' ') }
+            words.push_str("{letter}".to_lower())
+        } else if letter == '_' {
+            words.push(' ')
+        } else {
+            words.push(letter)
+        }
+    }
+    words
+}
+
+fn holds_phrase(text: str) -> bool
+    needs Alloc
+{
+    let lower = text.to_lower()
+    for phrase in [
+        "context_length_exceeded",
+        "exceeds the context window",
+        "exceeded the context window",
+        "maximum context length",
+        "maximum prompt length",
+        "input is too long",
+        "prompt is too long",
+        "too many input tokens"
+    ] {
+        if lower.contains(phrase) { return true }
+    }
+    false
+}
+
+impl Failure {
+    pub fn is_refusal(self) -> bool { self.status is Some(_) }
+
+    pub fn retry_cause(self) -> RetryCause? {
+        match self.kind {
+            Offline => Some(Offline)
+            Dropped => Some(Dropped)
+            Unreadable => Some(Unreadable)
+            Http | Provider => match self.name.as_str() {
+                "rate_limited" => Some(RateLimited)
+                "server_error" | "bad_gateway" | "unavailable" | "gateway_timeout" => Some(Server)
+                _ => None
+            }
+            Codec | Setup => None
+        }
+    }
+
+    pub fn context_overflow(self) -> bool
+        needs Alloc
+    {
+        if self.status == Some(413) { return true }
+        if self.status == Some(400) || self.kind == Provider { return holds_phrase(self.detail) }
+        false
+    }
+
+    pub fn out_of_credits(self) -> bool
+        needs Alloc
+    {
+        if self.name == "quota_exhausted" { return true }
+        if self.status is None { return false }
+        if code_of(self.detail) is Some(code) { is_out_of_credits(code) } else { false }
+    }
+
+    pub fn short(self) -> String
+        needs Alloc
+    {
+        if self.status is Some(status) { return "HTTP {status}" }
+        short_text(self.name)
+    }
+
+    pub fn turn_text(self, model: str, context_window: Option<u64> = None, max_output: Option<u64> = None) -> String
+        needs Alloc
+    {
+        let Some(status) = self.status else { return self.detail.clone() }
+        if status == 401 { return "configured provider authentication failed · HTTP 401" }
+        var detail = self.detail.clone()
+        if status == 413 {
+            if detail.len > 0 { detail.push_str("\n\n") }
+            detail.push_str("prompt_too_long=true\nmodel={model}\n")
+            if context_window is Some(count) { detail.push_str("context_window_tokens={count}\n") }
+            if max_output is Some(count) { detail.push_str("max_output_tokens={count}\n") }
+            detail.push_str(TOO_LONG_NOTE)
+        }
+        let text: String = if detail.len > 0 { "HTTP {status}: {detail}" } else { "HTTP {status}" }
+        if text.len > MOST_TURN_TEXT { "HTTP error" } else { move text }
+    }
+}
+
+fn plain_numbers(node: Node) -> Node
+    needs Alloc
+{
+    match node {
+        Number(digits) => {
+            if digits.to_i64() is Some(_) { return node.clone() }
+            let value = digits.to_f64() else { return node.clone() }
+            let shown: String = "{value}"
+            if shown.contains("inf") || shown.contains("nan") { return node.clone() }
+            Number(if shown.ends_with(".0") { shown[..shown.len - 2].to_string() } else { move shown })
+        }
+        List(items) => {
+            var all: Vec<Node> = []
+            for item in items { all.push(plain_numbers(item)) }
+            List(move all)
+        }
+        Object(members) => {
+            var copy = members.clone()
+            for i in 0..copy.len { copy[i].value = plain_numbers(members[i].value) }
+            Object(move copy)
+        }
+        _ => node.clone()
+    }
+}
+
+pub fn safe_detail(raw: [u8], secrets: [String]) -> String
+    needs Alloc
+{
+    if raw.len > MOST_ERROR_BYTES { return "Provider error details exceeded the local limit" }
+    for secret in secrets { if secret.len > MOST_SECRET_BYTES { return "Provider error details exceeded the local limit" } }
+    let text = str.from_utf8_lossy(raw)
+    if nests_too_deep(text) { return "Provider error details exceeded the nesting limit" }
+    let start = text.trim()
+    let is_shaped = start.starts_with("\{") || start.starts_with("[") || start.starts_with("\"")
+    let detail: String = match try read_json(text) {
+        Ok(node) => node_text(plain_numbers(node))
+        Err(_) => if is_shaped { return "Provider error details could not be decoded" } else { text.to_string() }
+    }
+    if detail.len > MOST_ERROR_BYTES { return "Provider error details exceeded the local limit" }
+    masked(detail, secrets)
+}
+
+test "http statuses get the kind the real engine gives" {
+    for (status, kind) in [(400, "invalid_request"), (404, "provider_error"), (429, "rate_limited"), (500, "server_error"), (501, "provider_error"), (529, "server_error"), (302, "provider_error")] {
+        expect failure_kind(status as u16) == kind
+    }
+    let none: Vec<String> = []
+    let quota = http_failure(429, safe_detail(b"\{\"error\":\{\"code\":\"insufficient_quota\"\}\}", none), None)
+    expect quota.name == "quota_exhausted"
+    expect quota.retry_cause() is None
+    expect quota.out_of_credits()
+    expect http_failure(503, "", None).retry_cause() == Some(RetryCause.Server)
+    expect http_failure(429, "", None).retry_cause() == Some(RetryCause.RateLimited)
+    expect http_failure(400, "", None).retry_cause() is None
+}
+
+test "the turn text is the one of the real engine" {
+    expect http_failure(400, "just text", None).turn_text("m") == "HTTP 400: just text"
+    expect http_failure(404, "", None).turn_text("m") == "HTTP 404"
+    expect http_failure(401, "secret", None).turn_text("m") == "configured provider authentication failed · HTTP 401"
+    expect http_failure(400, "q".repeat(1014), None).turn_text("m").len == 1024
+    expect http_failure(400, "q".repeat(1015), None).turn_text("m") == "HTTP error"
+    let long = http_failure(413, "big", None).turn_text("fake-model", Some(100000))
+    expect long == "HTTP 413: big\n\nprompt_too_long=true\nmodel=fake-model\ncontext_window_tokens=100000\n{TOO_LONG_NOTE}"
+}
+
+test "a detail is normalised before keys are masked" {
+    let secrets: Vec<String> = ["key-\"1".to_string()]
+    expect safe_detail(b"\{ \"a\" : [1, 2.50],\n \"k\":\"x key-\\u0022\\u0031 y\" \}", secrets) == "\{\"a\":[1,2.5],\"k\":\"x ******* y\"\}"
+    expect safe_detail(b"\{\"a\":", secrets) == "Provider error details could not be decoded"
+    expect safe_detail("[".repeat(65).bytes(), secrets) == "Provider error details exceeded the nesting limit"
+    expect safe_detail("a".repeat(65537).bytes(), secrets) == "Provider error details exceeded the local limit"
+    expect safe_detail(b"plain key-\"1", secrets) == "plain ******"
+}
+
+test "a too long prompt is known by status or phrase" {
+    expect http_failure(413, "", None).context_overflow()
+    expect http_failure(400, "This MAXIMUM context length is 5", None).context_overflow()
+    expect !http_failure(400, "no", None).context_overflow()
+    expect !http_failure(500, "maximum context length", None).context_overflow()
+}
+
+test "network errors have short names" {
+    expect io_failure(ConnectionRefused, true).short() == "connection refused"
+    expect io_failure(ConnectionRefused, true).retry_cause() == Some(RetryCause.Offline)
+    expect io_failure(UnexpectedEnd, false).retry_cause() == Some(RetryCause.Dropped)
+    expect short_text("IncompleteStream") == "incomplete stream"
+    expect short_text("MalformedChatCompletionsChunk") == "unreadable reply"
+    expect network_failure("ProxyAuthenticationRequired").retry_cause() is None
+}
+
+test "codes are found where providers put them" {
+    expect code_of("\{\"code\":\"a\"\}")? == "a"
+    expect code_of("\{\"error\":\{\"type\":\"b\",\"message\":\"x\"\}\}")? == "b"
+    expect code_of("\{\"type\":\"error\",\"error\":\{\"type\":\"error\",\"providerError\":\{\"code\":\"c\"\}\}\}")? == "c"
+    expect code_of("no") is None
+}

@@ -1,0 +1,122 @@
+use auth.encoding.{base64_url, from_base64_url}
+use json.tree.quoted
+use std.checksum.sha256
+use std.rand.system_random
+use tls.nist.NistCurve
+
+pub const GOOGLE_KEY_TEXT: usize = 43
+
+@derive(Debug, Eq)
+pub enum ProofError { BadKey, BadUrl }
+
+pub struct ProofKey {
+    pub secret: [u8; 32]
+    pub public: [u8; 65]
+}
+
+pub struct ProofClaims {
+    pub url: str
+    pub at_s: i64
+    pub id: str
+    pub nonce: str = ""
+}
+
+fn key_from(secret: [u8; 32]) -> ProofKey
+    fails ProofError
+{
+    var public = [0u8; 65]
+    if !NistCurve.P256.public_of(secret, mut public) { fail BadKey }
+    ProofKey { secret, public }
+}
+
+pub fn new_key() -> ProofKey
+    fails ProofError
+{
+    for _ in 0..8 {
+        var secret = [0u8; 32]
+        system_random(mut secret)
+        if try key_from(secret) is Ok(key) { return key }
+    }
+    fail BadKey
+}
+
+pub fn read_key(text: str) -> ProofKey
+    needs Alloc
+    fails ProofError
+{
+    if text.len != GOOGLE_KEY_TEXT { fail BadKey }
+    let bytes = from_base64_url(text) else { fail BadKey }
+    if bytes.len != 32 || base64_url(bytes) != text { fail BadKey }
+    var secret = [0u8; 32]
+    for i in 0..32 { secret[i] = bytes[i] }
+    key_from(secret)?
+}
+
+pub fn code_id(code: str) -> String
+    needs Alloc
+{
+    base64_url(sha256(code.bytes()))
+}
+
+impl ProofKey {
+    pub fn text(self) -> String
+        needs Alloc
+    {
+        base64_url(self.secret)
+    }
+
+    pub fn proof(self, claims: ProofClaims) -> String
+        needs Alloc
+        fails ProofError
+    {
+        if claims.url.contains("?") || claims.url.contains("#") { fail BadUrl }
+        let x = base64_url(self.public[1..33])
+        let y = base64_url(self.public[33..65])
+        let head: String = "\{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":\{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"{x}\",\"y\":\"{y}\"\}\}"
+        let nonce: String = if claims.nonce.is_empty() { "" } else { ",\"nonce\":{quoted(claims.nonce)}" }
+        let body: String = "\{\"jti\":{quoted(claims.id)},\"htm\":\"POST\",\"htu\":{quoted(claims.url)},\"iat\":{claims.at_s}{nonce}\}"
+        let signed: String = "{base64_url(head.bytes())}.{base64_url(body.bytes())}"
+        let digest = sha256(signed.bytes())
+        var r = [0u8; 32]
+        var s = [0u8; 32]
+        if !NistCurve.P256.sign(self.secret, digest, Sha256, mut r, mut s) { fail BadKey }
+        var both: Vec<u8> = []
+        both.extend(r)
+        both.extend(s)
+        "{signed}.{base64_url(both)}"
+    }
+}
+
+test "a key comes back from its text" {
+    let key = new_key()?
+    let text = key.text()
+    expect text.len == 43
+    let again = read_key(text)?
+    expect again.public == key.public
+}
+
+test "bad keys are refused" {
+    expect try read_key("") is Err(BadKey)
+    expect try read_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") is Err(BadKey)
+    expect try read_key("__________________________________________8") is Err(BadKey)
+    expect try read_key("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAF") is Err(BadKey)
+}
+
+test "a proof has the fields that Google wants and a true signature" {
+    let key = new_key()?
+    let proof = key.proof(ProofClaims { url: "https://oauth2.googleapis.com/token", at_s: 1700000000, id: "jti-test", nonce: "n" })?
+    let parts: Vec<str> = proof.split(".").collect()
+    expect parts.len == 3
+    let body = String.from_utf8(from_base64_url(parts[1]) else { [] }) else { "" }
+    expect body == r#"{"jti":"jti-test","htm":"POST","htu":"https://oauth2.googleapis.com/token","iat":1700000000,"nonce":"n"}"#
+    let head = String.from_utf8(from_base64_url(parts[0]) else { [] }) else { "" }
+    expect head.starts_with(r#"{"typ":"dpop+jwt","alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":""#)
+    let mark = from_base64_url(parts[2]) else { [] }
+    expect mark.len == 64
+    let signed: String = "{parts[0]}.{parts[1]}"
+    expect NistCurve.P256.verify(key.public, sha256(signed.bytes()), mark[..32], mark[32..])
+}
+
+test "an address with a query cannot be proven" {
+    expect try new_key()?.proof(ProofClaims { url: "https://a/b?c", at_s: 1, id: "x" }) is Err(BadUrl)
+}

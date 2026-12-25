@@ -1,0 +1,173 @@
+use json.tree.quoted
+
+pub const MOST_CHILDREN: usize = 256
+pub const QUEUE_CAP: usize = 64
+pub const MOST_NAMED: usize = 8
+pub const MOST_IDLE_NAMED: usize = 24
+pub const MOST_TEAM_LISTED: usize = 50
+pub const MOST_MESSAGE: usize = 65536
+pub const MOST_MODEL: usize = 1024
+pub const MOST_NAME: usize = 64
+
+@derive(Clone, Debug, Eq)
+pub enum Refusal {
+    InvalidJson
+    AgentName
+    ParentTarget
+    EmptyList
+    TooMany
+    InvalidMessage
+    InvalidInstructions
+    InvalidReport
+    InvalidModel
+    InvalidEffort
+    InvalidProfile
+    InvalidParentMessage
+    HostUnavailable
+    NotOwner
+    Unidentified
+    WaitUnavailable
+    ChildBusy
+    OverrideAfterCreate
+    ChildClosing
+    NotOpen { agent: String, open: Vec<String> }
+    ChildFinished
+    ChildCancelled
+    OperationConflict
+    QueueFull
+    ParentQueueFull
+    NoParent
+    ParentUnreachable
+    SubagentLimit
+    InternalFailure
+}
+
+pub fn code_of(refusal: Refusal) -> str {
+    match refusal {
+        InvalidJson => "invalid_json"
+        AgentName | ParentTarget | EmptyList | TooMany => "invalid_agent"
+        InvalidMessage => "invalid_message"
+        InvalidInstructions => "invalid_instructions"
+        InvalidReport => "invalid_report"
+        InvalidModel => "invalid_model"
+        InvalidEffort => "invalid_effort"
+        InvalidProfile => "invalid_profile"
+        InvalidParentMessage => "invalid_parent_message"
+        HostUnavailable => "host_unavailable"
+        NotOwner | Unidentified => "caller_unavailable"
+        WaitUnavailable => "wait_unavailable"
+        ChildBusy => "child_busy"
+        OverrideAfterCreate => "override_after_create"
+        ChildClosing => "child_closing"
+        NotOpen { .. } | ChildFinished => "child_unavailable"
+        ChildCancelled => "child_cancelled"
+        OperationConflict => "operation_conflict"
+        QueueFull | ParentQueueFull => "queue_full"
+        NoParent | ParentUnreachable => "no_parent"
+        SubagentLimit | InternalFailure => "host_failure"
+    }
+}
+
+pub fn roster_text(open: [String]) -> String
+    needs Alloc
+{
+    if open.is_empty() { return "You have no open subagents." }
+    let named = open.len.min(MOST_NAMED)
+    let list = open[..named].join(", ")
+    let more: String = if open.len > named { ", and {open.len - named} more; status lists every one" } else { "" }
+    "Open subagents: {list}{more}."
+}
+
+pub fn sentence(refusal: Refusal) -> String
+    needs Alloc
+{
+    match refusal {
+        InvalidJson => "The arguments are not valid JSON. Send one JSON object with \"action\" and the fields that action takes."
+        AgentName => "agent must be a name of 1 to {MOST_NAME} characters: lowercase letters, digits, \"_\" or \"-\", starting with a letter or digit."
+        ParentTarget => "stop, close, approve, and deny take the name of a subagent you started. \"parent\" is the agent that started you and works only with message."
+        EmptyList => "close with agents needs at least one subagent name."
+        TooMany => "close takes at most {MOST_CHILDREN} subagent names at once. Split the list and try again."
+        InvalidMessage => "message must be 1 to {MOST_MESSAGE} bytes of valid text with no NUL character. Send it again within that limit."
+        InvalidInstructions => "instructions must be 1 to {MOST_MESSAGE} bytes of valid text with no NUL character. Leave the field out if you have none."
+        InvalidReport => "report must be \"final\", \"every_turn\", or \"never\". Leave the field out to keep the rule it has, which is final until you change it."
+        InvalidModel => "model must be 1 to {MOST_MODEL} bytes of valid text with no control character and no space at either end. Leave the field out to use the default."
+        InvalidEffort => "effort must be one word of up to 64 letters, digits, \"-\", \"_\" or \".\", such as low, medium or high. Leave the field out to use the default."
+        InvalidProfile => "profile must be 1 to 64 characters: lowercase letters, digits, \"-\" or \"_\". Leave the field out to start in the main profile."
+        InvalidParentMessage => "A message to \"parent\" takes only message. Send it without instructions, report, model, effort or profile."
+        HostUnavailable => "Subagents are not available in this session. Do the work yourself."
+        NotOwner => "Only the agent that started the subagents can message, stop, close or list them. You can still send a message to \"parent\"."
+        Unidentified => "vouy could not tell which agent made this call, so it was refused. Continue without it."
+        WaitUnavailable => "wait is not available here. A subagent's report arrives on its own when its work ends, so keep working or end your turn."
+        ChildBusy => "The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them."
+        OverrideAfterCreate => "model, effort and profile are fixed when a subagent is created, so this one keeps its own: send the message again without them. To change them, close it and start a new one, which loses its conversation."
+        ChildClosing => "The subagent is being closed and takes no message. Once it is gone, a message to its name starts a new one, or use another name."
+        NotOpen { agent, open } => "No open subagent is named \"{agent}\". {roster_text(open)}"
+        ChildFinished => "That subagent has finished and takes no more messages. Message a new name to start another."
+        ChildCancelled => "The subagent's turn was cancelled before it took the message, so it was not sent. Call status, then send it again."
+        OperationConflict => "This call reuses the id of an earlier call that carried different content, so nothing was sent. Send the message again."
+        QueueFull => "The subagent already has {QUEUE_CAP} of your messages waiting. Call wait for its report, then send this one again."
+        ParentQueueFull => "Your parent already has {QUEUE_CAP} messages from its subagents waiting, the most it holds. Put the rest in your final reply."
+        NoParent => "You have no parent agent, because you are the main agent. Say it in your reply to the user."
+        ParentUnreachable => "Your parent cannot take a message now. Put it in your final reply instead."
+        SubagentLimit => "This session already has {MOST_CHILDREN} open subagents, the most it holds. Close one you are done with, or send a message to one that exists."
+        InternalFailure => "vouy hit an internal error before it could finish this call. Call status to see where your subagents stand, then try again; if it fails again, do the work yourself."
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Answer {
+    pub ok: bool
+    pub text: String
+    pub code: Option<String> = None
+    pub delivery: Option<String> = None
+    pub subagents: Vec<String> = []
+}
+
+pub fn good(move text: String) -> Answer { Answer { ok: true, move text } }
+
+pub fn bad(code: str, move text: String) -> Answer
+    needs Alloc
+{
+    Answer { ok: false, move text, code: Some(code.to_string()) }
+}
+
+pub fn refuse(refusal: Refusal) -> Answer
+    needs Alloc
+{
+    bad(code_of(refusal), sentence(refusal))
+}
+
+pub fn encode(answer: Answer) -> String
+    needs Alloc
+{
+    var out: String = "\{\"ok\":{answer.ok},\"result\":{quoted(answer.text)},\"error_code\":"
+    if answer.code is Some(code) { out.push_str(quoted(code)) } else { out.push_str("null") }
+    if answer.delivery is Some(name) { out.push_str(",\"delivery\":\"{name}\"") }
+    if !answer.subagents.is_empty() {
+        out.push_str(",\"subagents\":[")
+        for (i, name) in answer.subagents.iter().enumerate() {
+            if i > 0 { out.push_str(",") }
+            out.push_str(quoted(name))
+        }
+        out.push_str("]")
+    }
+    out.push_str("\}")
+    move out
+}
+
+test "a refusal names its code and the open subagents" {
+    let open: Vec<String> = ["reviewer".to_string(), "fixer".to_string()]
+    let shown = encode(refuse(NotOpen { agent: "ghost", move open }))
+    expect shown == r#"{"ok":false,"result":"No open subagent is named \"ghost\". Open subagents: reviewer, fixer.","error_code":"child_unavailable"}"#
+    var many: Vec<String> = []
+    for i in 0..10 { many.push("a{i}") }
+    expect roster_text(many) == "Open subagents: a0, a1, a2, a3, a4, a5, a6, a7, and 2 more; status lists every one."
+    expect roster_text([]) == "You have no open subagents."
+}
+
+test "an answer carries its delivery and the names it lists" {
+    var answer = good("x")
+    answer.delivery = Some("queued".to_string())
+    answer.subagents.push("a")
+    expect encode(answer) == r#"{"ok":true,"result":"x","error_code":null,"delivery":"queued","subagents":["a"]}"#
+}

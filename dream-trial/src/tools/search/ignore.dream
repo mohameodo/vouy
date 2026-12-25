@@ -1,0 +1,227 @@
+use tools.search.wildmatch.{Flags, matches}
+
+pub const MOST_BYTES: usize = 1024 * 1024
+
+pub struct Pattern {
+    text: Vec<u8>
+    literal: usize
+    negative: bool
+    must_be_dir: bool
+    basename_only: bool
+}
+
+pub struct PatternList {
+    base: String
+    patterns: Vec<Pattern>
+    below: Option<usize> = None
+}
+
+@derive(Eq, Debug)
+pub enum Decision {
+    Unmatched
+    Excluded
+    Included
+}
+
+pub fn parse_list(base: str, contents: [u8], below: Option<usize>) -> PatternList
+    needs Alloc
+{
+    var patterns: Vec<Pattern> = []
+    let rest = if contents.starts_with([0xefu8, 0xbb, 0xbf]) { contents[3..] } else { contents }
+    var start = 0
+    while start <= rest.len {
+        var end = start
+        while end < rest.len && rest[end] != b'\n' { end += 1 }
+        if parse_pattern(rest[start..end]) is Some(pattern) { patterns.push(move pattern) }
+        start = end + 1
+    }
+    PatternList { base: base.to_string(), patterns: move patterns, below }
+}
+
+fn parse_pattern(raw: [u8]) -> Option<Pattern>
+    needs Alloc
+{
+    var end = raw.len
+    if end > 0 && raw[end - 1] == b'\r' { end -= 1 }
+    for i in 0..end {
+        if raw[i] == 0 {
+            end = i
+            break
+        }
+    }
+    if end == 0 || raw[0] == b'#' { return None }
+    end = without_trailing_spaces(raw[..end])
+    var start = 0
+    var negative = false
+    if start < end && raw[start] == b'!' {
+        negative = true
+        start += 1
+    }
+    var must_be_dir = false
+    if start < end && raw[end - 1] == b'/' {
+        must_be_dir = true
+        end -= 1
+    }
+    if start >= end { return None }
+    let text = raw[start..end]
+    var literal = 0
+    while literal < text.len && !is_glob(text[literal]) { literal += 1 }
+    Some(Pattern { text: text.to_vec(), literal, negative, must_be_dir, basename_only: !text.contains(b'/') })
+}
+
+fn is_glob(c: u8) -> bool { c == b'*' || c == b'?' || c == b'[' || c == b'\\' }
+
+fn without_trailing_spaces(line: [u8]) -> usize {
+    var last_space: Option<usize> = None
+    var i = 0
+    while i < line.len {
+        if line[i] == b' ' {
+            if last_space is None { last_space = Some(i) }
+        } else if line[i] == b'\\' {
+            i += 1
+            if i >= line.len { return line.len }
+            last_space = None
+        } else {
+            last_space = None
+        }
+        i += 1
+    }
+    last_space.or(line.len)
+}
+
+pub fn decide(lists: [PatternList], top: Option<usize>, path: str, is_dir: bool, fold_case: bool) -> Decision {
+    let name = path.bytes()
+    var basename_at = name.len
+    while basename_at > 0 && name[basename_at - 1] != b'/' { basename_at -= 1 }
+    let basename = name[basename_at..]
+    var at = top
+    while at is Some(index) {
+        let base = lists[index].base.bytes()
+        if base.len == 0 || name.len > base.len && same(name[..base.len], base, fold_case) {
+            var i = lists[index].patterns.len
+            while i > 0 {
+                i -= 1
+                let pattern = lists[index].patterns[i]
+                if pattern.must_be_dir && !is_dir { continue }
+                let matched = if pattern.basename_only {
+                    basename_matches(pattern, basename, fold_case)
+                } else {
+                    path_matches(pattern, name[base.len..], fold_case)
+                }
+                if matched { return if pattern.negative { Decision.Included } else { Decision.Excluded } }
+            }
+        }
+        at = lists[index].below
+    }
+    Decision.Unmatched
+}
+
+pub fn is_excluded(lists: [PatternList], top: Option<usize>, path: str, is_dir: bool, fold_case: bool) -> bool {
+    let bytes = path.bytes()
+    for i in 0..bytes.len {
+        if bytes[i] == b'/' && decide(lists, top, path[..i], true, fold_case) == Decision.Excluded { return true }
+    }
+    decide(lists, top, path, is_dir, fold_case) == Decision.Excluded
+}
+
+fn basename_matches(pattern: Pattern, basename: [u8], fold_case: bool) -> bool {
+    if pattern.literal == pattern.text.len { return same(pattern.text, basename, fold_case) }
+    matches(pattern.text, basename, Flags { casefold: fold_case })
+}
+
+fn path_matches(pattern: Pattern, name: [u8], fold_case: bool) -> bool {
+    var start = 0
+    var literal = pattern.literal
+    if pattern.text.len > 0 && pattern.text[0] == b'/' {
+        start = 1
+        literal = literal -| 1
+    }
+    let text = pattern.text[start..]
+    if literal > name.len || !same(text[..literal], name[..literal], fold_case) { return false }
+    if literal > 0 && text.len == literal && name.len == literal { return true }
+    matches(text[literal..], name[literal..], Flags { pathname: true, casefold: fold_case })
+}
+
+pub fn same(a: [u8], b: [u8], fold_case: bool) -> bool {
+    if fold_case { a.eq_ignore_case(b) } else { a == b }
+}
+
+fn chain(sources: [(str, str)]) -> Vec<PatternList>
+    needs Alloc
+{
+    var lists: Vec<PatternList> = []
+    for (base, text) in sources {
+        let below = if lists.len == 0 { None } else { Some(lists.len - 1) }
+        lists.push(parse_list(base, text.bytes(), below))
+    }
+    lists
+}
+
+fn top_of(lists: [PatternList]) -> Option<usize> { if lists.len == 0 { None } else { Some(lists.len - 1) } }
+
+test "comments, escapes, trailing spaces, BOM and CRLF" {
+    let lists = chain([("", "# comment\n\n\\#hash\n\\!bang\ntrail   \nkeep\\ \n!neg\ndir/\n/anchored\n  \n")])
+    let found = lists[0].patterns
+    let texts = ["\\#hash", "\\!bang", "trail", "keep\\ ", "neg", "dir", "/anchored"]
+    expect found.len == texts.len
+    for i in 0..texts.len { expect found[i].text.as_slice() == texts[i].bytes() }
+    expect found[4].negative && found[5].must_be_dir && !found[6].basename_only
+    let crlf = chain([("", "\u{feff}a.log\r\nb\r\n")])
+    expect crlf[0].patterns.len == 2
+    expect crlf[0].patterns[0].text.as_slice() == "a.log".bytes()
+    expect crlf[0].patterns[1].text.as_slice() == "b".bytes()
+}
+
+test "basename, anchoring and directory rules" {
+    let lists = chain([("", "*.log\n/top.txt\nbuild/\ndocs/*.md\na/**/z\n\\#literal\nkeep\\ \n")])
+    for (path, is_dir, wanted) in [
+        ("x.log", false, true), ("deep/er/x.log", false, true), ("top.txt", false, true), ("sub/top.txt", false, false),
+        ("build", true, true), ("build", false, false), ("sub/build", true, true), ("docs/a.md", false, true),
+        ("docs/sub/a.md", false, false), ("a/z", false, true), ("a/b/c/z", false, true), ("#literal", false, true),
+        ("keep ", false, true), ("keep", false, false)
+    ] {
+        expect (decide(lists, Some(0), path, is_dir, false) == Decision.Excluded) == wanted
+    }
+}
+
+test "deeper lists win, negation includes again, excluded parents stay excluded" {
+    let lists = chain([
+        ("", "*.tmp\nsecret\n"), ("", "!keep.tmp\n"), ("", "logs/\n*.out\n!important.out\n"),
+        ("sub/", "!x.tmp\n/only-here\n")
+    ])
+    let top = top_of(lists)
+    expect decide(lists, top, "a.tmp", false, false) == Decision.Excluded
+    expect decide(lists, top, "keep.tmp", false, false) == Decision.Included
+    expect decide(lists, top, "sub/x.tmp", false, false) == Decision.Included
+    expect decide(lists, top, "x.tmp", false, false) == Decision.Excluded
+    expect decide(lists, top, "important.out", false, false) == Decision.Included
+    expect decide(lists, top, "sub/only-here", false, false) == Decision.Excluded
+    expect decide(lists, top, "only-here", false, false) == Decision.Unmatched
+    let again = chain([("", "logs/\n!logs/keep.txt\n")])
+    expect is_excluded(again, Some(0), "logs/keep.txt", false, false)
+    expect is_excluded(lists, top, "logs/a/b.txt", false, false)
+    expect !is_excluded(lists, top, "src/a.txt", false, false)
+}
+
+test "case folding covers patterns and bases" {
+    let lists = chain([("", "*.LOG\n/Build/\n"), ("Sub/", "x\n")])
+    let top = top_of(lists)
+    expect decide(lists, top, "a.log", false, true) == Decision.Excluded
+    expect decide(lists, top, "a.log", false, false) == Decision.Unmatched
+    expect decide(lists, top, "build", true, true) == Decision.Excluded
+    expect decide(lists, top, "sub/x", false, true) == Decision.Excluded
+    expect decide(lists, top, "sub/x", false, false) == Decision.Unmatched
+}
+
+test "the literal head is split off before double asterisks" {
+    let lists = chain([("", "a**/b\nfoo/**\n")])
+    expect decide(lists, Some(0), "a/x/b", false, false) == Decision.Excluded
+    expect decide(lists, Some(0), "ax/b", false, false) == Decision.Excluded
+    expect decide(lists, Some(0), "foo/x/y", false, false) == Decision.Excluded
+    expect decide(lists, Some(0), "foo", true, false) == Decision.Unmatched
+}
+
+test "any ignore file is safe to read"(text: [u8], path: str) {
+    let list = [parse_list("", text, None)]
+    decide(list, Some(0), path, false, true)
+}

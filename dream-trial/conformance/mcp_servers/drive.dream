@@ -1,0 +1,138 @@
+use core.toolkit.Progress
+use hooks.process.survive_closed_pipes
+use json.tree.{Tree, quoted, read_tree}
+use mcp.hub.{SessionSetup, call, close_session, keep, logins_changed, need_for, open_session, stop_all, tools_for_model, view}
+use mcp.post.{Hub, new_hub}
+use std.alloc.{Arena, Heap}
+use std.os.{File, IoError}
+use std.task.Cancelled
+use std.time.{millis, seconds}
+use tls.Tls
+use tls.certificates.{CertificateError, Roots}
+
+struct Shown {
+    tag: String
+}
+
+impl Progress for Shown {
+    fn output(self, text: str)
+        needs Out, Alloc
+    {
+        Out.println("\{\"progress\":{quoted(self.tag)},\"text\":{quoted(text)}\}")
+        let _ = Out.flush()
+    }
+}
+
+fn say(text: str)
+    needs Out
+{
+    Out.println(text)
+    let _ = Out.flush()
+}
+
+fn part(tree: Tree, name: str) -> String
+    needs Alloc
+{
+    if tree.get(name) is Some(t) { t.compact() } else { "" }
+}
+
+fn one_call(hub: Hub, session: str, order: Tree)
+    needs Alloc, Io, Out
+    fails Cancelled
+{
+    let tag = order.text_at("tag").or("").to_string()
+    let tool = order.text_at("tool").or("")
+    provide Progress = Shown { tag: tag.clone() }
+    let given = part(order, "arguments")
+    let limit = order.whole_at("cancel_ms").or(3600000)
+    let cap = order.whole_at("cap").or(65536) as usize
+    let got = Io.within(millis(limit), || call(hub, session, tool, given, cap)?)?
+    match got {
+        None => say("\{\"cancelled\":{quoted(tag)}\}")
+        Some(out) => say("\{\"result\":{quoted(tag)},\"failed\":{out.failed},\"pictures\":{out.pictures.len},\"text\":{quoted(out.text)}\}")
+    }
+}
+
+fn obey(hub: Hub, home: str, user_home: str, line: str) -> bool
+    needs Alloc, Io, Fs, Env, Out
+    fails Cancelled
+{
+    let order = read_tree(line) else { say("\{\"error\":\"bad line\"\}"); return true }
+    let session = order.text_at("session").or("s1")
+    match order.text_at("do").or("") {
+        "open" => {
+            let workspace = order.text_at("workspace").or("/tmp").to_string()
+            let done = try open_session(hub, SessionSetup { session: session.to_string(), move workspace, home: home.to_string(), user_home: user_home.to_string(), servers: part(order, "servers"), reserved: ["shell".to_string()] })
+            say(match done { Ok(_) => "\{\"opened\":true\}".to_string(), Err(Params(t)) => "\{\"refused\":{quoted(t)}\}", Err(Stopped) => "\{\"refused\":\"stopped\"\}".to_string() })
+        }
+        "close" => close_session(hub, session)
+        "logins" => logins_changed(hub)
+        "tools" => {
+            var names: Vec<String> = []
+            for t in tools_for_model(hub, session)? { names.push(quoted(t.name)) }
+            say("\{\"tools\":[{names.join(",")}]\}")
+        }
+        "view" => {
+            let seen = view(hub, session, if order.text_at("start") is Some(_) { Everything } else { Nothing }, "")?
+            say("\{\"view\":{seen.to_json()}\}")
+        }
+        "need" => {
+            let need = need_for(hub, session, order.text_at("tool").or(""), "\{\}")?
+            say("\{\"need\":{quoted("{need:?}")}\}")
+        }
+        "stop" => {
+            stop_all(hub)?
+            say("\{\"stopped\":true\}")
+            return false
+        }
+        _ => say("\{\"error\":\"unknown\"\}")
+    }
+    true
+}
+
+fn read_line(input: File, mut held: Vec<u8>) -> Option<String>
+    needs Alloc, Fs
+{
+    loop {
+        if held.find(b'\n') is Some(at) {
+            let text = str.from_utf8_lossy(held[..at]).to_string()
+            held.drain_front(at + 1)
+            return Some(move text)
+        }
+        let got = Fs.read_more(input, mut held) else { return None }
+        if got == 0 { return None }
+    }
+}
+
+fn main()
+    needs Alloc, Io, Proc, Fs, Net, Env, Clock, Out
+    fails Cancelled, CertificateError, IoError
+{
+    provide Alloc = Heap {}
+    survive_closed_pipes()
+    let user_home = Env.get("HOME").or("/tmp").to_string()
+    let home: String = "{user_home}/.vouy"
+    let roots = Roots.of_system()?
+    provide Net = Tls { move roots }
+    let hub = new_hub()
+    let keeper = Io.spawn(|| keep(hub, home, "0.1.41")?)
+    defer { Io.cancel(keeper); Io.wait(move keeper) else {} }
+    let input = Fs.standard(Input)?
+    defer Fs.close(move input)
+    var held: Vec<u8> = []
+    Io.scope(|mut tasks| {
+        loop {
+            let line = read_line(input, mut held) else { break }
+            let order = read_tree(line) else { continue }
+            if order.text_at("do") == Some("call") {
+                tasks.spawn(move || {
+                    provide Alloc = Arena.new(4096)
+                    let mine = read_tree(line) else { return }
+                    one_call(hub, mine.text_at("session").or("s1"), mine)?
+                })
+                continue
+            }
+            if !obey(hub, home, user_home, line)? { break }
+        }
+    })?
+}

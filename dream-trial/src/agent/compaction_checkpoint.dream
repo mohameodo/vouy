@@ -1,0 +1,715 @@
+use json.tree.{Tree, quoted, read_tree}
+
+pub const MARKER: str = "vouy-compactor-v1\n"
+pub const KINDS: str = "RFDSO"
+pub const CHECK_MARK: str = " [check: "
+pub const REPLACED_MARK: str = " (replaced by "
+pub const PARTIAL_TURN: str = "[This saved turn is partial: its earlier part is in part records that this vouy could not read. The session log holds the whole turn, and each of its tool calls is saved as its own T record.]\n\n"
+pub const MOST_NUMBER: usize = 1073741824
+const OLD_HANDOFF: str = "<context_handoff>"
+
+@derive(Clone, Debug, Eq)
+pub struct ToolLine {
+    pub number: usize
+    pub line: String
+    pub why: String
+}
+
+@derive(Clone, Debug, Eq)
+pub struct ShownTurn {
+    pub number: usize = 0
+    pub users: Vec<String> = []
+    pub work: String
+    pub final_text: String
+    pub first_tool: usize = 0
+    pub last_tool: usize = 0
+    pub tools: Vec<ToolLine> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub struct OpenPart {
+    pub users: Vec<String> = []
+    pub work: String
+    pub text: String
+    pub last_part: usize = 0
+    pub first_tool: usize = 0
+    pub last_tool: usize = 0
+    pub tools: Vec<ToolLine> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Entry {
+    pub id: String
+    pub text: String
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Used {
+    pub skill: bool
+    pub name: String
+    pub calls: usize = 1
+    pub first_tool: usize = 0
+    pub last_tool: usize = 0
+}
+
+@derive(Clone, Debug, Eq)
+pub struct ToolboxMenu {
+    pub text: String
+    pub entries_hash: u64
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Payload {
+    pub entries: Vec<Entry> = []
+    pub used: Vec<Used> = []
+    pub earlier: String
+    pub turns: Vec<ShownTurn> = []
+    pub open: Option<OpenPart> = None
+    pub turn_count: usize = 0
+    pub tool_count: usize = 0
+    pub ledger_count: usize = 0
+    pub highest: [usize; 5] = [0; 5]
+    pub saved: bool = true
+    pub provider_block: Option<String> = None
+    pub runtime_context: Vec<String> = []
+    pub toolbox_menu: Option<ToolboxMenu> = None
+}
+
+pub fn blank_payload() -> Payload
+    needs Alloc
+{
+    Payload { earlier: "" }
+}
+
+pub fn is_digit(byte: u8) -> bool { byte >= b'0' && byte <= b'9' }
+
+pub fn kind_of(id: str) -> Option<usize> {
+    let first = id.at(0)?
+    KINDS.bytes().iter().position(|b| b == first)
+}
+
+pub fn is_entry_id(word: str) -> bool {
+    if word.len < 2 || kind_of(word) is None { return false }
+    word.bytes()[1..].iter().all(is_digit)
+}
+
+pub fn number_of(id: str) -> Option<usize> {
+    if id.len < 2 { return None }
+    id[1..].to_usize()
+}
+
+fn lower(byte: u8) -> u8 { if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte } }
+
+pub fn find_fold(text: str, wanted: str, from: usize) -> Option<usize> {
+    let bytes = text.bytes()
+    let needle = wanted.bytes()
+    if needle.is_empty() || needle.len > bytes.len { return None }
+    let first = lower(needle[0])
+    let last = bytes.len - needle.len
+    var at = from
+    while at <= last {
+        if lower(bytes[at]) == first {
+            var same = true
+            for i in 1..needle.len {
+                if lower(bytes[at + i]) != lower(needle[i]) {
+                    same = false
+                    break
+                }
+            }
+            if same { return Some(at) }
+        }
+        at += 1
+    }
+    None
+}
+
+pub fn starts_fold(text: str, prefix: str) -> bool {
+    if text.len < prefix.len { return false }
+    for (i, byte) in prefix.bytes().iter().enumerate() {
+        if lower(text.bytes()[i]) != lower(byte) { return false }
+    }
+    true
+}
+
+pub fn replaced_ids(text: str) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    var at = 0usize
+    while find_fold(text, "replaces ", at) is Some(found) {
+        at = found + 9
+        var word: String = ""
+        var done = false
+        for c in text[at..].chars() {
+            if c != ' ' && c != ',' && c != ';' {
+                word.push(c)
+                continue
+            }
+            if !keep_replaced(mut out, word) {
+                done = true
+                break
+            }
+            word = ""
+        }
+        if !done { let _ = keep_replaced(mut out, word) }
+    }
+    out
+}
+
+fn keep_replaced(mut out: Vec<String>, raw: str) -> bool
+    needs Alloc
+{
+    if raw.is_empty() { return true }
+    var end = raw.len
+    while end > 0 && (raw.bytes()[end - 1] == b'.' || raw.bytes()[end - 1] == b')' || raw.bytes()[end - 1] == b']') { end -= 1 }
+    let word = raw[..end]
+    if word == "and" { return true }
+    if !is_entry_id(word) { return false }
+    out.push(word.to_string())
+    true
+}
+
+pub fn highest_ids(entries: [Entry], before: [usize; 5]) -> [usize; 5] {
+    var highest = before
+    for entry in entries {
+        if !is_entry_id(entry.id) { continue }
+        let kind = kind_of(entry.id) else { continue }
+        let number = number_of(entry.id) else { continue }
+        highest[kind] = highest[kind].max(number)
+    }
+    highest
+}
+
+pub fn was_used(id: str, highest: [usize; 5]) -> bool {
+    if !is_entry_id(id) { return false }
+    let kind = kind_of(id) else { return false }
+    let number = number_of(id) else { return false }
+    number > 0 && number <= highest[kind]
+}
+
+fn put_texts(mut out: String, texts: [String])
+    needs Alloc
+{
+    out.push_str("[")
+    for (i, text) in texts.iter().enumerate() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(quoted(text))
+    }
+    out.push_str("]")
+}
+
+fn put_tools(mut out: String, tools: [ToolLine])
+    needs Alloc
+{
+    out.push_str("[")
+    for (i, tool) in tools.iter().enumerate() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("\{\"number\":{tool.number},\"line\":{quoted(tool.line)},\"why\":{quoted(tool.why)}\}")
+    }
+    out.push_str("]")
+}
+
+pub fn encode(payload: Payload) -> String
+    needs Alloc
+{
+    var out: String = MARKER.to_string()
+    out.push_str("\{\"entries\":[")
+    for (i, entry) in payload.entries.iter().enumerate() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("\{\"id\":{quoted(entry.id)},\"text\":{quoted(entry.text)}\}")
+    }
+    out.push_str("],\"used\":[")
+    for (i, used) in payload.used.iter().enumerate() {
+        if i > 0 { out.push_str(",") }
+        let kind = if used.skill { "skill" } else { "mcp" }
+        out.push_str("\{\"kind\":\"{kind}\",\"name\":{quoted(used.name)},\"calls\":{used.calls},\"first_tool\":{used.first_tool},\"last_tool\":{used.last_tool}\}")
+    }
+    out.push_str("],\"earlier\":{quoted(payload.earlier)},\"turns\":[")
+    for (i, turn) in payload.turns.iter().enumerate() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("\{\"number\":{turn.number},\"users\":")
+        put_texts(mut out, turn.users)
+        out.push_str(",\"work\":{quoted(turn.work)},\"final\":{quoted(turn.final_text)},\"first_tool\":{turn.first_tool},\"last_tool\":{turn.last_tool},\"tools\":")
+        put_tools(mut out, turn.tools)
+        out.push_str("\}")
+    }
+    out.push_str("],\"open\":")
+    if payload.open is Some(open) {
+        out.push_str("\{\"users\":")
+        put_texts(mut out, open.users)
+        out.push_str(",\"work\":{quoted(open.work)},\"text\":{quoted(open.text)},\"last_part\":{open.last_part},\"first_tool\":{open.first_tool},\"last_tool\":{open.last_tool},\"tools\":")
+        put_tools(mut out, open.tools)
+        out.push_str("\}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"turn_count\":{payload.turn_count},\"tool_count\":{payload.tool_count},\"ledger_count\":{payload.ledger_count},\"highest\":[")
+    for (i, number) in payload.highest.iter().enumerate() {
+        if i > 0 { out.push_str(",") }
+        out.push_str("{number}")
+    }
+    out.push_str("],\"saved\":{payload.saved},\"provider\":")
+    if payload.provider_block is Some(block) { out.push_str(block) } else { out.push_str("null") }
+    out.push_str(",\"runtime_context\":")
+    put_texts(mut out, payload.runtime_context)
+    out.push_str(",\"toolbox_menu\":")
+    if payload.toolbox_menu is Some(menu) {
+        out.push_str("\{\"text\":{quoted(menu.text)},\"entries_hash\":{menu.entries_hash}\}")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("\}")
+    out
+}
+
+fn count_at(tree: Tree, name: str, missing: usize) -> Option<usize> {
+    let value = tree.get(name) else { return Some(missing) }
+    let whole = value.whole()?
+    if whole < 0 { None } else { Some(whole as usize) }
+}
+
+fn words_at(tree: Tree, name: str) -> Option<String>
+    needs Alloc
+{
+    let value = tree.get(name) else { return Some("".to_string()) }
+    Some(value.text()?.to_string())
+}
+
+fn texts_at(tree: Tree, name: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    let value = tree.get(name) else { return Some(move out) }
+    if !value.is_list() { return None }
+    for item in value.items() { out.push(item.text()?.to_string()) }
+    Some(move out)
+}
+
+fn tools_at(tree: Tree) -> Option<Vec<ToolLine>>
+    needs Alloc
+{
+    var out: Vec<ToolLine> = []
+    let value = tree.get("tools") else { return Some(move out) }
+    if !value.is_list() { return None }
+    for item in value.items() {
+        let _ = item.get("number")?
+        out.push(ToolLine { number: count_at(item, "number", 0)?, line: item.text_at("line")?.to_string(), why: words_at(item, "why")? })
+    }
+    Some(move out)
+}
+
+fn read_payload(tree: Tree) -> Option<Payload>
+    needs Alloc
+{
+    if !tree.is_object() { return None }
+    var out = blank_payload()
+    if tree.get("entries") is Some(all) {
+        if !all.is_list() { return None }
+        for item in all.items() { out.entries.push(Entry { id: item.text_at("id")?.to_string(), text: item.text_at("text")?.to_string() }) }
+    }
+    if tree.get("used") is Some(all) {
+        if !all.is_list() { return None }
+        for item in all.items() {
+            let kind = item.text_at("kind")?
+            if kind != "skill" && kind != "mcp" { return None }
+            out.used.push(Used { skill: kind == "skill", name: item.text_at("name")?.to_string(), calls: count_at(item, "calls", 1)?, first_tool: count_at(item, "first_tool", 0)?, last_tool: count_at(item, "last_tool", 0)? })
+        }
+    }
+    out.earlier = words_at(tree, "earlier")?
+    if tree.get("turns") is Some(all) {
+        if !all.is_list() { return None }
+        for item in all.items() {
+            if !item.is_object() { return None }
+            out.turns.push(ShownTurn {
+                number: count_at(item, "number", 0)?
+                users: texts_at(item, "users")?
+                work: words_at(item, "work")?
+                final_text: words_at(item, "final")?
+                first_tool: count_at(item, "first_tool", 0)?
+                last_tool: count_at(item, "last_tool", 0)?
+                tools: tools_at(item)?
+            })
+        }
+    }
+    if tree.get("open") is Some(item) && !item.is_nothing() {
+        if !item.is_object() { return None }
+        out.open = Some(OpenPart {
+            users: texts_at(item, "users")?
+            work: words_at(item, "work")?
+            text: words_at(item, "text")?
+            last_part: count_at(item, "last_part", 0)?
+            first_tool: count_at(item, "first_tool", 0)?
+            last_tool: count_at(item, "last_tool", 0)?
+            tools: tools_at(item)?
+        })
+    }
+    out.turn_count = count_at(tree, "turn_count", 0)?
+    out.tool_count = count_at(tree, "tool_count", 0)?
+    out.ledger_count = count_at(tree, "ledger_count", 0)?
+    if tree.get("highest") is Some(all) {
+        if all.items().len != 5 { return None }
+        for (i, item) in all.items().iter().enumerate() {
+            let number = item.whole()?
+            if number < 0 { return None }
+            out.highest[i] = number as usize
+        }
+    }
+    if tree.get("saved") is Some(flag) { out.saved = flag.truth()? }
+    if tree.get("provider") is Some(block) && !block.is_nothing() {
+        if !block.is_object() { return None }
+        out.provider_block = Some(block.compact())
+    }
+    out.runtime_context = texts_at(tree, "runtime_context")?
+    if tree.get("toolbox_menu") is Some(menu) && !menu.is_nothing() {
+        let hash: u64 = match menu.get("entries_hash")? {
+            Number(n) => n.to_u64()?
+            _ => return None
+        }
+        out.toolbox_menu = Some(ToolboxMenu { text: menu.text_at("text")?.to_string(), entries_hash: hash })
+    }
+    if out.turn_count.max(out.tool_count).max(out.ledger_count) > MOST_NUMBER { return None }
+    Some(move out)
+}
+
+pub fn parse(summary: str) -> Option<Payload>
+    needs Alloc
+{
+    let text = summary.strip_prefix(MARKER)?
+    let tree = read_tree(text) else { return None }
+    read_payload(tree)
+}
+
+pub fn replaces_prior_context(summary: str) -> bool { summary.starts_with(MARKER) || summary.starts_with(OLD_HANDOFF) }
+
+pub fn saved_runtime_context(summary: str) -> Vec<String>
+    needs Alloc
+{
+    let payload = parse(summary) else { return [] }
+    if payload.provider_block is Some(block) {
+        let tree = read_tree(block) else { return [] }
+        return texts_at(tree, "runtime_context").or([])
+    }
+    payload.runtime_context.clone()
+}
+
+pub fn model_text(summary: str) -> Option<String>
+    needs Alloc
+{
+    let rest = summary.strip_prefix(MARKER)?
+    let payload = parse(summary) else { return Some(rest.to_string()) }
+    Some(render(payload))
+}
+
+fn put_range(mut out: String, letter: str, first: usize, last: usize)
+    needs Alloc
+{
+    out.push_str("{letter}{first}")
+    if last > first { out.push_str("\u{2013}{letter}{last}") }
+}
+
+fn put_label(mut out: String, who: str, number: usize)
+    needs Alloc
+{
+    out.push_str(who)
+    if number > 0 { out.push_str(" {number}") }
+}
+
+fn show_tools(mut out: String, heading: str, tools: [ToolLine], first: usize, last: usize)
+    needs Alloc
+{
+    if tools.len > 0 {
+        out.push_str("{heading}:\n")
+        for tool in tools {
+            out.push_str("  T{tool.number} {tool.line}")
+            if !tool.why.is_empty() { out.push_str(": {tool.why}") }
+            out.push_str("\n")
+        }
+        out.push_str("\n")
+    } else if first > 0 {
+        out.push_str("{heading}: ")
+        put_range(mut out, "T", first, last)
+        out.push_str("\n\n")
+    }
+}
+
+pub fn render_turn(mut out: String, turn: ShownTurn)
+    needs Alloc
+{
+    if turn.number > 0 { out.push_str("Turn {turn.number}\n") }
+    for (i, user) in turn.users.iter().enumerate() {
+        put_label(mut out, "User", turn.number)
+        if i > 0 { out.push_str(", added while the assistant worked") }
+        out.push_str(":\n{user}\n\n")
+    }
+    if !turn.work.is_empty() {
+        put_label(mut out, "Assistant", turn.number)
+        out.push_str(", in between:\n{turn.work}\n\n")
+    }
+    show_tools(mut out, "Tools", turn.tools, turn.first_tool, turn.last_tool)
+    if !turn.final_text.is_empty() {
+        put_label(mut out, "Assistant", turn.number)
+        out.push_str(", final reply:\n{turn.final_text}\n\n")
+    }
+}
+
+const SECTIONS: [(str, str); 4] = [
+    ("Rules of the session:", "R"),
+    ("Facts of the session:", "F"),
+    ("Decisions:", "D"),
+    ("Status and open:", "SO"),
+]
+
+fn show_entries(mut out: String, entries: [Entry])
+    needs Alloc
+{
+    var replaced_by: Vec<Option<usize>> = []
+    for _ in entries { replaced_by.push(None) }
+    for (newer, entry) in entries.iter().enumerate() {
+        for id in replaced_ids(entry.text) {
+            for (older, other) in entries.iter().enumerate() {
+                if other.id == id { replaced_by[older] = Some(newer) }
+            }
+        }
+    }
+    for (heading, kinds) in SECTIONS {
+        var written = 0usize
+        for (i, entry) in entries.iter().enumerate() {
+            let first = entry.id.at(0) else { continue }
+            if !kinds.bytes().contains(first) { continue }
+            if written == 0 { out.push_str("{heading}\n") }
+            out.push_str(entry.text)
+            if replaced_by[i] is Some(newer) { out.push_str("{REPLACED_MARK}{entries[newer].id})") }
+            out.push_str("\n")
+            written += 1
+        }
+        if written > 0 { out.push_str("\n") }
+    }
+}
+
+fn marked_tools(tools: [ToolLine]) -> bool { tools.iter().any(|t| t.why.contains(CHECK_MARK)) }
+
+fn has_marks(payload: Payload) -> bool {
+    if payload.entries.iter().any(|e| e.text.contains(CHECK_MARK)) { return true }
+    if payload.turns.iter().any(|t| t.work.contains(CHECK_MARK) || marked_tools(t.tools)) { return true }
+    if payload.open is Some(open) { return open.work.contains(CHECK_MARK) || marked_tools(open.tools) }
+    false
+}
+
+fn show_used(mut out: String, used: [Used])
+    needs Alloc
+{
+    if used.is_empty() { return }
+    out.push_str("Skills and MCP tools used:\n")
+    for entry in used {
+        let kind = if entry.skill { "skill" } else { "MCP tool" }
+        out.push_str("- {kind} {entry.name}: ")
+        if entry.calls == 1 {
+            out.push_str("1 call, T{entry.first_tool}\n")
+        } else {
+            out.push_str("{entry.calls} calls, first T{entry.first_tool}, last T{entry.last_tool}\n")
+        }
+    }
+    out.push_str("\n")
+}
+
+fn show_saved(mut out: String, payload: Payload)
+    needs Alloc
+{
+    if !payload.saved { return }
+    let parts: [(usize, str, str, str); 3] = [
+        (payload.turn_count, "turn ", "turns ", "M"),
+        (payload.tool_count, "tool call ", "tool calls ", "T"),
+        (payload.ledger_count, "earlier compaction ", "earlier compactions ", "L"),
+    ]
+    var shown = 0usize
+    for (count, _, _, _) in parts { if count > 0 { shown += 1 } }
+    if shown == 0 { return }
+    out.push_str("Saved word for word: ")
+    var at = 0usize
+    for (count, one, many, letter) in parts {
+        if count == 0 { continue }
+        if at > 0 { out.push_str(if at + 1 == shown { " and " } else { ", " }) }
+        out.push_str(if count == 1 { one } else { many })
+        put_range(mut out, letter, 1, count)
+        at += 1
+    }
+    out.push_str(". Search them by text, or open one by its ID (like ")
+    at = 0
+    for (count, _, _, letter) in parts {
+        if count == 0 { continue }
+        if at > 0 { out.push_str(if at + 1 == shown { " or " } else { ", " }) }
+        out.push_str("{letter}{count}")
+        at += 1
+    }
+    out.push_str("), with read_tool_result.\n")
+}
+
+pub fn render(payload: Payload) -> String
+    needs Alloc
+{
+    render_with(payload, true)
+}
+
+pub fn render_with(payload: Payload, with_turns: bool) -> String
+    needs Alloc
+{
+    var out: String = "<compacted_conversation>\nThis is the earlier part of this conversation, compacted. The user's messages and the assistant's final replies shown here are exact. What the assistant did in between is summarized, and each tool call has a line saying what it was and what it showed.\n\n"
+    if payload.ledger_count > 0 {
+        out.push_str("Earlier compactions are saved whole as ")
+        put_range(mut out, "L", 1, payload.ledger_count)
+        out.push_str(", with their exact messages, notes and entries; open one with read_tool_result when the work needs it.")
+        if !payload.earlier.is_empty() { out.push_str(" In short:\n{payload.earlier}") }
+        out.push_str("\n\n")
+    } else if !payload.earlier.is_empty() {
+        out.push_str("Earlier summary:\n{payload.earlier}\n\n")
+    }
+    if with_turns { for turn in payload.turns { render_turn(mut out, turn) } }
+    if payload.open is Some(open) {
+        out.push_str("Turn in progress, whose first user message follows this:\n")
+        for user in open.users { out.push_str("User, added while the assistant worked:\n{user}\n\n") }
+        if !open.work.is_empty() { out.push_str("Assistant, in between so far:\n{open.work}\n\n") }
+        show_tools(mut out, "Its tools so far", open.tools, open.first_tool, open.last_tool)
+    }
+    show_entries(mut out, payload.entries)
+    show_used(mut out, payload.used)
+    if has_marks(payload) { out.push_str("A note or entry marked [check: ...] says something code could not confirm in the saved turns and tool calls; confirm it there before relying on it.\n") }
+    show_saved(mut out, payload)
+    out.push_str("</compacted_conversation>\n")
+    out
+}
+
+fn tools_problem(tools: [ToolLine], first: usize, last: usize, count: usize, mut previous: usize) -> Option<str> {
+    if first > last || last > count { return Some("a turn's tool calls are out of range") }
+    for tool in tools {
+        if tool.number < first || tool.number > last { return Some("a tool line is outside its turn") }
+        if tool.number <= previous { return Some("the tool lines are out of order") }
+        if tool.line.is_empty() { return Some("a tool line is empty") }
+        previous = tool.number
+    }
+    None
+}
+
+fn lines_above(tools: [ToolLine], number: usize) -> usize {
+    var count = 0usize
+    for tool in tools { if tool.number > number { count += 1 } }
+    count
+}
+
+pub fn shape_problem(earlier: Payload, payload: Payload) -> Option<str> {
+    if payload.turns.len < earlier.turns.len { return Some("an earlier turn is missing") }
+    for (i, before) in earlier.turns.iter().enumerate() {
+        if before != payload.turns[i] { return Some("an earlier turn changed") }
+    }
+    if payload.ledger_count < earlier.ledger_count { return Some("a saved ledger is missing") }
+    for i in 0..5 { if payload.highest[i] < earlier.highest[i] { return Some("the highest entry numbers went down") } }
+    if payload.entries.len < earlier.entries.len { return Some("an earlier entry is missing") }
+    for (i, before) in earlier.entries.iter().enumerate() {
+        if before != payload.entries[i] { return Some("an earlier entry changed") }
+    }
+    var next_turn = earlier.turn_count + 1
+    var previous = 0usize
+    var new_tools = 0usize
+    for turn in payload.turns[earlier.turns.len..] {
+        if turn.number != next_turn { return Some("the new turns are not numbered in order") }
+        next_turn += 1
+        if turn.users.is_empty() { return Some("a new turn has no user message") }
+        if tools_problem(turn.tools, turn.first_tool, turn.last_tool, payload.tool_count, mut previous) is Some(problem) { return Some(problem) }
+        new_tools += lines_above(turn.tools, earlier.tool_count)
+    }
+    if next_turn - 1 != payload.turn_count { return Some("the turn count does not match the turns") }
+    if payload.open is Some(open) {
+        if tools_problem(open.tools, open.first_tool, open.last_tool, payload.tool_count, mut previous) is Some(problem) { return Some(problem) }
+        new_tools += lines_above(open.tools, earlier.tool_count)
+    }
+    if earlier.tool_count + new_tools != payload.tool_count { return Some("a new tool call has no line") }
+    for (i, entry) in payload.entries.iter().enumerate() {
+        if !is_entry_id(entry.id) { return Some("an entry has a malformed ID") }
+        if !entry.text.starts_with(entry.id) { return Some("an entry does not start with its ID") }
+        for other in payload.entries[..i] { if other.id == entry.id { return Some("two entries share an ID") } }
+    }
+    None
+}
+
+fn sample() -> Payload
+    needs Alloc
+{
+    var out = blank_payload()
+    out.earlier = "The assistant set up the repo and verified the build [M1]."
+    out.turns = [
+        ShownTurn {
+            number: 2, users: ["Fix the build.\nIt fails on main.", "also check the tests"], work: "Found a missing semicolon (T4), fixed it, and ran the tests (T5).", final_text: "Fixed. The build and all 12 tests pass.", first_tool: 4, last_tool: 5
+            tools: [
+                ToolLine { number: 4, line: "shell zig build (failed, exit 1, 3 lines)", why: "built to see the failure; a missing semicolon at src/a.zig:4" },
+                ToolLine { number: 5, line: "shell zig build test (exit 0, 12 lines)", why: "" },
+            ]
+        },
+        ShownTurn { number: 3, users: ["thanks"], work: "", final_text: "You're welcome." },
+    ]
+    out.entries = [
+        Entry { id: "S1", text: "S1: the build and tests pass (T5)" },
+        Entry { id: "R1", text: "R1 [M2]: \"also check the tests\"" },
+        Entry { id: "F1", text: "F1 (T4): src/a.zig:4 was missing a semicolon" },
+        Entry { id: "O1", text: "O1: nothing open" },
+    ]
+    out.turn_count = 3
+    out.tool_count = 5
+    out
+}
+
+test "a checkpoint renders turns, tools, entries by section and the saved line" {
+    let text = render(sample())
+    expect text.contains("Earlier summary:\nThe assistant set up the repo and verified the build [M1].\n\nTurn 2\nUser 2:\nFix the build.\nIt fails on main.\n\nUser 2, added while the assistant worked:\nalso check the tests\n\nAssistant 2, in between:\nFound a missing semicolon (T4), fixed it, and ran the tests (T5).\n\nTools:\n  T4 shell zig build (failed, exit 1, 3 lines): built to see the failure; a missing semicolon at src/a.zig:4\n  T5 shell zig build test (exit 0, 12 lines)\n\nAssistant 2, final reply:\nFixed. The build and all 12 tests pass.\n\nTurn 3\nUser 3:\nthanks\n\nAssistant 3, final reply:\nYou're welcome.\n\n")
+    expect text.ends_with("Rules of the session:\nR1 [M2]: \"also check the tests\"\n\nFacts of the session:\nF1 (T4): src/a.zig:4 was missing a semicolon\n\nStatus and open:\nS1: the build and tests pass (T5)\nO1: nothing open\n\nSaved word for word: turns M1–M3 and tool calls T1–T5. Search them by text, or open one by its ID (like M3 or T5), with read_tool_result.\n</compacted_conversation>\n")
+}
+
+test "a checkpoint survives saving, with its menu and context" {
+    var payload = sample()
+    payload.toolbox_menu = Some(ToolboxMenu { text: "a \"menu\"\n", entries_hash: 18446744073709551615 })
+    payload.runtime_context = ["one", "two"]
+    payload.used = [Used { skill: true, name: "docs", calls: 2, first_tool: 1, last_tool: 3 }]
+    payload.open = Some(OpenPart { users: ["wait"], work: "w", text: "", first_tool: 4, last_tool: 4, last_part: 2 })
+    let text = encode(payload)
+    expect text.starts_with("vouy-compactor-v1\n\{\"entries\":[\{\"id\":\"S1\"")
+    expect parse(text)? == payload
+    expect saved_runtime_context(text) == ["one", "two"]
+}
+
+test "an unreadable payload keeps its raw text" {
+    expect parse("vouy-compactor-v1\n\{\"turn_count\":-1\}") is None
+    expect parse("vouy-compactor-v1\n\{\"turn_count\":2000000000\}") is None
+    expect parse("no marker") is None
+    expect model_text("vouy-compactor-v1\nnot json")? == "not json"
+    expect parse("vouy-compactor-v1\n\{\"new_field\":1\}")? == blank_payload()
+}
+
+test "replaced entries name what replaced them" {
+    expect replaced_ids("S3: done; replaces S1, S2 and O1.") == ["S1", "S2", "O1"]
+    expect replaced_ids("D2 Replaces the old plan") == []
+    expect replaced_ids("replaces F1) then S2") == ["F1"]
+    var payload = sample()
+    payload.entries.push(Entry { id: "S2", text: "S2 (T5): shipped, replaces S1" })
+    expect render(payload).contains("S1: the build and tests pass (T5) (replaced by S2)\n")
+}
+
+test "a payload that lost or changed something is refused" {
+    let before = sample()
+    expect shape_problem(before, before) is None
+    var lost = sample()
+    let _ = lost.turns.pop()
+    expect shape_problem(before, lost)? == "an earlier turn is missing"
+    var changed = sample()
+    changed.entries[0].text = "S1: other"
+    expect shape_problem(before, changed)? == "an earlier entry changed"
+    var more = sample()
+    more.tool_count = 6
+    expect shape_problem(before, more)? == "a new tool call has no line"
+    var twice = sample()
+    twice.entries.push(Entry { id: "S1", text: "S1: again" })
+    expect shape_problem(before, twice)? == "two entries share an ID"
+}
+
+test "any text is read without a crash"(text: str) {
+    let _ = parse("{MARKER}{text}")
+    let _ = replaced_ids(text)
+    let _ = find_fold(text, "a", 0)
+}

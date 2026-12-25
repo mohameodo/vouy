@@ -1,0 +1,635 @@
+use session.lines.{elements_of, Fields, fields_of, members_of, quoted, write_quoted}
+
+pub const MOST_OPEN_INPUTS: usize = 256
+pub const MOST_TURN: u64 = u64.MAX - 1
+
+pub const SETTING_KEYS: [str; 11] = [
+    "prefs", "title", "permissions", "usage", "workspace", "language", "client_prompt", "tool_identities",
+    "moved_files", "compaction_records", "v1_source",
+]
+const REASONS: [str; 4] = ["cancel", "failed", "closed", "crash"]
+const OUTCOMES: [str; 5] = ["ok", "failed", "cancelled", "interrupted", "lost"]
+
+@derive(Clone, Debug, Eq)
+pub enum Reason {
+    Cancel
+    Failed
+    Closed
+    Crash
+}
+
+impl Reason {
+    pub fn name(self) -> str {
+        match self {
+            Cancel => "cancel"
+            Failed => "failed"
+            Closed => "closed"
+            Crash => "crash"
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub enum Record {
+    TurnStarted
+    Item { type_: String, data: String, blobs: Vec<String> }
+    Compacted { data: String, in_parts: bool }
+    Committed
+    Interrupted(Reason)
+    Cancelling
+    Set { key: String, value: String }
+    Spawned { child: String, work_id: String, data: Option<String> }
+    Finished { child: String, work_id: String, outcome: String, data: Option<String> }
+    InputAccepted { id: u64, text: String, blobs: Vec<String> }
+    InputDelivered { id: u64 }
+    InputWithdrawn { id: u64 }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct FoldTrouble { pub why: str }
+
+@derive(Clone, Debug, Eq)
+pub struct Child {
+    pub id: String
+    pub work_id: String
+    pub open: bool = true
+    pub seq: u64 = 0
+    pub outcome: Option<String> = None
+    pub spawn_data: Option<String> = None
+    pub finish_data: Option<String> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub struct OpenInput {
+    pub id: u64
+    pub seq: u64
+    pub offset: u64
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Setting {
+    pub key: String
+    pub value: String
+}
+
+@derive(Clone, Debug, Eq)
+pub struct State {
+    pub open_turn: Option<u64> = None
+    pub cancelling: bool = false
+    pub continues: bool = false
+    pub last_turn: u64 = 0
+    pub committed: u64 = 0
+    pub interrupted: u64 = 0
+    pub continued: u64 = 0
+    pub last_interrupted: Option<(u64, String)> = None
+    pub settings: Vec<Setting> = []
+    pub children: Vec<Child> = []
+    pub compaction_seq: Option<u64> = None
+    pub compaction_offset: Option<u64> = None
+    pub open_inputs: Vec<OpenInput> = []
+    pub inputs_known: bool = true
+    pub last_input: u64 = 0
+    pub reports_from: Option<(u64, u64)> = None
+    pub clean_exit: bool = false
+    pub last_seq: u64 = 0
+}
+
+pub struct Event {
+    pub seq: u64
+    pub offset: u64
+    pub kind: str
+    pub body: str
+}
+
+pub struct Prepared {
+    pub kind: String
+    pub body: String
+    pub version: u64
+}
+
+fn known(words: [str], word: str) -> bool {
+    for candidate in words {
+        if candidate == word { return true }
+    }
+    false
+}
+
+impl State {
+    pub fn setting(self, key: str) -> Option<str> from self {
+        for setting in self.settings {
+            if setting.key == key { return Some(setting.value) }
+        }
+        None
+    }
+    pub fn put_setting(mut self, key: str, value: str)
+        needs Alloc
+    {
+        for mut setting in mut self.settings {
+            if setting.key == key {
+                setting.value = value.to_string()
+                return
+            }
+        }
+        self.settings.push(Setting { key: key.to_string(), value: value.to_string() })
+    }
+    pub fn listed_turns(self) -> u64 { (self.committed +| self.interrupted) -| self.continued }
+    pub fn child(self, id: str) -> Option<usize> { self.children.iter().position(|c| c.id == id) }
+    pub fn open_work(self, id: str) -> Option<str> from self {
+        let at = self.child(id)?
+        let child = self.children.at(at)?
+        if child.open { Some(child.work_id) } else { None }
+    }
+    pub fn forget_inputs(mut self) {
+        self.open_inputs.clear()
+        self.inputs_known = false
+        self.last_input = 0
+    }
+    fn accept_input(mut self, id: u64, seq: u64, offset: u64)
+        needs Alloc
+    {
+        if !self.inputs_known { return }
+        if id <= self.last_input || self.open_inputs.len >= MOST_OPEN_INPUTS {
+            self.forget_inputs()
+            return
+        }
+        self.open_inputs.push(OpenInput { id, seq, offset })
+        self.last_input = id
+    }
+    fn settle_input(mut self, id: u64) {
+        if !self.inputs_known { return }
+        let before = self.open_inputs.len
+        self.open_inputs.retain(|input| input.id != id)
+        if self.open_inputs.len == before && id > self.last_input { self.forget_inputs() }
+    }
+    fn end_turn(mut self, was_committed: bool) {
+        self.open_turn = None
+        self.cancelling = false
+        if self.committed +| self.interrupted != u64.MAX {
+            if was_committed { self.committed += 1 } else { self.interrupted += 1 }
+            if self.continues { self.continued = self.continued +| 1 }
+        }
+        self.continues = false
+    }
+    pub fn apply(mut self, event: Event, fork_seq: u64)
+        needs Alloc
+        fails FoldTrouble
+    {
+        let fields = fields_of(event.body) else { fail FoldTrouble { why: "the fields of a line can not be read" } }
+        match event.kind {
+            "item" => {
+                let _ = need_number(fields, "turn")?
+                let kind = need_text(fields, "type")?
+                let _ = need_raw(fields, "data")?
+                if kind == "turn_continued" && self.open_turn is Some(_) { self.continues = true }
+            }
+            "input_accepted" => self.accept_input(need_number(fields, "id")?, event.seq, event.offset)
+            "input_delivered" => self.settle_input(need_number(fields, "id")?)
+            "input_withdrawn" => self.settle_input(need_number(fields, "id")?)
+            "turn_started" => {
+                let turn = need_number(fields, "turn")?
+                self.open_turn = Some(turn)
+                self.cancelling = false
+                self.continues = false
+                if turn > self.last_turn { self.last_turn = turn }
+            }
+            "turn_cancelling" => self.cancelling = true
+            "compacted" => {
+                self.compaction_seq = Some(event.seq)
+                self.compaction_offset = Some(event.offset)
+            }
+            "turn_committed" => self.end_turn(true)
+            "turn_interrupted" => {
+                let turn = need_number(fields, "turn")?
+                let reason = need_text(fields, "reason")?
+                if !known(REASONS, reason) { fail FoldTrouble { why: "a turn ended for an unknown reason" } }
+                self.end_turn(false)
+                self.last_interrupted = Some((turn, move reason))
+            }
+            "set" => {
+                let key = need_text(fields, "key")?
+                if !known(SETTING_KEYS, key) { fail FoldTrouble { why: "a setting has an unknown name" } }
+                self.put_setting(key, need_raw(fields, "value")?)
+            }
+            "child_spawned" => if event.seq > fork_seq { self.spawn(event.seq, fields)? }
+            "child_finished" => if event.seq > fork_seq { self.finish(event.seq, fields)? }
+            _ => {}
+        }
+        self.last_seq = event.seq
+        self.clean_exit = event.kind == "closed"
+    }
+    fn spawn(mut self, seq: u64, fields: Fields)
+        needs Alloc
+        fails FoldTrouble
+    {
+        let id = need_text(fields, "child")?
+        let work_id = need_text(fields, "work_id")?
+        let data = kept(fields.raw("data"))
+        if self.child(id) is Some(at) {
+            let child = mut self.children[at]
+            child.work_id = move work_id
+            child.spawn_data = move data
+            child.open = true
+            child.seq = seq
+            return
+        }
+        self.children.push(Child { id: move id, work_id: move work_id, spawn_data: move data, seq })
+    }
+    fn finish(mut self, seq: u64, fields: Fields)
+        needs Alloc
+        fails FoldTrouble
+    {
+        let id = need_text(fields, "child")?
+        let work_id = need_text(fields, "work_id")?
+        let outcome = need_text(fields, "outcome")?
+        if !known(OUTCOMES, outcome) { fail FoldTrouble { why: "a subagent ended with an unknown outcome" } }
+        let at = self.child(id) else { return }
+        let child = mut self.children[at]
+        if !child.open || child.work_id != work_id { return }
+        child.finish_data = kept(fields.raw("data"))
+        child.open = false
+        child.outcome = Some(move outcome)
+        child.seq = seq
+    }
+    pub fn encode(self) -> String
+        needs Alloc
+    {
+        var out: String = "\{\"open_turn\":{number_or_null(self.open_turn)}"
+        if self.cancelling { out.push_str(",\"open_turn_cancelling\":true") }
+        if self.continues { out.push_str(",\"open_turn_continues\":true") }
+        out.push_str(",\"last_turn\":{self.last_turn},\"committed\":{self.committed},\"interrupted\":{self.interrupted},\"continued\":{self.continued},\"last_interrupted\":")
+        match self.last_interrupted {
+            Some((turn, reason)) => out.push_str("\{\"turn\":{turn},\"reason\":\"{reason}\"\}")
+            None => out.push_str("null")
+        }
+        for key in SETTING_KEYS {
+            if self.setting(key) is Some(value) { out.push_str(",\"{key}\":{value}") }
+        }
+        out.push_str(",\"children\":[")
+        for (i, child) in self.children.iter().enumerate() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("\{\"id\":")
+            write_quoted(mut out, child.id)
+            out.push_str(",\"work_id\":")
+            write_quoted(mut out, child.work_id)
+            out.push_str(",\"open\":{child.open},\"seq\":{child.seq}")
+            if child.outcome is Some(outcome) { out.push_str(",\"outcome\":\"{outcome}\"") }
+            if child.spawn_data is Some(data) { out.push_str(",\"spawn_data\":{data}") }
+            if child.finish_data is Some(data) { out.push_str(",\"finish_data\":{data}") }
+            out.push_str("\}")
+        }
+        out.push_str("],\"last_compaction_seq\":{number_or_null(self.compaction_seq)},\"compaction_offset\":{number_or_null(self.compaction_offset)}")
+        if self.inputs_known {
+            out.push_str(",\"open_inputs\":\{\"last_id\":{self.last_input},\"open\":[")
+            for (i, input) in self.open_inputs.iter().enumerate() {
+                if i > 0 { out.push_str(",") }
+                out.push_str("[{input.id},{input.seq},{input.offset}]")
+            }
+            out.push_str("]\}")
+        } else {
+            out.push_str(",\"open_inputs_unknown\":true")
+        }
+        if self.reports_from is Some((seq, offset)) { out.push_str(",\"reports_from\":[{seq},{offset}]") }
+        out.push_str("\}")
+        out
+    }
+}
+
+fn kept(raw: Option<str>) -> Option<String>
+    needs Alloc
+{
+    match raw {
+        Some(text) => Some(text.to_string())
+        None => None
+    }
+}
+
+fn number_or_null(value: Option<u64>) -> String
+    needs Alloc
+{
+    match value {
+        Some(number) => "{number}"
+        None => "null"
+    }
+}
+
+fn need_raw(fields: Fields, name: str) -> str
+    fails FoldTrouble
+{
+    let raw = fields.raw(name) else { fail FoldTrouble { why: "a line lacks a field" } }
+    raw
+}
+
+fn need_text(fields: Fields, name: str) -> String
+    needs Alloc
+    fails FoldTrouble
+{
+    let text = fields.text(name) else { fail FoldTrouble { why: "a line lacks a text field" } }
+    text
+}
+
+fn need_number(fields: Fields, name: str) -> u64
+    fails FoldTrouble
+{
+    let number = fields.number(name) else { fail FoldTrouble { why: "a line lacks a number field" } }
+    number
+}
+
+pub struct Decoded {
+    pub state: State
+    pub complete: bool
+}
+
+fn optional_number(fields: Fields, name: str) -> Option<u64>
+    fails FoldTrouble
+{
+    match fields.raw(name) {
+        None => None
+        Some("null") => None
+        Some(_) => Some(need_number(fields, name)?)
+    }
+}
+
+fn numbers_of(raw: str) -> Option<Vec<u64>>
+    needs Alloc
+{
+    var all: Vec<u64> = []
+    for part in elements_of(raw)? { all.push(part.to_u64()?) }
+    Some(move all)
+}
+
+pub fn decode(raw: str) -> Decoded
+    needs Alloc
+    fails FoldTrouble
+{
+    let bad = FoldTrouble { why: "a snapshot can not be read" }
+    let fields = members_of(raw) else { fail bad }
+    let continued = optional_number(fields, "continued")?
+    var state = State {
+        open_turn: optional_number(fields, "open_turn")?,
+        cancelling: fields.raw("open_turn_cancelling") == Some("true"),
+        continues: fields.raw("open_turn_continues") == Some("true"),
+        last_turn: need_number(fields, "last_turn")?,
+        committed: need_number(fields, "committed")?,
+        interrupted: need_number(fields, "interrupted")?,
+        continued: continued.or(0),
+        compaction_seq: optional_number(fields, "last_compaction_seq")?,
+        compaction_offset: optional_number(fields, "compaction_offset")?,
+    }
+    if fields.raw("last_interrupted") is Some(last) && last != "null" {
+        let inner = members_of(last) else { fail bad }
+        state.last_interrupted = Some((need_number(inner, "turn")?, need_text(inner, "reason")?))
+    }
+    for key in SETTING_KEYS {
+        if fields.raw(key) is Some(value) { state.put_setting(key, value) }
+    }
+    if fields.raw("open_inputs") is Some(raw_inputs) {
+        let inputs = members_of(raw_inputs) else { fail bad }
+        state.last_input = need_number(inputs, "last_id")?
+        let open = elements_of(need_raw(inputs, "open")?) else { fail bad }
+        for one in open {
+            let numbers = numbers_of(one) else { fail bad }
+            if numbers.len != 3 || state.open_inputs.len >= MOST_OPEN_INPUTS { fail bad }
+            state.open_inputs.push(OpenInput { id: numbers[0], seq: numbers[1], offset: numbers[2] })
+        }
+    } else {
+        state.inputs_known = false
+    }
+    if fields.raw("reports_from") is Some(raw_from) && numbers_of(raw_from) is Some(from) && from.len == 2 && from[0] >= 2 {
+        state.reports_from = Some((from[0], from[1]))
+    }
+    let children = elements_of(need_raw(fields, "children")?) else { fail bad }
+    for one in children {
+        let child = members_of(one) else { fail bad }
+        state.children.push(Child {
+            id: need_text(child, "id")?,
+            work_id: need_text(child, "work_id")?,
+            open: need_raw(child, "open")? == "true",
+            seq: need_number(child, "seq")?,
+            outcome: child.text("outcome"),
+            spawn_data: kept(child.raw("spawn_data")),
+            finish_data: kept(child.raw("finish_data")),
+        })
+    }
+    let ended = state.committed.checked_add(state.interrupted) else { fail bad }
+    if state.continued > ended || state.last_turn > MOST_TURN { fail bad }
+    let complete = continued is Some(_) && (state.inputs_known || fields.raw("open_inputs_unknown") == Some("true"))
+    Decoded { state: move state, complete }
+}
+
+fn write_blobs(mut out: String, blobs: [String])
+    needs Alloc
+{
+    if blobs.is_empty() { return }
+    out.push_str(",\"blobs\":[")
+    for (i, blob) in blobs.iter().enumerate() {
+        if i > 0 { out.push_str(",") }
+        write_quoted(mut out, blob)
+    }
+    out.push_str("]")
+}
+
+fn is_item_type(name: str) -> bool {
+    if name.is_empty() || name.len > 32 { return false }
+    for byte in name.bytes() {
+        let ok = (byte >= b'a' && byte <= b'z') || (byte >= b'0' && byte <= b'9') || byte == b'_'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn prepare(state: State, records: [Record]) -> Vec<Prepared>
+    needs Alloc
+    fails FoldTrouble
+{
+    var open_turn = state.open_turn
+    var cancelling = state.cancelling
+    var last_turn = state.last_turn
+    var works: Vec<(String, Option<String>)> = []
+    for child in state.children {
+        works.push((child.id.clone(), if child.open { Some(child.work_id.clone()) } else { None }))
+    }
+    let no_turn = FoldTrouble { why: "no turn is open" }
+    var all: Vec<Prepared> = []
+    for record in records {
+        var version = 1u64
+        let (kind, body): (str, String) = match record {
+            TurnStarted => {
+                if open_turn is Some(_) { fail FoldTrouble { why: "a turn is already open" } }
+                if last_turn >= MOST_TURN { fail FoldTrouble { why: "no more turns fit in this session" } }
+                last_turn += 1
+                open_turn = Some(last_turn)
+                cancelling = false
+                ("turn_started", ",\"turn\":{last_turn}")
+            }
+            Cancelling => {
+                let turn = open_turn else { fail no_turn }
+                if cancelling { fail FoldTrouble { why: "the turn is already being cancelled" } }
+                cancelling = true
+                ("turn_cancelling", ",\"turn\":{turn}")
+            }
+            Item { type_, data, blobs } => {
+                let turn = open_turn else { fail no_turn }
+                if !is_item_type(type_) { fail FoldTrouble { why: "an item has a bad type name" } }
+                var out: String = ",\"turn\":{turn},\"type\":\"{type_}\",\"data\":"
+                out.push_str(data)
+                write_blobs(mut out, blobs)
+                ("item", move out)
+            }
+            Compacted { data, in_parts } => {
+                var out: String = ""
+                if open_turn is Some(turn) {
+                    out.push_str(",\"turn\":{turn}")
+                    if in_parts { version = 2 }
+                }
+                out.push_str(",\"data\":")
+                out.push_str(data)
+                ("compacted", move out)
+            }
+            Committed => {
+                let turn = open_turn else { fail no_turn }
+                open_turn = None
+                cancelling = false
+                ("turn_committed", ",\"turn\":{turn}")
+            }
+            Interrupted(reason) => {
+                let turn = open_turn else { fail no_turn }
+                open_turn = None
+                cancelling = false
+                ("turn_interrupted", ",\"turn\":{turn},\"reason\":\"{reason.name()}\"")
+            }
+            Set { key, value } => {
+                if !known(SETTING_KEYS, key) { fail FoldTrouble { why: "a setting has an unknown name" } }
+                ("set", ",\"key\":\"{key}\",\"value\":{value}")
+            }
+            Spawned { child, work_id, data } => {
+                if work_at(works, child) is Some(_) { fail FoldTrouble { why: "the subagent already works" } }
+                works.push((child.clone(), Some(work_id.clone())))
+                var out: String = ",\"child\":{quoted(child)},\"work_id\":{quoted(work_id)}"
+                if data is Some(raw) { out.push_str(",\"data\":{raw}") }
+                ("child_spawned", move out)
+            }
+            Finished { child, work_id, outcome, data } => {
+                if work_at(works, child) != Some(work_id.as_str()) { fail FoldTrouble { why: "the subagent does not have this work" } }
+                if !known(OUTCOMES, outcome) { fail FoldTrouble { why: "a subagent ended with an unknown outcome" } }
+                works.push((child.clone(), None))
+                var out: String = ",\"child\":{quoted(child)},\"work_id\":{quoted(work_id)},\"outcome\":\"{outcome}\""
+                if data is Some(raw) { out.push_str(",\"data\":{raw}") }
+                ("child_finished", move out)
+            }
+            InputAccepted { id, text, blobs } => {
+                var out: String = ",\"id\":{id},\"text\":{quoted(text)}"
+                write_blobs(mut out, blobs)
+                ("input_accepted", move out)
+            }
+            InputDelivered { id } => ("input_delivered", ",\"id\":{id}")
+            InputWithdrawn { id } => ("input_withdrawn", ",\"id\":{id}")
+        }
+        all.push(Prepared { kind: kind.to_string(), body: move body, version })
+    }
+    all
+}
+
+fn work_at(works: [(String, Option<String>)], child: str) -> Option<str> from works {
+    var found: Option<str> = None
+    for (id, work) in works {
+        if id == child { found = if work is Some(text) { Some(text.as_str()) } else { None } }
+    }
+    found
+}
+
+fn item(name: str) -> Record
+    needs Alloc
+{
+    Record.Item { type_: name.to_string(), data: "\{\}", blobs: [] }
+}
+
+fn run(mut state: State, records: [Record])
+    needs Alloc
+    fails FoldTrouble
+{
+    for one in prepare(state, records)? {
+        let seq = state.last_seq + 1
+        state.apply(Event { seq, offset: seq * 100, kind: one.kind, body: one.body }, 0)?
+    }
+}
+
+test "a turn starts, holds items and ends once" {
+    var state = State {}
+    expect try run(mut state, [item("user")]) is Err(_)
+    expect try run(mut state, [Record.Committed]) is Err(_)
+    run(mut state, [Record.TurnStarted, item("user"), item("assistant"), Record.Committed])?
+    expect state.open_turn is None && state.committed == 1 && state.last_turn == 1
+    run(mut state, [Record.TurnStarted])?
+    expect try run(mut state, [Record.TurnStarted]) is Err(_)
+    run(mut state, [Record.Cancelling])?
+    expect try run(mut state, [Record.Cancelling]) is Err(_)
+    run(mut state, [Record.Interrupted(Cancel)])?
+    expect state.interrupted == 1 && !state.cancelling && state.listed_turns() == 2
+    expect state.last_interrupted == Some((2, "cancel".to_string()))
+}
+
+test "a turn that goes on after a restart counts once" {
+    var state = State {}
+    run(mut state, [Record.TurnStarted, item("user"), Record.Interrupted(Crash)])?
+    run(mut state, [Record.TurnStarted, item("turn_continued"), item("assistant"), Record.Committed])?
+    expect state.continued == 1 && state.listed_turns() == 1
+}
+
+test "the state goes through a snapshot unchanged" {
+    var state = State {}
+    run(mut state, [
+        Record.Set { key: "title".to_string(), value: "\"a, \\\"b\\\"\"".to_string() },
+        Record.Set { key: "prefs".to_string(), value: "\{\"model\":\"m\"\}".to_string() },
+        Record.InputAccepted { id: 3, text: "later".to_string(), blobs: [] },
+        Record.TurnStarted,
+        Record.Spawned { child: "c1".to_string(), work_id: "w1".to_string(), data: Some("\{\"n\":[1]\}".to_string()) },
+        Record.Spawned { child: "c2".to_string(), work_id: "w2".to_string(), data: None },
+        Record.Finished { child: "c1".to_string(), work_id: "w1".to_string(), outcome: "ok".to_string(), data: None },
+        Record.Compacted { data: "\{\}".to_string(), in_parts: false },
+        Record.Interrupted(Failed),
+        Record.TurnStarted,
+        Record.Cancelling,
+    ])?
+    let raw = state.encode()
+    let decoded = decode(raw)?
+    expect decoded.complete
+    expect decoded.state.encode() == raw
+    expect decoded.state.setting("title") == Some("\"a, \\\"b\\\"\"")
+    expect decoded.state.open_work("c2") == Some("w2") && decoded.state.open_work("c1") is None
+    expect decoded.state.open_inputs == state.open_inputs
+}
+
+test "the first snapshot has the order of the real engine" {
+    var state = State {}
+    run(mut state, [Record.Set { key: "title".to_string(), value: "\"t\"".to_string() }, Record.TurnStarted])?
+    expect state.encode() == "\{\"open_turn\":1,\"last_turn\":1,\"committed\":0,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"title\":\"t\",\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null,\"open_inputs\":\{\"last_id\":0,\"open\":[]\}\}"
+}
+
+test "inputs that can not be followed are forgotten" {
+    var state = State {}
+    run(mut state, [Record.InputAccepted { id: 2, text: "a".to_string(), blobs: [] }, Record.InputDelivered { id: 2 }])?
+    expect state.inputs_known && state.open_inputs.is_empty()
+    run(mut state, [Record.InputDelivered { id: 2 }])?
+    expect state.inputs_known
+    run(mut state, [Record.InputAccepted { id: 2, text: "a".to_string(), blobs: [] }])?
+    expect !state.inputs_known
+    expect decode(state.encode())?.complete
+}
+
+test "a subagent has one open work" {
+    var state = State {}
+    let start = Record.Spawned { child: "c".to_string(), work_id: "w".to_string(), data: None }
+    let end = Record.Finished { child: "c".to_string(), work_id: "w".to_string(), outcome: "ok".to_string(), data: None }
+    expect try run(mut state, [end.clone()]) is Err(_)
+    run(mut state, [start.clone()])?
+    expect try run(mut state, [start.clone()]) is Err(_)
+    run(mut state, [end.clone(), start.clone()])?
+    expect state.children.len == 1 && state.children[0].open
+}
+
+test "bad snapshots are refused" {
+    for raw in ["", "null", "\{\}", "\{\"last_turn\":1\}", "\{\"last_turn\":1,\"committed\":1,\"interrupted\":0,\"continued\":2,\"children\":[]\}"] {
+        expect try decode(raw) is Err(_)
+    }
+    expect !decode("\{\"last_turn\":1,\"committed\":1,\"interrupted\":0,\"children\":[]\}")?.complete
+}

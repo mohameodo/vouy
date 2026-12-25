@@ -1,0 +1,114 @@
+const MOST_CANDIDATES: usize = 4
+
+@derive(Clone, Debug, Eq)
+pub enum Match {
+    NoCatalog
+    Found(String)
+    Ambiguous(Vec<String>)
+    Unknown(Vec<String>)
+}
+
+fn has(text: str, part: str) -> bool
+    needs Alloc
+{
+    !part.is_empty() && text.to_lower().contains(part.to_lower())
+}
+
+pub fn score(id: str, query: str) -> i32
+    needs Alloc
+{
+    if query.is_empty() || id.is_empty() { return 0 }
+    if has(id, query) {
+        let bonus = query.len.min(50) as i32
+        let is_name = id.len > query.len && id.to_lower().ends_with("/{query.to_lower()}")
+        return if id.starts_with(query) || is_name { 120 + bonus } else { 100 + bonus }
+    }
+    var tokens: Vec<String> = []
+    var token: String = ""
+    for c in query.chars() {
+        if c == ' ' || c == '-' || c == '/' || c == '_' {
+            if !token.is_empty() && tokens.len < 16 { tokens.push(token.clone()) }
+            token = ""
+        } else { token.push(c) }
+    }
+    if !token.is_empty() && tokens.len < 16 { tokens.push(token.clone()) }
+    if tokens.len > 1 && tokens.iter().all(|t| has(id, t)) { return 80 + tokens.len as i32 * 5 }
+    let wanted = query.to_lower()
+    var at = 0usize
+    for b in id.to_lower().bytes() { if at < wanted.len && wanted.bytes()[at] == b { at += 1 } }
+    if at == wanted.len { return 40 + at.min(20) as i32 }
+    if tokens.iter().any(|t| has(id, t)) { return 20 }
+    0
+}
+
+fn best_of(ids: [String], query: str, wanted: i32, whole: bool) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    for id in ids {
+        if out.len == MOST_CANDIDATES { break }
+        if whole && !has(id, query) { continue }
+        if score(id, query) == wanted { out.push(id.clone()) }
+    }
+    move out
+}
+
+pub fn match_model(ids: [String], query: str) -> Match
+    needs Alloc
+{
+    if ids.is_empty() { return NoCatalog }
+    for id in ids { if id.eq_ignore_case(query) { return Found(id.clone()) } }
+    var sure = 0i32
+    var count = 0usize
+    var first: Option<String> = None
+    var weak = 0i32
+    for id in ids {
+        let points = score(id, query)
+        if has(id, query) {
+            if first is None || points > sure {
+                sure = points
+                count = 1
+                first = Some(id.clone())
+            } else if points == sure { count += 1 }
+        } else if points > weak { weak = points }
+    }
+    if first is Some(id) { return if count == 1 { Found(id.clone()) } else { Ambiguous(best_of(ids, query, sure, true)) } }
+    if weak == 0 { return Unknown([]) }
+    Unknown(best_of(ids, query, weak, false))
+}
+
+pub fn ambiguous_text(asked: str, close: [String]) -> String
+    needs Alloc
+{
+    "model override '{asked}' matches multiple catalog models: {close.join(", ")}. Retry with an exact catalog model ID from `vouy models ls --json`."
+}
+
+pub fn unknown_text(asked: str, close: [String]) -> String
+    needs Alloc
+{
+    let near: String = if close.is_empty() { "; no catalog model names match it." } else { ". Closest catalog matches: {close.join(", ")}." }
+    "unknown model override '{asked}'{near} Run `vouy models ls --json` to list the exact IDs, or omit model to inherit the parent's model."
+}
+
+fn ids() -> Vec<String>
+    needs Alloc
+{
+    var all: Vec<String> = []
+    for id in ["anthropic/claude-sonnet-4", "anthropic/claude-opus-4", "openai/gpt-5", "openai/gpt-5-mini"] { all.push(id.to_string()) }
+    move all
+}
+
+test "a model name finds one catalog model, some or none" {
+    expect match_model([], "x") == NoCatalog
+    expect match_model(ids(), "OPENAI/GPT-5") == Found("openai/gpt-5".to_string())
+    expect match_model(ids(), "gpt-5") == Found("openai/gpt-5".to_string())
+    expect match_model(ids(), "opus") == Found("anthropic/claude-opus-4".to_string())
+    expect match_model(ids(), "claude") == Ambiguous(["anthropic/claude-sonnet-4".to_string(), "anthropic/claude-opus-4".to_string()])
+    expect match_model(ids(), "zzz") == Unknown([])
+    expect match_model(ids(), "gpt 5 mini") == Unknown(["openai/gpt-5-mini".to_string()])
+}
+
+test "the text for an unknown model names the close ones" {
+    expect unknown_text("x", ["a".to_string(), "b".to_string()]).starts_with("unknown model override 'x'. Closest catalog matches: a, b. Run ")
+    expect unknown_text("x", []).starts_with("unknown model override 'x'; no catalog model names match it. Run ")
+}

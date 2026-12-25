@@ -1,0 +1,132 @@
+use std.path.{file_name, is_absolute, join, normalize, parent}
+
+const MOST_LEVELS: usize = 256
+const SENSITIVE: [str; 23] = [
+    ".git", ".vouy", ".vouy.json", ".ssh", "Library/LaunchAgents", "Library/LaunchDaemons", ".config/autostart", ".config/systemd", ".config/fish/config.fish", ".config/git",
+    ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".gitconfig", ".envrc", "etc/cron.d", "etc/profile.d", "etc/sudoers.d",
+]
+
+fn is_missing(path: str) -> bool
+    needs Fs
+{
+    match try Fs.link_info(path) {
+        Err(NotFound) => true
+        _ => false
+    }
+}
+
+pub fn is_absent(path: str) -> bool
+    needs Fs
+{
+    is_missing(path)
+}
+
+pub fn is_folder(path: str) -> bool
+    needs Fs
+{
+    match try Fs.info(path) {
+        Ok(info) => info.kind == Directory
+        Err(_) => false
+    }
+}
+
+pub fn resolved(path: str) -> Option<String>
+    needs Alloc, Fs
+{
+    if !is_absolute(path) || path.contains("\0") { return None }
+    let clean = normalize(path)
+    var at = clean.as_str()
+    var rest: Vec<String> = []
+    var steps = 0usize
+    while steps < MOST_LEVELS {
+        steps += 1
+        if try Fs.real_path(at) is Ok(real) {
+            var full = real.clone()
+            for i in 0..rest.len { full = join(full, rest[rest.len - 1 - i]) }
+            return Some(move full)
+        }
+        if !is_missing(at) { return None }
+        rest.push(file_name(at)?.to_string())
+        at = parent(at)?
+    }
+    None
+}
+
+pub fn is_inside(folder: str, path: str) -> bool {
+    if folder == "" { return false }
+    if folder == "/" { return path.starts_with("/") }
+    path.strip_prefix(folder) is Some(rest) && (rest == "" || rest.starts_with("/"))
+}
+
+pub fn is_guarded(guarded: [String], path: str) -> bool
+    needs Alloc, Fs
+{
+    let low = path.to_lower()
+    for g in guarded {
+        if g == "" { continue }
+        if is_inside(normalize(g).to_lower(), low) { return true }
+        if resolved(g) is Some(real) && is_inside(real.to_lower(), low) { return true }
+    }
+    false
+}
+
+pub fn is_sensitive(path: str) -> bool
+    needs Alloc
+{
+    let low: String = "{path.to_lower()}/"
+    for s in SENSITIVE { if low.contains("/{s.to_lower()}/") { return true } }
+    false
+}
+
+pub fn shown_path(workspace: str, path: str) -> String
+    needs Alloc
+{
+    if !is_inside(workspace, path) { return path.to_string() }
+    let rest = path[workspace.len..].trim_matches(|c| c == '/')
+    if rest == "" { ".".to_string() } else { rest.to_string() }
+}
+
+pub fn drafts(path: str) -> Vec<String>
+    needs Alloc, Fs
+{
+    var all: Vec<String> = [path.to_string()]
+    var at = parent(path) else { return all }
+    all.push(at.to_string())
+    while all.len < MOST_LEVELS && is_missing(at) {
+        at = parent(at) else { break }
+        if !is_missing(at) { break }
+        all.push(at.to_string())
+    }
+    all
+}
+
+test "paths are resolved through links and missing folders" {
+    Fs.with_temporary_dir(|made| {
+        let top = Fs.real_path(made)?
+        Fs.create_dirs(join(top, "work/src"))?
+        Fs.create_dirs(join(top, "outside"))?
+        Fs.create_link(join(top, "work/away"), join(top, "outside"))?
+        Fs.create_link(join(top, "work/broken"), join(top, "nowhere"))?
+        let work = join(top, "work")
+        expect resolved(join(work, "src/../src/a")) == Some(join(work, "src/a"))
+        expect resolved(join(work, "away/new/file")) == Some(join(top, "outside/new/file"))
+        expect resolved(join(work, "broken")) is None
+        expect resolved(join(work, "broken/x")) is None
+        expect resolved("src/a") is None && resolved("/a\0b") is None
+        expect resolved("/none/x/y") == Some("/none/x/y".to_string())
+        expect shown_path(work, join(work, "src/a")) == "src/a" && shown_path(work, work) == "." && shown_path(work, "/etc/x") == "/etc/x"
+        expect !is_inside(work, "{work}2/a") && is_inside("/", "/a") && !is_inside("", "/a")
+        expect drafts(join(work, "src/a")) == [join(work, "src/a"), join(work, "src")]
+        expect drafts(join(work, "n/m/a")) == [join(work, "n/m/a"), join(work, "n/m"), join(work, "n")]
+        expect is_guarded([join(work, "Control")], join(work, "control/x")) && is_guarded([join(work, "away")], join(top, "outside/a")) && !is_guarded([join(work, "control")], join(work, "control2"))
+        expect is_absent(join(work, "none")) && !is_absent(join(work, "broken")) && is_folder(work) && !is_folder(join(work, "none"))
+    })?
+}
+
+test "files that can start programs are sensitive" {
+    for path in ["/w/.git/hooks/pre-commit", "/w/.git/config", "/w/.git/config.worktree", "/w/.GIT/config", "/h/.ssh/authorized_keys", "/h/.ssh/config", "/h/Library/LaunchAgents/x.plist",
+        "/h/Library/LaunchDaemons/x", "/h/.config/autostart/x.desktop", "/h/.config/fish/config.fish", "/h/.zshrc", "/h/.bashrc", "/h/.bash_profile", "/h/.profile", "/h/.git/.git/hooks", "/h/.vouy/settings.json", "/w/.vouy.json"] {
+        if !is_sensitive(path) { expect path == "is sensitive" }
+    }
+    for path in ["/w/src/a", "/w/git/config", "/w/.github/workflows/a.yml", "/w/.gitignore", "/w/profile", "/h/.config/other", "/w/a.zshrc"] { if is_sensitive(path) { expect path == "is not sensitive" } }
+}

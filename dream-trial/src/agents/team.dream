@@ -1,0 +1,594 @@
+use acp.cell.Cell
+use agents.desk.{Change, ChildEnd, ChildRecord, ChildTurn, Effect, Joined, Mail, ParentAsk, RootFacts, Sending, State, Told, refusal_of, UNCHECKED, PROMPT_CANCELLED, STOPPED_FIRST, Verdict}
+use agents.profiles.{Profile, Roots, load_profile}
+use agents.reports.{By, Outcome}
+use agents.request.{Message, Request, read_request}
+use agents.words.{Answer, MOST_MESSAGE, Refusal, bad, encode, good, refuse}
+use core.toolkit.ToolOutput
+use json.tree.{Tree, read_tree}
+use session.files.{new_id, valid_id}
+use std.alloc.Heap
+use std.task.Channel
+use std.time.millis
+
+const DOORS: usize = 2048
+const MOST_UPDATES: usize = 600
+const NOTHING_COMES: str = "No subagent is working and no message is waiting, so no report or message will arrive. If shell returned running, call shell with action interact and the session_id from that result. Otherwise continue, or end your turn."
+const MAIL_CAME: str = "A report or message arrived. It starts your next turn once this one ends, so end your turn to read it."
+const NUDGED: str = "A subagent's turn ended without a report. Call status to see where things stand, or wait again."
+
+pub enum AppAnswer {
+    Result(String)
+    Refused(String)
+}
+
+pub enum Checked {
+    Allowed
+    Refused(String)
+    Unchecked
+}
+
+pub struct ChildHistory {
+    pub updates: Vec<String>
+    pub earlier: bool
+}
+
+pub service ChildRunner {
+    fn run(turn: ChildTurn) -> ChildEnd
+        needs Alloc
+        fails Cancelled
+    fn last_text(child: str) -> String
+        needs Alloc
+    fn history(child: str) -> Option<ChildHistory>
+        needs Alloc
+}
+
+pub service TeamWatch {
+    fn changed(root: str, params: str)
+    fn record(root: str, record: ChildRecord)
+    fn check(root: str, agent: str, ask: ParentAsk) -> Checked
+        needs Alloc
+        fails Cancelled
+}
+
+pub service Team {
+    fn open(facts: RootFacts, last_texts: Vec<(String, String)>)
+    fn close_root(session: str)
+        fails Cancelled
+    fn prompt_cancelled(session: str)
+    fn await_mail(session: str) -> bool
+        fails Cancelled
+    fn first_mail(session: str) -> Option<Mail>
+        needs Alloc
+    fn mail_taken(session: str)
+    fn note(session: str) -> Option<String>
+        needs Alloc
+    fn joined(child: str) -> Vec<Joined>
+        needs Alloc
+    fn joined_taken(child: str, count: usize)
+    fn doing(child: str, label: Option<str>)
+    fn tell_parent(child: str, text: str, typed: [String]) -> Told
+    fn ask(child: str, ask: ParentAsk)
+        fails Cancelled
+    fn verdict(child: str) -> Verdict
+        needs Alloc
+    fn ask_over(child: str)
+    fn act(session: str, call_id: str, arguments: str)
+        fails Cancelled
+    fn answer(session: str, call_id: str) -> Answer
+        needs Alloc
+    fn answer_taken(session: str, call_id: str)
+    fn from_user(session: str, agent: str, text: str) -> bool
+    fn app_open(session: str) -> bool
+    fn app_list(session: str) -> String
+        needs Alloc
+    fn app_child(session: str, child: str) -> Option<(String, String)>
+        needs Alloc
+    fn app_stop(child: str) -> bool
+    fn app_answer(child: str, allow: bool) -> bool
+    fn serving(on: bool)
+    fn await_start()
+        fails Cancelled
+    fn first_start() -> Option<ChildTurn>
+        needs Alloc
+    fn start_taken()
+    fn started(child: str)
+    fn stop_wanted(child: str)
+        fails Cancelled
+    fn ended(child: str, end: ChildEnd)
+}
+
+pub struct TeamDesk {
+    state: Cell<State>
+    starts: Cell<Vec<ChildTurn>>
+    answers: Cell<Vec<(String, Answer)>>
+    live: Cell<bool>
+    doors: Vec<Channel<bool>>
+}
+
+pub fn new_team() -> TeamDesk
+    needs Alloc, Io
+{
+    var doors: Vec<Channel<bool>> = []
+    for _ in 0..DOORS { doors.push(Channel.new(1)) }
+    TeamDesk { state: Cell.of(State.new(DOORS)), starts: Cell.of([]), answers: Cell.of([]), live: Cell.of(false), move doors }
+}
+
+impl TeamDesk {
+    fn ring(self, door: usize)
+        needs Io
+    {
+        if self.doors.at(door) is Some(channel) && channel.len() == 0 { channel.send(true) else {} }
+    }
+
+    fn rest(self, door: Option<usize>)
+        needs Io
+        fails Cancelled
+    {
+        if door is Some(at) && self.doors.at(at) is Some(channel) {
+            if at == 0 { _ = channel.receive()? } else { _ = Io.within(millis(1000), || channel.receive()?)? }
+        } else { Io.sleep(millis(20))? }
+    }
+
+    fn flush(self)
+        needs Alloc, Io, TeamWatch
+    {
+        while self.state.with(|mut s| s.take_effect()) is Some(effect) {
+            match effect {
+                Record { root, record } => TeamWatch.record(root, record)
+                Changed { root, params } => TeamWatch.changed(root, params)
+                Ring(door) => self.ring(door)
+                Begin(turn) => {
+                    self.starts.with(|mut waiting| waiting.push(turn.clone()))
+                    self.ring(0)
+                }
+            }
+        }
+    }
+
+    fn perform(self, session: str, call_id: str, arguments: str) -> Answer
+        needs Alloc, Io, Fs, Rand, TeamWatch, Clock
+        fails Cancelled
+    {
+        let request = match read_request(arguments) {
+            Ok(found) => found.clone()
+            Err(answer) => return answer.clone()
+        }
+        if self.state.look(|s| s.is_child(session)) {
+            if request is Message(message) && message.agent == "parent" {
+                let told = self.state.with(|mut s| s.tell_parent(session, message.text, []))
+                self.flush()
+                return if refusal_of(told) is Some(why) { refuse(why) } else { good("Sent to your parent. It arrives as your message, never as the user's.") }
+            }
+            return if request is Wait { refuse(WaitUnavailable) } else { refuse(NotOwner) }
+        }
+        if !self.state.look(|s| s.has_root(session)) || !self.live.look(|on| on) { return refuse(HostUnavailable) }
+        match request {
+            Message(message) => {
+                if message.agent == "parent" { return refuse(NoParent) }
+                self.message(session, call_id, message, Parent)
+            }
+            Wait => self.wait(session)?
+            Status(agent) => {
+                let now = Clock.now()
+                self.state.look(|s| s.status(session, agent, now))
+            }
+            Stop(agent) => self.state.with(|mut s| s.stop(session, agent))
+            CloseOne(agent) => self.state.with(|mut s| s.close_one(session, agent))
+            CloseMany(agents) => self.state.with(|mut s| s.close_many(session, agents))
+            Approve(agent) => self.settle(session, agent, true, None)?
+            Deny { agent, message } => self.settle(session, agent, false, message)?
+        }
+    }
+
+    fn message(self, session: str, call_id: str, message: Message, by: By) -> Answer
+        needs Alloc, Io, Fs, Rand
+    {
+        var profile: Option<Profile> = None
+        if message.profile is Some(name) && !self.state.look(|s| s.is_open(session, message.agent)) {
+            let place = self.state.look(|s| s.root_facts(session)) else { return refuse(HostUnavailable) }
+            let roots = Roots { home: place.0.clone(), workspace: Some(place.1.clone()) }
+            let found = load_profile(roots, name) catch { Unusable(why) => return bad("profile_unavailable", move why) }
+            profile = Some(move found)
+        }
+        let sending = Sending { root: session.to_string(), call: call_id.to_string(), by, new_id: new_id(), message: message.clone(), move profile }
+        self.state.with(|mut s| s.send(sending))
+    }
+
+    fn settle(self, session: str, agent: str, allow: bool, message: Option<String>) -> Answer
+        needs Alloc, Io, TeamWatch
+        fails Cancelled
+    {
+        let asked = match self.state.with(|mut s| s.ask_of(session, agent)) {
+            Ok(found) => (found.0, found.1.clone())
+            Err(answer) => return answer.clone()
+        }
+        let label = asked.1.label.clone()
+        var verdict: Verdict = Denied { reason: message.clone() }
+        var said: String = "Refused {agent}'s request: {label}."
+        if allow {
+            match self.checked(session, agent, asked.0, asked.1)? {
+                Allowed => {
+                    verdict = Allowed
+                    said = "Allowed {agent}'s request: {label}."
+                }
+                Refused(why) => {
+                    said = "Refused {agent}'s request: {label}. Your permissions did not allow it: {why}"
+                    verdict = Denied { reason: Some(why.to_string()) }
+                }
+                Unchecked => {
+                    said = "Refused {agent}'s request: {label}. vouy cannot check it against your permissions here."
+                    verdict = Denied { reason: Some(UNCHECKED.to_string()) }
+                }
+            }
+        }
+        let taken = self.state.with(|mut s| s.resolve(asked.0, move verdict))
+        if taken { good(move said) } else { good("{agent}'s request: {label} is no longer waiting.") }
+    }
+
+    fn checked(self, session: str, agent: str, number: u64, ask: ParentAsk) -> Checked
+        needs Alloc, Io, TeamWatch
+        fails Cancelled
+    {
+        match try TeamWatch.check(session, agent, ask) {
+            Ok(Allowed) => Allowed
+            Ok(Refused(why)) => Refused(why.to_string())
+            Ok(Unchecked) => Unchecked
+            Err(_) => {
+                _ = self.state.with(|mut s| s.resolve(number, Denied { reason: Some(PROMPT_CANCELLED.to_string()) }))
+                self.flush()
+                fail Cancelled
+            }
+        }
+    }
+
+    fn wait(self, session: str) -> Answer
+        needs Alloc, Io
+        fails Cancelled
+    {
+        self.state.with(|mut s| s.clear_nudge(session))
+        if !self.state.look(|s| s.has_mail(session) || s.any_busy(session)) { return good(NOTHING_COMES.to_string()) }
+        let waited = self.state.look(|s| s.busy_names(session))
+        loop {
+            var text = ""
+            if self.state.look(|s| s.has_mail(session)) { text = MAIL_CAME }
+            else if self.state.look(|s| s.nudged(session) || (s.any_busy(session) && s.only_asks(session))) { text = NUDGED }
+            else if !self.state.look(|s| s.any_busy(session)) { text = NOTHING_COMES }
+            if !text.is_empty() {
+                var answer = good(text.to_string())
+                answer.subagents = waited.clone()
+                return move answer
+            }
+            self.rest(self.state.look(|s| s.door_of(session)))?
+        }
+    }
+}
+
+impl Team for TeamDesk {
+    fn open(self, facts: RootFacts, last_texts: Vec<(String, String)>)
+        needs Alloc, Io, TeamWatch
+    {
+        self.state.with(|mut s| s.open_root(facts, last_texts))
+        self.flush()
+    }
+
+    fn close_root(self, session: str)
+        needs Alloc, Io, TeamWatch
+        fails Cancelled
+    {
+        self.state.with(|mut s| s.leave_root(session))
+        self.flush()
+        while self.live.look(|on| on) && self.state.look(|s| s.any_busy(session)) { self.rest(self.state.look(|s| s.door_of(session)))? }
+        self.state.with(|mut s| s.remove_root(session))
+        self.flush()
+    }
+
+    fn prompt_cancelled(self, session: str)
+        needs Alloc, Io, TeamWatch
+    {
+        self.state.with(|mut s| s.prompt_cancelled(session))
+        self.flush()
+    }
+
+    fn await_mail(self, session: str) -> bool
+        needs Alloc, Io, TeamWatch
+        fails Cancelled
+    {
+        loop {
+            if self.state.look(|s| s.has_mail(session)) { return true }
+            if !self.state.look(|s| s.any_busy(session)) || !self.live.look(|on| on) { return false }
+            if self.state.look(|s| s.only_asks(session)) && self.state.with(|mut s| s.unanswered(session)) is Some(waiting) {
+                let verdict: Verdict = match self.checked(session, waiting.0, waiting.1, waiting.2)? {
+                    Allowed => Allowed
+                    Refused(why) => Denied { reason: Some(why.to_string()) }
+                    Unchecked => Denied { reason: Some(UNCHECKED.to_string()) }
+                }
+                _ = self.state.with(|mut s| s.resolve(waiting.1, move verdict))
+                self.flush()
+                continue
+            }
+            self.rest(self.state.look(|s| s.door_of(session)))?
+        }
+    }
+
+    fn first_mail(self, session: str) -> Option<Mail>
+        needs Alloc, Io
+    { self.state.look(|s| s.first_mail(session)) }
+
+    fn mail_taken(self, session: str)
+        needs Alloc, Io
+    { self.state.with(|mut s| s.mail_taken(session)) }
+
+    fn note(self, session: str) -> Option<String>
+        needs Alloc, Io
+    { self.state.look(|s| s.note(session)) }
+
+    fn joined(self, child: str) -> Vec<Joined>
+        needs Alloc, Io
+    { self.state.look(|s| s.joined(child)) }
+
+    fn joined_taken(self, child: str, count: usize)
+        needs Alloc, Io
+    { self.state.with(|mut s| s.joined_taken(child, count)) }
+
+    fn doing(self, child: str, label: Option<str>)
+        needs Alloc, Io, TeamWatch, Clock
+    {
+        let now = Clock.now()
+        self.state.with(|mut s| s.doing(child, label, now))
+        self.flush()
+    }
+
+    fn tell_parent(self, child: str, text: str, typed: [String]) -> Told
+        needs Alloc, Io, TeamWatch
+    {
+        if text.is_empty() || text.len > MOST_MESSAGE { return Invalid }
+        let told = self.state.with(|mut s| s.tell_parent(child, text, typed))
+        self.flush()
+        told
+    }
+
+    fn ask(self, child: str, ask: ParentAsk)
+        needs Alloc, Io, TeamWatch
+        fails Cancelled
+    {
+        if self.state.with(|mut s| s.ask(child, ask.clone())) is None { return }
+        self.flush()
+        while !self.state.look(|s| s.is_answered(child)) { self.rest(self.state.look(|s| s.ask_door(child)))? }
+    }
+
+    fn verdict(self, child: str) -> Verdict
+        needs Alloc, Io
+    { self.state.look(|s| s.verdict(child)) }
+
+    fn ask_over(self, child: str)
+        needs Alloc, Io
+    { self.state.with(|mut s| s.ask_over(child)) }
+
+    fn act(self, session: str, call_id: str, arguments: str)
+        needs Alloc, Io, Fs, Rand, TeamWatch, Clock
+        fails Cancelled
+    {
+        let answer = self.perform(session, call_id, arguments)?
+        self.answers.with(|mut all| all.push(("{session} {call_id}", move answer)))
+        self.flush()
+    }
+
+    fn answer(self, session: str, call_id: str) -> Answer
+        needs Alloc, Io
+    {
+        let key: String = "{session} {call_id}"
+        self.answers.look(|all| {
+            for one in all { if one.0 == key { return one.1.clone() } }
+            refuse(InternalFailure)
+        })
+    }
+
+    fn answer_taken(self, session: str, call_id: str)
+        needs Alloc, Io
+    {
+        let key: String = "{session} {call_id}"
+        self.answers.with(|mut all| { if all.iter().position(|one| one.0 == key) is Some(at) { _ = all.remove(at) } })
+    }
+
+    fn from_user(self, session: str, agent: str, text: str) -> bool
+        needs Alloc, Io, Fs, Rand, TeamWatch
+    {
+        if text.is_empty() || text.len > MOST_MESSAGE || text.contains("\0") || !self.live.look(|on| on) { return false }
+        let message = Message { agent: agent.to_string(), text: text.to_string() }
+        let answer = self.message(session, "user-{Rand.next():016x}{Rand.next():016x}", message, User)
+        self.flush()
+        answer.ok
+    }
+
+    fn app_open(self, session: str) -> bool
+        needs Io
+    {
+        self.state.with(|mut s| s.show(session))
+        self.state.look(|s| s.has_root(session))
+    }
+
+    fn app_list(self, session: str) -> String
+        needs Alloc, Io
+    { self.state.look(|s| s.app_list(session)) }
+
+    fn app_child(self, session: str, child: str) -> Option<(String, String)>
+        needs Alloc, Io
+    { self.state.look(|s| s.app_child(session, child)) }
+
+    fn app_stop(self, child: str) -> bool
+        needs Alloc, Io, TeamWatch
+    {
+        let taken = self.state.with(|mut s| s.app_stop(child))
+        self.flush()
+        taken
+    }
+
+    fn app_answer(self, child: str, allow: bool) -> bool
+        needs Alloc, Io, TeamWatch
+    {
+        let taken = self.state.with(|mut s| s.app_answer(child, allow))
+        self.flush()
+        taken
+    }
+
+    fn serving(self, on: bool)
+        needs Io
+    { self.live.with(|mut live| { live = on }) }
+
+    fn await_start(self)
+        needs Io
+        fails Cancelled
+    {
+        while self.starts.look(|waiting| waiting.is_empty()) { self.rest(Some(0))? }
+    }
+
+    fn first_start(self) -> Option<ChildTurn>
+        needs Alloc, Io
+    { self.starts.look(|waiting| if waiting.first() is Some(turn) { Some(turn.clone()) } else { None }) }
+
+    fn start_taken(self)
+        needs Alloc, Io
+    { self.starts.with(|mut waiting| { if !waiting.is_empty() { _ = waiting.remove(0) } }) }
+
+    fn started(self, child: str)
+        needs Alloc, Io, TeamWatch
+    {
+        self.state.with(|mut s| s.started(child))
+        self.flush()
+    }
+
+    fn stop_wanted(self, child: str)
+        needs Io
+        fails Cancelled
+    {
+        while !self.state.look(|s| s.is_stopping(child)) { self.rest(self.state.look(|s| s.stop_door(child)))? }
+    }
+
+    fn ended(self, child: str, end: ChildEnd)
+        needs Alloc, Io, TeamWatch
+    {
+        self.state.with(|mut s| s.finish(child, end.clone()))
+        self.flush()
+    }
+}
+
+fn run_child(move turn: ChildTurn)
+    needs Alloc, Io, Team, ChildRunner
+    fails Cancelled
+{
+    Team.started(turn.session)
+    let end: Option<ChildEnd> = Io.race(|| Some(ChildRunner.run(turn)?), || {
+        Team.stop_wanted(turn.session)?
+        None
+    })?
+    if end is Some(found) { Team.ended(turn.session, found) }
+    else { Team.ended(turn.session, ChildEnd { outcome: Outcome.Cancelled, text: ChildRunner.last_text(turn.session) }) }
+}
+
+pub fn serve_team()
+    needs Alloc, Io, Team, ChildRunner
+    fails Cancelled
+{
+    provide Alloc = Heap {}
+    Team.serving(true)
+    defer Team.serving(false)
+    Io.scope |mut tasks| {
+        loop {
+            Team.await_start()?
+            let turn = Team.first_start() else { continue }
+            Team.start_taken()
+            tasks.spawn(move { run_child(move turn)? })
+        }
+    }?
+}
+
+pub fn open_chat(facts: RootFacts)
+    needs Alloc, Team, ChildRunner
+{
+    var ids: Vec<String> = []
+    for record in facts.records {
+        let owed = record.spawned || (record.data is Some(text) && text.contains("\"report\":true"))
+        if owed && !ids.contains(record.child) { ids.push(record.child.clone()) }
+    }
+    var texts: Vec<(String, String)> = []
+    for id in ids { texts.push((id.clone(), ChildRunner.last_text(id))) }
+    Team.open(facts, texts)
+}
+
+pub fn next_mail(session: str) -> Option<Mail>
+    needs Alloc, Team
+    fails Cancelled
+{
+    if !Team.await_mail(session)? { return None }
+    let mail = Team.first_mail(session)
+    Team.mail_taken(session)
+    move mail
+}
+
+pub fn take_joined(child: str) -> Vec<Joined>
+    needs Alloc, Team
+{
+    let all = Team.joined(child)
+    if !all.is_empty() { Team.joined_taken(child, all.len) }
+    move all
+}
+
+pub fn ask_parent(child: str, ask: ParentAsk) -> Verdict
+    needs Alloc, Team
+    fails Cancelled
+{
+    Team.ask(child, ask)?
+    let verdict = Team.verdict(child)
+    Team.ask_over(child)
+    move verdict
+}
+
+pub fn call_subagent(session: str, call_id: str, arguments: str) -> ToolOutput
+    needs Alloc, Team
+    fails Cancelled
+{
+    Team.act(session, call_id, arguments)?
+    let answer = Team.answer(session, call_id)
+    Team.answer_taken(session, call_id)
+    ToolOutput { text: encode(answer), failed: !answer.ok }
+}
+
+fn app_call(session: str, params: Tree) -> AppAnswer
+    needs Alloc, Team, ChildRunner
+{
+    let action = params.text_at("action") else { "" }
+    if action == "list" { return Result(Team.app_list(session)) }
+    let child = params.text_at("childId") else { "" }
+    if !valid_id(child) { return Refused("Unknown subagent") }
+    let found = Team.app_child(session, child)
+    if action == "history" {
+        let past = ChildRunner.history(child) else { return Refused("This subagent's chat cannot be read") }
+        let from = past.updates.len -| MOST_UPDATES
+        let agent = if found is Some(row) { row.1.as_str() } else { "null" }
+        return Result("\{\"updates\":[{past.updates[from..].join(",")}],\"earlier\":{past.earlier || from > 0},\"agent\":{agent}\}")
+    }
+    let row = found else { return Refused("This subagent is closed") }
+    let taken = match action {
+        "stop" => Team.app_stop(child)
+        "answer" => Team.app_answer(child, params.truth_at("allow") == Some(true))
+        _ => {
+            if row.0.is_empty() { return Refused("This subagent takes no messages") }
+            let text = params.text_at("message") else { "" }
+            if text.is_empty() || text.len > MOST_MESSAGE || text.contains("\0") { return Refused("The message was not sent") }
+            Team.from_user(session, row.0, text)
+        }
+    }
+    Result("\{\"taken\":{taken}\}")
+}
+
+pub fn app_request(params: str) -> AppAnswer
+    needs Alloc, Team, ChildRunner
+{
+    let tree = (try read_tree(params)) else { return Refused("Invalid subagent request") }
+    let session = tree.text_at("sessionId") else { return Refused("Invalid subagent request") }
+    let action = tree.text_at("action") else { return Refused("Invalid subagent request") }
+    if !["list", "history", "send", "stop", "answer"].contains(action) { return Refused("Invalid subagent request") }
+    if !Team.app_open(session) { return Refused("Session is not loaded") }
+    app_call(session, tree)
+}

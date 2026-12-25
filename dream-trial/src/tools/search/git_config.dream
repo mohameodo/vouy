@@ -1,0 +1,645 @@
+use tools.search.disk.{joined, parent_of, read_bounded}
+use tools.search.ignore.same
+use tools.search.repository.{Found, Layout, current_branch, discover, make_repository}
+use tools.search.wildmatch.{Flags, matches}
+
+const MOST_FILE: usize = 1024 * 1024
+const MOST_TOTAL: usize = MOST_FILE
+const MOST_DEPTH: usize = 10
+const MOST_FILES: usize = 64
+
+@derive(Clone, Debug, Eq)
+pub struct Entry {
+    section: String
+    subsection: Option<String>
+    name: String
+    value: Option<String>
+}
+
+pub enum ConfigError {
+    Invalid
+}
+
+struct Reader {
+    text: [u8]
+    at: usize = 0
+    ended: bool = false
+}
+
+impl Reader {
+    fn next(mut self) -> u8 {
+        if self.at >= self.text.len {
+            self.ended = true
+            return b'\n'
+        }
+        let c = self.text[self.at]
+        self.at += 1
+        if c == b'\r' && self.at < self.text.len && self.text[self.at] == b'\n' {
+            self.at += 1
+            return b'\n'
+        }
+        c
+    }
+}
+
+fn is_blank(c: u8) -> bool { c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' }
+fn is_letter(c: u8) -> bool { c | 32 >= b'a' && c | 32 <= b'z' }
+fn is_key(c: u8) -> bool { is_letter(c) || c >= b'0' && c <= b'9' || c == b'-' }
+fn lower(c: u8) -> u8 { if c >= b'A' && c <= b'Z' { c + 32 } else { c } }
+
+fn text_of(move bytes: Vec<u8>) -> String
+    fails ConfigError
+{
+    String.from_utf8(move bytes) else { fail Invalid }
+}
+
+pub fn parse_config(text: [u8]) -> Vec<Entry>
+    needs Alloc
+    fails ConfigError
+{
+    var reader = Reader { text }
+    if text.starts_with([0xefu8, 0xbb, 0xbf]) { reader.at = 3 }
+    var entries: Vec<Entry> = []
+    var section: String = ""
+    var subsection: Option<String> = None
+    var comment = false
+    loop {
+        let c = reader.next()
+        if c == b'\n' {
+            if reader.ended { break }
+            comment = false
+            continue
+        }
+        if comment || is_blank(c) { continue }
+        if c == b'#' || c == b';' {
+            comment = true
+            continue
+        }
+        if c == b'[' {
+            let (a, b) = header(mut reader)?
+            section = move a
+            subsection = move b
+            continue
+        }
+        if !is_letter(c) || section == "" { fail Invalid }
+        var name: Vec<u8> = [lower(c)]
+        var next = reader.next()
+        while !reader.ended && is_key(next) {
+            name.push(lower(next))
+            next = reader.next()
+        }
+        while next == b' ' || next == b'\t' { next = reader.next() }
+        var value: Option<String> = None
+        if next != b'\n' {
+            if next != b'=' { fail Invalid }
+            value = Some(read_value(mut reader)?)
+        }
+        entries.push(Entry {
+            section: section.clone(),
+            subsection: subsection.clone(),
+            name: text_of(move name)?,
+            value: move value
+        })
+    }
+    entries
+}
+
+fn header(mut reader: Reader) -> (String, Option<String>)
+    needs Alloc
+    fails ConfigError
+{
+    var base: Vec<u8> = []
+    var quoted: Option<String> = None
+    loop {
+        let c = reader.next()
+        if reader.ended { fail Invalid }
+        if c == b']' { break }
+        if is_blank(c) {
+            var next = c
+            while is_blank(next) {
+                if next == b'\n' { fail Invalid }
+                next = reader.next()
+            }
+            if next != b'"' { fail Invalid }
+            var sub: Vec<u8> = []
+            loop {
+                var q = reader.next()
+                if q == b'\n' { fail Invalid }
+                if q == b'"' { break }
+                if q == b'\\' {
+                    q = reader.next()
+                    if q == b'\n' { fail Invalid }
+                }
+                sub.push(q)
+            }
+            if reader.next() != b']' { fail Invalid }
+            quoted = Some(text_of(move sub)?)
+            break
+        }
+        if !is_key(c) && c != b'.' { fail Invalid }
+        base.push(lower(c))
+    }
+    let whole = text_of(move base)?
+    var section = whole.as_str()
+    var dotted: Option<str> = None
+    if whole.find(".") is Some(dot) {
+        section = whole[..dot]
+        dotted = Some(whole[dot + 1..])
+    }
+    if section == "" { fail Invalid }
+    let subsection: Option<String> = match quoted {
+        Some(q) => match dotted {
+            Some(rest) => Some("{rest}.{q}")
+            None => Some(q.clone())
+        }
+        None => match dotted {
+            Some(rest) => Some(rest.to_string())
+            None => None
+        }
+    }
+    (section.to_string(), move subsection)
+}
+
+fn read_value(mut reader: Reader) -> String
+    needs Alloc
+    fails ConfigError
+{
+    var value: Vec<u8> = []
+    var inside = false
+    var comment = false
+    var keep = 0usize
+    loop {
+        var c = reader.next()
+        if c == b'\n' {
+            if inside { fail Invalid }
+            if keep != 0 { value.truncate(keep) }
+            return text_of(move value)?
+        }
+        if comment { continue }
+        if is_blank(c) && !inside {
+            if keep == 0 { keep = value.len }
+            if value.len != 0 { value.push(c) }
+            continue
+        }
+        if !inside && (c == b';' || c == b'#') {
+            comment = true
+            continue
+        }
+        keep = 0
+        if c == b'\\' {
+            c = reader.next()
+            match c {
+                b'\n' => continue
+                b't' => value.push(b'\t')
+                b'b' => value.push(8)
+                b'n' => value.push(b'\n')
+                b'\\' | b'"' => value.push(c)
+                _ => fail Invalid
+            }
+            continue
+        }
+        if c == b'"' {
+            inside = !inside
+            continue
+        }
+        value.push(c)
+    }
+}
+
+pub fn as_truth(value: Option<str>) -> Option<bool> {
+    let text = value else { return Some(true) }
+    if text == "" { return Some(false) }
+    for word in ["true", "yes", "on"] { if text.eq_ignore_case(word) { return Some(true) } }
+    for word in ["false", "no", "off"] { if text.eq_ignore_case(word) { return Some(false) } }
+    let number = text.to_i64()?
+    Some(number != 0)
+}
+
+@derive(Clone, Eq, Debug)
+pub enum Scope {
+    System
+    Global
+    Local
+    Worktree
+}
+
+pub struct LoadedEntry {
+    entry: Entry
+    scope: Scope
+}
+
+pub struct Loaded {
+    entries: Vec<LoadedEntry> = []
+    unavailable: Vec<String> = []
+}
+
+pub struct Places {
+    home: Option<String> = None
+    xdg: Option<String> = None
+    global: Option<String> = None
+    system: Option<String> = None
+    no_system: bool = false
+    layout: Option<Layout> = None
+    real_git_dir: Option<String> = None
+    branch: Option<String> = None
+}
+
+pub fn places_from_environment(home: str, layout: Option<Layout>) -> Places
+    needs Alloc, Fs, Env
+{
+    var places = Places { layout: layout.clone() }
+    if home != "" { places.home = Some(home.to_string()) }
+    if Env.get("XDG_CONFIG_HOME") is Some(xdg) && xdg != "" { places.xdg = Some(xdg.to_string()) }
+    if Env.get("GIT_CONFIG_GLOBAL") is Some(path) { places.global = Some(path.to_string()) }
+    if Env.get("GIT_CONFIG_SYSTEM") is Some(path) { places.system = Some(path.to_string()) }
+    if Env.get("GIT_CONFIG_NOSYSTEM") is Some(value) { places.no_system = as_truth(Some(value)).or(false) }
+    if layout is Some(found) {
+        places.real_git_dir = (try Fs.real_path(found.git_dir)).ok()
+        places.branch = current_branch(found)
+    }
+    places
+}
+
+struct Loader {
+    places: Places
+    every_include: bool
+    loaded: Loaded = Loaded {}
+    files: usize = 0
+    bytes: usize = 0
+    stopped: bool = false
+}
+
+impl Loader {
+    fn read(mut self, path: str, scope: Scope, depth: usize)
+        needs Alloc, Fs
+    {
+        if self.stopped { return }
+        if self.files == MOST_FILES {
+            self.stopped = true
+            self.loaded.unavailable.push("include_limit")
+            return
+        }
+        self.files += 1
+        if depth > MOST_DEPTH {
+            self.loaded.unavailable.push("include_depth")
+            return
+        }
+        if path == "/dev/null" { return }
+        let follow = scope == Scope.System || scope == Scope.Global
+        let content = match read_bounded(path, MOST_FILE, follow) {
+            Content(bytes) => bytes.clone()
+            Missing => return
+            Unavailable(reason) => {
+                self.loaded.unavailable.push(reason.to_string())
+                return
+            }
+        }
+        if content.len > MOST_TOTAL - self.bytes {
+            self.stopped = true
+            self.loaded.unavailable.push("config_bytes_limit")
+            return
+        }
+        self.bytes += content.len
+        let parsed = parse_config(content) catch {
+            Invalid => {
+                self.loaded.unavailable.push("invalid_config")
+                return
+            }
+        }
+        for entry in parsed {
+            self.loaded.entries.push(LoadedEntry { entry: entry.clone(), scope: scope.clone() })
+            if entry.name != "path" { continue }
+            let value = value_of(entry) else { continue }
+            let included = if entry.section == "include" {
+                entry.subsection is None
+            } else if entry.section == "includeif" && entry.subsection is Some(condition) {
+                self.every_include || self.holds(condition, path)
+            } else {
+                false
+            }
+            if !included { continue }
+            let target = self.include_path(value, path) else { continue }
+            self.read(target, scope.clone(), depth + 1)
+        }
+    }
+
+    fn include_path(self, raw: str, from: str) -> Option<String>
+        needs Alloc
+    {
+        let expanded = self.expand(raw)?
+        if expanded.starts_with("/") { return Some(move expanded) }
+        Some(joined(parent_of(from)?, expanded))
+    }
+
+    fn expand(self, raw: str) -> Option<String>
+        needs Alloc
+    {
+        if raw == "" { return None }
+        if !raw.starts_with("~") { return Some(raw.to_string()) }
+        let rest = raw.strip_prefix("~/")?
+        let home = self.places.home.clone() else { return None }
+        Some(joined(home, rest))
+    }
+
+    fn holds(self, condition: str, from: str) -> bool
+        needs Alloc, Fs
+    {
+        if condition.strip_prefix("gitdir:") is Some(raw) { return self.gitdir_holds(raw, false, from) }
+        if condition.strip_prefix("gitdir/i:") is Some(raw) { return self.gitdir_holds(raw, true, from) }
+        if condition.strip_prefix("onbranch:") is Some(raw) {
+            let branch = self.places.branch.clone() else { return false }
+            let pattern: String = if raw.ends_with("/") { "{raw}**" } else { raw.to_string() }
+            return matches(pattern.bytes(), branch.bytes(), Flags { pathname: true })
+        }
+        false
+    }
+
+    fn gitdir_holds(self, raw: str, fold_case: bool, from: str) -> bool
+        needs Alloc, Fs
+    {
+        let layout = self.places.layout.clone() else { return false }
+        var pattern = self.expand(raw) else { return false }
+        var literal = 0usize
+        if pattern.starts_with("./") {
+            let real = Fs.real_path(from) catch { _ => return false }
+            let folder = parent_of(real) else { return false }
+            literal = folder.len + 1
+            pattern = "{folder}{pattern[1..]}"
+        } else if !pattern.starts_with("/") {
+            pattern = "**/{pattern}"
+        }
+        if pattern.ends_with("/") { pattern.push_str("**") }
+        var texts: Vec<str> = []
+        if self.places.real_git_dir is Some(real) { texts.push(real) }
+        texts.push(layout.git_dir)
+        for text in texts {
+            if literal > 0 {
+                if text.len < literal || pattern.len < literal { continue }
+                if !same(pattern.bytes()[..literal], text.bytes()[..literal], fold_case) { continue }
+            }
+            let flags = Flags { pathname: true, casefold: fold_case }
+            if matches(pattern.bytes()[literal..], text.bytes()[literal..], flags) { return true }
+        }
+        false
+    }
+}
+
+pub fn load_all(places: Places) -> Loaded
+    needs Alloc, Fs
+{
+    var loader = Loader { places: copy_of(places), every_include: false }
+    if !places.no_system { loader.read(places.system.clone().or("/etc/gitconfig"), Scope.System, 0) }
+    if places.global is Some(path) {
+        if path != "" { loader.read(path, Scope.Global, 0) }
+    } else {
+        if places.xdg is Some(xdg) {
+            loader.read(joined(xdg, "git/config"), Scope.Global, 0)
+        } else if places.home is Some(home) {
+            loader.read(joined(home, ".config/git/config"), Scope.Global, 0)
+        }
+        if places.home is Some(home) { loader.read(joined(home, ".gitconfig"), Scope.Global, 0) }
+    }
+    if places.layout is Some(layout) {
+        let from = loader.loaded.entries.len
+        loader.read(joined(layout.common_dir, "config"), Scope.Local, 0)
+        var worktree_config = false
+        for i in from..loader.loaded.entries.len {
+            let entry = loader.loaded.entries[i].entry
+            if is_key_of(entry, "extensions", "worktreeconfig") {
+                worktree_config = as_truth(value_of(entry)).or(false)
+            }
+        }
+        if worktree_config { loader.read(joined(layout.git_dir, "config.worktree"), Scope.Worktree, 0) }
+    }
+    finish(move loader)
+}
+
+pub fn load_repository_every_include(places: Places) -> Loaded
+    needs Alloc, Fs
+{
+    var loader = Loader { places: copy_of(places), every_include: true }
+    if places.layout is Some(layout) {
+        loader.read(joined(layout.common_dir, "config"), Scope.Local, 0)
+        loader.read(joined(layout.git_dir, "config.worktree"), Scope.Worktree, 0)
+    }
+    finish(move loader)
+}
+
+fn finish(move loader: Loader) -> Loaded {
+    let Loader { loaded, .. } = move loader
+    loaded
+}
+
+fn copy_of(places: Places) -> Places
+    needs Alloc
+{
+    Places {
+        home: places.home.clone(),
+        xdg: places.xdg.clone(),
+        global: places.global.clone(),
+        system: places.system.clone(),
+        no_system: places.no_system,
+        layout: places.layout.clone(),
+        real_git_dir: places.real_git_dir.clone(),
+        branch: places.branch.clone()
+    }
+}
+
+fn is_key_of(entry: Entry, section: str, name: str) -> bool {
+    entry.section == section && entry.name == name && entry.subsection is None
+}
+
+fn value_of(entry: Entry) -> Option<str> {
+    match entry.value {
+        Some(value) => Some(value.as_str())
+        None => None
+    }
+}
+
+fn last_of(loaded: Loaded, section: str, name: str, local_only: bool) -> Option<usize> {
+    var i = loaded.entries.len
+    while i > 0 {
+        i -= 1
+        if local_only && loaded.entries[i].scope != Scope.Local { continue }
+        if is_key_of(loaded.entries[i].entry, section, name) { return Some(i) }
+    }
+    None
+}
+
+pub fn filter_drivers(loaded: Loaded) -> Vec<String>
+    needs Alloc
+{
+    var names: Vec<String> = []
+    for one in loaded.entries {
+        let entry = one.entry
+        if entry.section != "filter" { continue }
+        if entry.name != "clean" && entry.name != "smudge" && entry.name != "process" { continue }
+        let name = entry.subsection.clone() else { continue }
+        if !names.contains(name) { names.push(move name) }
+    }
+    names
+}
+
+pub struct IgnoreSettings {
+    excludes_file: Option<String> = None
+    excludes_follow: bool = true
+    ignore_case: bool = false
+    long_hash: bool = false
+    invalid: bool = false
+}
+
+pub fn ignore_settings(loaded: Loaded, places: Places) -> IgnoreSettings
+    needs Alloc
+{
+    var settings = IgnoreSettings {}
+    if last_of(loaded, "core", "ignorecase", false) is Some(at) {
+        match as_truth(value_of(loaded.entries[at].entry)) {
+            Some(truth) => settings.ignore_case = truth
+            None => settings.invalid = true
+        }
+    }
+    if last_of(loaded, "extensions", "objectformat", true) is Some(at) {
+        let value = value_of(loaded.entries[at].entry).or("")
+        if value.eq_ignore_case("sha256") {
+            settings.long_hash = true
+        } else if !value.eq_ignore_case("sha1") {
+            settings.invalid = true
+        }
+    }
+    if last_of(loaded, "core", "excludesfile", false) is Some(at) {
+        let scope = loaded.entries[at].scope
+        settings.excludes_follow = scope == Scope.System || scope == Scope.Global
+        let raw = value_of(loaded.entries[at].entry).or("")
+        if raw.strip_prefix("~/") is Some(rest) {
+            if places.home is Some(home) { settings.excludes_file = Some(joined(home, rest)) }
+        } else if raw.starts_with("/") {
+            settings.excludes_file = Some(raw.to_string())
+        } else if raw != "" && places.layout is Some(layout) {
+            settings.excludes_file = Some(joined(layout.worktree, raw))
+        }
+    } else if places.xdg is Some(xdg) {
+        settings.excludes_file = Some(joined(xdg, "git/ignore"))
+    } else if places.home is Some(home) {
+        settings.excludes_file = Some(joined(home, ".config/git/ignore"))
+    }
+    settings
+}
+
+fn shown(text: str) -> String
+    needs Alloc
+{
+    let entries = parse_config(text.bytes()) catch { Invalid => return "invalid" }
+    var out: String = ""
+    for entry in entries {
+        out.push_str("{entry.section}|{entry.subsection.clone().or("-")}|{entry.name}|{entry.value.clone().or("-")};")
+    }
+    out
+}
+
+test "sections, keys and values follow git" {
+    let text = "\u{feff}# comment\r\n[Core]\r\n\tExcludesFile = ~/ignore  ; trailing comment\r\n\tbare\n[filter \"My \\\"LFS\\\"\"]\n clean = run \"a  b\" # c\n[Section.Sub]\nkey=one\\\n two\nesc = \"tab\\there\\n\"\nspaced =   inner  value   \n"
+    expect shown(text) == "core|-|excludesfile|~/ignore;core|-|bare|-;filter|My \"LFS\"|clean|run a  b;section|sub|key|one two;section|sub|esc|tab\there\n;section|sub|spaced|inner  value;"
+}
+
+test "what git refuses is refused" {
+    for text in [
+        "key = value\n", "[core]\nname # no equals\n", "[core]\nname = \"unterminated\n", "[core]\nname = bad\\q\n",
+        "[core\n", "[]\n", "[core \"sub\" ]\n", "[core]\n9name = x\n"
+    ] { expect shown(text) == "invalid" }
+}
+
+test "any config is safe to read"(text: [u8]) { try parse_config(text) }
+
+test "truth words follow git" {
+    expect as_truth(None) == Some(true) && as_truth(Some("")) == Some(false) && as_truth(Some("Yes")) == Some(true)
+    expect as_truth(Some("off")) == Some(false) && as_truth(Some("2")) == Some(true) && as_truth(Some("0")) == Some(false)
+    expect as_truth(Some("maybe")) is None
+}
+
+fn test_places(root: str, repo: str, branch: str) -> Places
+    needs Alloc, Fs
+    fails IoError
+{
+    make_repository("{root}/{repo}/.git", "ref: refs/heads/{branch}\n")?
+    Fs.create_dirs("{root}/home")?
+    var places = Places { home: Some("{root}/home"), no_system: true, branch: Some(branch.to_string()) }
+    if discover("{root}/{repo}") is Repository(layout) { places.layout = Some(layout.clone()) }
+    places
+}
+
+test "includes follow relative and home paths and stop at a depth" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        let places = test_places(root, "repo", "main")?
+        Fs.create_dirs("{root}/home/conf")?
+        Fs.write_text("{root}/home/.gitconfig", "[include]\npath = conf/a\npath = ~/conf/missing\n[core]\nignorecase = false\n")?
+        Fs.write_text("{root}/home/conf/a", "[include]\npath = b\n[core]\nignorecase = true\n")?
+        Fs.write_text("{root}/home/conf/b", "[core]\nexcludesfile = ~/from-b\n")?
+        Fs.write_text("{root}/repo/.git/config", "[include]\npath = loop\n")?
+        Fs.write_text("{root}/repo/.git/loop", "[include]\npath = loop\n")?
+        let loaded = load_all(places)
+        let settings = ignore_settings(loaded, places)
+        expect !settings.ignore_case
+        expect settings.excludes_file == Some("{root}/home/from-b")
+        expect loaded.unavailable == ["include_depth".to_string()]
+    })?
+}
+
+test "conditions on the git folder and the branch" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        let work = test_places(root, "work/one", "feat/x")?
+        let play = test_places(root, "play/two", "main")?
+        Fs.write_text("{root}/home/.gitconfig", "[includeIf \"gitdir:{root}/work/\"]\npath = work.inc\n[includeIf \"gitdir/i:{root}/PLAY/\"]\npath = play.inc\n[includeIf \"onbranch:feat/\"]\npath = feat.inc\n[includeIf \"hasconfig:remote.*.url:https://example.com/**\"]\npath = never.inc\n")?
+        Fs.write_text("{root}/home/work.inc", "[core]\nexcludesfile = /work-excludes\n")?
+        Fs.write_text("{root}/home/play.inc", "[core]\nexcludesfile = /play-excludes\n")?
+        Fs.write_text("{root}/home/feat.inc", "[core]\nignorecase = true\n")?
+        Fs.write_text("{root}/home/never.inc", "[core]\nexcludesfile = /never\n")?
+        let a = ignore_settings(load_all(work), work)
+        expect a.excludes_file == Some("/work-excludes".to_string()) && a.ignore_case
+        let b = ignore_settings(load_all(play), play)
+        expect b.excludes_file == Some("/play-excludes".to_string()) && !b.ignore_case
+        let alone = Places { home: Some("{root}/home"), no_system: true }
+        expect ignore_settings(load_all(alone), alone).excludes_file == Some("{root}/home/.config/git/ignore")
+        let near = test_places(root, "home/projects/app", "main")?
+        Fs.write_text("{root}/home/.gitconfig", "[includeIf \"gitdir:./projects/\"]\npath = near.inc\n[includeIf \"gitdir:one/\"]\npath = feat.inc\n")?
+        Fs.write_text("{root}/home/near.inc", "[core]\nexcludesfile = relative/ignore\n")?
+        let c = ignore_settings(load_all(near), near)
+        expect c.excludes_file == Some("{root}/home/projects/app/relative/ignore") && !c.ignore_case
+        expect ignore_settings(load_all(work), work).ignore_case
+    })?
+}
+
+test "links are followed for user config only" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        let places = test_places(root, "repo", "main")?
+        Fs.create_dirs("{root}/dotfiles")?
+        Fs.write_text("{root}/dotfiles/gitconfig", "[include]\npath = ~/.gitconfig.local\n[core]\nexcludesfile = ~/.gitignore_global\n")?
+        Fs.write_text("{root}/dotfiles/local", "[core]\nignorecase = true\n")?
+        Fs.create_link("{root}/home/.gitconfig", "../dotfiles/gitconfig")?
+        Fs.create_link("{root}/home/.gitconfig.local", "../dotfiles/local")?
+        let loaded = load_all(places)
+        let settings = ignore_settings(loaded, places)
+        expect loaded.unavailable.len == 0 && settings.ignore_case && settings.excludes_follow
+        Fs.write_text("{root}/repo/.git/config", "[include]\npath = linked.inc\n[core]\nexcludesfile = /repo-excludes\n")?
+        Fs.create_link("{root}/repo/.git/linked.inc", "../../dotfiles/local")?
+        let again = load_all(places)
+        let own = ignore_settings(again, places)
+        expect again.unavailable.len == 1 && !own.excludes_follow
+        expect own.excludes_file == Some("/repo-excludes".to_string())
+    })?
+}
+
+test "repository filters come from the repository and every include" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        let places = test_places(root, "repo", "main")?
+        Fs.write_text("{root}/home/.gitconfig", "[filter \"lfs\"]\nclean = git-lfs clean -- %f\n")?
+        Fs.write_text("{root}/repo/.git/config", "[filter \"evil\"]\nclean = /tmp/x\n[includeIf \"onbranch:never/\"]\npath = hidden\n[filter \"evil\"]\nsmudge = /tmp/y\n[filter \"meta\"]\nrequired = true\n")?
+        Fs.write_text("{root}/repo/.git/hidden", "[filter \"Hidden\"]\nprocess = /tmp/z\n")?
+        Fs.write_text("{root}/repo/.git/config.worktree", "[filter \"wt\"]\nclean = /tmp/w\n")?
+        expect filter_drivers(load_repository_every_include(places)).join(",") == "evil,Hidden,wt"
+        expect filter_drivers(load_all(places)).join(",") == "lfs,evil"
+    })?
+}

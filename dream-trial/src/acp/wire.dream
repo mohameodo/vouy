@@ -1,0 +1,185 @@
+use std.task.Channel
+use std.time.millis
+use acp.cell.Cell
+use acp.client.{Client, Reply}
+use json.tree.quoted
+
+const MOST_REQUESTS: usize = 32
+
+struct Waiting {
+    id: i64
+    slot: usize
+}
+
+struct Desk {
+    next: i64 = 1
+    closed: bool = false
+    waiting: Vec<Waiting> = []
+}
+
+pub struct Ticket {
+    id: i64
+    slot: usize
+}
+
+pub enum Begun {
+    Started(Ticket)
+    Refused { full: bool }
+}
+
+pub struct Wire {
+    out: Channel<String>
+    desk: Cell<Desk>
+    slots: Vec<Channel<Reply>>
+    notices: Cell<bool>
+}
+
+pub service Post {
+    fn put(line: str)
+    fn begin() -> Begun
+    fn finish(ticket: Ticket)
+}
+
+pub struct ToWire { wire: view Wire }
+
+impl Post for ToWire {
+    fn put(self, line: str)
+        needs Alloc, Io
+    {
+        self.wire.out.send(line.to_string()) else {}
+    }
+    fn begin(self) -> Begun
+        needs Alloc, Io
+    {
+        let begun = self.wire.desk.with(|mut d| {
+            if d.closed { return Refused { full: false } }
+            var slot = 0usize
+            while slot < MOST_REQUESTS && d.waiting.iter().any(|w| w.slot == slot) { slot += 1 }
+            if slot == MOST_REQUESTS { return Refused { full: true } }
+            let id = d.next
+            d.next += 1
+            d.waiting.push(Waiting { id, slot })
+            Started(Ticket { id, slot })
+        })
+        if begun is Started(ticket) { while self.wire.slots[ticket.slot].receive_now() is Some(_) {} }
+        begun
+    }
+    fn finish(self, ticket: Ticket)
+        needs Alloc, Io
+    {
+        self.wire.desk.with(|mut d| {
+            if d.waiting.iter().position(|w| w.id == ticket.id) is Some(at) { d.waiting.remove(at) }
+        })
+        while self.wire.slots[ticket.slot].receive_now() is Some(_) {}
+    }
+}
+
+pub fn respond_text(id: str, result: str) -> String
+    needs Alloc
+{
+    "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}\}\n"
+}
+
+pub fn refuse_text(id: str, code: i64, message: str, data: str = "") -> String
+    needs Alloc
+{
+    let extra: String = if data.is_empty() { "" } else { ",\"data\":{data}" }
+    "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":{code},\"message\":{quoted(message)}{extra}\}\}\n"
+}
+
+pub fn tell(method: str, params: str)
+    needs Alloc, Post
+{
+    Post.put("\{\"jsonrpc\":\"2.0\",\"method\":{quoted(method)},\"params\":{params}\}\n")
+}
+
+impl Wire {
+    pub fn open() -> Wire
+        needs Alloc, Io
+    {
+        var slots: Vec<Channel<Reply>> = []
+        for _ in 0..MOST_REQUESTS { slots.push(Channel.new(2)) }
+        Wire { out: Channel.new(1024), desk: Cell.of(Desk {}), move slots, notices: Cell.of(false) }
+    }
+    pub fn lines(self) -> view Channel<String> { self.out }
+    pub fn show_notices(self, wanted: bool)
+        needs Io
+    {
+        self.notices.with(|mut n| n = wanted)
+    }
+    pub fn answered(self, id: i64, move reply: Reply)
+        needs Alloc, Io
+    {
+        let slot = self.desk.with(|mut d| {
+            let at = d.waiting.iter().position(|w| w.id == id)?
+            Some(d.waiting[at].slot)
+        }) else { return }
+        self.slots[slot].send(move reply) else {}
+    }
+    pub fn close(self)
+        needs Io
+    {
+        self.desk.with(|mut d| d.closed = true)
+    }
+}
+
+pub struct ToApp { wire: view Wire }
+
+impl Client for ToApp {
+    fn request(self, method: str, params: str) -> Reply
+        needs Alloc, Io, Post
+    {
+        let ticket = match Post.begin() {
+            Started(ticket) => ticket
+            Refused { full } => return if full { Reply.Full } else { Reply.Closed }
+        }
+        Post.put("\{\"jsonrpc\":\"2.0\",\"id\":{ticket.id},\"method\":{quoted(method)},\"params\":{params}\}\n")
+        let reply = self.wire.slots[ticket.slot].receive() else {
+            Post.finish(ticket)
+            tell("$/cancel_request", "\{\"requestId\":{ticket.id}\}")
+            return Reply.Cancelled
+        }
+        let copied = match reply {
+            Some(Result(text)) => Reply.Result(text.to_string())
+            Some(Error(text)) => Reply.Error(text.to_string())
+            _ => Reply.Closed
+        }
+        Post.finish(ticket)
+        move copied
+    }
+    fn notify(self, method: str, params: str)
+        needs Alloc, Post
+    {
+        tell(method, params)
+    }
+    fn update(self, session: str, update: str)
+        needs Alloc, Post
+    {
+        tell("session/update", "\{\"sessionId\":{quoted(session)},\"update\":{update}\}")
+    }
+    fn wants_notices(self) -> bool
+        needs Io
+    {
+        self.wire.notices.with(|mut n| n)
+    }
+}
+
+test "a request waits for its answer and a cancel is told" {
+    let wire = Wire.open()
+    provide Post = ToWire { wire }
+    provide Client = ToApp { wire }
+    let (reply, _) = Io.both(
+        || Client.request("a/b", "\{\}"),
+        || {
+            Io.yield()?
+            wire.answered(9, Reply.Closed)
+            wire.answered(1, Result("7".to_string()))
+        }
+    )?
+    expect reply is Result(text) && text == "7"
+    expect wire.lines().receive()?? == "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a/b\",\"params\":\{\}\}\n"
+    let ended = Io.within(millis(5)) || { Client.request("c", "\{\}") }?
+    expect wire.lines().receive()? is Some(_)
+    expect wire.lines().receive()?? == "\{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":\{\"requestId\":2\}\}\n"
+    expect ended is None || ended is Some(Cancelled)
+}

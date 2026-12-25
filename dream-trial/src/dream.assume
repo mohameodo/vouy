@@ -1,0 +1,5 @@
+mcp.post.Hub.boxes: aligned(self.at)
+mcp.post.Hub.boxes: ready(int_to_ptr(self.at), 1)
+mcp.post.Parcel.free: inside(int_to_ptr(self.at), self.len)
+mcp.post.Parcel.free: owned(int_to_ptr(self.at), self.len)
+mcp.post.Parcel.text: ready(int_to_ptr(self.at), self.len)

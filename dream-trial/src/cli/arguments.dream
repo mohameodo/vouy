@@ -1,0 +1,171 @@
+pub struct Flag {
+    pub name: str
+    pub takes_value: bool = false
+}
+
+pub enum Item {
+    Option { name: str, value: str }
+    Word(str)
+}
+
+const MOST_NAME: usize = 64
+const MOST_EDITS: usize = 2
+
+fn distance(a: str, b: str) -> Option<usize> {
+    if a.len > MOST_NAME || b.len > MOST_NAME { return None }
+    var before = [0usize; 65]
+    var now = [0usize; 65]
+    for i in 0..b.len + 1 { before[i] = i }
+    for (row, x) in a.bytes().iter().enumerate() {
+        now[0] = row + 1
+        for (column, y) in b.bytes().iter().enumerate() {
+            let swap = before[column] + (if x == y { 0 } else { 1 })
+            now[column + 1] = swap.min(before[column + 1] + 1).min(now[column] + 1)
+        }
+        before = now
+    }
+    Some(before[b.len])
+}
+
+pub fn closest(word: str, names: [str]) -> Option<str> {
+    var best: Option<str> = None
+    var least = MOST_EDITS + 1
+    for name in names {
+        let far = distance(word, name) else { continue }
+        if far < least {
+            least = far
+            best = Some(name)
+        }
+    }
+    best
+}
+
+fn is_unseen(code: u32) -> bool {
+    if code >= 0x80 && code <= 0x9f || code == 0x061c || code == 0xfeff { return true }
+    if code >= 0x200b && code <= 0x200f || code >= 0x2028 && code <= 0x202e || code >= 0x2060 && code <= 0x206f { return true }
+    code >= 0xe0000 && code <= 0xe007f || code >= 0xe0100 && code <= 0xe01ef
+}
+
+pub fn shown(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for c in text.chars() {
+        let code = c as u32
+        if code < 0x20 || code == 0x7f { out.push_str("\\x{code:02x}") } else if is_unseen(code) { out.push_str("\\u\{{code:04x}\}") } else { out.push(c) }
+    }
+    out
+}
+
+pub struct Reader {
+    words: [str]
+    flags: [Flag]
+    dashes_are_words: bool = false
+    at: usize = 0
+    is_over: bool = false
+}
+
+impl Reader {
+    fn find(self, name: str) -> Option<Flag> {
+        for flag in self.flags { if flag.name == name { return Some(flag) } }
+        None
+    }
+    pub fn next(mut self) -> Option<Item>
+        needs Alloc
+        fails String
+    {
+        while self.at < self.words.len {
+            let word = self.words[self.at]
+            self.at += 1
+            if self.is_over { return Some(Item.Word(word)) }
+            if word == "--" { self.is_over = true; continue }
+            if word.len < 2 || word.bytes()[0] != b'-' { return Some(Item.Word(word)) }
+            if self.dashes_are_words && word.bytes()[1] != b'-' && self.find(word) is None { return Some(Item.Word(word)) }
+            let cut = if word.starts_with("--") { word.find("=") } else { None }
+            let name = if cut is Some(end) { word[..end] } else { word }
+            let flag = self.find(name) else {
+                var names: Vec<str> = []
+                for known in self.flags { names.push(known.name) }
+                let hint: String = if closest(name, names) is Some(near) { " (did you mean {near}?)" } else { "" }
+                fail "unknown flag {shown(name)}{hint}"
+            }
+            if !flag.takes_value {
+                if cut is Some(_) { fail "{name} doesn't take a value" }
+                return Some(Item.Option { name: flag.name, value: "" })
+            }
+            if cut is Some(end) { return Some(Item.Option { name: flag.name, value: word[end + 1..] }) }
+            if self.at >= self.words.len { fail "{name} needs a value" }
+            let value = self.words[self.at]
+            self.at += 1
+            return Some(Item.Option { name: flag.name, value })
+        }
+        None
+    }
+}
+
+pub fn has_flag(words: [str], flags: [Flag], name: str, dashes_are_words: bool = false) -> bool
+    needs Alloc
+{
+    var reader = Reader { words, flags, dashes_are_words }
+    while true {
+        match try reader.next() {
+            Ok(Some(Item.Option { name: found, .. })) => if found == name { return true }
+            Ok(Some(Item.Word(_))) => {}
+            Ok(None) => return false
+            Err(_) => {}
+        }
+    }
+    false
+}
+
+pub fn asks_help(words: [str]) -> bool {
+    for word in words {
+        if word == "--" { return false }
+        if word == "--help" || word == "-h" { return true }
+    }
+    false
+}
+
+const SOME: [Flag] = [Flag { name: "--model", takes_value: true }, Flag { name: "--fast" }, Flag { name: "--provider", takes_value: true }]
+
+fn told(words: [str]) -> String
+    needs Alloc
+{
+    var reader = Reader { words, flags: SOME }
+    var out: String = ""
+    while true {
+        match try reader.next() {
+            Ok(Some(Item.Option { name, value })) => out.push_str("[{name}={value}]")
+            Ok(Some(Item.Word(word))) => out.push_str("<{word}>")
+            Ok(None) => break
+            Err(problem) => return problem
+        }
+    }
+    out
+}
+
+test "flags take the next word or the text after the equals sign" {
+    expect told(["--model", "-x", "hi", "--fast"]) == "[--model=-x]<hi>[--fast=]"
+    expect told(["--model=a=b", "--", "--fast", "-"]) == "[--model=a=b]<--fast><->"
+    expect told(["-", ""]) == "<-><>"
+}
+
+test "wrong flags say what is wrong" {
+    expect told(["--provder", "x"]) == "unknown flag --provder (did you mean --provider?)"
+    expect told(["--zzzzzz"]) == "unknown flag --zzzzzz"
+    expect told(["--fast=1"]) == "--fast doesn't take a value"
+    expect told(["--model"]) == "--model needs a value"
+    expect told(["-x"]) == "unknown flag -x"
+}
+
+test "a word is compared with a limit of two edits" {
+    expect distance("kitten", "sitting") == Some(3)
+    expect closest("modle", ["mode", "model", "modules", "theme"]) == Some("mode")
+    expect closest("colour", ["theme"]) is None
+}
+
+test "control and unseen characters show as escapes" {
+    expect shown("a\u{1b}[0m\nb\u{7f}") == "a\\x1b[0m\\x0ab\\x7f"
+    expect shown("x\u{9b}\u{202e}\u{200b}\u{feff}y") == "x\\u\{009b\}\\u\{202e\}\\u\{200b\}\\u\{feff\}y"
+    expect shown("caf\u{e9} \u{4f60}") == "caf\u{e9} \u{4f60}"
+}

@@ -1,0 +1,153 @@
+use acp.cell.Cell
+use acp.client.{Client, Reply}
+use acp.host_tools.HostTool
+use acp.review.Reviews
+use acp.servers.question_words
+use agent.hooking.Hooks
+use agent.model.{Admission, Bench, Gate}
+use hooks.moments.ToolMoment
+use core.conversation.ToolCall
+use core.toolkit.{Need, ToolFace}
+use json.tree.Tree
+use permissions.ask.{Answer, Held, Question, Reason, ask_params, label, denied_text, explain, held_text, read_answer}
+use permissions.decide.{Case, HookWish, Policy, Verdict, decide, with_command}
+use permissions.levels.{Level, builtin_level, host_level, read_approval}
+use permissions.rules.{Grant, Mode, remember}
+use process.desk.Shells
+use std.task.Cancelled
+use tools.shell.shell.{runs_plain, shell_path}
+
+pub struct Doorman {
+    pub session: str
+    pub workspace: str
+    pub home: str
+    pub guarded: view Vec<String>
+    pub host: view Vec<HostTool>
+}
+
+pub service Grants {
+    fn policy() -> Policy
+        needs Alloc
+    fn keep(grants: [Grant])
+}
+
+struct Remembered { policy: view Cell<Policy> }
+
+impl Grants for Remembered {
+    fn policy(self) -> Policy
+        needs Alloc, Io
+    {
+        self.policy.look(|p| p.clone())
+    }
+    fn keep(self, grants: [Grant])
+        needs Alloc, Io
+    {
+        self.policy.with(|mut p| remember(mut p.grants, grants))
+    }
+}
+
+pub fn doorman_memory(policy: view Cell<Policy>) -> Remembered from policy { Remembered { policy } }
+
+fn level_for(host: [HostTool], call: ToolCall) -> Level
+    needs Alloc
+{
+    for tool in host {
+        if tool.name == call.name {
+            if tool.approval is None { return Level.Free }
+            let approval = read_approval(tool.approval.clone().or(Tree.Nothing)) else { return Level.Review }
+            return host_level(Some(move approval), call.arguments)
+        }
+    }
+    builtin_level(call.name)
+}
+
+fn refuse(move text: String) -> Admission { Refuse { move text, feedback: None, retry: false } }
+
+fn admitted(call: ToolCall, move command: Option<String>) -> Admission
+    needs Alloc
+{
+    let exact = command else { return Run { arguments: call.arguments.clone() } }
+    let arguments = with_command(call.arguments, exact) else { return refuse(denied_text(call.name, Policy)) }
+    Run { move arguments }
+}
+
+fn question_title(tool: str, need: Need) -> String
+    needs Alloc
+{
+    if need is WriteFile { .. } { "file_mutation" } else { label(tool, need) }
+}
+
+impl Gate for Doorman {
+    fn admit(self, call: ToolCall, need: Need, wish: HookWish, moment: ToolMoment) -> Admission
+        needs Alloc, Bench, Client, Env, Fs, Io, Net, Grants, Hooks, Reviews, Shells
+        fails Cancelled
+    {
+        let policy = Grants.policy()
+        let is_shell = call.name == "shell" && need is RunCommand { .. }
+        let clean = is_shell && runs_plain(call.arguments)
+        let case = Case {
+            tool: call.name.clone(),
+            need: need.clone(),
+            arguments: call.arguments.clone(),
+            level: level_for(self.host, call),
+            workspace: self.workspace.to_string(),
+            home: self.home.to_string(),
+            guarded: self.guarded.clone(),
+            background: is_shell && !(clean && policy.mode == Mode.Auto),
+            names_clear: clean,
+            hook: wish.clone()
+        }
+        let (grants, why): (Vec<Grant>, Option<String>) = match move decide(case, policy) {
+            Allow { command } => return admitted(call, command.clone())
+            Deny { reason } => return refuse(denied_text(call.name, reason))
+            Ask { grants } => (move grants, None)
+            Review { grants } => {
+                let schema: String = if Bench.face(call.name) is Some(face) { face.schema.clone() } else { "" }
+                let shell: String = if is_shell { shell_path(call.arguments) } else { "" }
+                Reviews.judge(call, need, shell, !clean, schema)?
+                match Reviews.outcome() {
+                    Cleared { .. } => return admitted(call, None)
+                    Stopped(held) => {
+                        if !policy.can_ask || !held.is_unavailable() {
+                            let why = match held { Caution { .. } => "review_caution", Incomplete => "review_evidence_incomplete", _ => "review_unavailable" }
+                            let again = why != "review_unavailable" && Hooks.retry(moment, why)?
+                            return Refuse { text: held_text(call.name, held), feedback: None, retry: again }
+                        }
+                        (move grants, Some(explain(held)))
+                    }
+                }
+            }
+        }
+        let kind: String = if Bench.face(call.name) is Some(face) { face.kind.clone() } else { "other" }
+        let words = label(call.name, need)
+        match Hooks.permission(moment, words)? {
+            Ask => {}
+            Allow => return admitted(call, None)
+            Deny(why) => return Refuse { text: denied_text(call.name, User), feedback: Some("A hook denied this request: {why}"), retry: false }
+            Stopped(why) => return Refuse { text: denied_text(call.name, User), feedback: Some("Request stopped: {why}"), retry: false }
+        }
+        let card = Bench.card(call.id, call.name, call.arguments)
+        let question = Question {
+            session_id: self.session.to_string(),
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            title: if card.server.is_empty() { question_title(call.name, need) } else { question_words(card.server, card.tool) },
+            move kind,
+            arguments: call.arguments.clone(),
+            explanation: move why
+        }
+        let answer = match Client.request("session/request_permission", ask_params(question)) {
+            Result(text) => read_answer(text)
+            Closed => fail Cancelled {}
+            _ => Answer.Reject
+        }
+        match answer {
+            Once => admitted(call, None)
+            Session => {
+                Grants.keep(grants)
+                admitted(call, None)
+            }
+            Cancelled | Reject => refuse(denied_text(call.name, User))
+        }
+    }
+}

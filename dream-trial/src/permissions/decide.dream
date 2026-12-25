@@ -1,0 +1,531 @@
+use core.toolkit.Need
+use json.tree.{Member, Tree}
+use permissions.ask.Reason
+use permissions.gitsafe.{SafeGit, safe_git}
+use permissions.levels.Level
+use permissions.paths.{drafts, is_absent, is_folder, is_guarded, is_inside, is_sensitive, resolved, shown_path}
+use permissions.planner.{hardened, plan}
+use permissions.reversible.is_reversible
+use permissions.rules.{Action, Grant, Mode, Rule, domain_of, granted, hides, path_grants, rule, rule_among, rule_for, server_hides, server_rule}
+use permissions.strict.strict_tree
+use std.checksum.sha256
+use std.os.FakeEnv
+use std.path.{is_absolute, parent}
+
+@derive(Clone, Debug, Eq)
+pub enum HookWish {
+    Silent
+    Allow
+    Ask
+}
+
+@derive(Clone, Debug)
+pub struct Case {
+    pub tool: String
+    pub need: Need
+    pub arguments: String
+    pub level: Level
+    pub background: bool = false
+    pub workspace: String
+    pub home: String
+    pub guarded: Vec<String> = []
+    pub name: Option<String> = None
+    pub folders: Vec<String> = []
+    pub hook: HookWish = HookWish.Silent
+    pub names_clear: bool = false
+}
+
+@derive(Clone, Debug)
+pub struct Policy {
+    pub mode: Mode = Mode.Auto
+    pub rules: Vec<Rule> = []
+    pub grants: Vec<Grant> = []
+    pub can_ask: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Verdict {
+    Allow { command: Option<String> }
+    Ask { grants: Vec<Grant> }
+    Review { grants: Vec<Grant> }
+    Deny { reason: Reason }
+}
+
+struct Told {
+    denied: bool = false
+    asked: bool = false
+    open: bool = false
+}
+
+impl Told {
+    fn hear(mut self, action: Option<Action>, has_grant: bool) {
+        match action {
+            Some(Deny) => self.denied = true
+            Some(Ask) => if !has_grant { self.asked = true }
+            Some(Allow) => {}
+            None => if !has_grant { self.open = true }
+        }
+    }
+}
+
+fn yes() -> Verdict { Verdict.Allow { command: None } }
+
+fn no(reason: Reason) -> Verdict { Verdict.Deny { reason } }
+
+fn asking(policy: Policy, move grants: Vec<Grant>) -> Verdict {
+    if policy.can_ask { Verdict.Ask { move grants } } else { no(NobodyToAsk) }
+}
+
+fn one(permission: str, pattern: str) -> Vec<Grant>
+    needs Alloc
+{
+    [Grant { permission: permission.to_string(), pattern: pattern.to_string() }]
+}
+
+fn kept(grants: [Grant]) -> Vec<Grant>
+    needs Alloc
+{
+    var all: Vec<Grant> = []
+    for g in grants { all.push(g.clone()) }
+    all
+}
+
+fn settled(case: Case, policy: Policy, told: Told, grants: [Grant]) -> Option<Verdict>
+    needs Alloc
+{
+    if told.denied { return Some(no(Policy)) }
+    if told.asked || case.hook == HookWish.Ask { return Some(asking(policy, kept(grants))) }
+    if !told.open || case.hook == HookWish.Allow { return Some(yes()) }
+    None
+}
+
+fn by_level(case: Case, policy: Policy, move grants: Vec<Grant>) -> Verdict {
+    match case.level {
+        Free => yes()
+        AskOnly => if policy.mode == Mode.Auto { yes() } else { asking(policy, move grants) }
+        Review => if policy.mode == Mode.Auto { Verdict.Review { move grants } } else { asking(policy, move grants) }
+    }
+}
+
+pub fn hidden(tool: str, name: Option<str>, policy: Policy) -> bool
+    needs Alloc
+{
+    if policy.mode == Mode.Full { return false }
+    if name is Some(permission) { return server_hides(policy.rules, tool, permission) }
+    hides(policy.rules, tool)
+}
+
+fn server_name(case: Case) -> Option<str> {
+    if case.name is Some(name) { return Some(name.as_str()) }
+    if case.need is Named { tool, detail: _ } && tool.starts_with("mcp_") && tool != "mcp_select_tool" { return Some(tool.as_str()) }
+    if case.tool.starts_with("mcp_") && case.tool != "mcp_select_tool" { return Some(case.tool.as_str()) }
+    None
+}
+
+fn is_plain_run(arguments: str) -> bool
+    needs Alloc
+{
+    let tree = strict_tree(arguments) else { return false }
+    if !tree.is_object() { return false }
+    for name in ["shell", "tty", "reload"] {
+        if tree.get(name) is Some(value) && !value.is_nothing() && value.truth() != Some(false) && value.text() != Some("") { return false }
+    }
+    true
+}
+
+fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdict
+    needs Alloc, Fs, Env
+{
+    if command.contains("\0") { return no(Unreadable) }
+    let grants = one("bash", command)
+    var told = Told {}
+    let plain = is_plain_run(case.arguments)
+    let has_grant = plain && granted(policy.grants, "shell", command)
+    told.hear(rule_for(policy.rules, "shell", command), has_grant)
+    if case.tool != "shell" && rule_for(policy.rules, case.tool, command) is Some(action) && action != Action.Allow { told.hear(Some(action), has_grant) }
+    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if plain && !case.background && is_absolute(folder) {
+        let git: Option<SafeGit> = if command.contains("git") { match try safe_git(folder, case.home) {
+            Ok(safe) => Some(move safe)
+            Err(_) => None
+        } } else { None }
+        match try plan(command, false, git) {
+            Ok(stages) => return Verdict.Allow { command: Some(hardened(stages, git)) }
+            Err(UnsafeGit) => if policy.mode == Mode.Auto { return no(UnsafeGit) }
+            Err(_) => {}
+        }
+    }
+    if policy.mode != Mode.Auto { return asking(policy, move grants) }
+    if plain && case.names_clear && is_reversible(command, case.background) { return yes() }
+    Verdict.Review { move grants }
+}
+
+fn judge_read(case: Case, policy: Policy, path: str) -> Verdict
+    needs Alloc, Fs
+{
+    let root = resolved(case.workspace).or(case.workspace.clone())
+    let full = resolved(path).or(path.to_string())
+    var told = Told {}
+    told.hear(rule_among(policy.rules, case.tool, shown_path(root, full), Some(full)), granted(policy.grants, case.tool, full))
+    if full != path && rule_among(policy.rules, case.tool, shown_path(root, path), Some(path)) is Some(action) && action != Action.Allow { told.hear(Some(action), granted(policy.grants, case.tool, full)) }
+    let inside = is_inside(root, full)
+    let folder = if inside { root.as_str() } else if is_folder(full) { full.as_str() } else { parent(full) else { full.as_str() } }
+    let grants = path_grants(case.tool, inside, folder)
+    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    by_level(case, policy, move grants)
+}
+
+fn judge_write(case: Case, policy: Policy, path: str) -> Verdict
+    needs Alloc, Fs
+{
+    let root = resolved(case.workspace).or(case.workspace.clone())
+    let full = resolved(path) else { return no(Unreadable) }
+    var told = Told {}
+    let all = drafts(full)
+    for draft in all { told.hear(rule_among(policy.rules, case.tool, shown_path(root, draft), Some(draft)), granted(policy.grants, case.tool, draft)) }
+    if full != path && rule_among(policy.rules, case.tool, shown_path(root, path), Some(path)) == Some(Action.Deny) { told.denied = true }
+    let inside = is_inside(root, full)
+    let folder = if inside { root.as_str() } else { all[all.len - 1].as_str() }
+    let grants = path_grants(case.tool, inside, folder)
+    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if policy.mode != Mode.Auto { return asking(policy, move grants) }
+    var reachable = inside || is_absent(full)
+    for f in case.folders { if resolved(f) is Some(more) && is_inside(more, full) { reachable = true } }
+    if reachable && !is_sensitive(full) { return yes() }
+    Verdict.Review { move grants }
+}
+
+fn judge_fetch(case: Case, policy: Policy, url: str) -> Verdict
+    needs Alloc
+{
+    let domain = domain_of(url) else { return no(Unreadable) }
+    let grants = one("web_fetch", domain)
+    var told = Told {}
+    told.hear(rule_for(policy.rules, "web_fetch", domain), granted(policy.grants, "web_fetch", domain))
+    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    by_level(case, policy, move grants)
+}
+
+fn judge_server(case: Case, policy: Policy, name: str) -> Verdict
+    needs Alloc
+{
+    let grants = one(case.tool, name)
+    var told = Told {}
+    let has_grant = policy.grants.contains(grants[0])
+    told.hear(server_rule(policy.rules, case.tool, name), has_grant)
+    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if policy.mode == Mode.Auto { Verdict.Review { move grants } } else { asking(policy, move grants) }
+}
+
+fn digest(text: str) -> String
+    needs Alloc
+{
+    var out = String.new()
+    for b in sha256(text.bytes()) { out.push_str("{b:02x}") }
+    out
+}
+
+fn judge_named(case: Case, policy: Policy) -> Verdict
+    needs Alloc
+{
+    let target: String = if case.level == Level.Review { "{case.tool}#{digest(case.arguments)}" } else { case.tool.clone() }
+    let grants = one(case.tool, target)
+    var told = Told {}
+    var action = rule_for(policy.rules, case.tool, target)
+    if action is None { action = rule_for(policy.rules, case.tool, case.tool) }
+    let has_grant = policy.grants.contains(grants[0])
+    told.hear(action, has_grant)
+    if case.need is Named { tool: named, detail } {
+        if named == "mcp_select_tool" && server_hides(policy.rules, detail, detail) { return no(Policy) }
+        if rule_for(policy.rules, named, detail) is Some(more) && more != Action.Allow { told.hear(Some(more), has_grant) }
+    }
+    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    by_level(case, policy, move grants)
+}
+
+fn judge_terminal(case: Case, policy: Policy) -> Verdict
+    needs Alloc
+{
+    let tree = strict_tree(case.arguments) else { return no(Unreadable) }
+    let action = tree.text_at("action") else { return no(Unreadable) }
+    if action != "interact" && action != "stop" { return no(Unreadable) }
+    let grants = one("terminal", "shell")
+    var told = Told {}
+    let has_grant = policy.grants.contains(grants[0])
+    told.hear(rule_for(policy.rules, "terminal", "shell"), has_grant)
+    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if policy.mode != Mode.Auto { return asking(policy, move grants) }
+    let typed = tree.get("chars")
+    let looks = action == "interact" && (typed is None || typed is Some(t) && (t.is_nothing() || t.text() == Some("")))
+    if looks { yes() } else { Verdict.Review { move grants } }
+}
+
+pub fn decide(case: Case, policy: Policy) -> Verdict
+    needs Alloc, Fs, Env
+{
+    let server = server_name(case)
+    if hidden(case.tool, server, policy) { return no(Policy) }
+    if case.need is WriteFile { path } {
+        if is_guarded(case.guarded, path) || resolved(path) is Some(real) && is_guarded(case.guarded, real) { return no(Guarded) }
+    }
+    if case.need is Fetch { url } && domain_of(url) is None { return no(Unreadable) }
+    if case.need is Nothing && (case.tool == "write_file" || case.tool == "edit_file" || case.tool == "install_skill") { return no(Unreadable) }
+    if policy.mode == Mode.Full && case.hook != HookWish.Ask { return yes() }
+    if server is Some(name) { return judge_server(case, policy, name) }
+    match case.need {
+        RunCommand { command, folder } => judge_command(case, policy, command, folder)
+        ReadFile { path } => judge_read(case, policy, path)
+        WriteFile { path } => judge_write(case, policy, path)
+        Fetch { url } => judge_fetch(case, policy, url)
+        Named { tool: _, detail: _ } => judge_named(case, policy)
+        Nothing => if case.tool == "shell" || case.tool == "monitor" { judge_terminal(case, policy) } else { judge_named(case, policy) }
+    }
+}
+
+pub fn with_command(arguments: str, command: str) -> Option<String>
+    needs Alloc
+{
+    let tree = strict_tree(arguments) else { return None }
+    if !tree.is_object() { return None }
+    var members: Vec<Member> = []
+    for m in tree.members() { if m.name != "command" && m.name != "cmd" { members.push(m.clone()) } }
+    members.push(Member { name: "command".to_string(), value: Tree.Text(command.to_string()) })
+    Some(Tree.Members(move members).compact())
+}
+
+fn call(tool: str, need: Need, level: Level, arguments: str) -> Case
+    needs Alloc
+{
+    Case { tool: tool.to_string(), need: need.clone(), arguments: arguments.to_string(), level: level.clone(), workspace: "/none/w", home: "/none/h" }
+}
+
+fn run_case(command: str) -> Case
+    needs Alloc
+{
+    var case = call("shell", Need.RunCommand { command: command.to_string(), folder: "/none/w" }, Review, "\{\"action\":\"run\"\}")
+    case.names_clear = true
+    case
+}
+
+fn policy_of(mode: Mode, rows: [(str, str, Action)]) -> Policy
+    needs Alloc
+{
+    var rules: Vec<Rule> = []
+    for (permission, pattern, action) in rows { rules.push(rule(permission, pattern, action)) }
+    Policy { mode: mode.clone(), move rules, can_ask: true }
+}
+
+test "commands in each mode" {
+    provide Env = FakeEnv { entries: [] }
+    let read = run_case("ls src | wc -l")
+    let build = run_case("mkdir -p out")
+    let danger = run_case("rm -rf /tmp/x")
+    for mode in [Mode.Auto, Mode.Ask] {
+        expect decide(read, policy_of(mode, [])) is Allow { command: Some(line) } && line.starts_with("/usr/bin/env -i PATH=/usr/bin:/bin ")
+    }
+    expect decide(read, policy_of(Full, [])) == Verdict.Allow { command: None }
+    expect decide(danger, policy_of(Full, [])) == Verdict.Allow { command: None }
+    expect decide(danger, policy_of(Auto, [])) == Verdict.Review { grants: one("bash", "rm -rf /tmp/x") }
+    expect decide(danger, policy_of(Ask, [])) == Verdict.Ask { grants: one("bash", "rm -rf /tmp/x") }
+    expect decide(build, policy_of(Ask, [])) is Ask { grants: _ }
+    var alone = policy_of(Ask, [])
+    alone.can_ask = false
+    expect decide(danger, alone) == no(NobodyToAsk)
+    alone.mode = Mode.Auto
+    expect decide(danger, alone) is Review { grants: _ }
+}
+
+test "rules and grants for commands" {
+    provide Env = FakeEnv { entries: [] }
+    let push = run_case("git push origin main")
+    let rows: Vec<(str, str, Action)> = [("bash", "git *", Allow), ("bash", "git push *", Deny)]
+    expect decide(push, policy_of(Auto, rows)) == no(Policy) && decide(push, policy_of(Full, rows)) == yes()
+    expect decide(run_case("git commit -m x"), policy_of(Ask, rows)) == yes()
+    expect decide(run_case("git commit -m x && rm -rf y"), policy_of(Auto, rows)) is Review { grants: _ }
+    expect decide(run_case("make"), policy_of(Auto, [("bash", "make", Ask)])) is Ask { grants: _ }
+    expect decide(run_case("ls"), policy_of(Auto, [("*", "*", Deny)])) == no(Policy)
+    var policy = policy_of(Ask, [])
+    policy.grants = one("bash", "make test")
+    expect decide(run_case("make test"), policy) == yes() && decide(run_case("make test2"), policy) is Ask { grants: _ }
+    var other = run_case("make test")
+    other.arguments = "\{\"action\":\"run\",\"reload\":true\}"
+    expect decide(other, policy) is Ask { grants: _ }
+    policy = policy_of(Auto, [("bash", "make test", Ask)])
+    policy.grants = one("bash", "make test")
+    expect decide(run_case("make test"), policy) == yes()
+}
+
+test "a command runs alone in auto mode only when its words are known" {
+    provide Env = FakeEnv { entries: [] }
+    var case = run_case("npm test")
+    let policy = policy_of(Auto, [])
+    expect is_reversible("npm test", false) && decide(case, policy) == yes()
+    case.names_clear = false
+    expect decide(case, policy) is Review { grants: _ }
+    var odd = run_case("ls")
+    odd.arguments = "\{\"action\":\"run\",\"shell\":\"/tmp/evil\"\}"
+    expect decide(odd, policy) is Review { grants: _ }
+    odd.arguments = "\{\"action\":\"run\",\"tty\":true\}"
+    expect decide(odd, policy) is Review { grants: _ }
+    odd.arguments = "\{\"action\":\"run\",\"tty\":false\}"
+    expect decide(odd, policy) is Allow { command: Some(_) }
+    odd.background = true
+    expect decide(odd, policy) is Review { grants: _ }
+    expect decide(run_case("git status"), policy) == no(UnsafeGit)
+    expect decide(run_case("git status"), policy_of(Ask, [])) is Ask { grants: _ }
+}
+
+test "hooks" {
+    provide Env = FakeEnv { entries: [] }
+    var case = run_case("make")
+    case.hook = HookWish.Ask
+    expect decide(case, policy_of(Full, [])) is Ask { grants: _ }
+    case.hook = HookWish.Allow
+    expect decide(case, policy_of(Auto, [])) == yes()
+    expect decide(case, policy_of(Auto, [("bash", "make", Ask)])) is Ask { grants: _ }
+    expect decide(case, policy_of(Auto, [("bash", "make", Deny)])) == no(Policy)
+}
+
+test "typing into a running command" {
+    provide Env = FakeEnv { entries: [] }
+    let policy = policy_of(Auto, [])
+    expect decide(call("shell", Need.Nothing, Review, r#"{"action":"interact","session_id":"shell-1"}"#), policy) == yes()
+    expect decide(call("shell", Need.Nothing, Review, r#"{"action":"interact","chars":"ls\n"}"#), policy) is Review { grants: _ }
+    expect decide(call("shell", Need.Nothing, Review, r#"{"action":"interact","chars":["ls"]}"#), policy) is Review { grants: _ }
+    expect decide(call("shell", Need.Nothing, Review, r#"{"action":"stop"}"#), policy) is Review { grants: _ }
+    expect decide(call("shell", Need.Nothing, Review, r#"{"action":"interact"}"#), policy_of(Ask, [])) is Ask { grants: _ }
+    expect decide(call("shell", Need.Nothing, Review, r#"{"action":"run","command":"x"}"#), policy) == no(Unreadable)
+    expect decide(call("shell", Need.Nothing, Review, "\{"), policy) == no(Unreadable)
+    expect decide(call("shell", Need.Nothing, Review, r#"{"action":"interact"}"#), policy_of(Auto, [("terminal", "shell", Deny)])) == no(Policy)
+}
+
+test "web, host and server tools" {
+    provide Env = FakeEnv { entries: [] }
+    let page = call("web_fetch", Need.Fetch { url: "https://example.com/a" }, Free, "\{\}")
+    expect decide(page, policy_of(Ask, [])) == yes()
+    expect decide(page, policy_of(Auto, [("web_fetch", "domain:example.com", Deny)])) == no(Policy)
+    expect decide(page, policy_of(Auto, [("web_fetch", "*", Ask)])) == Verdict.Ask { grants: one("web_fetch", "domain:example.com") }
+    expect decide(call("web_fetch", Need.Fetch { url: "ftp://x" }, Free, "\{\}"), policy_of(Full, [])) == no(Unreadable)
+    let click = call("computer_use", Need.Nothing, AskOnly, r#"{"action":"click"}"#)
+    expect decide(click, policy_of(Auto, [])) == yes() && decide(click, policy_of(Ask, [])) == Verdict.Ask { grants: one("computer_use", "computer_use") }
+    let start = call("bg_task", Need.Nothing, Review, r#"{"action":"start","command":"a"}"#)
+    let review = decide(start, policy_of(Auto, []))
+    expect review is Review { grants } && grants[0].pattern.len == "bg_task#".len + 64
+    var policy = policy_of(Ask, [])
+    if review is Review { grants } { policy.grants = grants.clone() }
+    expect decide(start, policy) == yes()
+    expect decide(call("bg_task", Need.Nothing, Review, r#"{"action":"start","command":"b"}"#), policy) is Ask { grants: _ }
+    expect decide(start, policy_of(Auto, [("bg_task", "*", Deny)])) == no(Policy) && decide(start, policy_of(Auto, [("bg_task", "bg_task", Ask)])) is Ask { grants: _ }
+    var tool = call("mcp_files_read_0123456789abcdef", Need.Named { tool: "mcp_files_read", detail: "x" }, Free, "\{\}")
+    expect decide(tool, policy_of(Auto, [])) is Review { grants: _ } && decide(tool, policy_of(Full, [])) == yes()
+    expect decide(tool, policy_of(Auto, [("mcp_files_*", "*", Allow)])) == yes() && decide(tool, policy_of(Auto, [("mcp_files_read", "*", Allow)])) is Ask { grants: _ }
+    policy = policy_of(Ask, [])
+    policy.grants = one("mcp_files_read_0123456789abcdef", "mcp_files_read")
+    expect decide(tool, policy) == yes()
+    tool.need = Need.Nothing
+    tool.name = Some("mcp_files_write")
+    expect decide(tool, policy) is Ask { grants: _ }
+    expect decide(call("write_file", Need.Nothing, Review, "\{\}"), policy_of(Full, [])) == no(Unreadable)
+    expect decide(call("update_plan", Need.Nothing, Free, "\{\}"), policy_of(Ask, [])) == yes()
+}
+
+test "opening tools and skills" {
+    provide Env = FakeEnv { entries: [] }
+    let open = call("toolbox", Need.Named { tool: "mcp_select_tool", detail: "mcp_files_write" }, Free, "\{\}")
+    expect decide(open, policy_of(Ask, [])) == yes() && decide(open, policy_of(Auto, [("mcp_files_*", "*", Deny)])) == no(Policy)
+    let skill = call("toolbox", Need.Named { tool: "skill", detail: "deploy" }, Free, "\{\}")
+    expect decide(skill, policy_of(Auto, [("skill", "deploy", Deny)])) == no(Policy) && decide(skill, policy_of(Auto, [("skill", "other", Deny)])) == yes()
+}
+
+test "files" {
+    provide Env = FakeEnv { entries: [] }
+    Fs.with_temporary_dir(|made| {
+        let top = Fs.real_path(made)?
+        let work: String = "{top}/work"
+        Fs.create_dirs("{work}/src")?
+        Fs.create_dirs("{work}/.git/hooks")?
+        Fs.create_dirs("{top}/out")?
+        Fs.write_text("{top}/out/old", "x")?
+        Fs.write_text("{work}/src/a", "x")?
+        Fs.create_link("{work}/link", "{top}/out")?
+        let write = |path: str| {
+            var case = call("edit_file", Need.WriteFile { path: "{top}/{path}" }, Review, "\{\}")
+            case.workspace = work.clone()
+            case.guarded = ["{top}/out/Trust.json".to_string(), "{work}/control".to_string()]
+            case
+        }
+        let auto = policy_of(Auto, [])
+        let ask = policy_of(Ask, [])
+        expect decide(write("work/src/a"), auto) == yes() && decide(write("work/new/deep/a"), auto) == yes() && decide(write("out/new"), auto) == yes()
+        expect decide(write("out/old"), auto) is Review { grants } && grants == path_grants("edit_file", false, "{top}/out")
+        expect decide(write("work/link/old"), auto) is Review { grants: _ }
+        expect decide(write("work/.git/hooks/pre-commit"), auto) is Review { grants: _ }
+        expect decide(write("work/src/a"), ask) is Ask { grants } && grants == path_grants("edit_file", true, work)
+        for mode in [Mode.Auto, Mode.Ask, Mode.Full] {
+            let policy = policy_of(mode, [("*", "*", Allow)])
+            expect decide(write("out/trust.json"), policy) == no(Guarded)
+            expect decide(write("work/link/trust.json"), policy) == no(Guarded)
+            expect decide(write("work/control/run"), policy) == no(Guarded)
+        }
+        expect decide(write("work/src/a"), policy_of(Auto, [("edit", "src/**", Deny)])) == no(Policy)
+        expect decide(write("work/src/a"), policy_of(Auto, [("edit", "{work}/src/**", Deny)])) == no(Policy)
+        expect decide(write("work/src/a"), policy_of(Auto, [("edit", "src/**", Ask)])) is Ask { grants: _ }
+        expect decide(write("work/src/a"), policy_of(Ask, [("edit", "src/**", Allow)])) == yes()
+        expect decide(write("work/src/a"), policy_of(Ask, [("edit", "src/a", Allow)])) is Ask { grants: _ }
+        expect decide(write("work/new/a"), policy_of(Ask, [("edit", "new/a", Allow)])) is Ask { grants: _ }
+        var kept = policy_of(Ask, [("edit", "src/**", Ask)])
+        kept.grants = path_grants("write_file", true, work)
+        expect decide(write("work/src/a"), kept) == yes() && decide(write("out/new"), kept) is Ask { grants: _ }
+        var more = write("out/old")
+        more.folders = ["{top}/out".to_string()]
+        expect decide(more, auto) == yes()
+
+        let read = |path: str| {
+            var case = call("read_file", Need.ReadFile { path: "{top}/{path}" }, Free, "\{\}")
+            case.workspace = work.clone()
+            case
+        }
+        expect decide(read("work/src/a"), ask) == yes() && decide(read("out/old"), ask) == yes()
+        expect decide(read("work/link/old"), policy_of(Full, [("read", "{top}/out/**", Deny)])) == yes()
+        expect decide(read("work/link/old"), policy_of(Auto, [("read", "{top}/out/**", Deny)])) == no(Policy)
+        expect decide(read("work/link/old"), policy_of(Auto, [("read", "link/**", Deny)])) == no(Policy)
+        expect decide(read("out/old"), policy_of(Auto, [("read", "*", Ask)])) is Ask { grants } && grants == path_grants("read_file", false, "{top}/out")
+    })?
+}
+
+test "the hardened text goes into the arguments" {
+    expect with_command(r#"{"action":"run","command":"ls","cwd":"a"}"#, "x \"y\"") == Some(r#"{"action":"run","cwd":"a","command":"x \"y\""}"#.to_string())
+    expect with_command("[]", "x") is None && with_command("", "x") is None
+}
+
+test "a decision never panics and never allows an unknown command"(command: str) {
+    provide Env = FakeEnv { entries: [] }
+    var case = run_case(command)
+    case.names_clear = false
+    match decide(case, policy_of(Auto, [])) {
+        Allow { command: None } => expect command == "was reviewed"
+        _ => {}
+    }
+}
+
+fn sh(command: str, folder: str) -> String
+    needs Alloc, Proc
+    fails IoError
+{
+    Proc.run(["/bin/sh", "-c", command], folder: folder)?.out
+}
+
+test "the hardened text gives the same output as the command" {
+    provide Env = FakeEnv { entries: [] }
+    Fs.with_temporary_dir(|made| {
+        let top = Fs.real_path(made)?
+        let _ = sh("git init -q . && git config user.name t && git config user.email t@example.invalid && mkdir src && printf 'one\\ntwo TODO\\n' > src/a && printf x > 'b c' && ln -s src/a link && git add src && git commit -qm first && echo z >> src/a", top)?
+        for command in ["pwd", "ls -a src", "ls", "wc -l", "printf 'a%%b\\n'", "printf '%s-%s' \"it's\" '$(id)'", "ls src | wc -l", "git diff | grep -n TODO", "ls | cat | head -n 1 | wc -c", "git status --short", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l"] {
+            var case = run_case(command)
+            case.need = Need.RunCommand { command: command.to_string(), folder: top.clone() }
+            if decide(case, policy_of(Auto, [])) is Allow { command: Some(line) } {
+                expect sh(line, top)? == sh(command, top)?
+            } else { expect command == "runs directly" }
+        }
+    })?
+}

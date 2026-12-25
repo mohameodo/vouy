@@ -1,0 +1,29 @@
+@derive(Clone, Debug, Eq)
+pub enum DeskError {
+    NotHere
+    Failed { text: String }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Switched {
+    pub name: String
+    pub model: String
+    pub before: String
+}
+
+pub service ProviderDesk {
+    fn choose_after_login(provider: str) -> Option<Switched>
+        needs Alloc
+        fails DeskError
+}
+
+pub struct Missing {}
+
+impl ProviderDesk for Missing {
+    fn choose_after_login(self, provider: str) -> Option<Switched>
+        needs Alloc
+        fails DeskError
+    {
+        fail NotHere
+    }
+}

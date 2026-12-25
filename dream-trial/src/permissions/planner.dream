@@ -1,0 +1,413 @@
+use permissions.gitsafe.{SafeGit, git_environment, git_words}
+use permissions.lexer.{Token, is_list_operator, is_redirect, pipe_parts, quote_word, tokens}
+use permissions.reversible.{MOST_COMMAND_BYTES, small_number}
+
+const MOST_OPERANDS: usize = 64
+const MOST_LINES: usize = 10000
+const MOST_COMMITS: usize = 1000
+const MOST_STAGES: usize = 8
+
+const WRITERS: [str; 10] = ["touch", "rm", "mkdir", "rmdir", "mv", "cp", "install", "chmod", "chown", "ln"]
+const CALLERS: [str; 5] = ["curl", "wget", "ssh", "scp", "nc"]
+const RUNNERS: [str; 11] = ["sh", "bash", "zsh", "dash", "env", "xargs", "sudo", "doas", "kill", "pkill", "nohup"]
+
+const STATUS_FLAGS: [str; 7] = ["--short", "--branch", "--porcelain", "--porcelain=v1", "--untracked-files=no", "--untracked-files=normal", "--untracked-files=all"]
+const DIFF_FLAGS: [str; 9] = ["--cached", "--staged", "--stat", "--shortstat", "--numstat", "--name-only", "--name-status", "--check", "--no-renames"]
+const LOG_FLAGS: [str; 9] = ["--oneline", "--stat", "--shortstat", "--name-only", "--name-status", "--no-merges", "--decorate", "--decorate=short", "--decorate=no"]
+
+@derive(Clone, Debug, Eq)
+pub enum Why {
+    Writes
+    Network
+    Process
+    Background
+    Dynamic
+    Shell
+    InputRedirect
+    Argument
+    OwnInput
+    Unknown
+    UnsafeGit
+}
+
+@derive(Clone, Debug)
+pub struct Stage {
+    pub words: Vec<String>
+    pub git: bool = false
+}
+
+fn shape(text: str) -> Option<Why> {
+    if text.contains("\0") || text.contains("\r") { return Some(Shell) }
+    var single = false
+    var double = false
+    for (i, b) in text.bytes().iter().enumerate() {
+        if single {
+            if b == b'\'' { single = false }
+            continue
+        }
+        if double {
+            match b {
+                b'"' => double = false
+                b'$' | b'`' => return Some(Dynamic)
+                b'\\' | b'\n' => return Some(Shell)
+                _ => {}
+            }
+            continue
+        }
+        let next = text.at(i + 1) else { 0 }
+        match b {
+            b'\'' => single = true
+            b'"' => double = true
+            b'$' | b'`' | b'*' | b'?' | b'[' | b'~' => return Some(Dynamic)
+            b'\\' | b'#' | b';' | b'\n' | b'(' | b')' | b'\{' | b'\}' => return Some(Shell)
+            b'&' => return if next == b'>' { Some(Writes) } else { Some(Shell) }
+            b'|' => if next == b'|' { return Some(Shell) }
+            b'>' => return Some(Writes)
+            b'<' => match next {
+                b'(' => return Some(Dynamic)
+                b'>' => return Some(Writes)
+                b'<' | b'&' => return Some(Shell)
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    if single || double { Some(Shell) } else { None }
+}
+
+fn owned(words: [str]) -> Vec<String>
+    needs Alloc
+{
+    var all: Vec<String> = []
+    for w in words { all.push(w.to_string()) }
+    all
+}
+
+fn conversions(format: str) -> Option<usize> {
+    if format == "" || format.starts_with("-") { return None }
+    var count = 0usize
+    var i = 0usize
+    while format.at(i) is Some(b) {
+        if b < 0x20 || b > 0x7e { return None }
+        if b == b'\\' {
+            if format.at(i + 1) != Some(b'n') { return None }
+            i += 1
+        } else if b == b'%' {
+            match format.at(i + 1) {
+                Some(b'%') => {}
+                Some(b's') => count += 1
+                _ => return None
+            }
+            i += 1
+        }
+        i += 1
+    }
+    Some(count)
+}
+
+fn plan_printf(words: [String]) -> Stage
+    needs Alloc
+    fails Why
+{
+    if words.len < 2 { fail Argument }
+    let wanted = conversions(words[1]).ok_or(Argument)?
+    if words.len - 2 != wanted { fail Argument }
+    for data in words[2..] { if data.starts_with("--") { fail Argument } }
+    var all = owned(["/usr/bin/printf"])
+    for w in words[1..] { all.push(w.clone()) }
+    Stage { words: move all }
+}
+
+fn letters(mut all: Vec<String>, word: str, known: str) -> bool
+    needs Alloc
+{
+    for b in word.bytes()[1..] {
+        if !known.bytes().contains(b) { return false }
+        let letter = b as char
+        all.push("-{letter}")
+    }
+    true
+}
+
+fn plan_ls(words: [String]) -> Stage
+    needs Alloc
+    fails Why
+{
+    var all = owned(["/bin/ls", "-q"])
+    var operands: Vec<String> = []
+    var options = true
+    var separated = false
+    for w in words[1..] {
+        if options && w == "--" {
+            options = false
+            separated = true
+            continue
+        }
+        let dashed = w.len > 1 && w.starts_with("-")
+        if options && dashed {
+            for b in w.bytes()[1..] {
+                if !"1aAdFlnp".bytes().contains(b) { fail Argument }
+                let letter = if b == b'l' { 'n' } else { b as char }
+                all.push("-{letter}")
+            }
+            continue
+        }
+        options = false
+        if !separated && dashed { fail Argument }
+        operands.push(w.clone())
+    }
+    if operands.len > MOST_OPERANDS { fail Argument }
+    all.push("--".to_string())
+    all.append(mut operands)
+    Stage { words: move all }
+}
+
+fn plan_count(words: [String]) -> Stage
+    needs Alloc
+    fails Why
+{
+    var all = owned(["/usr/bin/wc"])
+    for w in words[1..] {
+        if w.len < 2 || !w.starts_with("-") || !letters(mut all, w, "Lclmw") { fail Argument }
+    }
+    Stage { words: move all }
+}
+
+fn plan_ends(words: [String], program: str) -> Stage
+    needs Alloc
+    fails Why
+{
+    if words.len == 1 { return Stage { words: owned([program, "-n", "10"]) } }
+    if words.len != 3 || words[1] != "-n" || !small_number(words[2], MOST_LINES) { fail Argument }
+    Stage { words: owned([program, "-n", words[2]]) }
+}
+
+fn plan_grep(words: [String]) -> Stage
+    needs Alloc
+    fails Why
+{
+    var all = owned(["/usr/bin/grep"])
+    var i = 1usize
+    while i < words.len {
+        let w = words[i].as_str()
+        if w == "--" {
+            i += 1
+            break
+        }
+        if w.len <= 1 || !w.starts_with("-") { break }
+        if !letters(mut all, w, "EFinv") { fail Argument }
+        i += 1
+    }
+    if i + 1 != words.len { fail Argument }
+    all.push("--".to_string())
+    all.push(words[i].clone())
+    Stage { words: move all }
+}
+
+fn add_paths(mut all: Vec<String>, rest: [String])
+    needs Alloc
+    fails Why
+{
+    if rest.len > MOST_OPERANDS { fail Argument }
+    all.push("--".to_string())
+    for w in rest { all.push(w.clone()) }
+}
+
+fn plan_git(words: [String], git: Option<SafeGit>) -> Stage
+    needs Alloc
+    fails Why
+{
+    let action = words.at(1).map(|w| w.as_str()) else { "" }
+    if action != "status" && action != "diff" && action != "log" { fail OwnInput }
+    if git is None { fail UnsafeGit }
+    var all: Vec<String> = []
+    if git is Some(safe) { all = git_words(safe, action) }
+    let given = words[2..]
+    if action == "status" {
+        for w in given {
+            let flag = if w == "-s" { "--short" } else if w == "-b" { "--branch" } else { w.as_str() }
+            if !STATUS_FLAGS.contains(flag) { fail Argument }
+            all.push(flag.to_string())
+        }
+        return Stage { words: move all, git: true }
+    }
+    all.push("--color=never".to_string())
+    if action == "log" { all.push("--max-count=100".to_string()) }
+    var i = 0usize
+    while i < given.len && given[i] != "--" {
+        let w = given[i].as_str()
+        if action == "log" && w == "-n" {
+            let count = given.at(i + 1).ok_or(Argument)?
+            if !small_number(count, MOST_COMMITS) { fail Argument }
+            all.push("-n".to_string())
+            all.push(count.clone())
+            i += 2
+            continue
+        }
+        let fine = if action == "diff" { DIFF_FLAGS.contains(w) }
+            else if w.strip_prefix("--max-count=") is Some(count) { small_number(count, MOST_COMMITS) }
+            else { LOG_FLAGS.contains(w) }
+        if !fine { fail Argument }
+        all.push(w.to_string())
+        i += 1
+    }
+    let rest = if i < given.len { given[i + 1..] } else { given[i..] }
+    add_paths(mut all, rest)?
+    Stage { words: move all, git: true }
+}
+
+fn plan_stage(all: [Token], git: Option<SafeGit>) -> Stage
+    needs Alloc
+    fails Why
+{
+    var words: Vec<String> = []
+    for t in all {
+        if !t.quoted && t.value == "<" { fail InputRedirect }
+        if !t.quoted && (is_list_operator(t.value) || is_redirect(t.value)) { fail Shell }
+        words.push(t.value.clone())
+    }
+    if words.len == 0 { fail Unknown }
+    let command = words[0].as_str()
+    if command.contains("=") { fail Dynamic }
+    if WRITERS.contains(command) { fail Writes }
+    if CALLERS.contains(command) { fail Network }
+    if RUNNERS.contains(command) { fail Process }
+    match command {
+        "printf" => plan_printf(words)?
+        "pwd" => {
+            if words.len > 2 || words.len == 2 && words[1] != "-P" { fail Argument }
+            Stage { words: owned(["/bin/pwd", "-P"]) }
+        }
+        "ls" => plan_ls(words)?
+        "wc" => plan_count(words)?
+        "cat" => {
+            if words.len != 1 { fail Argument }
+            Stage { words: owned(["/bin/cat"]) }
+        }
+        "head" => plan_ends(words, "/usr/bin/head")?
+        "tail" => plan_ends(words, "/usr/bin/tail")?
+        "grep" => plan_grep(words)?
+        "git" => plan_git(words, git)?
+        _ => fail Unknown
+    }
+}
+
+pub fn plan(command: str, background: bool, git: Option<SafeGit>) -> Vec<Stage>
+    needs Alloc
+    fails Why
+{
+    if background { fail Background }
+    let text = command.trim_matches(|c| c == ' ' || c == '\t' || c == '\n')
+    if text == "" { fail Unknown }
+    if text.len > MOST_COMMAND_BYTES { fail Argument }
+    if shape(text) is Some(why) { fail why }
+    let parts = pipe_parts(text) catch { _ => fail Shell }
+    if parts.len > MOST_STAGES { fail Process }
+    var stages: Vec<Stage> = []
+    for part in parts {
+        if part == "" { fail Shell }
+        let all = tokens(part) catch { _ => fail Shell }
+        stages.push(plan_stage(all, git)?)
+    }
+    stages
+}
+
+pub fn hardened(stages: [Stage], git: Option<SafeGit>) -> String
+    needs Alloc
+{
+    var line = String.new()
+    for (i, stage) in stages.iter().enumerate() {
+        if i > 0 { line.push_str(" | ") }
+        line.push_str("/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C LANG=C")
+        if stage.git && git is Some(safe) { line.push_str(" {git_environment(safe)}") }
+        for w in stage.words { line.push_str(" {quote_word(w)}") }
+    }
+    line
+}
+
+fn plain_git() -> Option<SafeGit>
+    needs Alloc
+{
+    Some(SafeGit { program: "/usr/bin/git".to_string() })
+}
+
+test "read-only commands run directly" {
+    let git = plain_git()
+    for command in [
+        "printf 'hello\\n'", "printf x", "printf '%%'", "printf '%s' '-h'", "printf '%s' '-V'", "printf '%s%s' one two", "printf '$(touch x)'",
+        "pwd", "pwd -P", "ls", "ls src", "ls -la src", "ls -- -option-looking-path", "wc", "wc -Lclmw", "cat", "head", "head -n 20", "tail -n 20",
+        "grep -n TODO", "grep -Fi -- '-needle'", "git status", "git status --short --branch", "git diff --stat", "git diff --name-only -- src",
+        "git log --oneline -n 5", "git log --max-count=20 -- src", "printf x | wc -c", "git status --short | wc -l",
+        "printf x | wc -c | wc -c | wc -c | wc -c | wc -c | wc -c | wc -c",
+        "printf '%s' '<'", "printf '%s' '>'", "printf '%s' '|'", "printf '%s' ';'", "printf '%s' '&'",
+    ] {
+        if try plan(command, false, git) is Err(_) { expect command == "should run directly" }
+        expect try plan(command, true, git) is Err(Background)
+    }
+}
+
+test "every other command has a stable reason" {
+    let git = plain_git()
+    let cases: Vec<(str, Why)> = [
+        ("touch created.txt", Writes), ("printf x>created.txt", Writes), ("printf x >> created.txt", Writes), ("printf x 2>errors.txt", Writes),
+        ("cat <> state.txt", Writes), ("rm file", Writes), ("ls &>x", Writes), ("curl https://example.com", Network),
+        ("printf \"$(touch created.txt)\"", Dynamic), ("printf `touch created.txt`", Dynamic), ("cat <(touch created.txt)", Dynamic),
+        ("git status && touch created.txt", Shell), ("printf x | tee created.txt", Unknown), ("printf x | wc -c < input.txt", InputRedirect),
+        ("sh -c 'printf x'", Process), ("PATH=/tmp ls", Dynamic), ("pwd -L", Argument), ("pwd extra", Argument), ("ls -R", Argument),
+        ("ls -L linked-dir", Argument), ("ls --color=always", Argument), ("ls -e", Argument), ("ls src -a", Argument), ("wc -c input.txt", Argument),
+        ("wc -c /dev/null", Argument), ("wc --files0-from=paths", Argument), ("wc -c '<' /etc/passwd", Argument),
+        ("git", OwnInput), ("git -C other status", OwnInput), ("git push origin HEAD", OwnInput), ("git status --ignored", Argument),
+        ("git status --short -- src", Argument), ("git diff --ext-diff", Argument), ("git diff HEAD", Argument), ("git log -p", Argument),
+        ("git log -n 1001", Argument), ("git log -n", Argument), ("git log --format='%x00'", Argument), ("cat -n README.md", Argument),
+        ("cat README.md", Argument), ("cat /tmp/.ssh/id_ed25519", Argument), ("head README.md", Argument), ("head -n 20 README.md", Argument),
+        ("head -n -1 README.md", Argument), ("head -n 10001", Argument), ("head -n", Argument), ("tail app.log", Argument), ("tail -f app.log", Argument),
+        ("grep TODO src", Argument), ("grep token /tmp/.env", Argument), ("grep -r TODO src", Argument), ("grep -e TODO src", Argument), ("grep -n", Argument),
+        ("grep --", Argument), ("unknown-reader file", Unknown), ("wc -c < input.txt", InputRedirect), ("printf \"$HOME\"", Dynamic), ("printf \"$x\"", Dynamic),
+        ("printf \"a\\q\"", Shell), ("printf $'x'", Dynamic), ("printf x # comment", Shell), ("printf", Argument), ("printf ''", Argument),
+        ("printf '' x", Argument), ("printf --help", Argument), ("printf --", Argument), ("printf -- x", Argument), ("printf '%s' '--help'", Argument),
+        ("printf '%s' '--version'", Argument), ("printf '%s' '--'", Argument), ("printf %q x", Argument), ("printf %b '\\x41'", Argument),
+        ("printf %d 1.5", Argument), ("printf '%100s' x", Argument), ("printf 'hello\\n' extra", Argument), ("printf %% extra", Argument),
+        ("printf '%s'", Argument), ("printf '%s%s' one", Argument), ("printf 'x\\t'", Argument), ("printf 'x\\'", Argument), ("printf %", Argument),
+        ("printf x\\ y", Shell), ("printf x \\\n y", Shell), ("wc -c < first.txt < second.txt", InputRedirect), ("pwd < input.txt", InputRedirect),
+        ("printf x < input.txt", InputRedirect), ("ls < input.txt", InputRedirect), ("printf x\r|wc -c", Shell), ("ls alpha\rbeta", Shell),
+        ("printf 'x\ry'", Shell), ("printf *.txt", Dynamic), ("printf ~", Dynamic), ("printf 'unterminated", Shell), ("", Unknown), (" \n", Unknown),
+        ("ls | | wc", Shell), ("ls |", Shell), ("ls & rm x", Shell), ("ls\nrm x", Shell), ("ls || rm x", Shell), ("cat <<EOF", Shell),
+        ("printf x | wc -c | wc -c | wc -c | wc -c | wc -c | wc -c | wc -c | wc -c", Process), ("ls \0", Shell),
+    ]
+    for (command, wanted) in cases {
+        match try plan(command, false, git) {
+            Ok(_) => expect command == "should not run directly"
+            Err(why) => if why != wanted { expect "{command}: {why:?}" == "{wanted:?}" }
+        }
+    }
+}
+
+test "what runs directly is spelled out" {
+    let git = Some(SafeGit { program: "/usr/bin/git".to_string(), filters: ["evil".to_string()] })
+    let cases: Vec<(str, str)> = [
+        ("ls -la src", "/bin/ls -q -n -a -- src"),
+        ("ls -- 'a b'", "/bin/ls -q -- 'a b'"),
+        ("cat", "/bin/cat"),
+        ("head -n 25", "/usr/bin/head -n 25"),
+        ("tail", "/usr/bin/tail -n 10"),
+        ("grep -Fin needle", "/usr/bin/grep -F -i -n -- needle"),
+        ("pwd", "/bin/pwd -P"),
+    ]
+    for (command, wanted) in cases {
+        let line = hardened(plan(command, false, git)?, git)
+        expect line == "/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C LANG=C {wanted}"
+    }
+    let stage = plan("git diff --name-only -- src", false, plain_git())?
+    expect stage[0].git && stage[0].words.join(" ") == "/usr/bin/git --no-pager --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false diff --no-ext-diff --no-textconv --ignore-submodules=all --color=never --name-only -- src"
+    let filtered = hardened(plan("git status -s | wc -l", false, git)?, git)
+    expect filtered.contains("-c 'filter.evil.clean=' -c 'filter.evil.smudge=' -c 'filter.evil.process=' status '--ignore-submodules=all' --short | /usr/bin/env -i ")
+    for command in ["git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l"] {
+        expect try plan(command, false, None) is Err(UnsafeGit)
+    }
+    expect try plan("git push origin HEAD", false, None) is Err(OwnInput)
+}
+
+test "planning never panics"(text: str, background: bool) {
+    let _ = try plan(text, background, None)
+    let _ = try plan("git log {text}", false, plain_git())
+}

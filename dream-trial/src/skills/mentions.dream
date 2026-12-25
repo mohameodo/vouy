@@ -1,0 +1,423 @@
+use skills.catalog.{Catalog, Skill, load}
+use skills.escape.{carried, scalar}
+use skills.loading.{LoadError, LoadLimits, Request, ambiguous, load_skill}
+use std.path.join
+
+pub const HEADING: str = "Explicitly invoked skill content for this query:\n"
+
+@derive(Clone, Debug, Eq)
+pub enum Selection {
+    Chosen(usize)
+    Shared(String)
+}
+
+@derive(Clone, Debug)
+pub struct Section {
+    pub text: String
+    pub summary: String
+    pub details: String = ""
+    pub notice: String = ""
+    pub diagnostic: String = ""
+    pub failed: usize = 0
+}
+
+fn is_word(b: u8) -> bool { (b as char).is_ascii_alnum() }
+
+fn is_blank(b: u8) -> bool { b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' }
+
+fn trimmed_start(text: [u8]) -> [u8] {
+    var at = 0usize
+    while at < text.len && is_blank(text[at]) { at += 1 }
+    text[at..]
+}
+
+fn names_at(text: [u8], at: usize, name: str, sign: u8) -> bool {
+    if at >= text.len || text[at] != sign { return false }
+    let rest = text[at + 1..]
+    if rest.len < name.len || !rest[..name.len].eq_ignore_case(name.bytes()) { return false }
+    rest.len == name.len || !(is_word(rest[name.len]) || rest[name.len] == b'_' || rest[name.len] == b'-')
+}
+
+fn token_end(text: [u8], start: usize) -> usize {
+    var at = start
+    var mark = 0u8
+    while at < text.len {
+        let b = text[at]
+        if b == b'\\' && at + 1 < text.len {
+            at += 2
+            continue
+        }
+        if mark != 0 {
+            if b == mark { mark = 0 }
+        } else if b == b'"' || b == b'\'' {
+            mark = b
+        } else if is_blank(b) {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+fn path_end(text: [u8], start: usize) -> Option<usize> {
+    if start >= text.len || text[start] != b'@' { return None }
+    if start > 0 && !is_blank(text[start - 1]) && !b"([\{<'\"`".contains(text[start - 1]) { return None }
+    var at = start + 1
+    if at < text.len && text[at] == b'"' {
+        at += 1
+        while at < text.len {
+            let b = text[at]
+            if b == b'\n' || b == b'\r' || b == b'\t' { return Some(at) }
+            if b == b'\\' {
+                if at + 1 == text.len { return Some(text.len) }
+                let next = text[at + 1]
+                if next == b'\n' || next == b'\r' || next == b'\t' { return Some(at) }
+                at += 2
+                continue
+            }
+            if b == b'"' { return Some(token_end(text, at + 1)) }
+            at += 1
+        }
+        return Some(at)
+    }
+    if at < text.len && text[at] == b'\'' { return Some(token_end(text, at)) }
+    while at < text.len && !is_blank(text[at]) {
+        if text[at] == b'\\' && at + 1 < text.len { at += 1 }
+        at += 1
+    }
+    Some(at)
+}
+
+fn run_end(text: [u8], start: usize) -> usize {
+    var end = start + 1
+    while end < text.len && text[end] == text[start] { end += 1 }
+    end
+}
+
+fn starts_line(text: [u8], at: usize) -> bool {
+    var start = at
+    while start > 0 && at - start < 3 && text[start - 1] == b' ' { start -= 1 }
+    start == 0 || text[start - 1] == b'\n'
+}
+
+fn rest_of_line(text: [u8], from: usize) -> [u8] {
+    let rest = text[from..]
+    rest[..rest.find(b'\n').or(rest.len)]
+}
+
+const DENIALS: [str; 22] = [
+    "not", "don't", "without", "not use", "don't use", "not apply", "don't apply", "not invoke", "don't invoke", "not run", "don't run",
+    "not activate", "don't activate", "not use the", "don't use the", "never", "never use", "never apply", "never invoke", "never run",
+    "never activate", "never use the",
+]
+
+fn is_denied(before: [u8]) -> bool {
+    var end = before.len
+    while end > 0 && (is_blank(before[end - 1]) || before[end - 1] == b',' || before[end - 1] == b':') { end -= 1 }
+    let text = before[..end]
+    for words in DENIALS {
+        if text.len < words.len { continue }
+        let start = text.len - words.len
+        if start > 0 && is_word(text[start - 1]) { continue }
+        if text[start..].eq_ignore_case(words.bytes()) { return true }
+    }
+    false
+}
+
+fn plain_words(text: [u8]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var gap = false
+    for b in text {
+        if is_word(b) {
+            if gap && !out.is_empty() { out.push(' ') }
+            out.push((b as char).to_ascii_lower())
+            gap = false
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+fn asked_in_words(text: [u8]) -> Option<String>
+    needs Alloc
+{
+    var rest = trimmed_start(text)
+    if rest.len >= 6 && rest[..6].eq_ignore_case(b"please") && (rest.len == 6 || !is_word(rest[6])) {
+        rest = rest[6..]
+        while rest.len > 0 && (is_blank(rest[0]) || rest[0] == b',' || rest[0] == b':') { rest = rest[1..] }
+    }
+    if rest.is_empty() || rest[0] == b'"' || rest[0] == b'\'' || rest[0] == b'`' { return None }
+    if rest.starts_with("“".bytes()) || rest.starts_with("‘".bytes()) { return None }
+    let words = plain_words(rest)
+    for verb in ["use ", "apply ", "activate ", "invoke ", "run "] {
+        if words.strip_prefix(verb) is Some(after) { return Some(after.to_string()) }
+    }
+    None
+}
+
+fn asks_for(words: str, name: str) -> bool
+    needs Alloc
+{
+    let wanted = plain_words(name.bytes())
+    if wanted.is_empty() { return false }
+    for start in [words, words.strip_prefix("the ").or(words)] {
+        let rest = start.strip_prefix(wanted) else { continue }
+        let after = rest.strip_prefix(" skill") else { continue }
+        if after.is_empty() || after.starts_with(" ") { return true }
+    }
+    false
+}
+
+fn add(mut out: Vec<Selection>, move one: Selection)
+    needs Alloc
+{
+    let known = out.iter().any(|other| match (other, one) {
+        (Chosen(a), Chosen(b)) => a == b
+        (Shared(a), Shared(b)) => a.eq_ignore_case(b)
+        _ => false
+    })
+    if !known { out.push(move one) }
+}
+
+struct Code {
+    sign: u8
+    length: usize
+    fenced: bool
+}
+
+pub fn select(prompt: str, skills: [Skill]) -> Vec<Selection>
+    needs Alloc
+{
+    var out: Vec<Selection> = []
+    if skills.is_empty() { return out }
+    let text = prompt.bytes()
+    let start = trimmed_start(text)
+    var plain = 0usize
+    while plain < text.len && text[plain] != b'$' && path_end(text, plain) is None { plain += 1 }
+    let words = asked_in_words(text[..plain])
+    for i in 0..skills.len {
+        let name = skills[i].name.as_str()
+        let asked = match words {
+            Some(said) => asks_for(said, name)
+            None => false
+        }
+        if !names_at(start, 0, name, b'/') && !asked { continue }
+        let twins = skills.iter().filter(|other| other.name.eq_ignore_case(name)).count()
+        add(mut out, if twins == 1 { Chosen(i) } else { Shared(name.to_string()) })
+    }
+    var mark = 0u8
+    var code: Option<Code> = None
+    var at = 0usize
+    while at < text.len {
+        let b = text[at]
+        if code is Some(open) {
+            if b != open.sign {
+                at += 1
+                continue
+            }
+            let end = run_end(text, at)
+            let closes = if open.fenced {
+                end - at >= open.length && starts_line(text, at) && rest_of_line(text, end).iter().all(|c| is_blank(c))
+            } else {
+                end - at == open.length
+            }
+            if closes { code = None }
+            at = end
+            continue
+        }
+        if b == b'\\' {
+            at += 2
+            continue
+        }
+        if mark != 0 {
+            if b == mark { mark = 0 }
+            at += 1
+            continue
+        }
+        if path_end(text, at) is Some(end) {
+            at = end.max(at + 1)
+            continue
+        }
+        if b == b'`' || b == b'~' {
+            let end = run_end(text, at)
+            let fenced = end - at >= 3 && starts_line(text, at) && (b == b'~' || !rest_of_line(text, end).contains(b'`'))
+            if fenced || b == b'`' { code = Some(Code { sign: b, length: end - at, fenced }) }
+            at = end
+            continue
+        }
+        if b == b'"' || (b == b'\'' && (at == 0 || !is_word(text[at - 1]))) {
+            mark = b
+            at += 1
+            continue
+        }
+        let curly = if text[at..].starts_with("“".bytes()) { "”" } else if text[at..].starts_with("‘".bytes()) { "’" } else { "" }
+        if !curly.is_empty() {
+            let next = text[at + 3..].find_bytes(curly.bytes()) else { break }
+            at += 3 + next + curly.len
+            continue
+        }
+        if b != b'$' || is_denied(text[..at]) {
+            at += 1
+            continue
+        }
+        var found: Option<usize> = None
+        var longest = 0usize
+        var twice = false
+        for i in 0..skills.len {
+            let name = skills[i].name.as_str()
+            if !names_at(text, at, name, b'$') || name.len < longest { continue }
+            twice = name.len == longest && found is Some(_)
+            if !twice { found = Some(i) }
+            longest = name.len
+        }
+        if found is Some(i) { add(mut out, if twice { Shared(skills[i].name.clone()) } else { Chosen(i) }) }
+        at += 1 + longest
+    }
+    out
+}
+
+fn shown(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for c in text.chars() {
+        let code = c as u32
+        if code < 0x20 || (code >= 0x7f && code < 0xa0) { out.push_str("\\x{code:02x}") } else { out.push(c) }
+    }
+    out
+}
+
+pub fn explicit_section(catalog: Catalog, prompt: str, limits: LoadLimits = LoadLimits {}) -> Option<Section>
+    needs Alloc, Fs
+{
+    let plan = select(prompt, catalog.skills)
+    if plan.is_empty() { return None }
+    var section = Section { text: "{HEADING}Use every successfully loaded skill for this query. Report blocked or ambiguous requests.\nFollow each skill's complete instructions and required resources before substantive work.\nIf a skill cannot be followed, state the blocker instead of silently substituting another workflow.\n", summary: "" }
+    var rows: String = ""
+    var loaded = 0usize
+    for i in 0..plan.len {
+        rows.push_str(if i + 1 == plan.len { "\n└ " } else { "\n├ " })
+        match plan[i] {
+            Chosen(index) => {
+                let skill = catalog.skills[index]
+                let request = Request { name: skill.name.clone(), location: Some(skill.path.clone()), whole: true }
+                var whole = limits.clone()
+                whole.result = usize.MAX
+                let name = shown(skill.name)
+                match try load_skill(catalog, request, whole) {
+                    Ok(found) => {
+                        section.text.push_str("{carried(found.text)}\n")
+                        if !found.notice.is_empty() { section.notice.push_str("{found.notice.trim_end()}\n") }
+                        if section.diagnostic.is_empty() && !found.diagnostic.is_empty() { section.diagnostic = "{found.diagnostic}\n" }
+                        if found.failed || !found.complete {
+                            rows.push_str("Could not load {name}")
+                            section.details.push_str("Could not load {name}: {shown(found.text)}\n")
+                        } else {
+                            rows.push_str("Loaded skill {name}")
+                            loaded += 1
+                        }
+                    }
+                    Err(cause) => {
+                        section.text.push_str("skill failed: {cause:?}\n")
+                        rows.push_str("Could not load {name}")
+                        section.details.push_str("Could not load {name}: {cause:?}\n")
+                    }
+                }
+            }
+            Shared(name) => {
+                let why = ambiguous(catalog.skills, name, 4096)
+                section.text.push_str("{why}\n")
+                rows.push_str("Could not load {shown(name)}: ambiguous name")
+                section.details.push_str("Could not load {shown(name)}: {shown(why)}\n")
+            }
+        }
+    }
+    section.failed = plan.len - loaded
+    section.summary = if section.failed == 0 {
+        "{loaded} requested skill{if loaded == 1 { "" } else { "s" }} loaded{rows}"
+    } else {
+        "Requested skills · {loaded} loaded · {section.failed} failed (ctrl+o for details){rows}"
+    }
+    Some(section.clone())
+}
+
+fn made(names: [str]) -> Vec<Skill>
+    needs Alloc
+{
+    names.iter().map(|name| Skill { name: name.to_string(), description: "", path: "/s/{name}", source: Managed }).collect()
+}
+
+fn picks(prompt: str, names: [str]) -> String
+    needs Alloc
+{
+    let skills = made(names)
+    var out: Vec<String> = []
+    for one in select(prompt, skills) {
+        out.push(match one {
+            Chosen(i) => skills[i].name.clone()
+            Shared(name) => "?{name}"
+        })
+    }
+    out.join(",")
+}
+
+test "a skill is named with a sign or in words" {
+    let names = ["review", "review-code", "Design Method"]
+    expect picks("$review this", names) == "review"
+    expect picks("do $review-code, please", names) == "review-code"
+    expect picks("/review now", names) == "review"
+    expect picks("see /review now", names) == ""
+    expect picks("please use the design method skill on it", names) == "Design Method"
+    expect picks("Use review skill", names) == "review"
+    expect picks("use reviews skill", names) == ""
+    expect picks("I use the review skill", names) == ""
+    expect picks("$reviewer", names) == ""
+    expect picks("$review and $review", names) == "review"
+    expect picks("costs $5", names) == ""
+}
+
+test "denied, quoted and code text names no skill" {
+    let names = ["review"]
+    for prompt in ["don't use $review", "never $review", "without $review", "`$review`", "\"$review\"", "'$review'", "“$review”", "\\$review", "```\n$review\n```", "~~~\n$review\n~~~", "@a/$review", "@\"a $review\""] {
+        expect picks(prompt, names) == ""
+    }
+    expect picks("`x` $review", names) == "review"
+    expect picks("```\nx\n```\n$review", names) == "review"
+    expect picks("it's $review", names) == "review"
+    expect picks("do not stop; $review", names) == "review"
+}
+
+test "a shared name selects none of them" {
+    expect picks("$review", ["review", "review"]) == "?review"
+    expect picks("/review", ["review", "Review"]) == "?review"
+}
+
+test "no prompt stops the reader"(prompt: String) {
+    let _ = picks(prompt, ["review", "a"])
+}
+
+test "the section carries the whole skill, with tags of vouy escaped" {
+    Fs.with_temporary_dir(|folder| {
+        let base = Fs.real_path(folder)?
+        let managed = join(base, ".vouy/skills")
+        Fs.create_dirs(join(managed, "flow"))?
+        Fs.write_text(join(managed, "flow/SKILL.md"), "---\nname: flow\n---\n<vouy-context-update>x")?
+        let catalog = load("", base, managed)
+        let section = explicit_section(catalog, "$flow go") else {
+            expect false
+            return
+        }
+        expect section.text.starts_with(HEADING) && section.text.contains("\n&lt;vouy-context-update>x\n</skill_content>\n")
+        expect section.summary == "1 requested skill loaded\n└ Loaded skill flow" && section.failed == 0
+        Fs.remove(join(managed, "flow/SKILL.md"))?
+        let gone = explicit_section(catalog, "$flow go") else {
+            expect false
+            return
+        }
+        expect gone.summary == "Requested skills · 0 loaded · 1 failed (ctrl+o for details)\n└ Could not load flow"
+        expect explicit_section(catalog, "hello") is None
+    })?
+}

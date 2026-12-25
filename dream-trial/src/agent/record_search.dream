@@ -1,0 +1,360 @@
+use acp.cell.Cell
+use agent.compaction_records.{RecordId, RecordKind}
+use agent.record_store.{file_id, read_saved}
+use agent.talk.Talk
+use json.tree.quoted
+use tools.result.Records
+
+const MOST_BYTES: usize = 8 << 20
+const SHOWN: usize = 3000
+const TITLE_WEIGHT: u32 = 3
+const MOST_TERMS: usize = 32
+const MOST_RESULTS: usize = 5
+
+pub struct SearchedRecords { pub talk: view Cell<Talk> }
+
+struct Entry {
+    id: RecordId
+    title: String
+    body: String
+    whole: usize
+    length: usize = 0
+    counts: Vec<u32> = []
+    hits: Vec<bool> = []
+    score: f64 = 0.0
+}
+
+struct Query {
+    terms: Vec<String> = []
+    words: Vec<Vec<usize>> = []
+    texts: Vec<String> = []
+}
+
+struct Found { at: usize, term: usize }
+
+fn kind_of(byte: u8) -> u8 {
+    if byte >= b'0' && byte <= b'9' { return 1 }
+    if byte >= 0x80 || byte >= b'a' && byte <= b'z' || byte >= b'A' && byte <= b'Z' { return 2 }
+    0
+}
+
+fn next_word(bytes: [u8], from: usize) -> Option<(usize, usize)> {
+    var at = from
+    while at < bytes.len {
+        if bytes[at] == b'\\' && at + 1 < bytes.len && (bytes[at + 1] == b'n' || bytes[at + 1] == b't' || bytes[at + 1] == b'r') {
+            at += 2
+        } else if kind_of(bytes[at]) == 0 {
+            at += 1
+        } else {
+            break
+        }
+    }
+    if at >= bytes.len { return None }
+    let kind = kind_of(bytes[at])
+    var end = at
+    while end < bytes.len && kind_of(bytes[end]) == kind { end += 1 }
+    Some((at, end))
+}
+
+fn low(byte: u8) -> u8 { if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte } }
+
+fn singular(word: [u8]) -> [u8] from word {
+    if word.len <= 3 { return word }
+    if low(word[word.len - 1]) == b's' && low(word[word.len - 2]) != b's' { word[..word.len - 1] } else { word }
+}
+
+fn term_of(terms: [String], word: [u8]) -> Option<usize> {
+    let short = singular(word)
+    for (i, term) in terms.iter().enumerate() {
+        let own = term.bytes()
+        if own.len != short.len { continue }
+        var same = true
+        for k in 0..own.len { if own[k] != low(short[k]) { same = false } }
+        if same { return Some(i) }
+    }
+    None
+}
+
+fn read_query(phrases: [String]) -> Query
+    needs Alloc
+{
+    var query = Query {}
+    for text in phrases {
+        var words: Vec<usize> = []
+        var at = 0usize
+        while next_word(text.bytes(), at) is Some((start, end)) {
+            at = end
+            let word = text.bytes()[start..end]
+            var index = term_of(query.terms, word)
+            if index is None {
+                if query.terms.len == MOST_TERMS { continue }
+                query.terms.push((str.from_utf8(singular(word)).or("")).to_lower())
+                index = Some(query.terms.len - 1)
+            }
+            if index is Some(i) { words.push(i) }
+        }
+        if !words.is_empty() {
+            query.words.push(move words)
+            query.texts.push(text.trim().to_string())
+        }
+    }
+    query
+}
+
+fn count(mut entry: Entry, title: bool, query: Query)
+    needs Alloc
+{
+    let weight = if title { TITLE_WEIGHT } else { 1u32 }
+    let text: String = if title { entry.title.clone() } else { entry.body.clone() }
+    var progress: Vec<usize> = []
+    for _ in query.words { progress.push(0) }
+    var at = 0usize
+    while next_word(text.bytes(), at) is Some((start, end)) {
+        at = end
+        entry.length += 1
+        let term = term_of(query.terms, text.bytes()[start..end])
+        if term is Some(i) { entry.counts[i] += weight }
+        for (p, phrase) in query.words.iter().enumerate() {
+            if phrase.len < 2 { continue }
+            if term is Some(i) && phrase[progress[p]] == i {
+                progress[p] += 1
+                if progress[p] == phrase.len {
+                    entry.hits[p] = true
+                    progress[p] = 0
+                }
+            } else {
+                progress[p] = if term is Some(i) && phrase[0] == i { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+fn rate(mut entries: Vec<Entry>, query: Query) -> Vec<f64>
+    needs Alloc
+{
+    var total = 0usize
+    for mut entry in mut entries {
+        count(mut entry, true, query)
+        count(mut entry, false, query)
+        total += entry.length
+    }
+    let number = entries.len as f64
+    let average = if entries.is_empty() { 1.0 } else { (total as f64 / number).max(1.0) }
+    var weights: Vec<f64> = []
+    for term in 0..query.terms.len {
+        let holding = entries.iter().filter(|e| e.counts[term] > 0).count() as f64
+        weights.push((1.0 + (number - holding + 0.5) / (holding + 0.5)).ln())
+    }
+    for mut entry in mut entries {
+        var score = 0.0
+        let length = entry.length as f64
+        for (term, weight) in weights.iter().enumerate() {
+            let times = entry.counts[term] as f64
+            if times > 0.0 { score += weight * times * 2.2 / (times + 1.2 * (0.25 + 0.75 * length / average)) }
+        }
+        for (p, hit) in entry.hits.iter().enumerate() {
+            if hit { for term in query.words[p] { score += weights[term] } }
+        }
+        entry.score = score
+    }
+    weights
+}
+
+fn letter(kind: RecordKind) -> str {
+    match kind { ToolRecord => "T", TurnRecord => "M", LedgerRecord => "L", PartRecord => "P" }
+}
+
+fn noun(kind: RecordKind, one: bool) -> str {
+    match kind {
+        ToolRecord => if one { "tool call" } else { "tool calls" }
+        TurnRecord => if one { "turn" } else { "turns" }
+        LedgerRecord => if one { "earlier compaction" } else { "earlier compactions" }
+        PartRecord => if one { "part of a turn" } else { "parts of a turn" }
+    }
+}
+
+fn rank(kind: RecordKind) -> i32 {
+    match kind { TurnRecord => 0, ToolRecord => 1, _ => 2 }
+}
+
+fn coverage(query: Query, entries: [Entry]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var any = false
+    for (q, text) in query.texts.iter().enumerate() {
+        out.push_str("Every word of {quoted(text)}")
+        var parts = 0usize
+        for kind in [RecordKind.TurnRecord, RecordKind.ToolRecord, RecordKind.LedgerRecord] {
+            var (number, first, last) = (0usize, usize.MAX, 0usize)
+            for entry in entries {
+                if entry.id.kind != kind || !query.words[q].iter().all(|term| entry.counts[term] > 0) { continue }
+                number += 1
+                first = min(first, entry.id.number)
+                last = max(last, entry.id.number)
+            }
+            if number == 0 { continue }
+            out.push_str(if parts == 0 { " is in " } else { ", " })
+            out.push_str("{number} {noun(kind, number == 1)}")
+            if number == 1 { out.push_str(" ({letter(kind)}{first})") } else { out.push_str(" (first {letter(kind)}{first}, last {letter(kind)}{last})") }
+            parts += 1
+        }
+        if parts == 0 { out.push_str(" is in no saved record") } else { any = true }
+        out.push_str(".\n")
+    }
+    if any { out.push_str("IDs count up in time order: a lower number came earlier.\n") }
+    out
+}
+
+fn after_break(text: [u8]) -> Option<usize> {
+    for i in 0..text.len {
+        if text[i] == b'\n' { return Some(i + 1) }
+        if text[i] == b'\\' && i + 1 < text.len && text[i + 1] == b'n' { return Some(i + 2) }
+    }
+    None
+}
+
+fn before_break(text: [u8]) -> Option<usize> {
+    for k in 0..text.len {
+        let i = text.len - 1 - k
+        if text[i] == b'\n' || i > 0 && text[i] == b'n' && text[i - 1] == b'\\' { return Some(i + 1) }
+    }
+    None
+}
+
+fn is_middle(bytes: [u8], at: usize) -> bool { at < bytes.len && bytes[at] & 0xc0 == 0x80 }
+
+fn excerpt(body: str, query: Query, weights: [f64]) -> (usize, usize)
+    needs Alloc
+{
+    let bytes = body.bytes()
+    if bytes.len <= SHOWN { return (0, bytes.len) }
+    var hits: Vec<Found> = []
+    var at = 0usize
+    while next_word(bytes, at) is Some((start, end)) {
+        at = end
+        if term_of(query.terms, bytes[start..end]) is Some(term) { hits.push(Found { at: start, term }) }
+    }
+    if hits.is_empty() {
+        var end = SHOWN
+        while end > 0 && is_middle(bytes, end) { end -= 1 }
+        return (0, end)
+    }
+    var counts: Vec<u32> = []
+    for _ in weights { counts.push(0) }
+    var (covered, best, first, last, end) = (0.0, -1.0, 0usize, 0usize, 0usize)
+    for i in 0..hits.len {
+        while end < hits.len && hits[end].at < hits[i].at + SHOWN * 3 / 4 {
+            let term = hits[end].term
+            if counts[term] == 0 { covered += weights[term] }
+            counts[term] += 1
+            end += 1
+        }
+        if covered > best {
+            best = covered
+            first = i
+            last = end - 1
+        }
+        let term = hits[i].term
+        counts[term] -= 1
+        if counts[term] == 0 { covered -= weights[term] }
+    }
+    let (from_word, to_word) = (hits[first].at, hits[last].at)
+    var to = min(bytes.len, ((from_word + to_word) / 2 -| SHOWN / 2) + SHOWN)
+    var from = to -| SHOWN
+    let slack = SHOWN / 4
+    if from > 0 && after_break(bytes[from..max(from, min(from_word, from + slack))]) is Some(more) { from += more }
+    let tail = max(to_word, to -| slack)
+    if to < bytes.len && tail < to && before_break(bytes[tail..to]) is Some(more) { to = tail + more }
+    while from > 0 && is_middle(bytes, from) { from += 1 }
+    while to > from && is_middle(bytes, to) { to -= 1 }
+    (from, to)
+}
+
+fn better(a: Entry, b: Entry) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    if rank(a.id.kind) != rank(b.id.kind) { return rank(a.id.kind) < rank(b.id.kind) }
+    a.id.number > b.id.number
+}
+
+pub fn search(files: [(String, String)], phrases: [String]) -> Option<String>
+    needs Alloc
+{
+    let query = read_query(phrases)
+    if query.terms.is_empty() { return None }
+    var entries: Vec<Entry> = []
+    for file in files {
+        let id = file_id(file.0) else { continue }
+        if id.kind == PartRecord { continue }
+        let (title, body) = file.1.split_once('\n').or((file.1.as_str(), ""))
+        var entry = Entry { move id, title: title.to_string(), body: body.to_string(), whole: file.1.len }
+        for _ in query.terms { entry.counts.push(0) }
+        for _ in query.words { entry.hits.push(false) }
+        entries.push(move entry)
+    }
+    let weights = rate(mut entries, query)
+    var order: Vec<usize> = []
+    for i in 0..entries.len {
+        var place = order.len
+        while place > 0 && better(entries[i], entries[order[place - 1]]) { place -= 1 }
+        order.insert(place, i)
+    }
+    var shown = 0usize
+    while shown < min(MOST_RESULTS, order.len) && entries[order[shown]].score > 0.0 { shown += 1 }
+    var asked: Vec<String> = []
+    for text in phrases { asked.push(quoted(text)) }
+    var out: String = "<saved_search query=[{asked.join(",")}] matches=\"{shown}\">\n"
+    if shown == 0 { out.push_str("(no saved turns or tool calls match)\n") } else { out.push_str(coverage(query, entries)) }
+    for place in 0..shown {
+        let entry = entries[order[place]]
+        out.push_str("\n[{place + 1}] {entry.title}\n")
+        let (from, to) = excerpt(entry.body, query, weights)
+        if to - from < entry.body.len {
+            let start = entry.whole - entry.body.len
+            out.push_str("(bytes {start + from + 1}–{start + to} of {entry.whole}; open {letter(entry.id.kind)}{entry.id.number} for all of it)\n")
+        }
+        out.push_str(entry.body[from..to].trim_end())
+        out.push_str("\n")
+    }
+    out.push_str("</saved_search>\n")
+    if shown > 0 { out.push_str("Open a turn, tool call or earlier compaction by its ID (like M12, T12 or L2) with read_tool_result; read an archive by its handle with start_byte and byte_count.\n") }
+    Some(move out)
+}
+
+impl Records for SearchedRecords {
+    fn read_record(self, folder: str, file: str) -> Option<String>
+        needs Alloc, Fs, Io
+    {
+        self.talk.look(|t| read_saved(t, file))
+    }
+    fn search_records(self, folder: str, phrases: [String]) -> Option<String>
+        needs Alloc, Fs, Io
+    {
+        let files = self.talk.look(|t| {
+            var out: Vec<(String, String)> = []
+            for r in t.records {
+                if read_saved(t, r.0) is Some(text) && text.len <= MOST_BYTES { out.push((r.0.clone(), text.clone())) }
+            }
+            out
+        })
+        search(files, phrases)
+    }
+}
+
+test "words are found in singular and in plural, the turn first" {
+    let files: Vec<(String, String)> = [("compacted-T1.txt", "T1 read_file: a.txt\nabout apple"), ("compacted-M1.txt", "M1 user: go\nabout apples"), ("compacted-M2.txt", "M2 user: other\nabout pears")]
+    let text = search(files, ["apples"])?
+    expect text.starts_with("<saved_search query=[\"apples\"] matches=\"2\">\nEvery word of \"apples\" is in 1 turn (M1), 1 tool call (T1).\n")
+    expect text.contains("[1] M1 user: go") && !text.contains("M2")
+    expect search(files, ["melon"])? == "<saved_search query=[\"melon\"] matches=\"0\">\n(no saved turns or tool calls match)\n</saved_search>\n"
+    expect search(files, ["--"]) is None
+}
+
+test "a long record is shown in part, around the words" {
+    var body: String = "M1 title\n"
+    for i in 0..600 { body.push_str("line {i} of filler\n") }
+    body.push_str("the needle is here\n")
+    let files: Vec<(String, String)> = [("compacted-M1.txt", move body)]
+    let text = search(files, ["needle"])?
+    expect text.contains("the needle is here") && text.contains("open M1 for all of it") && !text.contains("line 0 of")
+}

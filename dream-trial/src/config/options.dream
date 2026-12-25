@@ -1,0 +1,532 @@
+use config.access.has_key
+use config.connections.{Auth, Connection, EffortLevel, ModelFacts, Protocol, model_id_fault}
+use config.effort.{effective_effort, effort_label, is_auto, parse_effort}
+use config.keep.{Shelf, new_shelf}
+use config.settings.{Settings, is_built_in, plain_settings}
+use config.store.known_provider
+use config.tree.put_string
+use provider.catalog.{ModelInfo, declared_models, list_models}
+use provider.presets.{NO_CONNECTION_KEY, PRESETS, no_credential_text, route_name}
+use std.net.Net
+use std.os.FakeEnv
+use std.task.Cancelled
+
+pub const INVALID_PARAMS: i64 = -32602
+pub const INVALID_REQUEST: i64 = -32600
+
+struct ModeFacts {
+    id: str
+    name: str
+    description: str
+    older_name: str
+}
+
+const MODES: [ModeFacts] = [
+    ModeFacts { id: "auto", name: "Auto", description: "Check actions with an automatic safety review instead of asking", older_name: "auto" },
+    ModeFacts { id: "ask", name: "Ask", description: "Request permission before making any changes", older_name: "ask" },
+    ModeFacts { id: "full-access", name: "Full access", description: "Run every action without vouy permission checks", older_name: "yolo" }
+]
+
+@derive(Clone, Debug, Eq)
+pub struct Choice {
+    pub provider: String
+    pub model: String
+    pub mode: String
+    pub effort: String
+    pub fast: bool = false
+    pub ultrafast: bool = false
+}
+
+@derive(Clone, Debug)
+pub struct Offers {
+    pub models: Vec<ModelInfo> = []
+    pub others: Vec<(String, Vec<ModelInfo>)> = []
+    pub signed_in: Vec<String> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub struct OptionError {
+    pub code: i64 = -32602
+    pub message: String
+    pub data: Option<String> = None
+}
+
+impl Display for OptionError {
+    fn fmt(self, mut out: Fmt) { out.write(self.message) }
+}
+
+pub enum ChangeError {
+    Refused(OptionError)
+    Cancelled
+}
+
+impl From<OptionError> for ChangeError {
+    fn from(move e: OptionError) -> ChangeError { Refused(move e) }
+}
+
+impl From<Cancelled> for ChangeError {
+    fn from(move e: Cancelled) -> ChangeError { ChangeError.Cancelled }
+}
+
+pub enum Step {
+    Done
+    NewProvider { provider: String, model: Option<String> }
+}
+
+struct ModelGroup {
+    provider: String
+    name: String
+    models: Vec<ModelInfo>
+}
+
+fn wrong(message: str) -> OptionError
+    needs Alloc
+{
+    OptionError { message: message.to_string() }
+}
+
+fn not_now(message: str) -> OptionError
+    needs Alloc
+{
+    OptionError { code: INVALID_REQUEST, message: message.to_string() }
+}
+
+pub fn first_choice(settings: Settings) -> Option<Choice>
+    needs Alloc
+{
+    let model = settings.first_model()?
+    Some(Choice { provider: settings.provider.clone(), move model, mode: settings.permission_mode.clone(), effort: settings.effort.clone(), fast: settings.fast_mode && !settings.ultrafast_mode, ultrafast: settings.ultrafast_mode })
+}
+
+fn has_model(models: [ModelInfo], id: str) -> bool {
+    for model in models { if model.id == id { return true } }
+    false
+}
+
+fn active_group(settings: Settings, offers: Offers, choice: Choice) -> ModelGroup
+    needs Alloc
+{
+    var group = ModelGroup { provider: choice.provider.clone(), name: route_name(choice.provider).to_string(), models: [] }
+    if !is_built_in(choice.provider) { group.name = choice.provider.clone() }
+    let connection = settings.connection(choice.provider)
+    if connection is Some(one) { group.models = declared_models(one) }
+    for model in offers.models.iter() { if !has_model(group.models, model.id) { group.models.push(model.clone()) } }
+    if !choice.model.is_empty() && !has_model(group.models, choice.model) {
+        let efforts = if connection is Some(one) { one.effort_names(choice.model) } else { [] }
+        group.models.push(ModelInfo { id: choice.model.clone(), move efforts })
+    }
+    group
+}
+
+fn model_groups(settings: Settings, offers: Offers, choice: Choice) -> Vec<ModelGroup>
+    needs Alloc, Env
+{
+    var groups: Vec<ModelGroup> = []
+    var active = false
+    for preset in PRESETS {
+        if preset.id == choice.provider {
+            groups.push(active_group(settings, offers, choice))
+            active = true
+            continue
+        }
+        for (provider, models) in offers.others.iter() {
+            if provider == preset.id && !models.is_empty() { groups.push(ModelGroup { provider: provider.clone(), name: preset.route_name.to_string(), models: models.clone() }) }
+        }
+    }
+    for connection in settings.connections.iter() {
+        if connection.id == choice.provider {
+            groups.push(active_group(settings, offers, choice))
+            active = true
+        } else if has_key(connection) {
+            var models = declared_models(connection)
+            for i in 0..models.len { models[i].efforts.clear() }
+            if !models.is_empty() { groups.push(ModelGroup { provider: connection.id.clone(), name: connection.id.clone(), move models }) }
+        }
+    }
+    if !active { groups.insert(0, active_group(settings, offers, choice)) }
+    groups
+}
+
+pub fn active_model(settings: Settings, offers: Offers, choice: Choice) -> ModelInfo
+    needs Alloc
+{
+    var found = ModelInfo { id: choice.model.clone() }
+    if settings.connection(choice.provider) is Some(connection) {
+        found.efforts = connection.effort_names(choice.model)
+        return found
+    }
+    for model in offers.models.iter() { if model.id == choice.model { found = model.clone() } }
+    if choice.provider != "gateway" || !choice.model.starts_with("openai/") { found.ultrafast = false }
+    found
+}
+
+fn put_value(mut out: String, provider: str, id: str)
+    needs Alloc
+{
+    put_string(mut out, "{provider}/{id}")
+}
+
+fn put_named(mut out: String, key: str, text: str)
+    needs Alloc
+{
+    out.push_str(",\"{key}\":")
+    put_string(mut out, text)
+}
+
+fn put_choice(mut out: String, value: str, name: str)
+    needs Alloc
+{
+    out.push_str("\{\"value\":")
+    put_string(mut out, value)
+    put_named(mut out, "name", name)
+}
+
+fn put_providers(mut out: String, settings: Settings, current: str)
+    needs Alloc
+{
+    out.push_str(r#"{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"#)
+    put_string(mut out, current)
+    out.push_str(",\"options\":[")
+    for (i, preset) in PRESETS.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        put_choice(mut out, preset.id, preset.route_name)
+        out.push('}')
+    }
+    for connection in settings.connections.iter() {
+        out.push(',')
+        put_choice(mut out, connection.id, connection.id)
+        out.push('}')
+    }
+    out.push_str("]\}")
+}
+
+fn put_models(mut out: String, groups: [ModelGroup], choice: Choice)
+    needs Alloc
+{
+    out.push_str(r#"{"id":"model","name":"Model","category":"model","type":"select","currentValue":"#)
+    put_value(mut out, choice.provider, choice.model)
+    out.push_str(",\"options\":[")
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"group\":")
+        put_string(mut out, group.provider)
+        put_named(mut out, "name", group.name)
+        out.push_str(",\"options\":[")
+        for (j, model) in group.models.iter().enumerate() {
+            if j > 0 { out.push(',') }
+            out.push_str("\{\"value\":")
+            put_value(mut out, group.provider, model.id)
+            put_named(mut out, "name", model.id)
+            if !model.efforts.is_empty() {
+                out.push_str(r#","_meta":{"vouy":{"efforts":["#)
+                for (k, effort) in model.efforts.iter().enumerate() {
+                    if k > 0 { out.push(',') }
+                    put_choice(mut out, effort, effort_label(effort))
+                    out.push('}')
+                }
+                out.push_str("]\}\}")
+            }
+            out.push('}')
+        }
+        out.push_str("]\}")
+    }
+    out.push_str("]\}")
+}
+
+fn put_modes(mut out: String, current: str)
+    needs Alloc
+{
+    out.push_str(r#"{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"#)
+    put_string(mut out, current)
+    out.push_str(",\"options\":[")
+    for (i, mode) in MODES.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        put_choice(mut out, mode.id, mode.name)
+        put_named(mut out, "description", mode.description)
+        out.push_str(",\"_meta\":\{\"vouy\":\{\"permissionMode\":\"{mode.older_name}\"\}\}\}")
+    }
+    out.push_str("]\}")
+}
+
+fn put_switch(mut out: String, id: str, name: str, description: str, on: bool)
+    needs Alloc
+{
+    out.push_str("\{\"id\":\"{id}\",\"name\":\"{name}\",\"description\":\"{description}\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":\"{on}\",\"options\":[\{\"value\":\"false\",\"name\":\"off\"\},\{\"value\":\"true\",\"name\":\"on\"\}]\}")
+}
+
+pub fn write_options(settings: Settings, offers: Offers, choice: Choice, in_session: bool = true) -> String
+    needs Alloc, Env
+{
+    var out: String = "["
+    put_providers(mut out, settings, choice.provider)
+    out.push(',')
+    put_models(mut out, model_groups(settings, offers, choice), choice)
+    out.push(',')
+    put_modes(mut out, choice.mode)
+    if in_session {
+        let model = active_model(settings, offers, choice)
+        if !model.efforts.is_empty() {
+            out.push_str(r#",{"id":"effort","name":"Reasoning Effort","description":"Controls how much the model thinks before responding","category":"thought_level","type":"select","currentValue":"#)
+            put_string(mut out, effective_effort(choice.effort, model.efforts))
+            out.push_str(r#","options":[{"value":"auto","name":"default"}"#)
+            for effort in model.efforts.iter() {
+                out.push(',')
+                put_choice(mut out, effort, effort_label(effort))
+                out.push('}')
+            }
+            out.push_str("]\}")
+        }
+        if model.fast {
+            out.push(',')
+            put_switch(mut out, "fast", "Fast Mode", "Uses the model's fast lane", choice.fast)
+        }
+        if model.ultrafast {
+            out.push(',')
+            put_switch(mut out, "ultrafast", "Ultrafast Mode", "Uses the model's ultrafast Gateway lane", choice.ultrafast)
+        }
+    }
+    out.push(']')
+    out
+}
+
+pub fn write_modes(current: str) -> String
+    needs Alloc
+{
+    var out: String = "\{\"currentModeId\":"
+    put_string(mut out, current)
+    out.push_str(",\"availableModes\":[")
+    for (i, mode) in MODES.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str("\{\"id\":\"{mode.id}\",\"name\":\"{mode.name}\",\"description\":\"{mode.description}\"\}")
+    }
+    out.push_str("]\}")
+    out
+}
+
+fn route(settings: Settings, offers: Offers, choice: Choice, value: str) -> (Option<String>, String)
+    needs Alloc, Env
+{
+    let (prefix, rest) = value.split_once('/') else { return (None, value.to_string()) }
+    if rest.is_empty() { return (None, value.to_string()) }
+    let groups = model_groups(settings, offers, choice)
+    for group in groups.iter() {
+        if group.provider != prefix { continue }
+        if prefix == choice.provider { return (None, rest.to_string()) }
+        for own in groups.iter() { if own.provider == choice.provider && has_model(own.models, value) { return (None, value.to_string()) } }
+        return (Some(prefix.to_string()), rest.to_string())
+    }
+    for group in groups.iter() { if has_model(group.models, value) { return (None, value.to_string()) } }
+    if known_provider(prefix) is Some(named) && settings.knows(named) && named != choice.provider { return (Some(move named), rest.to_string()) }
+    (None, value.to_string())
+}
+
+fn drop_speeds(settings: Settings, offers: Offers, mut choice: Choice)
+    needs Alloc
+{
+    let model = active_model(settings, offers, choice)
+    if !model.fast { choice.fast = false }
+    if !model.ultrafast { choice.ultrafast = false }
+}
+
+fn no_speed(choice: Choice, name: str, capability: str, code: str) -> OptionError
+    needs Alloc
+{
+    var data: String = "\{\"code\":\"{code}\",\"model\":"
+    put_string(mut data, choice.model)
+    data.push_str(",\"capability\":\"{capability}\"\}")
+    OptionError { message: "{name} mode is not available for model \"{choice.model}\"", data: Some(move data) }
+}
+
+fn read_bool(value: str) -> Option<bool> {
+    if value == "true" { return Some(true) }
+    if value == "false" { return Some(false) }
+    None
+}
+
+pub fn change_option(settings: Settings, offers: Offers, mut choice: Choice, id: str, value: str) -> Step
+    needs Alloc, Env
+    fails OptionError
+{
+    match id {
+        "model" => {
+            let (provider, model) = route(settings, offers, choice, value)
+            if provider is Some(name) {
+                if !settings.knows(name) { fail wrong("Unknown or changed configured provider") }
+                return NewProvider { provider: name.clone(), model: Some(model.clone()) }
+            }
+            if model_id_fault(model) is Some(_) { fail wrong("Invalid session model") }
+            if is_built_in(choice.provider) && choice.provider != "gateway" {
+                if !has_model(offers.models, model) { fail wrong("Model is not available for the active provider") }
+            } else if settings.connection(choice.provider) is Some(connection) && !has_key(connection) {
+                fail not_now(NO_CONNECTION_KEY)
+            }
+            choice.model = move model
+            drop_speeds(settings, offers, mut choice)
+        }
+        "provider" => {
+            let name = known_provider(value) else { fail wrong("Invalid provider") }
+            if !settings.knows(name) { fail wrong("Unknown or changed configured provider") }
+            if name != choice.provider { return NewProvider { provider: move name, model: None } }
+        }
+        "mode" => {
+            var known = false
+            for mode in MODES { if mode.id == value { known = true } }
+            if !known { fail wrong("Unknown mode") }
+            choice.mode = value.to_string()
+        }
+        "fast" => {
+            let on = read_bool(value) else { fail wrong("Fast mode must be true or false") }
+            if on {
+                if !active_model(settings, offers, choice).fast { fail no_speed(choice, "Fast", "fast", "LIBVOUY_MODEL_UNSUPPORTED_FAST") }
+                choice.ultrafast = false
+            }
+            choice.fast = on
+        }
+        "ultrafast" => {
+            let on = read_bool(value) else { fail wrong("Ultrafast mode must be true or false") }
+            if on {
+                if !active_model(settings, offers, choice).ultrafast { fail no_speed(choice, "Ultrafast", "ultrafast", "LIBVOUY_MODEL_UNSUPPORTED_ULTRAFAST") }
+                choice.fast = false
+            }
+            choice.ultrafast = on
+        }
+        "effort" => {
+            let effort = parse_effort(value) else { fail wrong("Invalid reasoning effort") }
+            let model = active_model(settings, offers, choice)
+            if model.efforts.is_empty() { fail wrong("Reasoning effort is unavailable for the active model") }
+            var listed = is_auto(effort)
+            for one in model.efforts.iter() { if one == effort { listed = true } }
+            if !listed { fail wrong("Reasoning effort is not available for the active model") }
+            choice.effort = move effort
+        }
+        "vouy_effort" => {
+            let effort = parse_effort(value) else { fail wrong("Invalid reasoning effort") }
+            choice.effort = move effort
+        }
+        _ => fail wrong("Unknown config option")
+    }
+    Done
+}
+
+pub fn choose_model(settings: Settings, provider: str, models: [ModelInfo], wanted: Option<str>) -> String
+    needs Alloc
+    fails OptionError
+{
+    let custom = !is_built_in(provider)
+    if !custom && models.is_empty() { fail not_now("Provider returned no supported models") }
+    if wanted is Some(id) {
+        if !custom && !has_model(models, id) { fail wrong("Model is not available for the selected provider") }
+        if model_id_fault(id) is Some(_) { fail wrong("Invalid session model") }
+        return id.to_string()
+    }
+    if settings.saved_model(provider) is Some(saved) && (custom || has_model(models, saved)) { return saved.to_string() }
+    if custom { fail not_now("Configure a model for the selected provider") }
+    models[0].id.clone()
+}
+
+pub fn switch_provider(settings: Settings, mut offers: Offers, mut choice: Choice, provider: str, wanted: Option<str>, move models: Vec<ModelInfo>)
+    needs Alloc, Env
+    fails OptionError
+{
+    if settings.connection(provider) is Some(connection) {
+        if !has_key(connection) { fail not_now(NO_CONNECTION_KEY) }
+    } else {
+        var ready = false
+        for name in offers.signed_in.iter() { if name == provider { ready = true } }
+        if !ready { fail not_now(no_credential_text(provider)) }
+    }
+    let model = choose_model(settings, provider, models, wanted)?
+    offers.others.retain(|entry| { entry.0 != choice.provider && entry.0 != provider })
+    if is_built_in(choice.provider) && !offers.models.is_empty() { offers.others.push((choice.provider.clone(), offers.models.clone())) }
+    offers.models = move models
+    choice.provider = provider.to_string()
+    choice.model = move model
+    drop_speeds(settings, offers, mut choice)
+}
+
+pub fn apply_option(settings: Settings, shelf: Shelf, home_folder: str, mut offers: Offers, mut choice: Choice, id: str, value: str, trust_problem: Option<str> = None)
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails ChangeError
+{
+    let step = change_option(settings, offers, mut choice, id, value)?
+    if step is NewProvider { provider, model } {
+        var models: Vec<ModelInfo> = []
+        if settings.connection(provider) is Some(connection) {
+            if has_key(connection) { models = list_models(connection, shelf, home_folder, false, trust_problem)?.models.clone() }
+        } else {
+            for (name, known) in offers.others.iter() { if name == provider { models = known.clone() } }
+        }
+        let wanted: Option<str> = if model is Some(one) { Some(one) } else { None }
+        switch_provider(settings, mut offers, mut choice, provider, wanted, move models)?
+    }
+}
+
+fn two_connections() -> Settings
+    needs Alloc
+{
+    var settings = plain_settings()
+    let levels = [EffortLevel { name: "low", fields: [] }, EffortLevel { name: "high", fields: [] }]
+    settings.connections.push(Connection { id: "one", protocol: ChatCompletions, base_url: "http://a.example", auth: Open, models: [ModelFacts { id: "m1", efforts: Some(levels.clone_all()) }, ModelFacts { id: "m2" }] })
+    settings.connections.push(Connection { id: "two", protocol: ChatCompletions, base_url: "http://b.example", auth: Bearer { variable: "KEY" }, models: [ModelFacts { id: "far" }] })
+    settings
+}
+
+fn start() -> Choice
+    needs Alloc
+{
+    Choice { provider: "one", model: "m1", mode: "auto", effort: "auto" }
+}
+
+fn refusal(settings: Settings, offers: Offers, id: str, value: str) -> String
+    needs Alloc, Env
+{
+    var choice = start()
+    match try change_option(settings, offers, mut choice, id, value) {
+        Ok(_) => "accepted"
+        Err(e) => "{e.code} {e}"
+    }
+}
+
+test "the list is the one the real engine writes" {
+    provide Env = FakeEnv { entries: [("KEY", "k")] }
+    let text = write_options(two_connections(), Offers {}, start())
+    expect text.starts_with(r#"[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"one","options":[{"value":"gateway","name":"Woozlit AI Gateway"},{"value":"google","name":"Google"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"},{"value":"one","name":"one"},{"value":"two","name":"two"}]},{"id":"model","#)
+    expect text.contains(r#""currentValue":"one/m1","options":[{"group":"one","name":"one","options":[{"value":"one/m1","name":"m1","_meta":{"vouy":{"efforts":[{"value":"low","name":"low"},{"value":"high","name":"high"}]}}},{"value":"one/m2","name":"m2"}]},{"group":"two","name":"two","options":[{"value":"two/far","name":"far"}]}]}"#)
+    expect text.ends_with(r#""currentValue":"auto","options":[{"value":"auto","name":"default"},{"value":"low","name":"low"},{"value":"high","name":"high"}]}]"#)
+    expect !write_options(two_connections(), Offers {}, start(), false).contains("thought_level")
+}
+
+test "changes and refusals" {
+    provide Env = FakeEnv { entries: [] }
+    let settings = two_connections()
+    let offers = Offers {}
+    expect refusal(settings, offers, "effort", "max") == "-32602 Reasoning effort is not available for the active model"
+    expect refusal(settings, offers, "effort", "low") == "accepted"
+    expect refusal(settings, offers, "fast", "true") == "-32602 Fast mode is not available for model \"m1\""
+    expect refusal(settings, offers, "fast", "yes") == "-32602 Fast mode must be true or false"
+    expect refusal(settings, offers, "mode", "wild") == "-32602 Unknown mode"
+    expect refusal(settings, offers, "provider", "gone") == "-32602 Unknown or changed configured provider"
+    expect refusal(settings, offers, "colour", "red") == "-32602 Unknown config option"
+    var choice = start()
+    let _ = change_option(settings, offers, mut choice, "model", "one/m2")?
+    expect choice.model == "m2"
+    let _ = change_option(settings, offers, mut choice, "model", "new-model")?
+    expect choice.model == "new-model"
+    expect change_option(settings, offers, mut choice, "model", "two/far")? is NewProvider { .. }
+    var changed = Offers {}
+    let missing = try switch_provider(settings, mut changed, mut choice, "two", None, [])
+    expect missing is Err(_)
+    if missing is Err(e) { expect e.message == NO_CONNECTION_KEY && e.code == INVALID_REQUEST }
+}
+
+test "speeds exclude each other and end with the model" {
+    provide Env = FakeEnv { entries: [] }
+    let settings = plain_settings()
+    let offers = Offers { models: [ModelInfo { id: "openai/x", fast: true, ultrafast: true }, ModelInfo { id: "other/y", ultrafast: true }] }
+    var choice = Choice { provider: "gateway", model: "openai/x", mode: "ask", effort: "auto" }
+    let _ = change_option(settings, offers, mut choice, "fast", "true")?
+    let _ = change_option(settings, offers, mut choice, "ultrafast", "true")?
+    expect choice.ultrafast && !choice.fast
+    let _ = change_option(settings, offers, mut choice, "model", "other/y")?
+    expect choice.model == "other/y" && !choice.ultrafast
+}

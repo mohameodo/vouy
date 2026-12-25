@@ -1,0 +1,209 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
+use tools.search.glob_files.{put, test_context}
+use tools.search.lines.{Change, Step, compare}
+use tools.search.places.{read_source, real_root, shown_path, workspace_entry, asked_entry, Entry}
+use tools.search.words.{each_line, is_text, plural, put_clipped, terminal_safe}
+
+const NAME: str = "diff_files"
+const SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"A file in the workspace."},"other_path":{"type":"string","description":"A second workspace file to compare with."},"text":{"type":"string","description":"Content to compare the file with, instead of other_path."},"context_lines":{"type":"integer","description":"Unchanged lines around each change, 0 to 20. Defaults to 3."}},"additionalProperties":false,"required":["path"]}"#
+const MOST_SHOWN: usize = 1500
+const MOST_CONTEXT: i64 = 20
+const MOST_LINE: usize = 2000
+const MOST_TEXT: usize = 1024 * 1024
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "Show a unified diff between two workspace files, or between a file and given text.",
+        schema: SCHEMA.to_string(),
+        title: "Diffing",
+        kind: "read"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc
+{
+    Need.Nothing
+}
+
+struct Call {
+    path: String
+    other: Option<String>
+    text: Option<String>
+    around: usize
+}
+
+fn call_of(arguments: Arguments) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    let path = arguments.need_text("path")?
+    let other = arguments.text("other_path")?
+    let text = arguments.text("text")?
+    if path.trim() == "" { fail arguments.bad("path", "must name a file") }
+    if (other is None) == (text is None) {
+        fail BadArguments { text: "diff_files needs exactly one of other_path (a second file) or text (content to compare the file with)" }
+    }
+    if text is Some(given) && given.len > MOST_TEXT {
+        fail arguments.bad("text", "must be at most 1024 KiB; write it to a file and pass other_path instead")
+    }
+    let around = match arguments.whole("context_lines", true) {
+        Absent => 3
+        Whole(number) => {
+            if number < 0 || number > MOST_CONTEXT { fail arguments.bad("context_lines", "must be from 0 to {MOST_CONTEXT}") }
+            number as usize
+        }
+        NotWhole => fail arguments.bad("context_lines", "must be an integer")
+    }
+    Call { move path, move other, move text, around }
+}
+
+struct Side {
+    name: String
+    text: String
+}
+
+enum Opened {
+    Ready(Side)
+    Refused(ToolOutput)
+}
+
+fn open_side(root: str, move entry: Entry) -> Opened
+    needs Alloc, Fs
+{
+    let whole = match move entry {
+        At(path) => path
+        Refused(output) => return Opened.Refused(move output)
+    }
+    match read_source(NAME, root, whole) {
+        Text(text) => Opened.Ready(Side { name: shown_path(root, whole).to_string(), text: move text })
+        Refused(output) => Opened.Refused(move output)
+    }
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs
+{
+    let read = read_arguments(NAME, arguments) catch { e => return refused(e.text) }
+    let call = call_of(read) catch { e => return refused(e.text) }
+    let root = real_root(context.workspace)
+    let first = open_side(root, asked_entry(root, call.path))
+    let left = match move first {
+        Ready(side) => side
+        Refused(output) => return output
+    }
+    let opened = match call.other {
+        Some(other) => open_side(root, workspace_entry(NAME, root, other))
+        None => {
+            let text = call.text.clone().or("")
+            if !is_text(text.bytes()) { return refused("diff_files field \"text\" must be UTF-8 text") }
+            Opened.Ready(Side { name: "(given text)", move text })
+        }
+    }
+    let right = match move opened {
+        Ready(side) => side
+        Refused(output) => return output
+    }
+    done(rendered(left, right, call.around))
+}
+
+struct Hunk {
+    from: usize
+    to: usize
+}
+
+fn hunks_of(steps: [Step], around: usize) -> Vec<Hunk>
+    needs Alloc
+{
+    var hunks: Vec<Hunk> = []
+    var at = 0
+    loop {
+        while at < steps.len && steps[at].change == Same { at += 1 }
+        if at == steps.len { return hunks }
+        let from = at -| around
+        var stop = at
+        loop {
+            while stop < steps.len && steps[stop].change != Same { stop += 1 }
+            var next = stop
+            while next < steps.len && steps[next].change == Same { next += 1 }
+            if next == steps.len || next - stop > 2 * around { break }
+            stop = next
+        }
+        at = min(steps.len, stop + around)
+        hunks.push(Hunk { from, to: at })
+    }
+}
+
+fn rendered(left: Side, right: Side, around: usize) -> String
+    needs Alloc
+{
+    let a: Vec<str> = each_line(left.text).collect()
+    let b: Vec<str> = each_line(right.text).collect()
+    let steps = compare(a, b)
+    var added = 0usize
+    var removed = 0usize
+    for step in steps {
+        if step.change == Added { added += 1 } else if step.change == Removed { removed += 1 }
+    }
+    let (left_name, right_name) = (terminal_safe(left.name), terminal_safe(right.name))
+    if added == 0 && removed == 0 {
+        if left.text == right.text { return "[diff] {left_name} and {right_name} are identical\n" }
+        return "[diff] {left_name} and {right_name} have the same lines; they differ only in line endings or a final newline\n"
+    }
+    let hunks = hunks_of(steps, around)
+    var out: String = "[diff] {left_name} -> {right_name}: {hunks.len} hunk{plural(hunks.len)}, +{added} -{removed} lines\n--- {left_name}\n+++ {right_name}\n"
+    var shown = 0usize
+    for hunk in hunks {
+        if shown >= MOST_SHOWN {
+            out.push_str("... diff cut at {MOST_SHOWN} lines; diff a narrower part, such as with read_file ranges\n")
+            break
+        }
+        let part = steps[hunk.from..hunk.to]
+        var before = 0usize
+        var after = 0usize
+        for step in part {
+            if step.change != Added { before += 1 }
+            if step.change != Removed { after += 1 }
+        }
+        out.push_str("@@ -{part[0].before + min(before, 1)},{before} +{part[0].after + min(after, 1)},{after} @@\n")
+        for step in part {
+            if shown >= MOST_SHOWN { break }
+            shown += 1
+            out.push(match step.change {
+                Same => ' '
+                Removed => '-'
+                Added => '+'
+            })
+            put_clipped(mut out, if step.change == Added { b[step.after] } else { a[step.before] }, MOST_LINE)
+        }
+    }
+    out
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "files and given text are compared" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let root = "{base}/ws"
+        put(base, "outside.txt", "secret\n")?
+        put(root, "old.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n")?
+        put(root, "new.txt", "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\n")?
+        put(root, "crlf.txt", "one\r\ntwo\r\n")?
+        expect said(root, r#"{"path":"old.txt","other_path":"new.txt","context_lines":1}"#) == "[diff] old.txt -> new.txt: 2 hunks, +2 -1 lines\n--- old.txt\n+++ new.txt\n@@ -2,3 +2,3 @@\n two\n-three\n+THREE\n four\n@@ -10,1 +10,2 @@\n ten\n+eleven\n"
+        expect said(root, r#"{"path":"crlf.txt","text":"one\ntwo\n"}"#) == "[diff] crlf.txt and (given text) have the same lines; they differ only in line endings or a final newline\n"
+        expect said(root, r#"{"path":"old.txt","other_path":"old.txt"}"#) == "[diff] old.txt and old.txt are identical\n"
+        expect said(root, r#"{"path":"old.txt","other_path":"new.txt","text":"x"}"#).starts_with("! diff_files needs exactly one of")
+        expect said(root, r#"{"path":"old.txt","other_path":"../outside.txt"}"#).contains("reads only inside the workspace")
+        expect said(root, r#"{"path":"old.txt","text":"x","context_lines":21}"#) == "! diff_files field \"context_lines\" must be from 0 to 20"
+    })?
+}

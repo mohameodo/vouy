@@ -1,0 +1,718 @@
+use skills.escape.{scalar, prefix_at}
+use skills.frontmatter.{MOST_HEADER_BYTES, Metadata, MetadataFault, header_end, header_start, read_metadata}
+use std.checksum.sha256
+use std.os.{File, Info, IoError}
+use std.path.{file_name, is_absolute, join, parent}
+
+@derive(Clone, Debug, Eq)
+pub enum Source {
+    WorkspaceVouy
+    WorkspaceShared
+    WorkspaceOpencode
+    WorkspaceCodex
+    WorkspaceClaude
+    WorkspaceAgents
+    WorkspaceClaw
+    Managed
+    GlobalOpencode
+    GlobalCodex
+    GlobalClaude
+    GlobalAgents
+    GlobalClaw
+    Mod
+}
+
+impl Source {
+    pub fn label(self) -> str {
+        match self {
+            WorkspaceVouy => "workspace .vouy/skills"
+            WorkspaceShared => "workspace skills/"
+            WorkspaceOpencode => "workspace .opencode/skills"
+            WorkspaceCodex => "workspace .codex/skills"
+            WorkspaceClaude => "workspace .claude/skills"
+            WorkspaceAgents => "workspace .agents/skills"
+            WorkspaceClaw => "workspace .claw/skills"
+            Managed => "global ~/.vouy/skills"
+            GlobalOpencode => "global ~/.config/opencode/skills"
+            GlobalCodex => "global ~/.codex/skills"
+            GlobalClaude => "global ~/.claude/skills"
+            GlobalAgents => "global ~/.agents/skills"
+            GlobalClaw => "global ~/.claw/skills"
+            Mod => "mod"
+        }
+    }
+    pub fn group(self) -> str {
+        match self {
+            Managed => "Managed installs"
+            WorkspaceVouy => "Workspace skills"
+            WorkspaceShared => "Workspace skills"
+            Mod => "Mod skills"
+            _ => "Compatibility roots"
+        }
+    }
+}
+
+const WORKSPACE_ROOTS: [(str, Source); 7] = [
+    (".vouy/skills", WorkspaceVouy),
+    ("skills", WorkspaceShared),
+    (".opencode/skills", WorkspaceOpencode),
+    (".codex/skills", WorkspaceCodex),
+    (".claude/skills", WorkspaceClaude),
+    (".agents/skills", WorkspaceAgents),
+    (".claw/skills", WorkspaceClaw),
+]
+
+const HOME_ROOTS: [(str, Source); 5] = [
+    (".config/opencode/skills", GlobalOpencode),
+    (".codex/skills", GlobalCodex),
+    (".claude/skills", GlobalClaude),
+    (".agents/skills", GlobalAgents),
+    (".claw/skills", GlobalClaw),
+]
+
+@derive(Clone, Debug)
+pub struct Skill {
+    pub name: String
+    pub description: String
+    pub path: String
+    pub source: Source
+    pub authority: Option<String> = None
+    pub label: Option<String> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Cause {
+    BadMetadata(MetadataFault)
+    LinkUnavailable
+    Unreadable
+    Oversized
+}
+
+@derive(Clone, Debug)
+pub struct Diagnostic {
+    pub path: String
+    pub source: Source
+    pub whole_root: bool = false
+    pub cause: Cause
+}
+
+@derive(Clone, Debug)
+pub struct ModRoot {
+    pub path: String
+    pub name: String
+}
+
+@derive(Clone, Debug, Default)
+pub struct Catalog {
+    pub skills: Vec<Skill> = []
+    pub diagnostics: Vec<Diagnostic> = []
+    pub authorities: Vec<String> = []
+    pub namespace: u64 = 0
+    pub roots: Vec<String> = []
+}
+
+@derive(Debug, Eq)
+pub enum LocationFault {
+    InvalidSkillLocation
+    StaleSkillLocation
+}
+
+pub enum Found {
+    One(Skill)
+    Nowhere
+    Ambiguous
+    Mismatch
+}
+
+struct Root {
+    path: String
+    source: Source
+    authority: Option<String> = None
+    label: Option<String> = None
+}
+
+pub linear struct Candidate {
+    pub folder: String
+    pub file: File
+    pub info: Info
+}
+
+pub enum Opened {
+    Ready(Candidate)
+    Missing
+    Refused(Cause)
+}
+
+pub fn inside(root: str, path: str) -> bool {
+    if root.is_empty() { return false }
+    if path == root { return true }
+    let rest = path.strip_prefix(root) else { return false }
+    root.ends_with("/") || rest.starts_with("/")
+}
+
+pub fn shown_path(workspace: str, path: str) -> str from path {
+    if workspace.len <= 1 || !is_absolute(workspace) || !inside(workspace, path) { return path }
+    let start = if workspace.ends_with("/") { workspace.len } else { workspace.len + 1 }
+    if start >= path.len { "." } else { path[start..] }
+}
+
+fn usable_authority(path: str) -> bool {
+    is_absolute(path) && !path.split("/").any(|part| part == "..")
+}
+
+fn read_authorities(configured: [String]) -> Vec<String>
+    needs Alloc, Env, Fs
+{
+    var out: Vec<String> = []
+    for path in configured {
+        if !usable_authority(path) { continue }
+        let real = Fs.real_path(path) else { path.to_string() }
+        out.push(move real)
+    }
+    let listed = Env.get("VOUY_SKILL_SYMLINK_AUTHORITIES").or("")
+    for part in listed.split(":") {
+        let path = part.trim_matches(|c| c == ' ' || c == '\t')
+        if usable_authority(path) { out.push(path.to_string()) }
+    }
+    out
+}
+
+fn allowed(authority: str, extra: [String], path: str) -> bool {
+    inside(authority, path) || extra.iter().any(|one| inside(one, path))
+}
+
+fn repository_root(start: str) -> Option<String>
+    needs Alloc, Fs
+{
+    var current = Some(start)
+    while current is Some(folder) {
+        if (try Fs.link_info(join(folder, ".git"))) is Ok(_) { return Some(folder.to_string()) }
+        current = parent(folder)
+    }
+    None
+}
+
+fn add_root(mut roots: Vec<Root>, move root: Root)
+    needs Alloc
+{
+    if !roots.iter().any(|one| one.path == root.path) { roots.push(move root) }
+}
+
+fn list_roots(workspace: str, home: str, managed: str, mods: [ModRoot]) -> Vec<Root>
+    needs Alloc, Fs
+{
+    var roots: Vec<Root> = []
+    if !workspace.is_empty() {
+        let last = if inside(home, workspace) { None } else { Some(repository_root(workspace).or(workspace.to_string())) }
+        var current = Some(workspace)
+        while current is Some(folder) {
+            if !home.is_empty() && folder == home { break }
+            for (path, source) in WORKSPACE_ROOTS {
+                add_root(mut roots, Root { path: join(folder, path), source: source.clone(), authority: Some(folder.to_string()) })
+            }
+            if last is Some(end) && end == folder { break }
+            current = parent(folder)
+        }
+    }
+    if !managed.is_empty() { add_root(mut roots, Root { path: managed.to_string(), source: Managed }) }
+    for one in mods {
+        add_root(mut roots, Root { path: one.path.clone(), source: Mod, label: Some("mod {one.name}") })
+    }
+    if !home.is_empty() {
+        for (path, source) in HOME_ROOTS {
+            add_root(mut roots, Root { path: join(home, path), source: source.clone(), authority: Some(home.to_string()) })
+        }
+    }
+    roots
+}
+
+fn real_folder(path: str, authority: Option<String>, extra: [String]) -> String
+    needs Alloc, Fs
+    fails IoError
+{
+    let real = Fs.real_path(path)?
+    let fits = match authority {
+        Some(base) => {
+            let real_base = Fs.real_path(base) else { base.to_string() }
+            allowed(base, extra, real) || inside(real_base, real)
+        }
+        None => real == path
+    }
+    if !fits { fail PermissionDenied }
+    if Fs.link_info(real)?.kind != Directory { fail NotADirectory }
+    real
+}
+
+fn root_is_missing(path: str) -> bool
+    needs Alloc, Fs
+{
+    if !is_absolute(path) { return false }
+    var at = "/".to_string()
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." { return false }
+        let next = join(at, part)
+        match try Fs.link_info(next) {
+            Err(NotFound) => { return true }
+            Err(_) => { return false }
+            Ok(info) => { if info.kind != Directory { return false } }
+        }
+        at = next.clone()
+    }
+    false
+}
+
+fn open_same(path: str, known: Info) -> Candidate
+    needs Alloc, Fs
+    fails IoError
+{
+    let file = Fs.open(path)?
+    let info = Fs.info_of(file) catch {
+        e => {
+            Fs.close(move file)
+            fail e
+        }
+    }
+    if info.kind != Regular || !info.is_same_file(known) {
+        Fs.close(move file)
+        fail NotFound
+    }
+    Candidate { folder: "", file: move file, info }
+}
+
+pub fn open_plain(folder: str, name: str) -> Candidate
+    needs Alloc, Fs
+    fails IoError
+{
+    let path = join(folder, name)
+    let known = Fs.link_info(path)?
+    if known.kind == Directory { fail IsADirectory }
+    if known.kind != Regular { fail NotSupported }
+    open_same(path, known)?
+}
+
+fn open_main(folder: str, authority: Option<String>, extra: [String]) -> Opened
+    needs Alloc, Fs
+{
+    let path = join(folder, "SKILL.md")
+    let known = match try Fs.link_info(path) {
+        Ok(info) => info
+        Err(NotFound) => { return Missing }
+        Err(_) => { return Refused(Unreadable) }
+    }
+    if known.kind == Regular {
+        return match try open_same(path, known) {
+            Ok(move found) => ready(folder, move found)
+            Err(NotFound) => Missing
+            Err(_) => Refused(Unreadable)
+        }
+    }
+    if known.kind != Link { return Refused(Unreadable) }
+    let base = authority.clone() else { return Refused(Unreadable) }
+    let real = Fs.real_path(path) else { return Refused(Unreadable) }
+    let real_base = Fs.real_path(base) else { base.to_string() }
+    if !allowed(base, extra, real) && !inside(real_base, real) { return Refused(Unreadable) }
+    let target = Fs.link_info(real) else { return Refused(Unreadable) }
+    if target.kind != Regular { return Refused(Unreadable) }
+    match try open_same(real, target) {
+        Ok(move found) => ready(folder, move found)
+        Err(_) => Refused(Unreadable)
+    }
+}
+
+fn ready(folder: str, move found: Candidate) -> Opened
+    needs Alloc
+{
+    let Candidate { folder: _, file, info } = move found
+    Ready(Candidate { folder: folder.to_string(), file: move file, info })
+}
+
+pub fn read_up_to(file: File, most: usize) -> Vec<u8>
+    needs Alloc, Fs
+    fails IoError
+{
+    var out: Vec<u8> = []
+    var piece: Vec<u8> = [0; 16384]
+    while out.len < most {
+        let room = (most - out.len).min(piece.len)
+        let count = Fs.read_from(file, out.len as u64, mut piece[..room])?
+        if count == 0 { break }
+        out.extend(piece[..count])
+    }
+    out
+}
+
+pub fn read_identity(file: File, info: Info, fallback: str) -> Metadata
+    needs Alloc, Fs
+    fails Cause
+{
+    let most = MOST_HEADER_BYTES + 1
+    let bytes = read_up_to(file, most) catch { _ => fail Unreadable }
+    if info.size > most as u64 && header_start(bytes) is Some(start) && header_end(bytes, start) is None { fail Oversized }
+    read_metadata(bytes, fallback) catch { cause => fail BadMetadata(cause.clone()) }
+}
+
+pub fn open_skill(skill: Skill, authorities: [String]) -> Opened
+    needs Alloc, Fs
+{
+    let folder = match try real_folder(skill.path, skill.authority, authorities) {
+        Ok(real) => real
+        Err(NotFound) => { return Missing }
+        Err(_) => { return Refused(Unreadable) }
+    }
+    open_main(folder, skill.authority, authorities)
+}
+
+fn add_candidate(mut catalog: Catalog, mut seen: Set<String>, root: Root, name: str, linked: bool)
+    needs Alloc, Fs
+{
+    let path = join(root.path, name)
+    let folder = match try real_folder(path, root.authority, catalog.authorities) {
+        Ok(real) => real
+        Err(e) => {
+            if linked || !(e is NotFound) { note(mut catalog, path, root, if linked { LinkUnavailable } else { Unreadable }) }
+            return
+        }
+    }
+    let found = match open_main(folder, root.authority, catalog.authorities) {
+        Ready(move candidate) => candidate
+        Missing => { return }
+        Refused(cause) => {
+            note(mut catalog, path, root, cause.clone())
+            return
+        }
+    }
+    let Candidate { folder: _, file, info } = move found
+    defer Fs.close(move file)
+    if !seen.insert(folder.clone()) { return }
+    let metadata = read_identity(file, info, name) catch {
+        cause => {
+            note(mut catalog, path, root, cause.clone())
+            return
+        }
+    }
+    catalog.skills.push(Skill {
+        name: metadata.name.clone(),
+        description: metadata.description.clone(),
+        path: path.to_string(),
+        source: root.source.clone(),
+        authority: root.authority.clone(),
+        label: root.label.clone(),
+    })
+}
+
+fn note(mut catalog: Catalog, path: str, root: Root, cause: Cause)
+    needs Alloc
+{
+    catalog.diagnostics.push(Diagnostic { path: path.to_string(), source: root.source.clone(), cause: cause.clone() })
+}
+
+fn note_root(mut catalog: Catalog, root: Root)
+    needs Alloc
+{
+    catalog.diagnostics.push(Diagnostic { path: root.path.clone(), source: root.source.clone(), whole_root: true, cause: Unreadable })
+}
+
+fn read_root(mut catalog: Catalog, mut seen: Set<String>, root: Root)
+    needs Alloc, Fs
+{
+    let folder = match try real_folder(root.path, root.authority, catalog.authorities) {
+        Ok(real) => real
+        Err(_) => {
+            if !root_is_missing(root.path) { note_root(mut catalog, root) }
+            return
+        }
+    }
+    let entries = Fs.entries_raw(folder.bytes()) catch {
+        _ => {
+            note_root(mut catalog, root)
+            return
+        }
+    }
+    var names: Vec<(String, bool)> = []
+    for entry in entries {
+        let linked = entry.kind == Link
+        if entry.kind != Directory && !(linked && root.authority is Some(_)) { continue }
+        if str.from_utf8(entry.name) is Some(name) { names.push((name.to_string(), linked)) }
+    }
+    names.sort_by(|a, b| a.0.cmp(b.0))
+    for (name, linked) in names { add_candidate(mut catalog, mut seen, root, name, linked) }
+}
+
+pub fn load(workspace: str, home: str, managed: str, configured: [String] = [], mods: [ModRoot] = []) -> Catalog
+    needs Alloc, Fs, Env
+{
+    var catalog = Catalog { authorities: read_authorities(configured) }
+    var seen: Set<String> = Set.new()
+    for root in list_roots(workspace, home, managed, mods) { read_root(mut catalog, mut seen, root) }
+    catalog.number(workspace)
+    catalog
+}
+
+fn escaped_leaf(name: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for b in name.bytes() {
+        let plain = (b as char).is_ascii_alnum()
+        if plain || b == b'-' || b == b'.' || b == b'_' || b == b'~' { out.push(b as char) } else { out.push_str("%{b:02X}") }
+    }
+    out
+}
+
+fn plain_leaf(text: str) -> Option<String>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    var at = 0usize
+    let bytes = text.bytes()
+    while at < bytes.len {
+        if bytes[at] != b'%' {
+            out.push(bytes[at])
+            at += 1
+            continue
+        }
+        if at + 3 > bytes.len { return None }
+        let digits = bytes[at + 1..at + 3]
+        if !digits.iter().all(|d| (d as char).is_digit() || (d >= b'a' && d <= b'f') || (d >= b'A' && d <= b'F')) { return None }
+        out.push(str.from_utf8(digits)?.to_int<u8>(16)?)
+        at += 3
+    }
+    let name = String.from_utf8(move out)?
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\u{0}") { return None }
+    Some(move name)
+}
+
+impl Catalog {
+    pub fn listed(self) -> Vec<Skill>
+        needs Alloc
+    {
+        var out: Vec<Skill> = []
+        for skill in self.skills {
+            if out.iter().any(|one| one.name == skill.name && one.description == skill.description) { continue }
+            out.push(skill.clone())
+        }
+        out
+    }
+
+    pub fn number(mut self, workspace: str)
+        needs Alloc
+    {
+        var bytes = b"vouy-skill-locations".to_vec()
+        var roots: Vec<String> = []
+        for skill in self.listed() {
+            for value in [skill.name.as_str(), shown_path(workspace, skill.path)] {
+                var length = value.len as u64
+                for _ in 0..8 {
+                    bytes.push((length & 0xff) as u8)
+                    length = length >> 8
+                }
+                bytes.extend(value.bytes())
+            }
+            let root = parent(skill.path).or("")
+            if !roots.iter().any(|one| one == root) { roots.push(root.to_string()) }
+        }
+        let digest = sha256(bytes)
+        var value = 0u64
+        for i in 0..8 { value = value | ((digest[i] as u64) << (8 * i as u32)) }
+        self.namespace = value
+        self.roots = move roots
+    }
+
+    pub fn location_of(self, path: str) -> String
+        needs Alloc
+    {
+        let root = parent(path).or("")
+        for i in 0..self.roots.len {
+            if self.roots[i] == root { return "skill:{self.namespace:016x}:{i}/{escaped_leaf(file_name(path).or(""))}" }
+        }
+        path.to_string()
+    }
+
+    pub fn resolve(self, location: str) -> String
+        needs Alloc
+        fails LocationFault
+    {
+        let rest = location.strip_prefix("skill:") else { return location.to_string() }
+        let (space, tail) = rest.split_once(":") else { fail InvalidSkillLocation }
+        let (number, leaf) = tail.split_once("/") else { fail InvalidSkillLocation }
+        if space.len != 16 { fail InvalidSkillLocation }
+        let namespace: u64 = space.to_int<u64>(16) else { fail InvalidSkillLocation }
+        let index = number.to_usize() else { fail InvalidSkillLocation }
+        let name = plain_leaf(leaf) else { fail InvalidSkillLocation }
+        if namespace != self.namespace || index >= self.roots.len { fail StaleSkillLocation }
+        join(self.roots[index], name)
+    }
+
+    pub fn find(self, name: str, location: Option<str>) -> Found
+        needs Alloc
+    {
+        if location is Some(path) {
+            for skill in self.skills {
+                if skill.path == path { return if skill.name == name { One(skill.clone()) } else { Mismatch } }
+            }
+            return Nowhere
+        }
+        var found: Option<Skill> = None
+        for skill in self.skills {
+            if skill.name != name { continue }
+            if found is Some(_) { return Ambiguous }
+            found = Some(skill.clone())
+        }
+        match found {
+            Some(skill) => One(skill.clone())
+            None => Nowhere
+        }
+    }
+
+    pub fn shares_name(self, name: str) -> bool {
+        self.skills.iter().filter(|skill| skill.name == name).count() > 1
+    }
+}
+
+fn fault_name(fault: MetadataFault) -> str {
+    match fault {
+        HeaderTooLong => "frontmatter_too_long"
+        MissingEnd => "missing_closing_delimiter"
+        MissingName => "missing_name"
+        DuplicateKey => "duplicate_recognized_key"
+        BadName => "invalid_name"
+        NameTooLong => "name_too_long"
+        BadQuote => "malformed_quote"
+        BadMultiline => "unsupported_multiline"
+        NotUtf8 => "invalid_utf8"
+        ControlByte => "control_byte"
+    }
+}
+
+const SHOWN_DIAGNOSTICS: usize = 4
+const MOST_PATH_BYTES: usize = 4096
+
+fn bounded_path(path: str) -> String
+    needs Alloc
+{
+    let text = scalar(path)
+    if text.len <= MOST_PATH_BYTES { return text }
+    "{text[..prefix_at(text, MOST_PATH_BYTES)]}..."
+}
+
+pub fn diagnostic_summary(diagnostics: [Diagnostic]) -> String
+    needs Alloc
+{
+    if diagnostics.is_empty() { return "" }
+    let shown = diagnostics.len.min(SHOWN_DIAGNOSTICS)
+    var out: String = "skill discovery warning: "
+    for i in 0..shown {
+        let one = diagnostics[i]
+        if i > 0 { out.push_str("; ") }
+        let path = bounded_path(one.path)
+        if one.whole_root {
+            out.push_str("inventory incomplete because root \"{path}\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills")
+            continue
+        }
+        out.push_str("candidate \"{path}\" was skipped because ")
+        match one.cause {
+            BadMetadata(fault) => out.push_str("its metadata is invalid ({fault_name(fault)}); use one safe name and an optional inline description or a >, >-, or | block, then reload skills")
+            LinkUnavailable => out.push_str("its linked skill directory could not be resolved to an authorized readable directory; repair or remove the link, or authorize its external location, then reload skills")
+            Unreadable => out.push_str("SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills")
+            Oversized => out.push_str("its frontmatter exceeds the supported {MOST_HEADER_BYTES}-byte metadata header; shorten the name/description header, then reload skills")
+        }
+    }
+    if diagnostics.len > shown {
+        let rest = diagnostics.len - shown
+        out.push_str("; {rest} additional diagnostic{if rest == 1 { "" } else { "s" }} omitted")
+    }
+    out.push_str("; relaunch with VOUY_TRACE=1 to write a trace log")
+    out
+}
+
+fn write_skill(folder: str, text: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.create_dirs(folder)?
+    Fs.write_text(join(folder, "SKILL.md"), text)?
+}
+
+fn named(name: str, description: str) -> String
+    needs Alloc
+{
+    "---\nname: {name}\ndescription: {description}\n---\nBODY of {name}\n"
+}
+
+test "roots are read in order, nearest folder first, and copies by link are listed once" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let home = join(base, "home")
+        let project = join(home, "work/project")
+        write_skill(join(project, ".vouy/skills/b"), named("b", "project b"))?
+        write_skill(join(project, ".vouy/skills/a"), named("a", "project a"))?
+        write_skill(join(home, "work/skills/up"), named("up", "above"))?
+        write_skill(join(home, ".vouy/skills/a"), named("a", "managed a"))?
+        write_skill(join(home, ".claude/skills/c"), named("c", "claude c"))?
+        write_skill(join(home, "skills/not-read"), named("no", "home itself is not a workspace"))?
+        Fs.create_dirs(join(project, ".claude/skills"))?
+        Fs.create_link(join(project, ".claude/skills/again"), join(project, ".vouy/skills/b"))?
+        Fs.create_link(join(project, ".claude/skills/out"), join(home, ".claude/skills/c"))?
+        let catalog = load(project, home, join(home, ".vouy/skills"))
+        let names: Vec<str> = catalog.skills.iter().map(|one| one.name.as_str()).collect()
+        expect names == ["a", "b", "up", "a", "c"]
+        expect catalog.diagnostics.len == 1 && catalog.diagnostics[0].cause == LinkUnavailable
+        expect catalog.find("a", None) is Ambiguous
+        expect catalog.find("a", Some(join(project, ".vouy/skills/a"))) is One(_)
+        expect catalog.find("b", Some(join(project, ".vouy/skills/a"))) is Mismatch
+        expect catalog.find("x", None) is Nowhere
+        let location = catalog.location_of(catalog.skills[2].path)
+        expect location.starts_with("skill:") && location.ends_with(":1/up")
+        expect catalog.resolve(location)? == catalog.skills[2].path
+        expect (try catalog.resolve("skill:0000000000000000:0/up")) is Err(StaleSkillLocation)
+        expect (try catalog.resolve("skill:0000000000000000:0/a%2Fb")) is Err(InvalidSkillLocation)
+        expect (try catalog.resolve("skill:x")) is Err(InvalidSkillLocation)
+    })?
+}
+
+test "outside of home the search ends at the repository" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let project = join(base, "repository/inner")
+        write_skill(join(project, "skills/one"), named("one", ""))?
+        write_skill(join(base, "repository/skills/two"), named("two", ""))?
+        write_skill(join(base, "skills/three"), named("three", ""))?
+        expect load(project, join(base, "home"), "").skills.len == 1
+        Fs.create_dirs(join(base, "repository/.git"))?
+        expect load(project, join(base, "home"), "").skills.len == 2
+    })?
+}
+
+test "what cannot be a skill is told and skipped" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let managed = join(base, ".vouy/skills")
+        write_skill(join(managed, "bad"), "---\ndescription: x\n---\n")?
+        write_skill(join(managed, "large"), "---\nname: large\n{"x".repeat(70000)}")?
+        write_skill(join(managed, "plain"), "# Plain\n")?
+        Fs.create_dirs(join(managed, "empty"))?
+        Fs.create_dirs(join(managed, "folder/SKILL.md"))?
+        write_skill(join(base, "elsewhere"), named("linked", ""))?
+        Fs.create_link(join(managed, "link"), join(base, "elsewhere"))?
+        let catalog = load("", base, managed)
+        expect catalog.skills.len == 1 && catalog.skills[0].name == "plain"
+        let causes: Vec<Cause> = catalog.diagnostics.iter().map(|one| one.cause.clone()).collect()
+        expect causes == [BadMetadata(MissingName), Unreadable, Oversized]
+        let told = diagnostic_summary(catalog.diagnostics)
+        expect told.starts_with("skill discovery warning: candidate \"{managed}/bad\" was skipped because its metadata is invalid (missing_name); use one safe name")
+        expect told.ends_with("; relaunch with VOUY_TRACE=1 to write a trace log")
+    })?
+}
+
+test "a managed folder that is a link is not followed" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        write_skill(join(base, "real/one"), named("one", ""))?
+        Fs.create_dirs(join(base, ".vouy"))?
+        Fs.create_link(join(base, ".vouy/skills"), join(base, "real"))?
+        let catalog = load("", base, join(base, ".vouy/skills"))
+        expect catalog.skills.is_empty()
+        expect catalog.diagnostics.len == 1 && catalog.diagnostics[0].whole_root
+    })?
+}

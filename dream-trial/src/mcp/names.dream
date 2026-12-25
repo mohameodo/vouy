@@ -1,0 +1,94 @@
+use std.checksum.{sha256, to_hex}
+
+pub const MOST_NAME: usize = 64
+const HASHED_START: usize = 47
+
+fn is_plain(b: u8) -> bool {
+    (b | 32 >= b'a' && b | 32 <= b'z') || (b >= b'0' && b <= b'9') || b == b'_' || b == b'-'
+}
+
+fn put_segment(mut out: String, text: str, usual: str)
+    needs Alloc
+{
+    if text.is_empty() { out.push_str(usual); return }
+    for b in text.bytes() { out.push_byte(if is_plain(b) { b } else { b'_' }) }
+}
+
+pub fn permission_name(server: str, tool: str) -> String
+    needs Alloc
+{
+    var out: String = "mcp_"
+    put_segment(mut out, server, "server")
+    out.push('_')
+    put_segment(mut out, tool, "tool")
+    move out
+}
+
+fn overlap(a: str, b: str) -> bool
+    needs Alloc
+{
+    var one: String = ""
+    var two: String = ""
+    put_segment(mut one, a, "server")
+    put_segment(mut two, b, "server")
+    if one == two { return true }
+    one.starts_with("{two}_") || two.starts_with("{one}_")
+}
+
+pub fn is_hashed(name: str) -> bool {
+    if !name.starts_with("mcp_") || name.len > MOST_NAME || name.len < 21 { return false }
+    let end = name.bytes()[name.len - 17..]
+    end[0] == b'_' && end[1..].iter().all(|b| (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f'))
+}
+
+fn hashed(base: str, server: str, tool: str) -> String
+    needs Alloc
+{
+    let identity: String = "{server.len}:{server}{tool}"
+    let hex = to_hex(sha256(identity.bytes()))
+    "{base[..min(base.len, HASHED_START)]}_{hex[..16]}"
+}
+
+pub fn alias(server: str, tool: str, trusted: [String], reserved: [String]) -> String
+    needs Alloc
+{
+    let base = permission_name(server, tool)
+    let plain = !server.is_empty() && !tool.is_empty() && base.len <= MOST_NAME &&
+        server.bytes().iter().all(|b| is_plain(b)) && tool.bytes().iter().all(|b| is_plain(b)) && !is_hashed(base)
+    if plain && !reserved.iter().any(|r| r == base) && !trusted.iter().any(|t| t != server && overlap(server, t)) { return move base }
+    hashed(base, server, tool)
+}
+
+pub fn tags(server: str, tool: str) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = ["mcp".to_string()]
+    for text in [server, tool] {
+        var word: String = ""
+        for b in "{text} ".bytes() {
+            if is_plain(b) && b != b'_' && b != b'-' { word.push_byte(b | (if b >= b'A' && b <= b'Z' { 32 } else { 0 })) } else if !word.is_empty() {
+                if out.len < 16 && !out.iter().any(|o| o == word) { out.push(word.clone()) }
+                word.clear()
+            }
+        }
+    }
+    move out
+}
+
+test "plain names are kept and others get a hash" {
+    let trusted = ["docs".to_string(), "docs_v2".to_string(), "mail".to_string()]
+    expect alias("mail", "send", trusted, []) == "mcp_mail_send"
+    let clash = alias("docs", "v2_get", trusted, [])
+    expect clash.starts_with("mcp_docs_v2_get_") && is_hashed(clash)
+    let odd = alias("a.b", "c d", trusted, [])
+    expect odd.starts_with("mcp_a_b_c_d_") && odd.len == "mcp_a_b_c_d_".len + 16
+    let long = alias("mail", "x".repeat(100), trusted, [])
+    expect long.len == 64 && is_hashed(long)
+    expect is_hashed(alias("mail", "send", trusted, ["mcp_mail_send".to_string()]))
+    expect alias("", "", trusted, []).starts_with("mcp_server_tool_")
+    expect alias("a.b", "c", [], []) != alias("a_b", "c", [], [])
+}
+
+test "tags come from the names" {
+    expect tags("My-Docs", "get_page").join(",") == "mcp,my,docs,get,page"
+}

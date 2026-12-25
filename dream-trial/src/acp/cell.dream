@@ -1,0 +1,35 @@
+use std.task.Channel
+
+pub struct Cell<T> { place: Channel<T> }
+
+impl<T: Owned> Cell<T> {
+    pub fn of(move value: T) -> Cell<T>
+        needs Alloc, Io
+    {
+        let place: Channel<T> = Channel.new(1)
+        place.send(move value) else {}
+        Cell { move place }
+    }
+    pub fn with<R>(self, body: once fn(mut T) -> R) -> R
+        needs Io
+    {
+        var value = self.place.receive_now() else { panic("a cell is in use") }
+        let result = body(mut value)
+        self.place.send(move value) else {}
+        move result
+    }
+    pub fn look<R>(self, body: once fn(T) -> R) -> R
+        needs Io
+    {
+        let value = self.place.receive_now() else { panic("a cell is in use") }
+        let result = body(value)
+        self.place.send(move value) else {}
+        move result
+    }
+}
+
+test "a cell keeps its value between uses" {
+    let cell = Cell.of([1i64, 2].to_vec())
+    cell.with(|mut v| v.push(3))
+    expect cell.with(|mut v| v.len) == 3
+}

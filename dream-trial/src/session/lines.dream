@@ -1,0 +1,329 @@
+use std.checksum.crc32c
+use std.json.{JsonError, parse}
+
+pub const MOST_LINE_BYTES: usize = 4 << 20
+pub const MOST_RAW_BYTES: usize = (4 << 20) - 65536
+pub const NEWEST_VERSION: u64 = 2
+
+const CHECK_BYTES: usize = 18
+
+@derive(Clone, Debug, Eq)
+pub enum LineTrouble {
+    Bad
+    Newer
+    TooLong
+}
+
+pub struct Line {
+    pub version: u64
+    pub seq: u64
+    pub time: u64
+    pub kind: str
+    pub body: str
+}
+
+@derive(Clone, Debug)
+pub struct Field {
+    pub name: str
+    pub raw: str
+}
+
+pub struct Fields {
+    pub all: Vec<Field>
+}
+
+impl Fields {
+    pub fn raw(self, name: str) -> Option<str> {
+        for field in self.all {
+            if field.name == name { return Some(field.raw) }
+        }
+        None
+    }
+    pub fn text(self, name: str) -> Option<String>
+        needs Alloc
+    {
+        text_of(self.raw(name)?)
+    }
+    pub fn number(self, name: str) -> Option<u64> { decimal(self.raw(name)?) }
+}
+
+pub fn write_quoted(mut out: String, text: str)
+    needs Alloc
+{
+    out.push_str("\"")
+    var start = 0usize
+    for (at, byte) in text.bytes().iter().enumerate() {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' { continue }
+        out.push_str(text[start..at])
+        start = at + 1
+        match byte {
+            b'"' => out.push_str("\\\"")
+            b'\\' => out.push_str("\\\\")
+            b'\n' => out.push_str("\\n")
+            b'\r' => out.push_str("\\r")
+            b'\t' => out.push_str("\\t")
+            _ => out.push_str("\\u{byte:04x}")
+        }
+    }
+    out.push_str(text[start..])
+    out.push_str("\"")
+}
+
+pub fn quoted(text: str) -> String
+    needs Alloc
+{
+    var out = String.with_capacity(text.len + 2)
+    write_quoted(mut out, text)
+    out
+}
+
+pub fn text_of(raw: str) -> Option<String>
+    needs Alloc
+{
+    if !raw.starts_with("\"") { return None }
+    match try parse<String>(raw) {
+        Ok(text) => Some(move text)
+        Err(_) => None
+    }
+}
+
+pub fn decimal(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len > 20 { return None }
+    if raw.len > 1 && raw.at(0) is Some(b'0') { return None }
+    for byte in raw.bytes() {
+        if byte < b'0' || byte > b'9' { return None }
+    }
+    raw.to_u64()
+}
+
+pub fn close_line(mut out: String, start: usize)
+    needs Alloc
+{
+    let check = crc32c(out.bytes()[start..])
+    out.push_str(",\"crc\":\"{check:08x}\"\}\n")
+}
+
+pub fn write_line(mut out: String, version: u64, seq: u64, time: u64, kind: str, body: str)
+    needs Alloc
+    fails LineTrouble
+{
+    let start = out.len
+    out.push_str("\{\"v\":{version},\"seq\":{seq},\"ts\":{time},\"kind\":\"{kind}\"")
+    out.push_str(body)
+    if out.len - start + CHECK_BYTES + 1 > MOST_LINE_BYTES {
+        out.truncate(start)
+        fail TooLong
+    }
+    close_line(mut out, start)
+}
+
+pub fn checked_part(line: [u8]) -> Option<str> {
+    if line.len <= CHECK_BYTES || line.len >= MOST_LINE_BYTES { return None }
+    let split = line.len - CHECK_BYTES
+    let text = str.from_utf8(line)?
+    if !text.is_boundary(split) { return None }
+    let tail = text[split..]
+    if !tail.starts_with(",\"crc\":\"") || !tail.ends_with("\"\}") { return None }
+    let digits = tail[8..16]
+    for byte in digits.bytes() {
+        let ok = (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f')
+        if !ok { return None }
+    }
+    let wanted = digits.to_int<u32>(16)?
+    if crc32c(line[..split]) != wanted { return None }
+    Some(text[..split])
+}
+
+fn number_after(text: str, lead: str) -> Option<(u64, str)> {
+    let rest = text.strip_prefix(lead)?
+    var end = 0usize
+    while rest.at(end) is Some(byte) && byte >= b'0' && byte <= b'9' { end += 1 }
+    Some((decimal(rest[..end])?, rest[end..]))
+}
+
+fn head_of(text: str) -> Option<Line> {
+    let (version, after_version) = number_after(text, "\{\"v\":")?
+    let (seq, after_seq) = number_after(after_version, ",\"seq\":")?
+    let (time, after_time) = number_after(after_seq, ",\"ts\":")?
+    let rest = after_time.strip_prefix(",\"kind\":\"")?
+    let end = rest.find('"')?
+    let kind = rest[..end]
+    let body = rest[end + 1..]
+    if version == 0 || seq == 0 || seq == u64.MAX { return None }
+    if kind.is_empty() || kind.len > 32 { return None }
+    for byte in kind.bytes() {
+        if byte != b'_' && (byte < b'a' || byte > b'z') { return None }
+    }
+    if !body.is_empty() && !body.starts_with(",") { return None }
+    Some(Line { version, seq, time, kind, body })
+}
+
+pub fn read_line(line: [u8]) -> Line
+    fails LineTrouble
+{
+    let text = checked_part(line) else { fail Bad }
+    let head = head_of(text) else { fail Bad }
+    if head.version > NEWEST_VERSION { fail Newer }
+    head
+}
+
+fn after_string(text: [u8], from: usize) -> Option<usize> {
+    var at = from + 1
+    while text.at(at) is Some(byte) {
+        if byte == b'"' { return Some(at + 1) }
+        at += if byte == b'\\' { 2 } else { 1 }
+    }
+    None
+}
+
+fn after_value(text: [u8], from: usize) -> Option<usize> {
+    let first = text.at(from)?
+    if first == b'"' { return after_string(text, from) }
+    if first == b'\{' || first == b'[' {
+        var depth = 0usize
+        var at = from
+        while text.at(at) is Some(byte) {
+            if byte == b'"' {
+                at = after_string(text, at)?
+                continue
+            }
+            if byte == b'\{' || byte == b'[' { depth += 1 }
+            if byte == b'\}' || byte == b']' {
+                depth -= 1
+                if depth == 0 { return Some(at + 1) }
+            }
+            at += 1
+        }
+        return None
+    }
+    var at = from
+    while text.at(at) is Some(byte) && byte != b',' && byte != b'\}' && byte != b']' && byte > b' ' { at += 1 }
+    if at == from { None } else { Some(at) }
+}
+
+pub fn fields_of(body: str) -> Option<Fields> from body
+    needs Alloc
+{
+    var all: Vec<Field> = []
+    let bytes = body.bytes()
+    var at = 0usize
+    while at < bytes.len {
+        if bytes.at(at)? != b',' || bytes.at(at + 1)? != b'"' { return None }
+        let name_end = after_string(bytes, at + 1)?
+        let name = body[at + 2..name_end - 1]
+        if name.contains('\\') || bytes.at(name_end)? != b':' { return None }
+        let end = after_value(bytes, name_end + 1)?
+        all.push(Field { name, raw: body[name_end + 1..end] })
+        at = end
+    }
+    Some(Fields { all: move all })
+}
+
+pub fn members_of(object: str) -> Option<Fields> from object
+    needs Alloc
+{
+    let inner = object.strip_prefix("\{")?.strip_suffix("\}")?
+    if inner.is_empty() { return Some(Fields { all: [] }) }
+    var all: Vec<Field> = []
+    let bytes = inner.bytes()
+    var at = 0usize
+    while true {
+        if bytes.at(at)? != b'"' { return None }
+        let name_end = after_string(bytes, at)?
+        if bytes.at(name_end)? != b':' { return None }
+        let end = after_value(bytes, name_end + 1)?
+        all.push(Field { name: inner[at + 1..name_end - 1], raw: inner[name_end + 1..end] })
+        if end == bytes.len { break }
+        if bytes.at(end)? != b',' { return None }
+        at = end + 1
+    }
+    Some(Fields { all: move all })
+}
+
+pub fn elements_of(list: str) -> Option<Vec<str>> from list
+    needs Alloc
+{
+    let inner = list.strip_prefix("[")?.strip_suffix("]")?
+    var all: Vec<str> = []
+    if inner.is_empty() { return Some(move all) }
+    let bytes = inner.bytes()
+    var at = 0usize
+    while true {
+        let end = after_value(bytes, at)?
+        all.push(inner[at..end])
+        if end == bytes.len { break }
+        if bytes.at(end)? != b',' { return None }
+        at = end + 1
+    }
+    Some(move all)
+}
+
+test "a line has the exact bytes of the real engine" {
+    var out: String = ""
+    write_line(mut out, 1, 5, 1798165134669, "turn_started", ",\"turn\":1")?
+    expect out == "\{\"v\":1,\"seq\":5,\"ts\":1798165134669,\"kind\":\"turn_started\",\"turn\":1,\"crc\":\"85a25b3f\"\}\n"
+    out.clear()
+    write_line(mut out, 1, 46, 1798165152085, "closed", "")?
+    expect out == "\{\"v\":1,\"seq\":46,\"ts\":1798165152085,\"kind\":\"closed\",\"crc\":\"ec585449\"\}\n"
+}
+
+test "a line reads back and any changed byte is found" {
+    var out: String = ""
+    write_line(mut out, 1, 7, 9, "set", ",\"key\":\"title\",\"value\":\"a \\\"b\\\" é\"")?
+    let bytes = out.bytes()[..out.len - 1]
+    let line = read_line(bytes)?
+    expect line.seq == 7 && line.time == 9 && line.kind == "set"
+    let fields = fields_of(line.body) else { panic("no fields") }
+    expect fields.text("value") is Some(value) && value == "a \"b\" é"
+    expect fields.raw("nothing") is None
+    for at in 0..bytes.len {
+        var broken = bytes.to_vec()
+        broken[at] = broken[at] ^ 1
+        expect try read_line(broken) is Err(_)
+    }
+}
+
+test "headers in another form are refused" {
+    for text in [
+        "\{\"v\":01,\"seq\":1,\"ts\":1,\"kind\":\"closed\"",
+        "\{\"v\":0,\"seq\":1,\"ts\":1,\"kind\":\"closed\"",
+        "\{\"v\":1,\"seq\":0,\"ts\":1,\"kind\":\"closed\"",
+        "\{\"v\":1,\"seq\":18446744073709551615,\"ts\":1,\"kind\":\"closed\"",
+        "\{\"v\":1,\"seq\":1,\"ts\":-1,\"kind\":\"closed\"",
+        "\{\"v\":1,\"seq\":1,\"ts\":1,\"kind\":\"Closed\"",
+        "\{\"v\":1,\"seq\":1,\"ts\":1,\"kind\":\"\"",
+        "\{\"seq\":1,\"v\":1,\"ts\":1,\"kind\":\"closed\"",
+        "\{\"v\":1,\"seq\":1,\"ts\":1,\"kind\":\"closed\"x",
+        "\{\"v\": 1,\"seq\":1,\"ts\":1,\"kind\":\"closed\"",
+    ] {
+        var out = text.to_string()
+        close_line(mut out, 0)
+        expect try read_line(out.bytes()[..out.len - 1]) is Err(Bad)
+    }
+    var newer: String = "\{\"v\":3,\"seq\":1,\"ts\":1,\"kind\":\"anything\",\"x\":1"
+    close_line(mut newer, 0)
+    expect try read_line(newer.bytes()[..newer.len - 1]) is Err(Newer)
+}
+
+test "text is escaped as the real engine does" {
+    expect quoted("a\"\\\n\r\t\u{1}\u{1f}é/\u{7f}") == "\"a\\\"\\\\\\n\\r\\t\\u0001\\u001fé/\u{7f}\""
+}
+
+test "nested values are cut out whole" {
+    let fields = fields_of(",\"a\":\{\"x\":[1,\"\}\"]\},\"b\":null,\"c\":[],\"d\":-1.5e3") else { panic("no fields") }
+    expect fields.raw("a") is Some(a) && a == "\{\"x\":[1,\"\}\"]\}"
+    expect fields.raw("b") is Some(b) && b == "null"
+    expect fields.raw("d") is Some(d) && d == "-1.5e3"
+    for text in [",", ",\"a\"", ",\"a\":", ",\"a\":[1", ",\"a\":\"x", "x", ",\"a\":1\}"] { expect fields_of(text) is None }
+    let items = elements_of("[1,\"a,b\",[2,3]]") else { panic("no fields") }
+    expect items.len == 3 && items[1] == "\"a,b\""
+    let members = members_of("\{\"a\":1,\"b\":[1]\}") else { panic("no fields") }
+    expect members.raw("b") is Some(raw) && raw == "[1]"
+}
+
+test "a line over the limit is refused and leaves nothing behind" {
+    var out: String = "kept"
+    let big = "x".repeat(MOST_LINE_BYTES)
+    expect try write_line(mut out, 1, 1, 1, "set", big) is Err(TooLong)
+    expect out == "kept"
+}

@@ -1,0 +1,230 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
+use tools.search.glob_files.{put, test_context}
+use tools.search.json_document.{Document, Fault, Members, Value, quoted_text, read_document, without_comments}
+use tools.search.places.{read_source, real_root, shown_path, asked_entry}
+use tools.search.words.{cut_at, scalar}
+
+const NAME: str = "json_query"
+const SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"A JSON file in the workspace."},"query":{"type":"string","description":"Such as compilerOptions.paths, items[0].name, or [\"key.with.dots\"]. Empty for the whole file."}},"additionalProperties":false,"required":["path"]}"#
+const MOST_VALUE: usize = 24 * 1024
+const MOST_KEYS: usize = 40
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "Read one value from a JSON file by path, such as scripts.build or items[0].name, or check that a file is valid JSON. Comments and trailing commas are accepted.",
+        schema: SCHEMA.to_string(),
+        title: "Querying",
+        kind: "read"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc
+{
+    Need.Nothing
+}
+
+@derive(Clone, Eq, Debug)
+enum Step {
+    Key(String)
+    Item(usize)
+}
+
+fn whole_number(text: str) -> Option<usize>
+    needs Alloc
+{
+    let digits = text.strip_prefix("+").or(text)
+    if digits == "" || digits.starts_with("_") || digits.ends_with("_") { return None }
+    if !digits.bytes().iter().all(|b| b >= b'0' && b <= b'9' || b == b'_') { return None }
+    digits.replace("_", "").to_usize()
+}
+
+fn steps_of(raw: str) -> Option<Vec<Step>>
+    needs Alloc
+{
+    var steps: Vec<Step> = []
+    let trimmed = raw.trim()
+    let query = trimmed.strip_prefix("$").or(trimmed)
+    let bytes = query.bytes()
+    var at = if query.starts_with(".") { 1 } else { 0 }
+    while at < bytes.len {
+        if bytes[at] == b'[' {
+            at += 1
+            if bytes.at(at) == Some(b'"') || bytes.at(at) == Some(b'\'') {
+                let end = bytes[at]
+                var key: Vec<u8> = []
+                at += 1
+                while at < bytes.len && bytes[at] != end {
+                    if bytes[at] == b'\\' && at + 1 < bytes.len { at += 1 }
+                    key.push(bytes[at])
+                    at += 1
+                }
+                if bytes.at(at + 1) != Some(b']') { return None }
+                at += 2
+                steps.push(Key(String.from_utf8_lossy(move key)))
+            } else {
+                let length = query[at..].find("]")?
+                steps.push(Item(whole_number(query[at..at + length].trim_matches(|c| c == ' '))?))
+                at += length + 1
+            }
+        } else if bytes[at] == b'.' {
+            at += 1
+            if at >= bytes.len || bytes[at] == b'.' || bytes[at] == b'[' { return None }
+        } else {
+            let start = at
+            while at < bytes.len && bytes[at] != b'.' && bytes[at] != b'[' { at += 1 }
+            let key = query[start..at]
+            steps.push(match whole_number(key) {
+                Some(number) => Item(number)
+                None => Key(key.to_string())
+            })
+        }
+    }
+    Some(move steps)
+}
+
+struct Call {
+    path: String
+    steps: Vec<Step>
+}
+
+fn call_of(arguments: Arguments) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    let path = arguments.need_text("path")?
+    let query = arguments.text("query")?.or("")
+    if path.trim() == "" { fail arguments.bad("path", "must name a file") }
+    let steps = steps_of(query) else {
+        fail arguments.bad("query", "must be a path such as a.b[0].c, [\"key.with.dots\"], or empty for the whole file")
+    }
+    Call { move path, move steps }
+}
+
+fn kind_of(value: Value) -> str {
+    match value {
+        Nothing => "null"
+        Truth(_) => "a boolean"
+        Number(_) => "a number"
+        Text(_) => "a string"
+        List(_) => "an array"
+        Object(_) => "an object"
+    }
+}
+
+fn is_plain_key(key: str) -> bool {
+    key != "" && key.bytes().iter().all(|b| b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-' || b == b'$')
+}
+
+fn missing(walked: str, key: str, members: Members) -> ToolOutput
+    needs Alloc
+{
+    let (place, named) = (scalar(walked), scalar(key))
+    if members.names.len == 0 { return refused("json_query: {place} has no key {named}; it is an empty object.") }
+    var keys: String = members.names[..min(members.names.len, MOST_KEYS)].join(", ")
+    if members.names.len > MOST_KEYS { keys.push_str(", and {members.names.len - MOST_KEYS} more") }
+    refused("json_query: {place} has no key {named}. Its keys: {scalar(keys)}")
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs
+{
+    let read = read_arguments(NAME, arguments) catch { e => return refused(e.text) }
+    let call = call_of(read) catch { e => return refused(e.text) }
+    let root = real_root(context.workspace)
+    let whole = match asked_entry(root, call.path) {
+        At(path) => path
+        Refused(output) => return output
+    }
+    let text = match read_source(NAME, root, whole) {
+        Text(text) => text
+        Refused(output) => return output
+    }
+    let shown = shown_path(root, whole)
+    var relaxed = false
+    let document = read_document(text) catch {
+        trouble => {
+            relaxed = true
+            read_document(without_comments(text)) catch {
+                _ => {
+                    let reason = if trouble.fault is EndsEarly { "the file ends early" } else { "unexpected character" }
+                    return refused("json_query: {scalar(shown)} is not valid JSON: {reason} at line {trouble.line}, column {trouble.column}.")
+                }
+            }
+        }
+    }
+    var at = 0usize
+    var walked: String = "$"
+    for step in call.steps {
+        let kind = kind_of(document.values[at])
+        match step {
+            Key(key) => {
+                match document.values[at] {
+                    Object(members) => at = members.get(key) else { return missing(walked, key, members) }
+                    _ => return refused("json_query: {scalar(walked)} is {kind}, not an object, so it has no key {scalar(key)}.")
+                }
+                walked.push_str(if is_plain_key(key) { ".{key}" } else { "[{quoted_text(key)}]" })
+            }
+            Item(number) => {
+                match document.values[at] {
+                    List(items) => at = items.at(number) else {
+                        return refused("json_query: {scalar(walked)} has {items.len} items, so it has no item [{number}].")
+                    }
+                    _ => return refused("json_query: {scalar(walked)} is {kind}, not an array, so it has no item [{number}].")
+                }
+                walked.push_str("[{number}]")
+            }
+        }
+    }
+    var out: String = "[json] {shown} {walked} = {kind_of(document.values[at])}"
+    match document.values[at] {
+        Object(members) => out.push_str(" with {members.names.len} keys")
+        List(items) => out.push_str(" with {items.len} items")
+        _ => {}
+    }
+    if relaxed { out.push_str(" (read as JSON with comments)") }
+    out.push('\n')
+    let (value, length) = document.shown(at, MOST_VALUE)
+    out.push_str(value[..cut_at(value, MOST_VALUE)])
+    out.push('\n')
+    if length > MOST_VALUE {
+        out.push_str("... cut at {MOST_VALUE / 1024} KiB of {length / 1024} KiB; query a narrower path to see the rest.\n")
+    }
+    done(out)
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "a query is read into steps" {
+    expect steps_of("$.scripts[\"build:prod\"].args[2].x.0") == Some([Key("scripts"), Key("build:prod"), Key("args"), Item(2), Key("x"), Item(0)])
+    expect steps_of("") == Some([])
+    for bad in ["a..b", "a[x]", "a[\"open", "a[", "a.", "a[-1]"] { expect steps_of(bad) is None }
+}
+
+test "a query never fails"(raw: str) { steps_of(raw) }
+
+test "values, missing keys and bad files are told" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "package.json", r#"{"name":"app","scripts":{"build":"zig build","test":"bun test"},"files":["a","b"]}"#)?
+        put(root, "tsconfig.json", "\{\n  // comment\n  \"compilerOptions\": \{\"strict\": true,\},\n\}\n")?
+        put(root, "bad.json", "\{\n  \"a\": 1,\n  \"b\" 2\n\}\n")?
+        expect said(root, r#"{"path":"package.json","query":"scripts.build"}"#) == "[json] package.json $.scripts.build = a string\n\"zig build\"\n"
+        expect said(root, r#"{"path":"package.json","query":"files[1]"}"#) == "[json] package.json $.files[1] = a string\n\"b\"\n"
+        expect said(root, r#"{"path":"package.json","query":"scripts"}"#) == "[json] package.json $.scripts = an object with 2 keys\n\{\n  \"build\": \"zig build\",\n  \"test\": \"bun test\"\n\}\n"
+        expect said(root, r#"{"path":"package.json","query":"scripts.lint"}"#) == "! json_query: $.scripts has no key lint. Its keys: build, test"
+        expect said(root, r#"{"path":"package.json","query":"files[5]"}"#) == "! json_query: $.files has 2 items, so it has no item [5]."
+        expect said(root, r#"{"path":"tsconfig.json","query":"compilerOptions.strict"}"#) == "[json] tsconfig.json $.compilerOptions.strict = a boolean (read as JSON with comments)\ntrue\n"
+        expect said(root, r#"{"path":"bad.json"}"#) == "! json_query: bad.json is not valid JSON: unexpected character at line 3, column 7."
+        expect said(root, r#"{"path":"package.json","query":"a["}"#).starts_with("! json_query field \"query\" must be a path")
+    })?
+}

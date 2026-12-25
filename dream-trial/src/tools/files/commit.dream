@@ -1,0 +1,461 @@
+use core.toolkit.ToolContext
+use std.checksum.{sha256, to_hex}
+use std.os.{File, FileKind, Info, IoError}
+use std.path.join
+use text.diff.visible
+use tools.files.arguments.{BadCall, Change, WriteCall}
+use tools.files.matching.{Edit, EditError, MOST_CONTENT, apply_edits, uses_only_crlf, with_crlf}
+use tools.files.target.{Folder, Target, is_trust_file, relative_to, same_folders, test_context, workspace_root, writable}
+
+const CHUNK: usize = 65536
+const MOST_SHOWN_PATH: usize = 4096
+const ALL_MODES: u32 = 0o7777
+const WRITE_BITS: u32 = 0o222
+const NOT_REGULAR: str = "file mutation preparation failed: target is not a regular file"
+const IDENTITY_CHANGED: str = "file mutation preparation failed: approved filesystem identity changed"
+const FILE_TOO_LARGE: str = "file mutation preparation failed: the file is larger than the 16 MiB limit for edit_file and write_file; make the change with a shell command instead"
+const TOTAL_TOO_LARGE: str = "file mutation preparation failed: the old and new file together are larger than the 32 MiB limit for edit_file and write_file; make the change with a shell command instead"
+const TARGET_MISMATCH: str = "file mutation preparation failed: approved target no longer matches the call"
+const TRUST_FILE: str = "the hooks trust file changes only through vouy hook trust"
+
+@derive(Clone, Debug, Eq)
+enum Stop {
+    Stale
+    Moved
+    StageChanged
+    Failed
+}
+
+impl Stop {
+    fn text(self) -> str {
+        match self {
+            Stale => "file mutation rejected because the file changed after preview; make a new tool call for a fresh preview"
+            Moved => "file mutation rejected because the approved path traversal changed"
+            StageChanged => "file mutation rejected because the staged file changed before commit"
+            Failed => "file mutation failed before commit"
+        }
+    }
+}
+
+@derive(Debug)
+pub struct Prepared {
+    pub path: String
+    pub shown: String
+    pub before: Option<Vec<u8>>
+    pub after: Vec<u8>
+    pub is_edit: bool
+    given: String
+    root: String
+    info: Option<Info>
+    folders: Vec<Folder>
+}
+
+fn refusal(text: str) -> BadCall
+    needs Alloc
+{
+    Refused(text.to_string())
+}
+
+fn read_up_to(file: File, most: usize) -> Vec<u8>
+    needs Alloc, Fs
+    fails IoError
+{
+    var bytes: Vec<u8> = []
+    while bytes.len < most {
+        let left = most - bytes.len
+        if Fs.read_more(file, mut bytes, if left < CHUNK { left } else { CHUNK })? == 0 { break }
+    }
+    bytes
+}
+
+fn read_before(path: str, info: Info) -> Vec<u8>
+    needs Alloc, Fs
+    fails BadCall
+{
+    if info.kind != Regular { fail refusal(NOT_REGULAR) }
+    if info.size > MOST_CONTENT as u64 { fail refusal(FILE_TOO_LARGE) }
+    let file = Fs.open(path) catch { _ => fail refusal(IDENTITY_CHANGED) }
+    defer Fs.close(move file)
+    let opened = Fs.info_of(file) catch { _ => fail refusal(IDENTITY_CHANGED) }
+    if opened.kind != Regular || !opened.is_same_file(info) { fail refusal(IDENTITY_CHANGED) }
+    let bytes = read_up_to(file, MOST_CONTENT + 1) catch { _ => fail refusal("file mutation preparation failed: unable to read the approved preimage") }
+    if bytes.len > MOST_CONTENT { fail refusal(FILE_TOO_LARGE) }
+    bytes
+}
+
+fn after_of(before: Option<Vec<u8>>, change: Change, hints: bool) -> Vec<u8>
+    needs Alloc
+    fails BadCall
+{
+    match change {
+        Whole(text) => {
+            if before is Some(old) && uses_only_crlf(old) && !text.contains('\r') {
+                let same_ends = with_crlf(text.bytes())
+                if same_ends.len <= MOST_CONTENT { return move same_ends }
+            }
+            text.bytes().to_vec()
+        }
+        Edits(edits) => {
+            if before is Some(old) { return apply_edits(old, edits, hints) catch { Refused(text) => fail Refused(move text) } }
+            fail refusal(IDENTITY_CHANGED)
+        }
+    }
+}
+
+pub fn find_target(context: ToolContext, call: WriteCall) -> Target
+    needs Alloc, Fs
+    fails BadCall
+{
+    let root = workspace_root(context)
+    let target = writable(context, root, call.path, call.change is Edits(_)) catch {
+        e => fail Refused("file mutation target resolution failed: {e}")
+    }
+    if is_trust_file(context, target.path) { fail refusal(TRUST_FILE) }
+    if target.info is Some(info) && info.kind != Regular { fail refusal(NOT_REGULAR) }
+    target
+}
+
+pub fn prepare(context: ToolContext, call: WriteCall) -> Prepared
+    needs Alloc, Fs
+    fails BadCall
+{
+    let target = find_target(context, call)?
+    if context.approved_path is Some(approved) && approved != target.path { fail refusal(TARGET_MISMATCH) }
+    let root = workspace_root(context)
+    var before: Option<Vec<u8>> = None
+    if target.info is Some(info) { before = Some(read_before(target.path, info)?) }
+    let after = after_of(before, call.change, target.inside)?
+    let old_len = if before is Some(b) { b.len } else { 0 }
+    if old_len + after.len > 2 * MOST_CONTENT { fail refusal(TOTAL_TOO_LARGE) }
+    let (shown, _) = visible(relative_to(root, target.path), MOST_SHOWN_PATH)
+    let is_edit = call.change is Edits(_)
+    Prepared { path: target.path.clone(), move shown, move before, move after, is_edit, given: call.path.clone(), move root, info: target.info, folders: move target.folders }
+}
+
+pub fn stamp_of(p: Prepared) -> String
+    needs Alloc
+{
+    let file = if p.info is Some(i) { "{i.device}:{i.inode}" } else { "new" }
+    let before = if p.before is Some(bytes) { to_hex(sha256(bytes)) } else { "none" }
+    "{file}:{before}:{to_hex(sha256(p.after))}"
+}
+
+pub fn check_stamp(context: ToolContext, p: Prepared)
+    needs Alloc
+    fails BadCall
+{
+    if context.approved_stamp is Some(stamp) && stamp != stamp_of(p) { fail refusal(Stop.Stale.text()) }
+}
+
+pub fn is_noop(p: Prepared) -> bool { p.before is Some(old) && old == p.after }
+
+fn check_before(p: Prepared, needs_write: bool) -> Option<u32>
+    needs Alloc, Fs
+    fails Stop
+{
+    let now = Fs.link_info(p.path) catch {
+        NotFound => if p.before is None { return None } else { fail Stale }
+        NotADirectory => fail Stale
+        _ => fail Failed
+    }
+    let expected = p.info else { fail Stale }
+    let old: [u8] = if p.before is Some(b) { b } else { fail Stale }
+    if now.kind != Regular || now.size != old.len as u64 || !now.is_same_file(expected) { fail Stale }
+    let file = Fs.open(p.path) catch { NotFound => fail Stale, _ => fail Failed }
+    defer Fs.close(move file)
+    let opened = Fs.info_of(file) catch { _ => fail Failed }
+    if !opened.is_same_file(expected) { fail Stale }
+    if needs_write && opened.mode & WRITE_BITS == 0 { fail Failed }
+    let bytes = read_up_to(file, old.len + 1) catch { _ => fail Failed }
+    if bytes != old { fail Stale }
+    Some(opened.mode & ALL_MODES)
+}
+
+struct Made {
+    path: String
+    info: Info
+}
+
+fn make_folders(p: Prepared, mut made: Vec<Made>)
+    needs Alloc, Fs
+    fails Stop
+{
+    for folder in p.folders {
+        if folder.info is Some(old) {
+            let now = Fs.link_info(folder.path) catch { _ => fail Moved }
+            if !now.is_same_file(old) { fail Moved }
+            continue
+        }
+        Fs.create_dir(folder.path) catch {
+            AlreadyExists => fail Moved
+            NotFound => fail Moved
+            _ => fail Failed
+        }
+        let info = Fs.link_info(folder.path) catch { _ => fail Failed }
+        made.push(Made { path: folder.path.clone(), info })
+    }
+}
+
+fn stage_name() -> String
+    needs Alloc, Rand
+{
+    var name: String = ".vouy-stage-"
+    for _ in 0..2 { name.push_str("{Rand.next():016x}") }
+    name
+}
+
+fn fill_stage(p: Prepared, stage: str, mode: Option<u32>) -> Info
+    needs Alloc, Fs
+    fails Stop
+{
+    let file = Fs.open_with(stage, CreateNew, mode.or(0o666)) catch { _ => fail Failed }
+    defer Fs.close(move file)
+    let first = Fs.info_of(file) catch { _ => fail Failed }
+    if first.kind != Regular || first.links != 1 { fail StageChanged }
+    if mode is Some(m) { Fs.set_mode_of(file, m) catch { _ => fail Failed } }
+    for part in p.after.chunks(CHUNK) { Fs.write_all(file, part) catch { _ => fail Failed } }
+    Fs.sync(file) catch { _ => fail Failed }
+    first
+}
+
+fn check_stage(p: Prepared, stage: str, first: Info)
+    needs Alloc, Fs
+    fails Stop
+{
+    let now = Fs.link_info(stage) catch { _ => fail StageChanged }
+    if now.kind != Regular || !now.is_same_file(first) || now.links != 1 || now.size != p.after.len as u64 { fail StageChanged }
+    let file = Fs.open(stage) catch { _ => fail Failed }
+    defer Fs.close(move file)
+    let bytes = read_up_to(file, p.after.len + 1) catch { _ => fail Failed }
+    if bytes != p.after { fail StageChanged }
+}
+
+fn check_way(context: ToolContext, p: Prepared, made: [Made])
+    needs Alloc, Fs
+    fails Stop
+{
+    let now = writable(context, p.root, p.given, p.is_edit) catch { _ => fail Moved }
+    let paths: Vec<str> = made.iter().map(|m| m.path.as_str()).collect()
+    if now.path != p.path || !same_folders(p.folders, now.folders, paths) { fail Moved }
+}
+
+fn check_entry(p: Prepared)
+    needs Alloc, Fs
+    fails Stop
+{
+    let now = Fs.link_info(p.path) catch {
+        NotFound => if p.info is None { return } else { fail Stale }
+        _ => fail Failed
+    }
+    let old = p.info else { fail Stale }
+    if !now.is_same_file(old) { fail Stale }
+}
+
+fn put_in_place(context: ToolContext, p: Prepared, stage: str, made: [Made], mode: Option<u32>)
+    needs Alloc, Fs
+    fails Stop
+{
+    let first = fill_stage(p, stage, mode)?
+    let mode_now = check_before(p, true)?
+    if mode_now != mode { fail Stale }
+    check_stage(p, stage, first)?
+    check_way(context, p, made)?
+    check_entry(p)?
+    Fs.rename(stage, p.path) catch { _ => fail Failed }
+}
+
+fn undo_folders(made: [Made]) -> String
+    needs Alloc, Fs
+{
+    var rest: String = ""
+    for m in made.rev() {
+        let now = Fs.link_info(m.path) catch { NotFound => continue, _ => { note_rest(mut rest, m.path, "identity_changed"); continue } }
+        if !now.is_same_file(m.info) { note_rest(mut rest, m.path, "identity_changed"); continue }
+        Fs.remove_dir(m.path) catch {
+            NotEmpty => note_rest(mut rest, m.path, "not_empty")
+            _ => note_rest(mut rest, m.path, "remove_failed")
+        }
+    }
+    rest
+}
+
+fn note_rest(mut rest: String, path: str, reason: str)
+    needs Alloc
+{
+    let (shown, _) = visible(path, MOST_SHOWN_PATH)
+    rest.push_str(if rest.is_empty() { "; approved parent cleanup residue: {shown} ({reason})" } else { ", {shown} ({reason})" })
+}
+
+pub fn commit(context: ToolContext, p: Prepared) -> String
+    needs Alloc, Fs, Rand
+    fails BadCall
+{
+    if is_noop(p) {
+        check_before(p, false) catch { stop => fail refusal(stop.text()) }
+        return "No changes to {p.shown}; it already contains the requested content"
+    }
+    var made: Vec<Made> = []
+    var stage: Option<String> = None
+    change_file(context, p, mut made, mut stage) catch {
+        stop => {
+            if stage is Some(path) { Fs.remove(path) catch { _ => {} } }
+            fail Refused("{stop.text()}{undo_folders(made)}")
+        }
+    }
+    "{if p.is_edit { "edited" } else { "wrote" }} {p.shown} ({p.after.len} bytes)"
+}
+
+fn change_file(context: ToolContext, p: Prepared, mut made: Vec<Made>, mut stage: Option<String>)
+    needs Alloc, Fs, Rand
+    fails Stop
+{
+    make_folders(p, mut made)?
+    let mode = check_before(p, true)?
+    let folder = p.folders[p.folders.len - 1].path
+    let path = join(folder, stage_name())
+    if Fs.exists(path) { fail Failed }
+    stage = Some(path.clone())
+    put_in_place(context, p, path, made, mode)?
+}
+
+fn write(path: str, text: str) -> WriteCall
+    needs Alloc
+{
+    WriteCall { path: path.to_string(), change: Whole(text.to_string()) }
+}
+
+fn edit(path: str, old: str, new: str) -> WriteCall
+    needs Alloc
+{
+    WriteCall { path: path.to_string(), change: Edits([Edit { old: old.to_string(), new: new.to_string() }]) }
+}
+
+fn go(context: ToolContext, call: WriteCall) -> String
+    needs Alloc, Fs, Rand
+{
+    let p = prepare(context, call) catch { Refused(text) => return move text }
+    commit(context, p) catch { Refused(text) => move text }
+}
+
+fn no_stage_left(folder: str) -> bool
+    needs Alloc, Fs
+{
+    let names = Fs.walk(folder) catch { _ => return false }
+    !names.iter().any(|n| n.contains(".vouy-stage-"))
+}
+
+fn with_place(body: fn(ToolContext, str) fails IoError)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        body(context, context.workspace)?
+        expect no_stage_left(context.workspace)
+    })?
+}
+
+test "a new file gets its folders and an old one keeps its mode" {
+    with_place(|context, ws| {
+        expect go(context, write("n/e/w.txt", "hi")) == "wrote n/e/w.txt (2 bytes)"
+        expect Fs.read_text(join(ws, "n/e/w.txt"))? == "hi"
+        Fs.set_mode(join(ws, "n/e/w.txt"), 0o751)?
+        expect go(context, edit("n/e/w.txt", "h", "H")) == "edited n/e/w.txt (2 bytes)"
+        expect Fs.info(join(ws, "n/e/w.txt"))?.mode & 0o777 == 0o751
+        expect go(context, write("n/e/w.txt", "Hi")) == "No changes to n/e/w.txt; it already contains the requested content"
+        expect go(context, write(join(ws, "abs"), "x")) == "wrote abs (1 bytes)"
+        expect go(context, write("../side", "x")) == "wrote {context.home.replace("/home", "/side")} (1 bytes)"
+    })?
+}
+
+test "links, folders and missing files are refused" {
+    with_place(|context, ws| {
+        Fs.write_text(join(ws, "a"), "x")?
+        Fs.create_link(join(ws, "l"), "a")?
+        Fs.create_link(join(ws, "gone"), "none")?
+        Fs.create_dir(join(ws, "d"))?
+        for name in ["l", "gone", "d"] {
+            expect go(context, write(name, "y")) == NOT_REGULAR
+            expect go(context, edit(name, "x", "y")) == NOT_REGULAR
+        }
+        expect go(context, edit("none", "x", "y")) == "file mutation target resolution failed: file_not_found"
+        expect go(context, write("a/b", "y")) == "file mutation target resolution failed: not_directory"
+        expect go(context, write("", "y")) == "file mutation target resolution failed: invalid_path"
+        expect go(context, write("~/.vouy/hooks-trust.json", "y")) == TRUST_FILE
+        expect Fs.read_text(join(ws, "a"))? == "x"
+    })?
+}
+
+test "a file that changed after it was read is left alone" {
+    with_place(|context, ws| {
+        let path = join(ws, "a")
+        Fs.write_text(path, "one")?
+        let p = prepare(context, write("a", "two")) catch { _ => return }
+        Fs.write_text(path, "ONE")?
+        expect try commit(context, p) is Err(Refused(t)) && t == Stop.Stale.text()
+        expect Fs.read_text(path)? == "ONE"
+        let q = prepare(context, write("a", "ONE")) catch { _ => return }
+        expect is_noop(q)
+        Fs.write_text(path, "else")?
+        expect try commit(context, q) is Err(Refused(t)) && t == Stop.Stale.text()
+        let r = prepare(context, write("new", "x")) catch { _ => return }
+        Fs.write_text(join(ws, "new"), "theirs")?
+        expect try commit(context, r) is Err(Refused(t)) && t == Stop.Stale.text()
+        expect Fs.read_text(join(ws, "new"))? == "theirs"
+    })?
+}
+
+test "a swapped folder stops the change" {
+    with_place(|context, ws| {
+        Fs.create_dir(join(ws, "d"))?
+        Fs.write_text(join(ws, "d/a"), "one")?
+        let p = prepare(context, write("d/a", "two")) catch { _ => return }
+        Fs.rename(join(ws, "d"), join(ws, "old"))?
+        Fs.create_dir(join(ws, "d"))?
+        Fs.write_text(join(ws, "d/a"), "one")?
+        expect try commit(context, p) is Err(Refused(t)) && t == Stop.Moved.text()
+        expect Fs.read_text(join(ws, "d/a"))? == "one"
+        let q = prepare(context, write("x/y/f", "two")) catch { _ => return }
+        Fs.create_dir(join(ws, "x"))?
+        expect try commit(context, q) is Err(Refused(t)) && t == Stop.Moved.text()
+        expect !Fs.exists(join(ws, "x/y"))
+    })?
+}
+
+test "a target other than the approved one is refused" {
+    with_place(|context, ws| {
+        var other = context.clone()
+        other.approved_path = Some(join(ws, "b"))
+        expect go(other, write("a", "x")) == TARGET_MISMATCH
+        expect go(other, write("b", "x")) == "wrote b (1 bytes)"
+        expect !Fs.exists(join(ws, "a"))
+    })?
+}
+
+test "a read only file is not replaced" {
+    with_place(|context, ws| {
+        Fs.write_text(join(ws, "a"), "x")?
+        Fs.set_mode(join(ws, "a"), 0o444)?
+        expect go(context, write("a", "y")) == Stop.Failed.text()
+        expect Fs.read_text(join(ws, "a"))? == "x"
+    })?
+}
+
+test "line ends and bytes that are not text are kept" {
+    with_place(|context, ws| {
+        Fs.save(join(ws, "a"), b"one\r\ntwo\r\n")?
+        go(context, write("a", "1\n2\n3\n"))
+        expect Fs.load(join(ws, "a"))? == b"1\r\n2\r\n3\r\n"
+        Fs.save(join(ws, "b"), b"caf\xe9 one\x00")?
+        expect go(context, edit("b", "one", "two")) == "edited b (9 bytes)"
+        expect Fs.load(join(ws, "b"))? == b"caf\xe9 two\x00"
+    })?
+}
+
+test "files over the limits are refused" {
+    with_place(|context, ws| {
+        Fs.save(join(ws, "a"), "x".repeat(MOST_CONTENT + 1).bytes())?
+        expect go(context, edit("a", "x", "y")) == FILE_TOO_LARGE
+    })?
+}

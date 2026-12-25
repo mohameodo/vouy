@@ -1,0 +1,224 @@
+use core.toolkit.{ToolOutput, refused}
+use json.tree.quoted
+use std.os.{FileKind, IoError}
+use tools.search.disk.{joined, read_regular, resolved}
+use tools.search.words.{is_text, scalar}
+
+pub const MOST_SOURCE_BYTES: usize = 4 * 1024 * 1024
+
+pub enum PlaceError {
+    InvalidPath
+    HomeNotSet
+    Outside
+    NoWorkspace
+    Failed(IoError)
+}
+
+impl PlaceError {
+    pub fn name(self) -> str {
+        match self {
+            InvalidPath => "InvalidPath"
+            HomeNotSet => "HomeNotSet"
+            Outside => "PathOutsideWorkspace"
+            NoWorkspace => "WorkspaceUnavailable"
+            Failed(error) => error_name(error)
+        }
+    }
+    pub fn is_denied(self) -> bool { self is Failed(IoError.PermissionDenied) }
+}
+
+pub fn error_name(error: IoError) -> str {
+    match error {
+        NotFound => "FileNotFound"
+        PermissionDenied => "AccessDenied"
+        NotADirectory => "NotDir"
+        IsADirectory => "IsDir"
+        TooManyLinks => "SymLinkLoop"
+        BadPath => "NameTooLong"
+        TooManyOpen => "ProcessFdQuotaExceeded"
+        NotText => "InvalidUtf8"
+        DeviceFailed => "InputOutput"
+        Busy => "DeviceBusy"
+        _ => "Unexpected"
+    }
+}
+
+pub fn is_inside(root: str, path: str) -> bool {
+    if root == "/" || path == root { return true }
+    path.starts_with(root) && path.bytes().at(root.len) == Some(b'/')
+}
+
+fn real(path: str) -> String
+    needs Alloc, Fs
+    fails PlaceError
+{
+    if path.contains("\0") { fail InvalidPath }
+    Fs.real_path(path) catch { e => fail Failed(e) }
+}
+
+pub fn real_root(workspace: str) -> String
+    needs Alloc, Fs
+{
+    if workspace == "" { return "" }
+    Fs.real_path(workspace) catch { _ => workspace.to_string() }
+}
+
+pub fn resolve_inside(root: str, path: str) -> String
+    needs Alloc, Fs
+    fails PlaceError
+{
+    let asked = path.trim()
+    if asked == "" { fail InvalidPath }
+    if root == "" { fail NoWorkspace }
+    let whole = resolved(root, asked)
+    if !is_inside(root, whole) { fail Outside }
+    let found = real(whole)?
+    if !is_inside(root, found) { fail Outside }
+    found
+}
+
+pub fn resolve_anywhere(root: str, home: str, path: str) -> String
+    needs Alloc, Fs
+    fails PlaceError
+{
+    let asked = path.trim()
+    if asked == "" { fail InvalidPath }
+    if asked.starts_with("~") {
+        if asked.len > 1 && !asked.starts_with("~/") { fail InvalidPath }
+        if home == "" { fail HomeNotSet }
+        if !home.starts_with("/") { fail InvalidPath }
+        return real(resolved(home, if asked.len > 2 { asked[2..] } else { "." }))?
+    }
+    if asked.starts_with("/") { return real(resolved("/", asked))? }
+    if root == "" { fail NoWorkspace }
+    let whole = resolved(root, asked)
+    let found = real(whole)?
+    if is_inside(root, whole) && !is_inside(root, found) { fail Outside }
+    found
+}
+
+pub fn relative(root: str, path: str) -> str {
+    if root == "" || !is_inside(root, path) { return path }
+    if path == root { return "" }
+    if root == "/" { path[1..] } else { path[root.len + 1..] }
+}
+
+pub fn shown_path(root: str, path: str) -> str {
+    let below = relative(root, path)
+    if below == "" { "." } else { below }
+}
+
+pub fn denied(tool: str, path: str) -> ToolOutput
+    needs Alloc
+{
+    let suggestion = "Do not retry this path unchanged or propose a symlink. vouy permissions cannot override the operating system. Ask the user to correct OS filesystem permissions or move/copy the project to an accessible location."
+    refused("\{\"error\":\{\"type\":\"tool_execution_failed\",\"tool_name\":{quoted(tool)},\"message\":\"Operating system denied filesystem access\",\"details\":\{\"path\":{quoted(path)},\"error\":\"AccessDenied\"\},\"suggestion\":{quoted(suggestion)}\}\}")
+}
+
+pub fn unresolved(asked: str, error: PlaceError) -> ToolOutput
+    needs Alloc
+{
+    let named = scalar(asked)
+    refused(match error {
+        Failed(IoError.NotFound) => "Path not found: {named}"
+        Failed(IoError.NotADirectory) => "Path is not a directory: {named}"
+        Failed(IoError.PermissionDenied) => "Access denied for path: {named}"
+        Outside => "Path is outside the workspace: {named}"
+        other => "Cannot resolve path \"{named}\": {other.name()}"
+    })
+}
+
+pub enum Entry {
+    At(String)
+    Refused(ToolOutput)
+}
+
+pub fn workspace_entry(tool: str, root: str, path: str) -> Entry
+    needs Alloc, Fs
+{
+    let asked = if path.trim() == "" { "." } else { path }
+    let found = resolve_inside(root, asked) catch {
+        error => {
+            if error.is_denied() { return Entry.Refused(denied(tool, asked)) }
+            let named = scalar(asked)
+            return Entry.Refused(refused(match error {
+                Failed(IoError.NotFound) => "{tool}: no file or folder at {named}. Check the path with glob_files."
+                Outside => "{tool} reads only inside the workspace, and {named} is outside it. Use read_file for files elsewhere."
+                NoWorkspace => "{tool} needs a workspace folder, and this session has none."
+                InvalidPath => "{tool}: {named} is not a valid path."
+                _ => "{tool} could not open {named} ({error.name()})."
+            }))
+        }
+    }
+    Entry.At(move found)
+}
+
+pub fn asked_entry(root: str, path: str) -> Entry
+    needs Alloc, Fs
+{
+    let asked = if path.trim() == "" { "." } else { path }
+    let found = resolve_inside(root, asked) catch { error => return Entry.Refused(unresolved(asked, error)) }
+    Entry.At(move found)
+}
+
+pub enum Source {
+    Text(String)
+    Refused(ToolOutput)
+}
+
+pub fn read_source(tool: str, root: str, path: str, most: usize = MOST_SOURCE_BYTES) -> Source
+    needs Alloc, Fs
+{
+    let named = scalar(shown_path(root, path))
+    if try Fs.info(path) is Ok(info) && info.kind == FileKind.Directory {
+        return Source.Refused(refused("{tool}: {named} is a folder, not a file."))
+    }
+    let bytes = read_regular(path, most, true) catch {
+        Failed(IoError.PermissionDenied) => return Source.Refused(denied(tool, shown_path(root, path)))
+        Failed(IoError.NotFound) => return Source.Refused(refused("{tool}: no file at {named}."))
+        Failed(error) => {
+            return Source.Refused(refused("{tool}: {named} is not a regular file it can read ({error_name(error)})."))
+        }
+        NotRegular => return Source.Refused(refused("{tool}: {named} is not a regular file it can read (DurablePathUnsafe)."))
+        TooLarge => {
+            return Source.Refused(refused("{tool}: {named} is larger than {most / 1024} KiB, the most it reads. Use read_file with start_line for part of it."))
+        }
+    }
+    if !is_text(bytes) { return Source.Refused(refused("{tool}: {named} is not UTF-8 text.")) }
+    let text = String.from_utf8(move bytes) else {
+        return Source.Refused(refused("{tool}: {named} is not UTF-8 text."))
+    }
+    Source.Text(move text)
+}
+
+fn said(entry: Entry) -> String
+    needs Alloc
+{
+    match entry {
+        At(path) => path.clone()
+        Refused(output) => output.text.clone()
+    }
+}
+
+test "workspace paths stay inside" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let root = joined(base, "ws")
+        Fs.create_dirs(joined(root, "sub"))?
+        Fs.write_text(joined(base, "secret"), "s")?
+        Fs.create_link(joined(root, "out"), "../secret")?
+        expect said(workspace_entry("t", root, " ")) == root
+        expect said(workspace_entry("t", root, "sub/../sub")) == "{root}/sub"
+        expect said(workspace_entry("t", root, "a<b")) == "t: no file or folder at a&lt;b. Check the path with glob_files."
+        for path in ["../secret", "/etc/passwd", "out"] {
+            expect said(workspace_entry("t", root, path)) == "t reads only inside the workspace, and {path} is outside it. Use read_file for files elsewhere."
+        }
+        expect said(workspace_entry("t", "", "x")) == "t needs a workspace folder, and this session has none."
+        expect resolve_anywhere(root, "", "../secret")? == "{base}/secret"
+        expect resolve_anywhere(root, base, "~/secret")? == "{base}/secret"
+        expect try resolve_anywhere(root, "", "out") is Err(Outside)
+        expect try resolve_anywhere(root, "", "~") is Err(HomeNotSet)
+        expect try resolve_anywhere(root, base, "~x") is Err(InvalidPath)
+        expect relative(root, "{root}/a/b") == "a/b" && relative(root, root) == "" && relative(root, "{root}x") == "{root}x"
+    })?
+}

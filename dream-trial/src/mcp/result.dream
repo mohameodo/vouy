@@ -1,0 +1,338 @@
+use core.toolkit.{ToolOutput, ToolPicture, refused}
+use json.tree.{Member, Tree, quoted, read_tree}
+
+pub const MOST_FRAME: usize = 8388608
+const MOST_PICTURE: usize = 5242880
+const MOST_PICTURES: usize = 8
+const MOST_ITEMS: usize = 256
+const MOST_FIELD: usize = 1048576
+const MOST_TITLE: usize = 4096
+const MOST_DESCRIPTION: usize = 65536
+const MOST_META: usize = 131072
+pub const MOST_DEPTH: usize = 128
+
+pub fn deeper_than(tree: Tree, levels: usize) -> bool {
+    if levels == 0 { return tree.is_object() || tree.is_list() }
+    tree.members().iter().any(|m| deeper_than(m.value, levels - 1)) || tree.items().iter().any(|t| deeper_than(t, levels - 1))
+}
+
+fn model_text(text: str) -> String
+    needs Alloc
+{
+    if text.contains('\0') { return "binary or non-utf8 tool output omitted ({text.len} bytes)" }
+    text.to_string()
+}
+
+fn safe(tree: Tree) -> Tree
+    needs Alloc
+{
+    match tree {
+        Text(t) => Text(model_text(t))
+        Items(all) => {
+            var out: Vec<Tree> = []
+            for t in all { out.push(safe(t)) }
+            Items(move out)
+        }
+        Members(all) => {
+            var out: Vec<Member> = []
+            for m in all { out.push(Member { name: m.name.clone(), value: safe(m.value) }) }
+            Members(move out)
+        }
+        _ => tree.clone()
+    }
+}
+
+fn is_picture(kind: str) -> bool { ["image/png", "image/jpeg", "image/gif", "image/webp"].contains(kind) }
+
+fn valid_base64(text: str) -> bool {
+    let bytes = text.bytes()
+    if bytes.len % 4 != 0 { return false }
+    var pads = 0usize
+    for b in bytes {
+        if b == b'=' { pads += 1; continue }
+        let plain = (b | 32 >= b'a' && b | 32 <= b'z') || (b >= b'0' && b <= b'9') || b == b'+' || b == b'/'
+        if pads > 0 || !plain { return false }
+    }
+    pads <= 2
+}
+
+fn text_fits(item: Tree, name: str, most: usize, needed: bool) -> bool {
+    let value = item.get(name) else { return !needed }
+    let text = value.text() else { return false }
+    text.len <= most
+}
+
+fn good_item(item: Tree) -> bool {
+    if !item.is_object() { return false }
+    let kind = item.text_at("type") else { return false }
+    if item.get("_meta") is Some(m) { if !m.is_object() { return false } }
+    match kind {
+        "text" => text_fits(item, "text", MOST_FRAME, true)
+        "image" | "audio" => {
+            let most = if kind == "image" { MOST_PICTURE } else { MOST_FIELD }
+            text_fits(item, "data", most, true) && text_fits(item, "mimeType", MOST_TITLE, true) && valid_base64(item.text_at("data").or(""))
+        }
+        "resource_link" => text_fits(item, "uri", MOST_FIELD, true) && text_fits(item, "name", MOST_TITLE, true) &&
+            text_fits(item, "title", MOST_TITLE, false) && text_fits(item, "description", MOST_DESCRIPTION, false) && text_fits(item, "mimeType", MOST_TITLE, false)
+        "resource" => {
+            let inner = item.get("resource") else { return false }
+            if !inner.is_object() || !text_fits(inner, "uri", MOST_FIELD, true) || !text_fits(inner, "mimeType", MOST_TITLE, false) { return false }
+            let (text, blob) = (inner.get("text"), inner.get("blob"))
+            if text is Some(t) { return blob is None && t.text() is Some(_) && text_fits(inner, "text", MOST_FRAME, true) }
+            blob is Some(_) && text_fits(inner, "blob", MOST_FIELD, true) && valid_base64(inner.text_at("blob").or(""))
+        }
+        _ => false
+    }
+}
+
+pub fn check_result(result: Tree) -> Option<str> {
+    if !result.is_object() { return Some("InvalidCallResult") }
+    if result.get("resultType") is Some(t) {
+        let kind = t.text() else { return Some("InvalidCallResult") }
+        if kind != "complete" { return Some("UnsupportedResultType") }
+    }
+    let content = result.get("content") else { return Some("InvalidCallResult") }
+    if !content.is_list() || content.items().len > MOST_ITEMS { return Some("InvalidContent") }
+    if !content.items().iter().all(|i| good_item(i)) { return Some("InvalidContent") }
+    if result.get("isError") is Some(e) { if e.truth() is None { return Some("InvalidCallResult") } }
+    None
+}
+
+fn pictures_of(result: Tree) -> Option<Vec<ToolPicture>>
+    needs Alloc
+{
+    var out: Vec<ToolPicture> = []
+    var total = 0usize
+    let content = result.get("content") else { return Some(move out) }
+    for item in content.items() {
+        let kind = item.text_at("type").or("")
+        if kind != "image" && kind != "resource" { continue }
+        let block = if kind == "resource" { let inner = item.get("resource") else { continue }; inner } else { item }
+        let data = block.text_at(if kind == "resource" { "blob" } else { "data" }) else { continue }
+        let media = block.text_at("mimeType") else { continue }
+        if !is_picture(media) { continue }
+        total += data.len
+        if out.len >= MOST_PICTURES || total > MOST_FRAME || data.is_empty() { return None }
+        out.push(ToolPicture { media_type: media.to_string(), base64: data.to_string() })
+    }
+    Some(move out)
+}
+
+fn without_media(item: Tree) -> Tree
+    needs Alloc
+{
+    let kind = item.text_at("type").or("")
+    if kind == "image" || kind == "audio" {
+        let sent = kind == "image" && is_picture(item.text_at("mimeType").or(""))
+        return changed(item, "data", if sent { "image content" } else { "unsupported media; content was not sent to the model" })
+    }
+    if kind != "resource" { return item.clone() }
+    let inner = item.get("resource") else { return item.clone() }
+    if inner.get("blob") is None { return item.clone() }
+    let sent = is_picture(inner.text_at("mimeType").or(""))
+    let next = changed(inner, "blob", if sent { "image content" } else { "binary resource content was not sent to the model" })
+    var out: Vec<Member> = []
+    for m in item.members() { out.push(Member { name: m.name.clone(), value: if m.name == "resource" { next.clone() } else { m.value.clone() } }) }
+    Members(move out)
+}
+
+fn changed(item: Tree, gone: str, delivery: str) -> Tree
+    needs Alloc
+{
+    var out: Vec<Member> = []
+    for m in item.members() { if m.name != gone && m.name != "delivery" { out.push(m.clone()) } }
+    out.push(Member { name: "delivery".to_string(), value: Text(delivery.to_string()) })
+    Members(move out)
+}
+
+pub fn same_value(a: Tree, b: Tree) -> bool {
+    match (a, b) {
+        (Nothing, Nothing) => true
+        (Truth(x), Truth(y)) => x == y
+        (Number(x), Number(y)) => x == y
+        (Text(x), Text(y)) => x == y
+        (Items(x), Items(y)) => {
+            if x.len != y.len { return false }
+            for i in 0..x.len { if !same_value(x[i], y[i]) { return false } }
+            true
+        }
+        (Members(x), Members(y)) => {
+            if x.len != y.len { return false }
+            for m in x {
+                let other = b.get(m.name) else { return false }
+                if !same_value(m.value, other) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+fn repeats(item: Tree, structured: Tree) -> bool
+    needs Alloc
+{
+    if item.members().len != 2 || item.text_at("type").or("") != "text" { return false }
+    let text = item.text_at("text") else { return false }
+    let read = read_tree(text) else { return false }
+    same_value(read, structured)
+}
+
+fn put_texts(tree: Tree, mut out: String, mut started: bool)
+    needs Alloc
+{
+    match tree {
+        Text(t) => {
+            if started { out.push('\n') }
+            out.push_str(model_text(t))
+            started = true
+        }
+        Items(all) => for t in all { put_texts(t, mut out, mut started) }
+        Members(all) => for m in all {
+            if ["text", "data", "blob", "content"].contains(m.name.as_str()) { put_texts(m.value, mut out, mut started) }
+        }
+        _ => {}
+    }
+}
+
+fn boundary(text: str, at: usize) -> usize {
+    var end = min(at, text.len)
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    end
+}
+
+fn cut_envelope(server: str, tool: str, result: Tree, original: usize, cap: usize) -> String
+    needs Alloc
+{
+    var all: String = ""
+    var started = false
+    put_texts(result, mut all, mut started)
+    let marker: String = "\n... [mcp tool result truncated for {server}/{tool}: original {original} bytes; cap is {cap} bytes]\n"
+    if all.is_empty() { all = marker.clone() }
+    let around = "{envelope_start(server, tool)}\{\"content\":[\{\"type\":\"text\",\"text\":\"\"\}],\"truncated\":true,\"original_bytes\":{original},\"cap_bytes\":{cap}\}\}"
+    var low = 0usize
+    var high = min(all.len + marker.len, cap)
+    var best = 0usize
+    var found = false
+    while low <= high {
+        let middle = low + (high - low) / 2
+        let kept = kept_of(all, middle, marker)
+        if around.len + quoted(kept).len - 2 <= cap {
+            best = middle
+            found = true
+            low = middle + 1
+        } else {
+            if middle == 0 { break }
+            high = middle - 1
+        }
+    }
+    let text = if found { kept_of(all, best, marker) } else { marker.clone() }
+    "{envelope_start(server, tool)}\{\"content\":[\{\"type\":\"text\",\"text\":{quoted(text)}\}],\"truncated\":true,\"original_bytes\":{original},\"cap_bytes\":{cap}\}\}"
+}
+
+fn kept_of(text: str, most: usize, marker: str) -> String
+    needs Alloc
+{
+    if text.len <= most { return text.to_string() }
+    let end = boundary(text, if most > marker.len { most - marker.len } else { 0 })
+    "{text[..end]}{marker}"
+}
+
+fn envelope_start(server: str, tool: str) -> String
+    needs Alloc
+{
+    "\{\"server\":{quoted(server)},\"tool\":{quoted(tool)},\"result\":"
+}
+
+pub fn cut_plain(tool: str, text: str, cap: usize) -> String
+    needs Alloc
+{
+    if text.len <= cap { return text.to_string() }
+    let marker: String = "\n... [tool output truncated for {tool}: original {text.len} bytes; cap is {cap} bytes]\n"
+    kept_of(text, cap, marker)
+}
+
+pub fn shown_result(server: str, tool: str, result: Tree, cap: usize) -> ToolOutput
+    needs Alloc
+{
+    if deeper_than(result, MOST_DEPTH) {
+        return refused("MCP protocol failure: the server's reply is nested deeper than vouy accepts ({MOST_DEPTH} levels)")
+    }
+    if check_result(result) is Some(problem) { return refused("MCP protocol failure: {problem}") }
+    let failed = result.truth_at("isError").or(false)
+    let pictures = pictures_of(result) else { return refused("MCP protocol failure: ImageLimitExceeded") }
+    let structured = result.get("structuredContent")
+    var out: Vec<Member> = []
+    for m in result.members() {
+        if m.name != "content" { out.push(Member { name: m.name.clone(), value: safe(m.value) }); continue }
+        var items: Vec<Tree> = []
+        for item in m.value.items() {
+            if !failed && structured is Some(s) { if !s.is_nothing() && repeats(item, s) { continue } }
+            items.push(safe(without_media(item)))
+        }
+        out.push(Member { name: "content".to_string(), value: Items(move items) })
+    }
+    let shown = Tree.Members(move out)
+    let whole: String = "{envelope_start(server, tool)}{shown.compact()}\}"
+    if whole.len <= cap { return ToolOutput { text: move whole, failed, move pictures } }
+    ToolOutput { text: cut_envelope(server, tool, shown, whole.len, cap), failed, move pictures }
+}
+
+pub fn shown_error(tool: str, error: Tree, cap: usize) -> ToolOutput
+    needs Alloc
+{
+    let code = error.whole_at("code") else { return refused("MCP protocol failure: InvalidEnvelope") }
+    let message = error.text_at("message") else { return refused("MCP protocol failure: InvalidEnvelope") }
+    if message.len > MOST_DESCRIPTION { return refused("MCP protocol failure: InvalidEnvelope") }
+    var text: String = "MCP protocol error {code}: {model_text(message)}"
+    if error.get("data") is Some(data) {
+        if !deeper_than(data, MOST_DEPTH) {
+            let shown = data.compact()
+            if shown.len > MOST_META { return refused("MCP protocol failure: MetadataLimitExceeded") }
+            text.push_str("; data={model_text(shown)}")
+        }
+    }
+    refused(cut_plain(tool, text, cap))
+}
+
+test "a result is wrapped with its server and tool" {
+    let result = read_tree(r#"{"content":[{"type":"text","text":"hi"}],"isError":false}"#)?
+    let out = shown_result("s", "mcp_s_t", result, 1000)
+    expect out.text == r#"{"server":"s","tool":"mcp_s_t","result":{"content":[{"type":"text","text":"hi"}],"isError":false}}"#
+    expect !out.failed
+}
+
+test "pictures leave the text and travel apart" {
+    let result = read_tree(r#"{"content":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"audio","data":"AAAA","mimeType":"audio/wav"},{"type":"resource","resource":{"uri":"a:b","blob":"AAAA"}}]}"#)?
+    let out = shown_result("s", "t", result, 5000)
+    expect out.pictures.len == 1 && out.pictures[0].base64 == "AAAA"
+    expect !out.text.contains("AAAA") && out.text.contains("\"delivery\":\"image content\"")
+    expect out.text.contains("unsupported media; content was not sent to the model")
+    expect out.text.contains("binary resource content was not sent to the model")
+}
+
+test "a text copy of the structured answer is left out unless the tool failed" {
+    let good = read_tree(r#"{"content":[{"type":"text","text":"{\"a\": 1}"}],"structuredContent":{"a":1}}"#)?
+    expect shown_result("s", "t", good, 5000).text.contains("\"content\":[]")
+    let bad = read_tree(r#"{"content":[{"type":"text","text":"{\"a\": 1}"}],"structuredContent":{"a":1},"isError":true}"#)?
+    let out = shown_result("s", "t", bad, 5000)
+    expect out.failed && out.text.contains("\"type\":\"text\"")
+}
+
+test "a long result is cut to the cap" {
+    let long = "é".repeat(4000)
+    let result = read_tree("\{\"content\":[\{\"type\":\"text\",\"text\":\"{long}\"\}]\}")?
+    let out = shown_result("s", "t", result, 1000)
+    expect out.text.len <= 1000 && out.text.len > 900
+    expect out.text.contains("mcp tool result truncated for s/t: original 8074 bytes; cap is 1000 bytes")
+    expect out.text.ends_with(",\"truncated\":true,\"original_bytes\":8074,\"cap_bytes\":1000\}\}")
+    expect read_tree(out.text)?.get("result") is Some(_)
+}
+
+test "bad answers and errors have fixed words" {
+    for (json, words) in [("\{\}", "InvalidCallResult"), ("\{\"content\":[\{\"type\":\"x\"\}]\}", "InvalidContent"), ("\{\"content\":[],\"resultType\":\"input_required\"\}", "UnsupportedResultType"), ("[]", "InvalidCallResult")] {
+        let out = shown_result("s", "t", read_tree(json)?, 500)
+        expect out.failed && out.text == "MCP protocol failure: {words}"
+    }
+    let out = shown_error("t", read_tree(r#"{"code":-32602,"message":"bad","data":{"x":1}}"#)?, 500)
+    expect out.failed && out.text == "MCP protocol error -32602: bad; data=\{\"x\":1\}"
+}

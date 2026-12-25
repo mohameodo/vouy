@@ -1,0 +1,247 @@
+use config.tree.Node
+
+pub enum Place { Profile, Shared, Retired, Editor }
+
+@derive(Clone, Debug, Eq)
+pub enum Kind { Switch, Number, Words, Word, WordOrNull, Object, Switches, WordMap, Other }
+
+pub struct Key {
+    pub name: str
+    pub place: Place = Profile
+    pub kind: Kind
+    pub children: [str] = []
+    pub renamed_to: str = ""
+    pub map: bool = false
+}
+
+const SOUNDS: [str] = ["attention_required", "max", "turn_end"]
+const FOOTER: [str] = ["context", "session", "workspace"]
+
+pub const KEYS: [Key] = [
+    Key { name: "$schema", place: Editor, kind: Word },
+    Key { name: "additional_directories", kind: Words },
+    Key { name: "auto_compact_percent", kind: Number },
+    Key { name: "auto_upgrade", kind: Switch },
+    Key { name: "cache_warming", kind: Switch },
+    Key { name: "codex_model", kind: Word },
+    Key { name: "collapse_tool_calls", kind: Switch },
+    Key { name: "context", place: Shared, kind: Switch },
+    Key { name: "context_limits", kind: Object, map: true },
+    Key { name: "credential_source", kind: Word },
+    Key { name: "disabledMcpjsonServers", kind: Words },
+    Key { name: "effort", kind: WordOrNull },
+    Key { name: "enableAllProjectMcpServers", kind: Switch },
+    Key { name: "enabledMcpjsonServers", kind: Words },
+    Key { name: "experimental", kind: Switches, children: ["hooks", "monitor", "sandbox_execution", "workspace_capture"] },
+    Key { name: "fast_mode", kind: Switch },
+    Key { name: "fast_mode_model_bound", kind: Switch },
+    Key { name: "first_call_tool_choice", kind: Word },
+    Key { name: "gateway_endpoint", kind: Object },
+    Key { name: "grok_model", kind: Word },
+    Key { name: "input_appearance", place: Retired, kind: Other },
+    Key { name: "language", kind: Word },
+    Key { name: "max_agent_steps", place: Shared, kind: Number },
+    Key { name: "max_tool_result_bytes", place: Shared, kind: Number },
+    Key { name: "maxxing_mode", place: Retired, kind: Other },
+    Key { name: "message_background", kind: Switch },
+    Key { name: "model", kind: Word },
+    Key { name: "models", kind: WordMap, map: true },
+    Key { name: "notifications", kind: Switches, children: SOUNDS, renamed_to: "sound" },
+    Key { name: "permission", kind: Object, map: true },
+    Key { name: "permission_mode", kind: Word },
+    Key { name: "prompt_history", kind: Switches, children: ["enabled"] },
+    Key { name: "provider", kind: Word },
+    Key { name: "provider_order", place: Shared, kind: Words },
+    Key { name: "provider_strict", place: Shared, kind: Switch },
+    Key { name: "providers", kind: Object, map: true },
+    Key { name: "review_model", kind: Word },
+    Key { name: "rex_resume_rule", kind: Switch },
+    Key { name: "rex_session_rename", kind: Switch },
+    Key { name: "sandbox", place: Retired, kind: Other },
+    Key { name: "sandbox_project", kind: Word },
+    Key { name: "sandbox_team", kind: Word },
+    Key { name: "session_titles", kind: Switch },
+    Key { name: "shortcuts", kind: Object, map: true },
+    Key { name: "skill_match_fuzzy", kind: Other },
+    Key { name: "skill_symlink_authorities", kind: Words },
+    Key { name: "slash_menu_categories", kind: Switch },
+    Key { name: "sound", kind: Switches, children: SOUNDS },
+    Key { name: "startup_scrollback", place: Retired, kind: Other },
+    Key { name: "statusLine", kind: Switches, children: FOOTER, renamed_to: "status_line" },
+    Key { name: "status_line", kind: Switches, children: FOOTER },
+    Key { name: "theme", kind: Word },
+    Key { name: "tool_placement", kind: WordMap, map: true },
+    Key { name: "trusted", place: Retired, kind: Other },
+    Key { name: "ultrafast_mode", kind: Switch },
+    Key { name: "update_channel", kind: Word },
+    Key { name: "web_fetch_worker_model", place: Retired, kind: Other },
+    Key { name: "workspaces", kind: Object, map: true },
+    Key { name: "yolo_acknowledged", kind: Switch }
+]
+
+pub const MOVABLE: [str] = ["glob_files", "grep_files", "read_file", "write_file", "edit_file", "web_fetch", "web_search", "shell", "monitor", "install_skill", "subagent", "ask_user_question", "read_tool_result", "file_outline", "regex_search", "json_query", "diff_files", "update_plan", "find_symbol", "git_history", "folder_tree"]
+
+pub const LIMITS: [(str, usize)] = [
+    ("skill_description_bytes", 1024),
+    ("skill_catalog_bytes", 16384),
+    ("skill_chunk_bytes", 20480),
+    ("skill_file_bytes", 1048576),
+    ("mcp_description_bytes", 1024),
+    ("mcp_search_result_bytes", 16384),
+    ("mcp_server_instructions_bytes", 2048),
+    ("mcp_selected_schema_bytes", 65536),
+    ("project_instruction_file_bytes", 65536),
+    ("project_instructions_total_bytes", 131072),
+    ("image_adapter_output_bytes", 20480)
+]
+pub const ABSOLUTE_LIMIT: usize = 67108864
+
+impl Key {
+    pub fn has_child(self, name: str) -> bool {
+        for child in self.children { if child == name { return true } }
+        self.name == "experimental" && name == "mods"
+    }
+
+    pub fn had_child(self, name: str) -> bool { self.name == "experimental" && name == "google" }
+}
+
+pub fn find_key(name: str) -> Option<view Key> {
+    for key in KEYS { if key.name == name { return Some(key) } }
+    None
+}
+
+pub fn older_name(current: str) -> Option<str> {
+    for key in KEYS { if !key.renamed_to.is_empty() && key.renamed_to == current { return Some(key.name) } }
+    None
+}
+
+pub fn split_path(path: str) -> (str, str) from path { path.split_once('.') else { (path, "") } }
+
+pub fn current_path(path: str) -> String
+    needs Alloc
+{
+    let (head, child) = split_path(path)
+    if find_key(head) is Some(key) && !key.renamed_to.is_empty() {
+        if child.is_empty() && !path.contains(".") { return key.renamed_to.to_string() }
+        if key.has_child(child) { return "{key.renamed_to}.{child}" }
+    }
+    path.to_string()
+}
+
+pub fn ignored_in_project(name: str) -> bool {
+    if find_key(name) is Some(key) { key.place is Profile } else { false }
+}
+
+pub fn limit_value(node: Node) -> Option<usize> {
+    if node.whole() is Some(n) { return if n < 0 { None } else { Some((n as usize).min(ABSOLUTE_LIMIT)) } }
+    let word = node.text()?
+    if word.eq_ignore_case("off") { return Some(ABSOLUTE_LIMIT) }
+    let bytes = word.to_int<usize>(10)?
+    Some(bytes.min(ABSOLUTE_LIMIT))
+}
+
+pub fn limits_fit(node: Node) -> bool {
+    if !node.is_group() { return false }
+    for entry in node.entries() {
+        var known = false
+        for (limit, _) in LIMITS { if limit == entry.key { known = true } }
+        if !known || limit_value(entry.value) is None { return false }
+    }
+    true
+}
+
+const CREDENTIAL_SOURCES: [str] = ["ai_gateway_api_key", "woozlit_oidc_token", "vouy_login", "stored_key", "chatgpt_subscription", "grok_subscription", "google_subscription", "gemini_api_key"]
+
+pub fn is_credential_source(node: Node) -> bool {
+    if node.text() is Some(word) { for source in CREDENTIAL_SOURCES { if source == word { return true } } }
+    false
+}
+
+pub fn fits_resource_name(text: str) -> bool {
+    if text.is_empty() || text.len > 100 || text == "." || text == ".." { return false }
+    for b in text.bytes() { if !b.is_alnum() && b != b'-' && b != b'_' && b != b'.' { return false } }
+    true
+}
+
+pub struct UnknownPart {
+    pub name: String
+    pub parent: String
+    pub suggestion: String
+}
+
+fn distance(a: str, b: str) -> usize
+    needs Alloc
+{
+    var row: Vec<usize> = []
+    for i in 0..b.len + 1 { row.push(i) }
+    for i in 0..a.len {
+        var corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len {
+            let above = row[j + 1]
+            let swap = if a.bytes()[i] == b.bytes()[j] { corner } else { corner + 1 }
+            var best = above + 1
+            if row[j] + 1 < best { best = row[j] + 1 }
+            if swap < best { best = swap }
+            row[j + 1] = best
+            corner = above
+        }
+    }
+    row[b.len]
+}
+
+pub fn closest(name: str, known: [str]) -> String
+    needs Alloc
+{
+    if name.len > 128 { return "" }
+    var best = 3usize
+    var found: String = ""
+    for word in known {
+        let far = distance(name, word)
+        if far < best { best = far; found = word.to_string() }
+    }
+    current_path(found)
+}
+
+pub fn current_names() -> Vec<str>
+    needs Alloc
+{
+    var out: Vec<str> = []
+    for key in KEYS { if !(key.place is Retired) { out.push(key.name) } }
+    out
+}
+
+pub fn unknown_part(path: str) -> Option<UnknownPart>
+    needs Alloc
+{
+    let (head, rest) = split_path(path)
+    if find_key(head) is Some(key) && !(key.place is Retired) {
+        if key.map || !path.contains(".") || key.has_child(rest) { return None }
+        let parent = if key.renamed_to.is_empty() { key.name } else { key.renamed_to }
+        return Some(UnknownPart { name: rest.to_string(), parent: parent.to_string(), suggestion: closest(rest, key.children) })
+    }
+    Some(UnknownPart { name: head.to_string(), parent: "", suggestion: closest(head, current_names()) })
+}
+
+pub fn describe_unknown(part: UnknownPart) -> String
+    needs Alloc
+{
+    let before: String = if part.parent.is_empty() { "" } else { "{part.parent}." }
+    let hint: String = if part.suggestion.is_empty() { "" } else { " (did you mean {before}{part.suggestion}?)" }
+    "unknown setting {before}{part.name}{hint}"
+}
+
+test "paths under older names become current ones" {
+    expect current_path("statusLine.context") == "status_line.context"
+    expect current_path("notifications") == "sound"
+    expect current_path("models.codex") == "models.codex"
+    expect older_name("sound") == Some("notifications")
+}
+
+test "an unknown setting gets a suggestion" {
+    expect describe_unknown(unknown_part("fast_mdoe").unwrap()) == "unknown setting fast_mdoe (did you mean fast_mode?)"
+    expect describe_unknown(unknown_part("status_line.contxt").unwrap()) == "unknown setting status_line.contxt (did you mean status_line.context?)"
+    expect describe_unknown(unknown_part("nope").unwrap()) == "unknown setting nope"
+    expect unknown_part("models.any.thing") is None && unknown_part("experimental.mods") is None
+    expect unknown_part("trusted") is Some(_)
+}

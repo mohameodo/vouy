@@ -1,0 +1,364 @@
+use std.checksum.sha256
+
+pub const MOST_QUERY_BYTES: usize = 4096
+pub const USUAL_LIMIT: usize = 5
+pub const MOST_LIMIT: usize = 20
+pub const MOST_CURSOR_BYTES: usize = 160
+const NAME_WEIGHT: f64 = 3.0
+const K1: f64 = 1.2
+const B: f64 = 0.75
+
+@derive(Clone, Debug, Eq)
+pub enum Domain {
+    SkillPages
+    McpPages
+}
+
+@derive(Clone, Debug, Eq)
+pub enum CursorFault {
+    InvalidCursor
+    StaleCursor
+}
+
+@derive(Clone, Debug)
+pub struct Document {
+    pub identities: Vec<String>
+    pub key: String
+    pub primary: Vec<String>
+    pub secondary: Vec<String> = []
+}
+
+pub struct Search {
+    pub query: String
+    pub server: Option<String> = None
+    pub limit: usize = USUAL_LIMIT
+    pub cursor: Option<String> = None
+    pub intent: bool = true
+}
+
+@derive(Clone, Debug)
+pub struct Page {
+    pub matches: Vec<usize>
+    pub total: usize
+    pub start: usize
+    fingerprint: u64
+    request: u64
+    domain: Domain
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Closeness {
+    pub exact: bool = false
+    pub strong: usize = 0
+    pub weak: usize = 0
+}
+
+struct Ranked {
+    index: usize
+    exact: bool
+    score: f64
+    primary: usize
+}
+
+fn alnum(b: u8) -> bool { (b as char).is_ascii_alnum() }
+
+fn identity_byte(b: u8) -> bool { alnum(b) || b == b'_' || b == b'-' }
+
+pub fn query_words(query: str) -> Vec<str> from query
+    needs Alloc
+{
+    var out: Vec<str> = []
+    let bytes = query.bytes()
+    var from = 0usize
+    for i in 0..=bytes.len {
+        if i < bytes.len && alnum(bytes[i]) { continue }
+        if i > from {
+            let word = query[from..i]
+            if !out.iter().any(|one| one.eq_ignore_case(word)) { out.push(word) }
+        }
+        from = i + 1
+    }
+    out
+}
+
+fn stands_alone(text: [u8], at: usize, word: [u8], part: fn(u8) -> bool) -> bool {
+    let end = at + word.len
+    if end > text.len || !text[at..end].eq_ignore_case(word) { return false }
+    !(at > 0 && part(text[at - 1])) && !(end < text.len && part(text[end]))
+}
+
+fn frequency(text: str, word: str) -> usize {
+    let (inside, wanted) = (text.bytes(), word.bytes())
+    if wanted.is_empty() || wanted.len > inside.len { return 0 }
+    var count = 0usize
+    var at = 0usize
+    while at + wanted.len <= inside.len {
+        if stands_alone(inside, at, wanted, alnum) {
+            count += 1
+            at += wanted.len
+        } else {
+            at += 1
+        }
+    }
+    count
+}
+
+fn holds(text: str, word: str) -> bool {
+    let (inside, wanted) = (text.bytes(), word.bytes())
+    if wanted.len > inside.len { return false }
+    for at in 0..=inside.len - wanted.len { if inside[at..at + wanted.len].eq_ignore_case(wanted) { return true } }
+    false
+}
+
+pub fn names_one(query: str, identities: [String]) -> bool {
+    let bytes = query.bytes()
+    for at in 0..bytes.len {
+        for one in identities { if !one.is_empty() && stands_alone(bytes, at, one.bytes(), identity_byte) { return true } }
+    }
+    false
+}
+
+pub fn closeness(query: str, name: str, description: str) -> Option<Closeness>
+    needs Alloc
+{
+    var found = Closeness { exact: names_one(query, [name.to_string()]) }
+    for word in query_words(query) {
+        if frequency(name, word) > 0 { found.strong += 1 } else if holds(description, word) { found.weak += 1 }
+    }
+    if !found.exact && found.strong == 0 && found.weak == 0 && !query.is_empty() { return None }
+    Some(move found)
+}
+
+pub fn closer(a: Closeness, b: Closeness) -> bool {
+    if a.exact != b.exact { return a.exact }
+    if a.strong + a.weak != b.strong + b.weak { return a.strong + a.weak > b.strong + b.weak }
+    a.strong > b.strong
+}
+
+fn sum(fields: [String], word: str) -> usize {
+    var count = 0usize
+    for field in fields { count += frequency(field, word) }
+    count
+}
+
+fn length(fields: [String]) -> usize {
+    var count = 0usize
+    for field in fields {
+        var inside = false
+        for b in field.bytes() {
+            if alnum(b) && !inside { count += 1 }
+            inside = alnum(b)
+        }
+    }
+    count
+}
+
+fn term(times: usize, long: usize, usual: f64) -> f64 {
+    if times == 0 { return 0.0 }
+    let tf = times as f64
+    tf * (K1 + 1.0) / (tf + K1 * (1.0 - B + B * (long as f64) / usual))
+}
+
+fn field(mut out: Vec<u8>, text: str)
+    needs Alloc
+{
+    var left = text.len as u64
+    for _ in 0..8 {
+        out.push((left & 0xff) as u8)
+        left = left >> 8
+    }
+    out.extend(text.bytes())
+}
+
+fn digest(bytes: [u8]) -> u64 {
+    let hash = sha256(bytes)
+    var value = 0u64
+    for i in 0..8 { value = (value << 8) | hash[i] as u64 }
+    value
+}
+
+fn fingerprint_of(documents: [Document]) -> u64
+    needs Alloc
+{
+    var mixed = documents.len as u64
+    for one in documents {
+        var bytes: Vec<u8> = []
+        field(mut bytes, one.key)
+        for text in one.identities { field(mut bytes, text) }
+        bytes.push(1)
+        for text in one.primary { field(mut bytes, text) }
+        bytes.push(2)
+        for text in one.secondary { field(mut bytes, text) }
+        mixed = mixed ^ digest(bytes)
+    }
+    mixed
+}
+
+fn request_of(search: Search, domain: Domain) -> u64
+    needs Alloc
+{
+    var bytes: Vec<u8> = []
+    field(mut bytes, search.query)
+    bytes.push(if domain == SkillPages { 0 } else { 1 })
+    bytes.push(if search.intent { 1 } else { 0 })
+    if search.server is Some(server) { field(mut bytes, server) }
+    digest(bytes)
+}
+
+fn offset_in(cursor: str, domain: Domain, fingerprint: u64, request: u64) -> usize
+    needs Alloc
+    fails CursorFault
+{
+    if cursor.len > MOST_CURSOR_BYTES { fail InvalidCursor }
+    let parts: Vec<str> = cursor.split(":").collect()
+    if parts.len != 5 || parts[0] != "c1" { fail InvalidCursor }
+    if parts[1] != (if domain == SkillPages { "s" } else { "m" }) { fail InvalidCursor }
+    let seen: u64 = parts[2].to_int<u64>(16) else { fail InvalidCursor }
+    let asked: u64 = parts[3].to_int<u64>(16) else { fail InvalidCursor }
+    let offset = parts[4].to_usize() else { fail InvalidCursor }
+    if asked != request { fail InvalidCursor }
+    if seen != fingerprint { fail StaleCursor }
+    offset
+}
+
+pub fn retrieve(search: Search, domain: Domain, documents: [Document]) -> Page
+    needs Alloc
+    fails CursorFault
+{
+    let fingerprint = fingerprint_of(documents)
+    let request = request_of(search, domain)
+    let start = match search.cursor {
+        Some(cursor) => offset_in(cursor, domain, fingerprint, request)?
+        None => 0
+    }
+    let words = query_words(search.query)
+    var primary_total = 0usize
+    var secondary_total = 0usize
+    for one in documents {
+        primary_total += length(one.primary)
+        secondary_total += length(one.secondary)
+    }
+    let count = (documents.len.max(1)) as f64
+    let primary_usual = ((primary_total as f64) / count).max(1.0)
+    let secondary_usual = ((secondary_total as f64) / count).max(1.0)
+    var spread: Vec<usize> = []
+    for word in words { spread.push(documents.iter().filter(|one| sum(one.primary, word) > 0 || sum(one.secondary, word) > 0).count()) }
+    let inventory = search.query.is_empty()
+    var ranked: Vec<Ranked> = []
+    for index in 0..documents.len {
+        let one = documents[index]
+        let first = one.primary[..one.primary.len.min(1)]
+        let exact = names_one(search.query, one.identities) || names_one(search.query, first)
+        let (primary_length, secondary_length) = (length(one.primary), length(one.secondary))
+        var primary = 0usize
+        var secondary = 0usize
+        var score = 0.0
+        for i in 0..words.len {
+            let (in_primary, in_secondary) = (sum(one.primary, words[i]), sum(one.secondary, words[i]))
+            if in_primary > 0 { primary += 1 }
+            let evidence = if words[i].len < 4 { spread[i] <= documents.len / 32 } else { !search.intent || search.server is Some(_) || spread[i] < documents.len }
+            if in_secondary > 0 && evidence { secondary += 1 }
+            if in_primary == 0 && in_secondary == 0 { continue }
+            let idf = (1.0 + (documents.len as f64 - spread[i] as f64 + 0.5) / (spread[i] as f64 + 0.5)).ln()
+            score += idf * (NAME_WEIGHT * term(in_primary, primary_length, primary_usual) + term(in_secondary, secondary_length, secondary_usual))
+        }
+        if inventory || exact || (words.len == 1 && primary > 0) || primary + secondary >= 2 { ranked.push(Ranked { index, exact, score, primary }) }
+    }
+    ranked.sort_by(|a, b| if before(documents, inventory, a, b) { Less } else if before(documents, inventory, b, a) { Greater } else { Equal })
+    if start > ranked.len { fail InvalidCursor }
+    let end = (start + search.limit).min(ranked.len)
+    Page { matches: ranked[start..end].iter().map(|one| one.index).collect(), total: ranked.len, start, fingerprint, request, domain: domain.clone() }
+}
+
+fn before(documents: [Document], inventory: bool, a: Ranked, b: Ranked) -> bool {
+    if !inventory {
+        if a.exact != b.exact { return a.exact }
+        if a.score != b.score { return a.score > b.score }
+        if a.primary != b.primary { return a.primary > b.primary }
+    }
+    let (first, second) = (documents[a.index].key.bytes(), documents[b.index].key.bytes())
+    for i in 0..first.len.min(second.len) {
+        let (x, y) = ((first[i] as char).to_ascii_lower(), (second[i] as char).to_ascii_lower())
+        if x != y { return x < y }
+    }
+    if first.len != second.len { return first.len < second.len }
+    a.index < b.index
+}
+
+impl Page {
+    pub fn cursor_after(self, kept: usize) -> Option<String>
+        needs Alloc
+    {
+        let next = self.start + kept
+        if next >= self.total { return None }
+        Some("c1:{if self.domain == SkillPages { "s" } else { "m" }}:{self.fingerprint:x}:{self.request:x}:{next}")
+    }
+}
+
+fn paper(name: str, key: str, primary: [str], text: str) -> Document
+    needs Alloc
+{
+    Document { identities: [name.to_string()], key: key.to_string(), primary: primary.iter().map(|one| one.to_string()).collect(), secondary: [text.to_string()] }
+}
+
+test "names win, and one weak word is not enough" {
+    let documents = [
+        paper("prompt-master", "skill:prompt-master", ["prompt-master"], "Write prompts for tools"),
+        paper("mcp_datadog_list_monitors", "mcp:datadog:list_monitors", ["datadog", "list_monitors", "mcp_datadog_list_monitors"], "List Datadog monitors and incidents"),
+        paper("mcp_other_list_tools", "mcp:other:list_tools", ["other", "list_tools", "mcp_other_list_tools"], "Return tools from a server"),
+    ]
+    let page = retrieve(Search { query: "datadog monitor incidents", intent: false }, McpPages, documents)?
+    expect page.total == 1 && page.matches == [1]
+    expect retrieve(Search { query: "datadog" }, McpPages, documents)?.matches == [1]
+}
+
+test "general words of a description are no evidence" {
+    let documents = [
+        paper("strategy-website", "skill:strategy-website", ["strategy-website"], "Website content, conversion optimization, and call-to-action guidance. Triggers on landing-page requests."),
+        paper("mcp_context7_query-docs", "mcp:context7:query-docs", ["context7", "query-docs"], "Call this tool on every documentation request."),
+    ]
+    for query in ["query production monitoring alerts and open incidents datadog pagerduty grafana sentry status page", "incident management on-call alerts"] {
+        expect retrieve(Search { query: query.to_string(), intent: false }, SkillPages, documents)?.total == 0
+    }
+    let same = [
+        paper("mcp_context7_query-docs", "a", ["context7", "query-docs"], "Query and list documentation"),
+        paper("mcp_context7_resolve-library-id", "b", ["context7", "resolve-library-id"], "Query and list documentation"),
+    ]
+    expect retrieve(Search { query: "query list production monitors" }, McpPages, same)?.total == 0
+}
+
+test "a rare short word counts" {
+    var documents: Vec<Document> = []
+    for i in 0..32 {
+        documents.push(if i == 0 { paper("generic-helper", "skill:cloud-helper", ["cloud-helper"], "AWS deployment guidance") } else { paper("generic-helper", "skill:generic-helper", ["generic-helper"], "General workflow guidance") })
+    }
+    expect retrieve(Search { query: "aws deployment", intent: false }, SkillPages, documents)?.matches == [0]
+}
+
+test "pages cover a list once, and a cursor fits only its own search" {
+    var documents: Vec<Document> = []
+    for i in 0..28 { documents.push(paper("mcp_datadog_tool_{i:02}", "tool_{i:02}", ["datadog"], "")) }
+    var seen: Vec<usize> = []
+    var cursor: Option<String> = None
+    loop {
+        let page = retrieve(Search { query: "", server: Some("datadog"), cursor: cursor.clone() }, McpPages, documents)?
+        for one in page.matches { seen.push(one) }
+        cursor = page.cursor_after(page.matches.len)
+        if cursor is None { break }
+        expect (try retrieve(Search { query: "x", server: Some("datadog"), cursor: cursor.clone() }, McpPages, documents)) is Err(InvalidCursor)
+        expect (try retrieve(Search { query: "", server: Some("datadog"), cursor: cursor.clone() }, McpPages, documents[1..])) is Err(StaleCursor)
+    }
+    expect seen.len == 28
+    for i in 0..28 { expect seen[i] == i }
+    for bad in ["", "c1:m:1:1", "c1:s:1:1:1", "c2:m:1:1:1", "c1:m:zz:1:1"] {
+        expect (try retrieve(Search { query: "", server: Some("d"), cursor: Some(bad.to_string()) }, McpPages, documents)) is Err(InvalidCursor)
+    }
+}
+
+test "closeness orders built-in tools" {
+    let exact = closeness("please use json_query now", "json_query", "Query a file") else { Closeness {} }
+    expect exact.exact
+    let weak = closeness("git file", "git_history", "Look at a file") else { Closeness {} }
+    expect weak == Closeness { strong: 1, weak: 1 } && closer(exact, weak) && !closer(weak, exact)
+    expect closeness("calendar", "git_history", "x") is None
+}

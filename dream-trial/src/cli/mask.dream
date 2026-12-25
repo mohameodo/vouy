@@ -1,0 +1,197 @@
+use json.tree.{Tree, quoted, read_tree}
+
+const MASK: str = "[redacted]"
+const MOST_KEY: usize = 64
+pub const MOST_TEXT: usize = 4096
+const SECRET_PARTS: [str; 7] = ["password", "api_key", "apikey", "secret", "token", "private_key", "access_key"]
+const TOKEN_STARTS: [str; 17] = [
+    "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA"
+]
+const LEAST_TOKEN: usize = 8
+
+fn has_part(text: str, part: str) -> bool {
+    if part.len > text.len { return false }
+    for at in 0..text.len - part.len + 1 {
+        var same = true
+        for i in 0..part.len { if lower(text.bytes()[at + i]) != part.bytes()[i] { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+fn lower(b: u8) -> u8 { if b >= b'A' && b <= b'Z' { b + 32 } else { b } }
+
+pub fn is_secret_key(key: str) -> bool {
+    if key.eq_ignore_case("passwd") || key.eq_ignore_case("database_url") { return true }
+    for part in SECRET_PARTS { if has_part(key, part) { return true } }
+    false
+}
+
+fn is_word(b: u8) -> bool { b >= b'0' && b <= b'9' || b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b == b'_' || b == b'-' || b == b'.' }
+
+fn quote_at(text: [u8], at: usize) -> usize {
+    if at >= text.len { return 0 }
+    if text[at] == b'"' || text[at] == b'\'' { return 1 }
+    if text[at] == b'\\' && at + 1 < text.len && text[at + 1] == b'"' { return 2 }
+    0
+}
+
+fn after_space(text: [u8], start: usize) -> usize {
+    var at = start
+    while at < text.len && (text[at] == b' ' || text[at] == b'\t') { at += 1 }
+    at
+}
+
+fn value_span(text: [u8], at: usize) -> Option<(usize, usize)> {
+    let mark_size = quote_at(text, at)
+    if mark_size > 0 {
+        let start = at + mark_size
+        var end = start
+        while end < text.len && text[end] != b'\n' {
+            if mark_size == 1 && text[end] == b'\\' { end += 2; continue }
+            if text[end..].starts_with(text[at..start]) { break }
+            end += 1
+        }
+        end = end.min(text.len)
+        return if end == start { None } else { Some((start, end)) }
+    }
+    var end = at
+    while end < text.len {
+        match text[end] {
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'}' | b']' | b'"' | b'\'' | b'\\' => break
+            _ => end += 1
+        }
+    }
+    if end == at { None } else { Some((at, end)) }
+}
+
+fn is_count(key: str, value: [u8]) -> bool {
+    if key.len < 6 || !has_part(key[key.len - 6..], "tokens") { return false }
+    for b in value { if b < b'0' || b > b'9' { return false } }
+    true
+}
+
+fn field_value(text: [u8], at: usize) -> Option<(usize, usize)> {
+    if at > 0 && is_word(text[at - 1]) { return None }
+    let mark_size = quote_at(text, at)
+    let start = at + mark_size
+    var end = start
+    while end < text.len && is_word(text[end]) { end += 1 }
+    if end == start || end - start > MOST_KEY { return None }
+    let key = str.from_utf8(text[start..end])?
+    var after = end
+    if mark_size > 0 {
+        if end + mark_size > text.len || text[at..start] != text[end..end + mark_size] { return None }
+        after += mark_size
+    }
+    let mark = after_space(text, after)
+    if mark >= text.len || (text[mark] != b':' && text[mark] != b'=') { return None }
+    if !is_secret_key(key) { return None }
+    let (from, to) = value_span(text, after_space(text, mark + 1))?
+    if text[from..].starts_with(MASK.bytes()) || is_count(key, text[from..to]) { return None }
+    Some((from, to))
+}
+
+fn token_end(text: [u8], at: usize) -> Option<usize> {
+    if at > 0 && is_word(text[at - 1]) { return None }
+    for start in TOKEN_STARTS {
+        if !text[at..].starts_with(start.bytes()) { continue }
+        var end = at + start.len
+        while end < text.len && is_word(text[end]) { end += 1 }
+        return if end - at - start.len >= LEAST_TOKEN { Some(end) } else { None }
+    }
+    None
+}
+
+pub fn mask_text(text: str) -> String
+    needs Alloc
+{
+    let bytes = text.bytes()
+    var out: Vec<u8> = Vec.with_capacity(text.len)
+    var written = 0usize
+    var at = 0usize
+    while at < bytes.len {
+        let span = if token_end(bytes, at) is Some(end) { Some((at, end)) } else { field_value(bytes, at) }
+        let Some((from, to)) = span else { at += 1; continue }
+        out.extend(bytes[written..from])
+        out.extend(MASK.bytes())
+        written = to
+        at = to.max(at + 1)
+    }
+    out.extend(bytes[written..])
+    String.from_utf8_lossy(move out)
+}
+
+pub fn cut_text(text: str, most: usize) -> str {
+    if text.len <= most { return text }
+    var end = most
+    while end > 0 && text.bytes()[end] & 0xc0 == 0x80 { end -= 1 }
+    text[..end]
+}
+
+const CREDENTIALS: [str; 25] = [
+    "password", "passwd", "token", "api_key", "apikey", "secret", "secret_key", "secretkey", "client_secret", "clientsecret", "access_token", "accesstoken",
+    "refresh_token", "refreshtoken", "auth_token", "authtoken", "id_token", "idtoken", "private_key", "privatekey", "access_key", "accesskey", "authorization", "cookie",
+    "set_cookie"
+]
+
+fn is_credential(key: str) -> bool {
+    for name in CREDENTIALS { if key.eq_ignore_case(name) { return true } }
+    key.eq_ignore_case("setcookie") || key.eq_ignore_case("credential") || key.eq_ignore_case("credentials")
+}
+
+fn put(mut out: String, value: Tree, is_secret: bool)
+    needs Alloc
+{
+    if is_secret { out.push_str("\"[REDACTED]\""); return }
+    if value.is_object() {
+        out.push_str("\{")
+        for (i, member) in value.members().iter().enumerate() {
+            if i > 0 { out.push_str(",") }
+            out.push_str(quoted(member.name))
+            out.push_str(":")
+            put(mut out, member.value, is_credential(member.name))
+        }
+        out.push_str("\}")
+        return
+    }
+    if value.is_list() {
+        out.push_str("[")
+        for (i, item) in value.items().iter().enumerate() {
+            if i > 0 { out.push_str(",") }
+            put(mut out, item, false)
+        }
+        out.push_str("]")
+        return
+    }
+    let text = value.text() else { out.push_str(value.compact()); return }
+    let masked = mask_text(text)
+    let kept = cut_text(masked, MOST_TEXT)
+    if kept.len == masked.len { out.push_str(quoted(masked)) } else { out.push_str(quoted("{kept}…[{masked.len - kept.len} more bytes]")) }
+}
+
+pub fn shown_arguments(arguments: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "null" }
+    if !tree.is_object() { return "null" }
+    var out: String = ""
+    put(mut out, tree, false)
+    out
+}
+
+test "fields that name a secret are hidden and counts stay" {
+    expect mask_text("password: hunter2, name: a") == "password: [redacted], name: a"
+    expect mask_text("API_KEY=abc def") == "API_KEY=[redacted] def"
+    expect mask_text("\{\"token\":\"abc\",\"x\":1\}") == "\{\"token\":\"[redacted]\",\"x\":1\}"
+    expect mask_text("max_tokens: 1200") == "max_tokens: 1200"
+    expect mask_text("use ghp_ABCDEFGHIJKL now, ghp_ is a start") == "use [redacted] now, ghp_ is a start"
+}
+
+test "arguments are masked and cut" {
+    expect shown_arguments("\{\"command\":\"ls\",\"password\":\"x\"\}") == "\{\"command\":\"ls\",\"password\":\"[REDACTED]\"\}"
+    expect shown_arguments("[1]") == "null"
+    expect shown_arguments("broken") == "null"
+    let long = "a".repeat(5000)
+    expect shown_arguments("\{\"a\":\"{long}\"\}").contains("…[904 more bytes]")
+}

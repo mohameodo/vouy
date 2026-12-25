@@ -1,0 +1,44 @@
+use core.toolkit.{FileChange, Location, Need, ToolContext, ToolOutput, done, refused}
+use tools.files.arguments.{BadCall, Change, WriteCall}
+use tools.files.commit.{check_stamp, commit, is_noop, prepare, stamp_of}
+use tools.files.target.{asked_path, workspace_root, writable}
+
+pub fn need_of(context: ToolContext, call: WriteCall) -> Need
+    needs Alloc, Fs
+{
+    let root = workspace_root(context)
+    let path = if try writable(context, root, call.path, call.change is Edits(_)) is Ok(target) { target.path.clone() } else {
+        let asked = asked_path(context, root, call.path) else { return Nothing }
+        asked.path.clone()
+    }
+    WriteFile { move path }
+}
+
+pub fn preflight_of(context: ToolContext, call: WriteCall) -> Option<ToolOutput>
+    needs Alloc, Fs
+{
+    prepare(context, call) catch { Refused(text) => return Some(refused(text)) }
+    None
+}
+
+pub fn stamp_for(context: ToolContext, call: WriteCall) -> Option<String>
+    needs Alloc, Fs
+{
+    let p = prepare(context, call) else { return None }
+    Some(stamp_of(p))
+}
+
+pub fn change_file(context: ToolContext, call: WriteCall) -> ToolOutput
+    needs Alloc, Fs, Rand
+{
+    let p = prepare(context, call) catch { Refused(text) => return refused(text) }
+    check_stamp(context, p) catch { Refused(text) => return refused(text) }
+    let text = commit(context, p) catch { Refused(text) => return refused(text) }
+    var output = done(text)
+    output.locations.push(Location { path: p.path.clone() })
+    if !is_noop(p) {
+        let before = if p.before is Some(bytes) { Some(str.from_utf8_lossy(bytes).to_string()) } else { None }
+        output.changes.push(FileChange { path: p.path.clone(), move before, after: Some(str.from_utf8_lossy(p.after).to_string()) })
+    }
+    output
+}

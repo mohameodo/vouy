@@ -1,0 +1,593 @@
+use json.tree.{Tree, read_tree}
+
+const PATH_PERMISSIONS: [str; 4] = ["edit", "read", "glob", "grep"]
+const MOST_DOMAIN_BYTES: usize = 260
+const MOST_ALIAS_BYTES: usize = 64
+
+@derive(Clone, Debug, Eq)
+pub enum Mode {
+    Ask
+    Auto
+    Full
+}
+
+impl Mode {
+    pub fn read(text: str) -> Option<Mode> {
+        match text.trim() {
+            "ask" => Some(Ask)
+            "auto" => Some(Auto)
+            "full-access" | "yolo" => Some(Full)
+            _ => None
+        }
+    }
+    pub fn label(self) -> str {
+        match self {
+            Ask => "ask"
+            Auto => "auto"
+            Full => "full-access"
+        }
+    }
+    pub fn shown(self) -> str {
+        match self {
+            Full => "full access"
+            _ => self.label()
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Action {
+    Allow
+    Ask
+    Deny
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Rule {
+    pub permission: String
+    pub pattern: String
+    pub action: Action
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Grant {
+    pub permission: String
+    pub pattern: String
+}
+
+@derive(Clone, Debug, Eq)
+pub enum RuleError {
+    WrongType
+    WrongAction { tool: String }
+    EmptyTool
+}
+
+impl Display for RuleError {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            WrongType => out.write("permission must be allow, ask, deny, or an object with one entry for each tool")
+            WrongAction { tool } => out.write("permission.{tool} must be allow, ask or deny")
+            EmptyTool => out.write("permission has an entry without a tool name")
+        }
+    }
+}
+
+fn read_action(text: str) -> Option<Action> {
+    if text.eq_ignore_case("allow") { return Some(Allow) }
+    if text.eq_ignore_case("ask") { return Some(Ask) }
+    if text.eq_ignore_case("deny") { return Some(Deny) }
+    None
+}
+
+fn trimmed(text: str) -> str { text.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n') }
+
+pub fn rule(permission: str, pattern: str, action: Action) -> Rule
+    needs Alloc
+{
+    Rule { permission: permission.to_string(), pattern: pattern.to_string(), action: action.clone() }
+}
+
+pub fn read_rules(node: Tree) -> Vec<Rule>
+    needs Alloc
+    fails RuleError
+{
+    var rules: Vec<Rule> = []
+    match node {
+        Nothing => {}
+        Text(text) => {
+            let action = read_action(trimmed(text)).ok_or(WrongAction { tool: "*".to_string() })?
+            rules.push(rule("*", "*", action))
+        }
+        Members(all) => for m in all {
+            let tool = trimmed(m.name)
+            if tool == "" { fail EmptyTool }
+            match m.value {
+                Text(text) => {
+                    let action = read_action(trimmed(text)).ok_or(WrongAction { tool: tool.to_string() })?
+                    rules.push(rule(tool, "*", action))
+                }
+                Members(patterns) => for p in patterns {
+                    let action = read_action(trimmed(p.value.text().ok_or(WrongAction { tool: tool.to_string() })?)).ok_or(WrongAction { tool: tool.to_string() })?
+                    rules.push(rule(tool, trimmed(p.name), action))
+                }
+                _ => fail WrongType
+            }
+        }
+        _ => fail WrongType
+    }
+    rules
+}
+
+pub fn wildcard(pattern: str, text: str) -> bool {
+    let p = pattern.bytes()
+    let t = text.bytes()
+    var i = 0usize
+    var j = 0usize
+    var star: Option<usize> = None
+    var mark = 0usize
+    while j < t.len {
+        if i < p.len && p[i] == b'*' {
+            star = Some(i)
+            i += 1
+            mark = j
+        } else if i < p.len && (p[i] == b'?' || p[i] == t[j]) {
+            i += 1
+            j += 1
+        } else if star is Some(s) {
+            mark += 1
+            j = mark
+            i = s + 1
+        } else { return false }
+    }
+    while i < p.len && p[i] == b'*' { i += 1 }
+    i == p.len
+}
+
+fn tree_matches(pattern: str, text: str) -> bool {
+    let folder = pattern.strip_suffix("/**") else { return false }
+    if folder == "" { return text.starts_with("/") }
+    text.strip_prefix(folder) is Some(rest) && (rest == "" || rest.starts_with("/"))
+}
+
+fn target_matches(pattern: str, text: str) -> bool { tree_matches(pattern, text) || wildcard(pattern, text) }
+
+fn has_wildcard(pattern: str) -> bool { pattern.contains("*") || pattern.contains("?") }
+
+fn is_assignment(command: str) -> bool {
+    var name = 0usize
+    for b in command.bytes() {
+        if b == b'=' { return name > 0 }
+        if !(b.is_alpha() || b == b'_' || name > 0 && b.is_digit()) { return false }
+        name += 1
+    }
+    false
+}
+
+pub fn is_static(command: str, wildcards: bool) -> bool {
+    if command == "" || is_assignment(command) { return false }
+    var quoted = false
+    var last_blank = true
+    var started = false
+    for b in command.bytes() {
+        if quoted {
+            if b == 0 || b == b'\r' || b == b'\n' { return false }
+            if b == b'\'' { quoted = false }
+            continue
+        }
+        if b == b' ' || b == b'\t' {
+            if !started { return false }
+            last_blank = true
+            continue
+        }
+        last_blank = false
+        started = true
+        if b == b'\'' {
+            quoted = true
+            continue
+        }
+        let plain = b.is_alnum() || "_./,:+=%@-".bytes().contains(b) || wildcards && (b == b'*' || b == b'?')
+        if !plain { return false }
+    }
+    !quoted && !last_blank
+}
+
+fn static_matches(pattern: str, text: str) -> bool {
+    let p = pattern.bytes()
+    let t = text.bytes()
+    var i = 0usize
+    var j = 0usize
+    var quoted = false
+    var star: Option<usize> = None
+    var mark = 0usize
+    while j < t.len {
+        if i < p.len && !quoted && p[i] == b'*' {
+            star = Some(i)
+            i += 1
+            mark = j
+            continue
+        }
+        if i < p.len && (!quoted && p[i] == b'?' || p[i] == t[j]) {
+            if p[i] == b'\'' { quoted = !quoted }
+            i += 1
+            j += 1
+            continue
+        }
+        let s = star else { return false }
+        mark += 1
+        j = mark
+        i = s + 1
+        quoted = false
+    }
+    while i < p.len && !quoted && p[i] == b'*' { i += 1 }
+    i == p.len
+}
+
+pub fn permission_of(tool: str) -> str {
+    match tool {
+        "read_file" => "read"
+        "write_file" | "edit_file" => "edit"
+        "glob_files" => "glob"
+        "grep_files" => "grep"
+        "run_command" | "shell" | "monitor" => "bash"
+        "install_skill" => "skill"
+        _ => tool
+    }
+}
+
+fn is_host(host: str) -> bool {
+    if host.starts_with("[") {
+        if host.len < 4 || !host.ends_with("]") { return false }
+        let inside = host[1..host.len - 1]
+        for b in inside.bytes() { if !(b.is_digit() || b >= b'a' && b <= b'f' || b == b':' || b == b'.') { return false } }
+        return inside.contains(":")
+    }
+    var label = 0usize
+    for b in host.bytes() {
+        if b == b'.' {
+            if label == 0 { return false }
+            label = 0
+        } else {
+            if !b.is_alnum() && b != b'-' { return false }
+            label += 1
+        }
+    }
+    label > 0
+}
+
+fn without_root_dot(host: str) -> str { if host.len > 1 { host.strip_suffix(".") else { host } } else { host } }
+
+fn is_exact_domain(pattern: str) -> bool {
+    let host = pattern.strip_prefix("domain:") else { return false }
+    for b in host.bytes() { if b.is_upper() { return false } }
+    is_host(host)
+}
+
+pub fn domain_of(url: str) -> Option<String>
+    needs Alloc
+{
+    let (scheme, rest) = trimmed(url).split_once("://")?
+    if !scheme.eq_ignore_case("http") && !scheme.eq_ignore_case("https") { return None }
+    var end = 0usize
+    for b in rest.bytes() {
+        if b == b'/' || b == b'?' || b == b'#' { break }
+        if b <= 0x20 || b >= 0x7f || b == b'@' || b == b'\\' { return None }
+        end += 1
+    }
+    let authority = rest[..end]
+    let split = if authority.rfind(']') is Some(close) { close + 1 } else { authority.find(':') else { authority.len } }
+    let host = authority[..split]
+    let port = authority[split..]
+    if port != "" {
+        let digits = port.strip_prefix(":")?
+        for b in digits.bytes() { if !b.is_digit() { return None } }
+    }
+    let plain = without_root_dot(host).to_lower()
+    if is_host(plain) { Some("domain:{plain}") } else { None }
+}
+
+fn domain_rule_applies(rule: Rule, target: str) -> bool
+    needs Alloc
+{
+    if rule.action == Action.Allow { return rule.permission == "web_fetch" && is_exact_domain(rule.pattern) && rule.pattern == target }
+    if !wildcard(rule.permission, "web_fetch") { return false }
+    if is_global(rule.pattern) { return true }
+    let host = rule.pattern.strip_prefix("domain:") else { return false }
+    if rule.pattern.len > MOST_DOMAIN_BYTES + 1 { return false }
+    let plain: String = "domain:{without_root_dot(host).to_lower()}"
+    wildcard(plain, target)
+}
+
+pub fn idle_domain_rules(rules: [Rule]) -> usize {
+    var count = 0usize
+    for r in rules {
+        if r.permission != "web_fetch" { continue }
+        let idle = if r.action == Action.Allow { !is_exact_domain(r.pattern) } else { !is_global(r.pattern) && (!r.pattern.starts_with("domain:") || r.pattern.len > MOST_DOMAIN_BYTES + 1) }
+        if idle { count += 1 }
+    }
+    count
+}
+
+fn names_tool(rule: Rule, permission: str, tool: str) -> bool {
+    wildcard(rule.permission, permission) || wildcard(rule.permission, tool)
+}
+
+fn applies(rule: Rule, permission: str, target: str) -> bool {
+    if rule.action != Action.Allow || permission != "bash" { return target_matches(rule.pattern, target) }
+    if !has_wildcard(rule.pattern) { return rule.pattern == target }
+    is_static(rule.pattern, true) && is_static(target, false) && static_matches(rule.pattern, target)
+}
+
+pub fn rule_for(rules: [Rule], tool: str, target: str) -> Option<Action>
+    needs Alloc
+{
+    rule_among(rules, tool, target, None)
+}
+
+pub fn rule_among(rules: [Rule], tool: str, target: str, other: Option<str>) -> Option<Action>
+    needs Alloc
+{
+    let permission = permission_of(tool)
+    var found: Option<Action> = None
+    for r in rules {
+        let fits = if permission == "web_fetch" { is_exact_domain(target) && domain_rule_applies(r, target) }
+            else { names_tool(r, permission, if r.action == Action.Allow && permission == "bash" { permission } else { tool }) && (applies(r, permission, target) || r.action != Action.Allow && other is Some(o) && applies(r, permission, o)) }
+        if fits { found = Some(r.action.clone()) }
+    }
+    found
+}
+
+fn is_global(pattern: str) -> bool {
+    for b in pattern.bytes() { if b != b'*' { return false } }
+    pattern != ""
+}
+
+fn denies_all(rules: [Rule], tool: str) -> bool
+    needs Alloc
+{
+    if tool == "web_fetch" { return false }
+    let permission = if tool == "shell" || tool == "monitor" { tool } else { permission_of(tool) }
+    var from: Option<usize> = None
+    for (i, r) in rules.iter().enumerate() {
+        if names_tool(r, permission, tool) && is_global(r.pattern) { from = if r.action == Action.Deny { Some(i) } else { None } }
+    }
+    let start = from else { return false }
+    for r in rules[start + 1..] {
+        if r.action == Action.Deny || !names_tool(r, permission, tool) { continue }
+        if rule_for(rules, tool, r.pattern) is Some(action) && action != Action.Deny { return false }
+    }
+    true
+}
+
+pub fn hides(rules: [Rule], tool: str) -> bool
+    needs Alloc
+{
+    denies_all(rules, tool) || tool == "monitor" && denies_all(rules, "shell")
+}
+
+fn is_older_alias(name: str, permission: str) -> bool {
+    if name.len > MOST_ALIAS_BYTES || !name.starts_with("mcp_") || has_wildcard(name) { return false }
+    if permission.len > MOST_ALIAS_BYTES && permission.starts_with(name) && name.len == MOST_ALIAS_BYTES { return true }
+    let (start, number) = name.rsplit_once('_') else { return false }
+    if number == "" || number == "1" || number.starts_with("0") { return false }
+    for b in number.bytes() { if !b.is_digit() { return false } }
+    let room = MOST_ALIAS_BYTES - (name.len - start.len)
+    permission.starts_with(start) && start.len == (if permission.len < room { permission.len } else { room })
+}
+
+pub fn server_rule(rules: [Rule], alias: str, permission: str) -> Option<Action>
+    needs Alloc
+{
+    var found: Option<Action> = None
+    for r in rules {
+        let on_alias = wildcard(r.permission, alias) && target_matches(r.pattern, alias)
+        let on_permission = wildcard(r.permission, permission) && target_matches(r.pattern, permission)
+        let older = r.action != Action.Allow && is_older_alias(r.permission, permission) && target_matches(r.pattern, r.permission)
+        if !on_alias && !on_permission && !older { continue }
+        let stands = on_alias && (!has_wildcard(r.permission) || on_permission)
+        found = Some(if r.action == Action.Allow && !stands { Action.Ask } else { r.action.clone() })
+    }
+    found
+}
+
+pub fn server_hides(rules: [Rule], alias: str, permission: str) -> bool {
+    var hidden = false
+    for r in rules {
+        let named = wildcard(r.permission, alias) || wildcard(r.permission, permission) || r.action != Action.Allow && is_older_alias(r.permission, permission)
+        if !named { continue }
+        if r.action != Action.Deny { hidden = false } else if is_global(r.pattern) { hidden = true }
+    }
+    hidden
+}
+
+pub fn granted(grants: [Grant], tool: str, target: str) -> bool {
+    let permission = permission_of(tool)
+    for g in grants {
+        let fits = if permission == "bash" || permission == "web_fetch" || permission.starts_with("mcp_") {
+            g.permission == permission && g.pattern == target && (permission != "web_fetch" || is_exact_domain(target))
+        } else { (wildcard(g.permission, permission) || wildcard(g.permission, tool)) && target_matches(g.pattern, target) }
+        if fits { return true }
+    }
+    false
+}
+
+pub fn remember(mut grants: Vec<Grant>, more: [Grant])
+    needs Alloc
+{
+    for g in more { if !grants.contains(g) { grants.push(g.clone()) } }
+}
+
+pub fn path_grants(tool: str, inside: bool, folder: str) -> Vec<Grant>
+    needs Alloc
+{
+    let pattern: String = if folder.ends_with("/") { "{folder}**" } else { "{folder}/**" }
+    var grants: Vec<Grant> = []
+    if inside {
+        for permission in PATH_PERMISSIONS { grants.push(Grant { permission: permission.to_string(), pattern: pattern.clone() }) }
+    } else { grants.push(Grant { permission: permission_of(tool).to_string(), pattern: move pattern }) }
+    grants
+}
+
+fn table(rows: [(str, str, Action)]) -> Vec<Rule>
+    needs Alloc
+{
+    var all: Vec<Rule> = []
+    for (permission, pattern, action) in rows { all.push(rule(permission, pattern, action)) }
+    all
+}
+
+test "modes" {
+    expect Mode.read(" auto ") == Some(Mode.Auto) && Mode.read("yolo") == Some(Mode.Full) && Mode.read("full-access") == Some(Mode.Full)
+    expect Mode.read("Ask") is None && Mode.read("") is None
+    expect Mode.Full.label() == "full-access" && Mode.Full.shown() == "full access" && Mode.Ask.shown() == "ask"
+}
+
+test "rules are read in order from the settings" {
+    let rules = read_rules(read_tree(r#"{"bash":{"git *":"allow"," rm * ":"DENY"}," edit ":"ask"}"#)?)?
+    expect rules == table([("bash", "git *", Allow), ("bash", "rm *", Deny), ("edit", "*", Ask)])
+    expect read_rules(read_tree("\"deny\"")?)? == table([("*", "*", Deny)])
+    expect try read_rules(read_tree("\"never\"")?) is Err(WrongAction { tool: _ })
+    expect try read_rules(read_tree("3")?) is Err(WrongType)
+    expect try read_rules(read_tree(r#"{"a":3}"#)?) is Err(WrongType)
+    expect try read_rules(read_tree(r#"{"a":{"b":3}}"#)?) is Err(WrongAction { tool: _ })
+    expect try read_rules(read_tree(r#"{" ":"ask"}"#)?) is Err(EmptyTool)
+}
+
+test "a deny or ask of an absolute path also holds in the workspace" {
+    let rules = table([("edit", "/w/secret/**", Deny), ("read", "/w/**", Allow)])
+    expect rule_among(rules, "edit_file", "secret/a", Some("/w/secret/a")) == Some(Deny)
+    expect rule_among(rules, "read_file", "secret/a", Some("/w/secret/a")) is None
+}
+
+test "wildcards" {
+    let yes: Vec<(str, str)> = [("*", ""), ("*", "anything"), ("?", "a"), ("npm test*", "npm test"), ("npm test*", "npm test --watch"), ("git status", "git status"),
+        ("*", "*foo"), ("*", "**"), ("*foo", "*foo"), ("a*c*e", "abcde"), ("*.ts", "*.d.ts")]
+    for (pattern, text) in yes { if !wildcard(pattern, text) { expect pattern == text } }
+    for (pattern, text) in [("?", ""), ("?", "ab"), ("npm test*", "npm install"), ("a*b", "a*c"), ("", "a")] { expect !wildcard(pattern, text) }
+}
+
+test "the last rule that matches decides" {
+    let rules = table([("bash", "git *", Allow), ("bash", "git push *", Deny), ("edit", "src/?ain.zig", Ask), ("read", "/tmp/external/**", Allow)])
+    expect rule_for(rules, "shell", "git status") == Some(Allow)
+    expect rule_for(rules, "shell", "git push origin main") == Some(Deny)
+    expect rule_for(rules, "edit_file", "src/main.zig") == Some(Ask)
+    expect rule_for(rules, "read_file", "README.md") is None
+    expect rule_for(rules, "read_file", "/tmp/external") == Some(Allow)
+    expect rule_for(rules, "read_file", "/tmp/external/file.txt") == Some(Allow)
+    expect rule_for(rules, "read_file", "/tmp/external-other/file.txt") is None
+    let star = table([("*", "*", Allow), ("*", "*", Deny)])
+    expect rule_for(star, "glob_files", "*.ts") == Some(Deny)
+}
+
+test "an allow with a wildcard runs only plain commands" {
+    let rules = table([("*", "printf *", Allow)])
+    expect rule_for(rules, "shell", "printf safe") == Some(Allow)
+    expect rule_for(rules, "shell", "printf 'safe value'") == Some(Allow)
+    for bad in ["printf safe && touch /tmp/marker", "printf \"$(touch /tmp/marker)\"", "printf a;b", "printf a\nb", "printf a > b", "printf $HOME"] { expect rule_for(rules, "shell", bad) is None }
+    let exact = table([("bash", "printf \"$(date)\"", Allow)])
+    expect rule_for(exact, "shell", "printf \"$(date)\"") == Some(Allow)
+    expect rule_for(exact, "shell", "printf \"$(touch x)\"") is None
+    expect rule_for(table([("bash", "printf \"*\"", Allow)]), "shell", "printf \"safe\"") is None
+    expect rule_for(table([("bash", "printf *", Deny)]), "shell", "printf safe && touch x") == Some(Deny)
+    expect rule_for(table([("custom", "printf *", Ask)]), "custom", "printf \"$(touch x)\"") == Some(Ask)
+    expect rule_for(table([("bash", "printf '*'", Allow)]), "shell", "printf 'x'") is None
+    expect rule_for(table([("bash", "echo '*' *", Allow)]), "shell", "echo '*' a b") == Some(Allow)
+}
+
+test "plain commands" {
+    for command in ["git status --short", "printf 'safe value'", "printf ''", "tool foo/bar:baz,+qux=value%@host", "printf 'Grüße'", "printf '*'"] { expect is_static(command, false) }
+    for command in ["", " leading", "\tleading", "trailing ", "FOO=bar command", "FOO='bar' command", "echo \"dynamic\"", "echo $HOME", "echo `pwd`", "echo ~", "echo [ab]", "echo #comment",
+        "echo foo\\bar", "echo one && echo two", "echo one | cat", "echo one > out", "(echo one)", "echo one\necho two", "echo 'unterminated", "echo 'a\nb'", "git * --?"] {
+        if is_static(command, false) { expect command == "is not plain" }
+    }
+    expect is_static("git * --?", true)
+}
+
+test "a deny of every target hides the tool" {
+    let shell = table([("shell", "*", Deny)])
+    expect hides(shell, "shell") && hides(shell, "monitor") && !hides(shell, "read_file")
+    let monitor = table([("monitor", "*", Deny)])
+    expect hides(monitor, "monitor") && !hides(monitor, "shell")
+    let narrow = table([("shell", "*", Allow), ("shell", "rm *", Deny)])
+    expect !hides(narrow, "shell") && !hides(narrow, "monitor") && !hides([], "shell")
+    expect !hides(table([("edit", "*", Deny), ("edit", "src/*", Allow)]), "edit_file")
+    expect hides(table([("edit", "src/*", Allow), ("edit", "*", Deny)]), "edit_file")
+    expect !hides(table([("edit", "src/*", Deny)]), "edit_file")
+    expect !hides(table([("*", "*", Deny)]), "web_fetch") && hides(table([("*", "*", Deny)]), "read_file")
+}
+
+test "the host of a fetch" {
+    let good: Vec<(str, str)> = [("https://Example.COM./docs?q=1", "domain:example.com"), ("https://host", "domain:host"), ("HTTP://Host/x", "domain:host"),
+        (" \t https://example.com/x \r\n", "domain:example.com"), ("https://[2606:4700:4700::1111]/dns-query", "domain:[2606:4700:4700::1111]"), ("http://a.b:8080/x", "domain:a.b"), ("http://[::1]:80", "domain:[::1]")]
+    for (url, wanted) in good { expect domain_of(url)? == wanted }
+    for bad in ["a:b://host", "user:pw@x://host", "ftp://host", "https://user@host/", "https://a..b/", "https://", "https://a b/", "https://evil.com\\@good.com/", "https://a:b/", "https://exämple.com", "https://[::1", "https://*/", "host"] {
+        if domain_of(bad) is Some(_) { expect bad == "has no host" }
+    }
+}
+
+test "rules for hosts" {
+    let host = "domain:example.com"
+    let cases: Vec<(Vec<(str, str, Action)>, Option<Action>)> = [
+        ([("url", "https://example.com/*", Allow)], None),
+        ([("web_fetch", "domain:*.com", Allow), ("web_fetch", "domain:example.com?", Allow), ("web_fetch", "domain:example.com", Allow)], Some(Allow)),
+        ([("web_fetch", "*", Allow), ("web_fetch", "domain:*", Allow), ("web_fetch", "domain:example.?om", Allow), ("web_fetch", "https://example.com/*", Allow)], None),
+        ([("*", "*", Deny)], Some(Deny)), ([("web_fetch", "*", Deny)], Some(Deny)), ([("web_fetch", "*", Ask)], Some(Ask)), ([("web_fetch", "domain:*", Deny)], Some(Deny)),
+        ([("*", "*", Deny), ("web_fetch", "domain:example.com", Allow)], Some(Allow)), ([("web_fetch", "domain:example.com", Allow), ("*", "*", Deny)], Some(Deny)),
+        ([("*", "domain:example.com", Allow)], None), ([("*", "*", Allow)], None), ([("web_fetch", "https://example.com/*", Deny)], None),
+        ([("web_fetch", "domain:Example.COM", Deny)], Some(Deny)), ([("web_fetch", "domain:example.com.", Deny)], Some(Deny)), ([("web_fetch", "domain:EXAMPLE.*", Ask)], Some(Ask)),
+        ([("web_fetch", "domain:Example.com", Allow)], None),
+    ]
+    for (rows, wanted) in cases { expect rule_for(table(rows), "web_fetch", host) == wanted }
+    expect idle_domain_rules(table([("web_fetch", "*", Deny), ("web_fetch", "*", Ask), ("web_fetch", "*", Allow), ("web_fetch", "https://x/*", Deny), ("web_fetch", "domain:X", Deny)])) == 2
+}
+
+test "rules for tools of MCP servers" {
+    let hashed = "mcp_files_read_page_1ab767d02ee36b6a"
+    let plain = "mcp_files_read_page"
+    let long = "mcp_a-server-name-long-enough-that-an-older-vouy-cut-its-tool-names_send_message"
+    let cut = "mcp_a-server-name-long-enough-that-an-older-vouy-cut_0123456789abcdef"
+    let numbered: String = "{long[..62]}_2"
+    let cases: Vec<(Vec<(str, str, Action)>, str, str, Option<Action>, bool)> = [
+        ([("mcp_*", "*", Allow), (hashed, "*", Deny)], hashed, plain, Some(Deny), true),
+        ([("mcp_files_*", "*", Allow), (plain, "*", Deny)], hashed, plain, Some(Deny), true),
+        ([("mcp_files_*", "*", Allow), (plain, "*", Ask)], hashed, plain, Some(Ask), false),
+        ([(hashed, "*", Allow)], hashed, plain, Some(Allow), false),
+        ([(plain, "*", Allow)], plain, plain, Some(Allow), false),
+        ([("mcp_files_*", "*", Allow)], hashed, plain, Some(Allow), false),
+        ([(plain, "*", Allow)], hashed, plain, Some(Ask), false),
+        ([("mcp_files_*", "*", Deny), (hashed, "*", Allow)], hashed, plain, Some(Allow), false),
+        ([("mcp_t_*", "*", Allow)], "mcp_t_039eb2aa06e6c0cf", "mcp_the-gate_send", Some(Ask), false),
+        ([("mcp_*", "*", Allow), (long[..64], "*", Deny)], cut, long, Some(Deny), true),
+        ([("mcp_*", "*", Allow), (long[..64], "*", Ask)], cut, long, Some(Ask), false),
+        ([("mcp_*", "*", Allow), (numbered, "*", Deny)], cut, long, Some(Deny), true),
+        ([(long[..64], "*", Allow)], cut, long, None, false),
+        ([("mcp_docs_prod_*", "*", Allow), ("mcp_docs_prod_delete_2", "*", Deny)], "mcp_docs_prod_delete_0123456789abcdef", "mcp_docs_prod_delete", Some(Deny), true),
+    ]
+    for (rows, alias, permission, wanted, hidden) in cases {
+        expect server_rule(table(rows), alias, permission) == wanted
+        expect server_hides(table(rows), alias, permission) == hidden
+    }
+}
+
+test "grants" {
+    var grants: Vec<Grant> = []
+    remember(mut grants, path_grants("write_file", true, "/tmp/w"))
+    remember(mut grants, path_grants("edit_file", true, "/tmp/w"))
+    expect grants.len == 4
+    expect granted(grants, "edit_file", "/tmp/w/src/a") && granted(grants, "read_file", "/tmp/w") && !granted(grants, "edit_file", "/tmp/w2/a") && !granted(grants, "shell", "/tmp/w/a")
+    let other = path_grants("read_file", false, "/tmp/external")
+    expect other.len == 1 && granted(other, "read_file", "/tmp/external/hosts") && !granted(other, "read_file", "/tmp/external-other/hosts") && !granted(other, "edit_file", "/tmp/external/hosts")
+    let command = [Grant { permission: "bash".to_string(), pattern: "echo *".to_string() }]
+    expect granted(command, "shell", "echo *") && !granted(command, "shell", "echo x")
+    let site = [Grant { permission: "web_fetch".to_string(), pattern: "domain:example.com".to_string() }]
+    expect granted(site, "web_fetch", "domain:example.com") && !granted(site, "web_fetch", "domain:example.org") && !granted(site, "read_file", "domain:example.com")
+}
+
+test "matching never panics"(pattern: str, text: str) {
+    let _ = wildcard(pattern, text)
+    let _ = static_matches(pattern, text)
+    let _ = domain_of(text)
+    let _ = server_rule([rule(pattern, "*", Deny)], text, text)
+    let _ = is_older_alias("mcp_{pattern}", text)
+    expect wildcard("*", text)
+    expect !is_static(text, false) || !text.contains("$") || text.contains("'")
+}

@@ -1,0 +1,69 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, refused}
+use std.os.IoError
+use std.path.join
+use tools.files.arguments.{BadCall, WRITE_SCHEMA, write_call, tidy}
+use tools.files.change.{change_file, need_of, preflight_of, stamp_for}
+use tools.files.target.test_context
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "write_file"
+        description: "Create a file, or overwrite one, with the complete content given. Write complete, concise files cleanly in one call; only split truly huge files if needed."
+        schema: WRITE_SCHEMA.to_string()
+        title: "Writing"
+        kind: "edit"
+    }
+}
+
+pub fn tidied(arguments: str) -> String
+    needs Alloc
+{
+    tidy("write_file", arguments)
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs
+{
+    let call = write_call(arguments) else { return Nothing }
+    need_of(context, call)
+}
+
+pub fn preflight(context: ToolContext, arguments: str) -> Option<ToolOutput>
+    needs Alloc, Fs
+{
+    let call = write_call(arguments) catch { Refused(text) => return Some(refused(text)) }
+    preflight_of(context, call)
+}
+
+pub fn stamp(context: ToolContext, arguments: str) -> Option<String>
+    needs Alloc, Fs
+{
+    let call = write_call(arguments) else { return None }
+    stamp_for(context, call)
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Rand
+{
+    let call = write_call(arguments) catch { Refused(text) => return refused(text) }
+    change_file(context, call)
+}
+
+test "a write gives the text before and after" {
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        let first = run(context, r#"{"path":"a","content":"one"}"#)
+        expect first.text == "wrote a (3 bytes)" && !first.failed && first.changes.len == 1
+        expect first.changes[0].before is None && first.changes[0].after == Some("one".to_string())
+        let second = run(context, r#"{"path":"a","content":"two"}"#)
+        expect second.changes[0].before == Some("one".to_string()) && second.changes[0].path == join(context.workspace, "a")
+        expect run(context, r#"{"path":"a","content":"two"}"#).changes.is_empty()
+        expect need(context, r#"{"path":"x/y","content":""}"#) == Need.WriteFile { path: join(context.workspace, "x/y") }
+        expect need(context, r#"{"path":"x/y"}"#) == Need.Nothing && run(context, r#"{"path":"x/y"}"#).failed
+        expect preflight(context, r#"{"path":"x/y","content":""}"#) is None && !Fs.exists(join(context.workspace, "x"))
+        expect run(context, r#"{"path":"x/y","content":""}"#).text == "wrote x/y (0 bytes)"
+    })?
+}

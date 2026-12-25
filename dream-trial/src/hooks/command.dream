@@ -1,0 +1,824 @@
+use hooks.answer.{Outcome, NoticeKind}
+use hooks.config.Hook
+use hooks.event.{Event, EventName, Field, Scope, USER_EVENTS}
+use hooks.flags.{Misuse, Order, Verb, kind_of, read_order, wants_json}
+use hooks.host.{count_waiting, dispatch, log_path}
+use hooks.loader.{HookHome, Listed, REPOSITORY_FILES, Snapshot, Source, load_hooks, sha_now, shown_name}
+use hooks.shown.safe
+use hooks.strict.{nests_beyond, read_strict}
+use hooks.trust.{ChangeTrouble, FolderRefusal, change_store, is_of_repository, refusal_of, trust_path}
+use json.tree.Tree
+use std.calendar.Zone
+use std.json.Writer
+use std.path.join
+use std.time.Time
+
+const USAGE: str = "usage: vouy hook <command> ..."
+const LOG_READ_BYTES: u64 = 16777216
+const SERVERS_FILE: str = ".mcp.json"
+
+pub service ServerTrust {
+    fn approve_all(workspace: str) needs Alloc, Fs fails String
+    fn revoke_all(workspace: str) -> bool needs Alloc, Fs fails String
+}
+
+pub struct NoServerTrust {}
+
+impl ServerTrust for NoServerTrust {
+    fn approve_all(self, workspace: str)
+        needs Alloc, Fs
+        fails String
+    {
+        fail "NotAvailable"
+    }
+    fn revoke_all(self, workspace: str) -> bool
+        needs Alloc, Fs
+        fails String
+    {
+        if Fs.exists(join(workspace, SERVERS_FILE)) { fail "NotAvailable" }
+        false
+    }
+}
+
+pub struct HookSetup {
+    pub home: Option<HookHome>
+    pub agent_is_vouy: bool = false
+}
+
+struct Failure {
+    code: String
+    message: String
+    status: i32 = 1
+}
+
+fn trouble(code: str, message: str) -> Failure
+    needs Alloc
+{
+    Failure { code: code.to_string(), message: message.to_string() }
+}
+
+pub fn run_hook(arguments: [str], setup: HookSetup) -> i32
+    needs Alloc, Fs, Io, Proc, Env, Clock, Rand, Out, Err, ServerTrust
+    fails Cancelled
+{
+    let order = read_order(arguments) catch {
+        why => {
+            tell_misuse(arguments, why)
+            return 2
+        }
+    }
+    let kind = kind_of(arguments)
+    let outcome = try answer(order, setup, kind)
+    match outcome {
+        Ok(text) => {
+            Out.print(text)
+            if order.json { Out.print("\n") }
+            0
+        }
+        Err(Cancelled) => fail Cancelled
+        Err(Failure { code, message, status }) => {
+            if order.json {
+                Out.println(failure_json(kind, code, message))
+            } else {
+                Err.println(message)
+            }
+            status
+        }
+    }
+}
+
+fn failure_json(kind: str, code: str, message: str) -> String
+    needs Alloc
+{
+    var out = Writer.new()
+    out.begin_object()
+    out.key("kind")
+    out.string(kind)
+    out.key("error")
+    out.string(message)
+    out.key("code")
+    out.string(code)
+    out.end_object()
+    out.finish()
+}
+
+fn tell_misuse(arguments: [str], why: Misuse)
+    needs Alloc, Out, Err
+{
+    if wants_json(arguments) {
+        Out.println(failure_json(kind_of(arguments), why.code, why.message))
+        return
+    }
+    if !why.silent { Err.println("vouy hook: {why.message}") }
+    Err.println(USAGE)
+}
+
+fn refused_word(verb: Verb) -> Option<str> {
+    match verb {
+        Trust => Some("trust")
+        Untrust => Some("untrust")
+        Enable(_) => Some("enable")
+        Disable(_) => Some("disable")
+        _ => None
+    }
+}
+
+fn answer(order: Order, setup: HookSetup, kind: str) -> String
+    needs Alloc, Fs, Io, Proc, Env, Clock, Rand, ServerTrust
+    fails Failure, Cancelled
+{
+    let writes = refused_word(order.verb)
+    if writes is Some(word) && setup.agent_is_vouy {
+        fail trouble("TrustNeedsPerson", "vouy hook {word} needs a person, so it does not run inside vouy's own agent.")
+    }
+    let home = setup.home.clone() else { fail trouble("NoHome", "vouy hook: HOME is not set to an absolute path") }
+    let all = load_hooks(home)
+    let trust_file = trust_path(home.root)
+    if writes is Some(_) && all.trust_refused {
+        var message: String = "The trust file was refused."
+        for p in all.problems { if p.path == trust_file { message = "The trust file was refused: {safe(p.message)}" } }
+        fail trouble("TrustFileRefused", message)
+    }
+    match order.verb {
+        List => if order.json { list_json(all, home) } else { list_text(all, home) }
+        Show(id) => {
+            let at = all.find(id) else { fail unknown_hook(id) }
+            if order.json { show_json(all, all.hooks[at]) } else { show_text(all, all.hooks[at], home) }
+        }
+        Trust => trust(home, order.json)?
+        Untrust => untrust(home, order.json)?
+        Enable(id) => switch(all, home, id, false, order.json)?
+        Disable(id) => switch(all, home, id, true, order.json)?
+        Test { word, value, input } => try_event(home, word, value, input, all.trust_refused, setup.agent_is_vouy, order.json)?
+        Log(most) => show_log(home, most, order.json)?
+    }
+}
+
+fn unknown_hook(id: str) -> Failure
+    needs Alloc
+{
+    trouble("UnknownHook", "No hook with id \"{safe(id)}\" for this workspace.")
+}
+
+fn shown_path(path: str, home: HookHome) -> String
+    needs Alloc
+{
+    if home.root == join(home.home, ".vouy") { return safe(path) }
+    safe(path.replace("~/.vouy", "$VOUY_HOME"))
+}
+
+fn status_name(all: Snapshot, l: Listed) -> str {
+    if l.disabled { return "disabled" }
+    match all.state(l) {
+        Runs => "trusted"
+        WaitsForTrust => "waiting"
+        Changed => "changed"
+    }
+}
+
+fn status_text(all: Snapshot, l: Listed) -> str {
+    match status_name(all, l) {
+        "trusted" => "runs"
+        "waiting" => "waits for trust"
+        other => other
+    }
+}
+
+fn matcher_or_null(mut out: Writer, matcher: str)
+    needs Alloc
+{
+    out.key("matcher")
+    if matcher.is_empty() { out.raw("null") } else { out.string(matcher) }
+}
+
+fn text_field(mut out: Writer, key: str, text: str)
+    needs Alloc
+{
+    out.key(key)
+    out.string(text)
+}
+
+fn flag_field(mut out: Writer, key: str, on: bool)
+    needs Alloc
+{
+    out.key(key)
+    out.raw(if on { "true" } else { "false" })
+}
+
+fn maybe_field(mut out: Writer, key: str, text: Option<String>)
+    needs Alloc
+{
+    out.key(key)
+    if text is Some(t) { out.string(t) } else { out.raw("null") }
+}
+
+fn row_fields(mut out: Writer, all: Snapshot, l: Listed)
+    needs Alloc
+{
+    let hook = all.hook(l)
+    text_field(mut out, "id", hook.id)
+    text_field(mut out, "event", hook.event.file_name())
+    matcher_or_null(mut out, hook.matcher_text)
+    text_field(mut out, "command", hook.command.shown())
+    text_field(mut out, "layer", hook.layer.name())
+    text_field(mut out, "file", all.sources[l.source].path)
+    text_field(mut out, "status", status_name(all, l))
+}
+
+fn list_json(all: Snapshot, home: HookHome) -> String
+    needs Alloc
+{
+    var out = Writer.new()
+    out.begin_object()
+    text_field(mut out, "kind", "hook_list")
+    flag_field(mut out, "enabled", home.enabled)
+    text_field(mut out, "workspace", home.workspace)
+    flag_field(mut out, "trust_refused", all.trust_refused)
+    out.key("hooks")
+    out.begin_list()
+    for l in all.hooks {
+        out.item()
+        out.begin_object()
+        row_fields(mut out, all, l)
+        out.end_object()
+    }
+    out.end_list()
+    out.key("problems")
+    out.begin_list()
+    for p in all.problems {
+        out.item()
+        out.begin_object()
+        text_field(mut out, "file", p.path)
+        text_field(mut out, "where", p.place)
+        text_field(mut out, "message", p.message)
+        out.end_object()
+    }
+    out.end_list()
+    out.end_object()
+    out.finish()
+}
+
+fn table(rows: [Vec<String>], reasons: [Option<String>]) -> String
+    needs Alloc
+{
+    var widths: Vec<usize> = []
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i == widths.len { widths.push(0) }
+            widths[i] = widths[i].max(cell.len)
+        }
+    }
+    var out: String = ""
+    for (r, row) in rows.iter().enumerate() {
+        for (i, cell) in row.iter().enumerate() {
+            out.push_str(cell)
+            if i + 1 < row.len { out.push_str(" ".repeat(widths[i] - cell.len + 2)) }
+        }
+        out.push_str("\n")
+        if reasons.at(r) is Some(Some(reason)) { out.push_str("  reason: {safe(reason)}\n") }
+    }
+    out
+}
+
+fn strings(items: [str]) -> Vec<String>
+    needs Alloc
+{
+    var all: Vec<String> = []
+    for i in items { all.push(i.to_string()) }
+    all
+}
+
+fn list_text(all: Snapshot, home: HookHome) -> String
+    needs Alloc
+{
+    var out = "Hooks for {safe(home.workspace)}".to_string()
+    if !home.enabled { out.push_str(" (experimental.hooks is off: no hook runs)") }
+    out.push_str("\n")
+    if all.hooks.is_empty() {
+        out.push_str("No hooks for this workspace.\nvouy reads hook files from:\n")
+        out.push_str("  {shown_path(join(home.root, "hooks.json"), home)}\n  {shown_path(join(home.workspace, ".vouy/hooks.json"), home)}\n")
+    } else {
+        var rows: Vec<Vec<String>> = [strings(["ID", "EVENT", "MATCHER", "STATUS", "FILE"])]
+        var counts = [0usize; 4]
+        for l in all.hooks {
+            let hook = all.hook(l)
+            rows.push([
+                safe(hook.id), hook.event.file_name().to_string(), if hook.matcher_text.is_empty() { "-".to_string() } else { safe(hook.matcher_text) },
+                status_text(all, l).to_string(), shown_path(all.sources[l.source].path, home)
+            ])
+            let at = match status_name(all, l) {
+                "trusted" => 0usize
+                "waiting" => 1usize
+                "changed" => 2usize
+                _ => 3usize
+            }
+            counts[at] += 1
+        }
+        out.push_str(table(rows, []))
+        out.push_str("\n{all.hooks.len} hook{if all.hooks.len == 1 { "" } else { "s" }}: {counts[0]} running, {counts[1]} waiting for trust")
+        if counts[2] > 0 { out.push_str(", {counts[2]} changed") }
+        if counts[3] > 0 { out.push_str(", {counts[3]} disabled") }
+        out.push_str(".")
+        if !all.trust_refused && counts[1] + counts[2] > 0 { out.push_str(" Run vouy hook trust to trust them.") }
+        out.push_str("\n")
+    }
+    if all.trust_refused { out.push_str("\nThe trust file was refused, so no hook runs. See the problems below.\n") }
+    if !all.problems.is_empty() {
+        out.push_str("\nProblems:\n")
+        for p in all.problems {
+            out.push_str("  {shown_path(p.path, home)}")
+            if !p.place.is_empty() { out.push_str(" ({safe(p.place)})") }
+            out.push_str(": {safe(p.message)}\n")
+        }
+    }
+    out
+}
+
+fn seconds_text(ms: u32) -> String
+    needs Alloc
+{
+    let rest = ms % 1000
+    if rest == 0 { return "{ms / 1000}" }
+    var text = "{ms / 1000}.{rest:03}".to_string()
+    while text.ends_with("0") { text.truncate(text.len - 1) }
+    text
+}
+
+fn show_json(all: Snapshot, l: Listed) -> String
+    needs Alloc
+{
+    let hook = all.hook(l)
+    var out = Writer.new()
+    out.begin_object()
+    text_field(mut out, "kind", "hook_show")
+    out.key("hook")
+    out.begin_object()
+    row_fields(mut out, all, l)
+    text_field(mut out, "type", "command")
+    out.key("timeout_seconds")
+    out.raw(seconds_text(hook.timeout_ms))
+    text_field(mut out, "on_failure", failure_name(hook))
+    out.key("named_files")
+    out.raw("[]")
+    out.key("named_files_dropped")
+    out.raw("0")
+    out.end_object()
+    out.end_object()
+    out.finish()
+}
+
+fn failure_name(hook: Hook) -> str {
+    if hook.on_failure == Block { "block" } else { "proceed" }
+}
+
+fn show_text(all: Snapshot, l: Listed, home: HookHome) -> String
+    needs Alloc
+{
+    let hook = all.hook(l)
+    var out = "id: {safe(hook.id)}\nevent: {hook.event.file_name()}\n".to_string()
+    out.push_str("matcher: {if hook.matcher_text.is_empty() { "none".to_string() } else { safe(hook.matcher_text) }}\ncommand: {safe(hook.command.shown())}\n")
+    out.push_str("layer: {hook.layer.name()}\nfile: {shown_path(all.sources[l.source].path, home)}\nstatus: {status_text(all, l)}\ntype: command\n")
+    out.push_str("timeout_seconds: {seconds_text(hook.timeout_ms)}\non_failure: {failure_name(hook)}\n")
+    out
+}
+
+fn change_failure(why: ChangeTrouble) -> Failure
+    needs Alloc
+{
+    match why {
+        TrustRefused | Cancelled => trouble("TrustFileRefused", "The trust file was refused: vouy could not read it")
+        TrustFileBusy => trouble("TrustFileBusy", "the trust file is busy; try again")
+        HooksChanged => trouble("HooksChanged", "a hook file changed while vouy read it; run the command again")
+        TrustFileNotSaved => trouble("TrustFileNotSaved", "could not save the trust file")
+    }
+}
+
+fn switch(all: Snapshot, home: HookHome, id: str, off: bool, json: bool) -> String
+    needs Alloc, Fs, Io, Rand
+    fails Failure, Cancelled
+{
+    let file = trust_path(home.root)
+    let known = all.find(id) is Some(_)
+    let found = change_store(file, |mut store| {
+        let was = store.is_disabled(home.workspace, id)
+        let fine = known || !off && was
+        if fine { store.set_disabled(home.workspace, id, off) }
+        (fine && was != off, fine)
+    }) catch {
+        Cancelled => fail Cancelled
+        why => fail change_failure(why)
+    }
+    if !found { fail unknown_hook(id) }
+    if json {
+        var out = Writer.new()
+        out.begin_object()
+        text_field(mut out, "kind", "hook_state")
+        text_field(mut out, "id", id)
+        flag_field(mut out, "disabled", off)
+        text_field(mut out, "file", file)
+        out.end_object()
+        return out.finish()
+    }
+    "{if off { "Disabled" } else { "Enabled" }} hook {safe(id)} for this workspace. Saved to {shown_path(file, home)}.\n"
+}
+
+pub struct Review {
+    pub refusal: Option<FolderRefusal> = None
+    pub trust_refused: bool = false
+    pub trust_folder: bool = false
+    pub waiting: Vec<Source> = []
+}
+
+pub fn review(all: Snapshot, home: HookHome) -> Review
+    needs Alloc, Fs
+{
+    let refusal = refusal_of(home.workspace, home.home, home.root)
+    if refusal is Some(_) || all.trust_refused { return Review { refusal, trust_refused: all.trust_refused } }
+    var found = Review {}
+    var of_repository = false
+    for s in all.sources {
+        if is_of_repository(s.layer) { of_repository = true }
+        if s.state != Runs { found.waiting.push(s.clone()) }
+    }
+    found.trust_folder = of_repository && !all.folder_trusted
+    found
+}
+
+pub fn apply_review(found: Review, home: HookHome) -> bool
+    needs Alloc, Fs, Io, Rand
+    fails ChangeTrouble
+{
+    if found.refusal is Some(_) || found.trust_refused { fail TrustRefused }
+    if !found.trust_folder && found.waiting.is_empty() { return false }
+    change_store(trust_path(home.root), |mut store| {
+        for s in found.waiting { if sha_now(s, home.workspace) != Some(s.sha.clone()) { fail HooksChanged } }
+        var changed = false
+        if found.trust_folder && store.trust_folder(home.workspace) { changed = true }
+        for s in found.waiting { if store.approve(s.origin(home.workspace), s.sha) { changed = true } }
+        (changed, changed)
+    })?
+}
+
+fn trust(home: HookHome, json: bool) -> String
+    needs Alloc, Fs, Io, Rand, ServerTrust
+    fails Failure, Cancelled
+{
+    let all = load_hooks(home)
+    let found = review(all, home)
+    if found.refusal is Some(refusal) { fail trouble("FolderRefused", refusal.text()) }
+    let servers = (try Fs.info(join(home.workspace, SERVERS_FILE))) is Ok(info) && info.kind == Regular
+    let _ = apply_review(found, home) catch {
+        Cancelled => fail Cancelled
+        why => fail change_failure(why)
+    }
+    if servers {
+        ServerTrust.approve_all(home.workspace) catch {
+            why => fail trouble("McpTrustNotSaved", "trusted the hooks, but could not trust the servers in {SERVERS_FILE}: {why}")
+        }
+    }
+    let file = trust_path(home.root)
+    if json { return trust_json(all, found, home, file, servers) }
+    if found.waiting.is_empty() && !servers { return "No hooks in this folder wait for trust: {shown_path(home.workspace, home)}\n" }
+    var out = "Trusted this folder: {shown_path(home.workspace, home)}\n".to_string()
+    out.push_str(listing(all, found, home))
+    if servers { out.push_str("Trusted the servers in {SERVERS_FILE}.\n") }
+    out.push_str("Saved to {shown_path(file, home)}.\n")
+    out
+}
+
+pub fn listing(all: Snapshot, found: Review, home: HookHome) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for s in found.waiting {
+        out.push_str("  {safe(shown_name(s.path, home.workspace, home.root, home.home))}\n")
+        for h in all.hooks_of(s) {
+            if h.layer != s.layer { continue }
+            let matcher = if h.matcher_text.is_empty() { "".to_string() } else { " {safe(h.matcher_text)}" }
+            out.push_str("    {safe(h.id)}  {h.event.file_name()}{matcher}: {safe(h.command.shown())}\n")
+        }
+    }
+    out
+}
+
+fn trust_json(all: Snapshot, found: Review, home: HookHome, file: str, servers: bool) -> String
+    needs Alloc
+{
+    var out = Writer.new()
+    out.begin_object()
+    text_field(mut out, "kind", "hook_trust")
+    out.key("trusted")
+    out.begin_list()
+    for s in found.waiting {
+        for h in all.hooks_of(s) {
+            if h.layer != s.layer { continue }
+            out.item()
+            out.string(h.id)
+        }
+    }
+    out.end_list()
+    text_field(mut out, "file", file)
+    text_field(mut out, "folder", home.workspace)
+    out.key("files")
+    out.begin_list()
+    for s in found.waiting {
+        out.item()
+        out.begin_object()
+        text_field(mut out, "path", s.path)
+        out.key("hooks")
+        out.begin_list()
+        for h in all.hooks_of(s) {
+            if h.layer != s.layer { continue }
+            out.item()
+            out.begin_object()
+            text_field(mut out, "id", h.id)
+            text_field(mut out, "event", h.event.file_name())
+            matcher_or_null(mut out, h.matcher_text)
+            text_field(mut out, "command", h.command.shown())
+            out.end_object()
+        }
+        out.end_list()
+        out.end_object()
+    }
+    out.end_list()
+    flag_field(mut out, "mcp", servers)
+    out.end_object()
+    out.finish()
+}
+
+fn untrust(home: HookHome, json: bool) -> String
+    needs Alloc, Fs, Io, Rand, ServerTrust
+    fails Failure, Cancelled
+{
+    let file = trust_path(home.root)
+    var paths: Vec<String> = []
+    for name in REPOSITORY_FILES { paths.push(join(home.workspace, name)) }
+    var removed = change_store(file, |mut store| {
+        let changed = store.untrust_folder(home.workspace, paths)
+        (changed, changed)
+    }) catch {
+        Cancelled => fail Cancelled
+        why => fail change_failure(why)
+    }
+    let servers = ServerTrust.revoke_all(home.workspace) catch {
+        why => fail trouble("McpTrustNotSaved", "took back the hooks' trust, but could not take back the servers in {SERVERS_FILE}: {why}")
+    }
+    if servers { removed = true }
+    if json {
+        var out = Writer.new()
+        out.begin_object()
+        text_field(mut out, "kind", "hook_untrust")
+        text_field(mut out, "folder", home.workspace)
+        flag_field(mut out, "removed", removed)
+        flag_field(mut out, "mcp", servers)
+        text_field(mut out, "file", file)
+        out.end_object()
+        return out.finish()
+    }
+    let folder = shown_path(home.workspace, home)
+    let saved = shown_path(file, home)
+    if !removed { return "This folder was not trusted: {folder}.\n" }
+    if servers {
+        return "Removed the trust of this folder: its hooks and the servers in .mcp.json. They wait for trust again in {folder}. Saved to {saved}.\n"
+    }
+    "Removed the trust of this folder: {folder}. Its hooks wait for trust again. Saved to {saved}.\n"
+}
+
+fn usage_trouble(code: str, message: str) -> Failure
+    needs Alloc
+{
+    Failure { code: code.to_string(), message: "vouy hook test: {message}", status: 2 }
+}
+
+fn input_fields(text: str) -> Vec<Field>
+    needs Alloc
+    fails Failure
+{
+    let tree = read_strict(text) catch {
+        _ => fail usage_trouble("InvalidHookInput", "--input must be a JSON object")
+    }
+    if nests_beyond(tree, 256) { fail usage_trouble("HookInputTooDeep", "--input nests too deeply") }
+    if !tree.is_object() { fail usage_trouble("InvalidHookInput", "--input must be a JSON object") }
+    var fields: Vec<Field> = []
+    for m in tree.members() { fields.push(Field { key: m.name.clone(), value: Raw(m.value.compact()) }) }
+    fields
+}
+
+fn try_event(home: HookHome, word: str, value: Option<String>, input: Option<String>, refused: bool, by_agent: bool, json: bool) -> String
+    needs Alloc, Fs, Io, Proc, Env, Clock
+    fails Failure, Cancelled
+{
+    let name = EventName.of(word) else {
+        var names: Vec<str> = []
+        for e in USER_EVENTS { names.push(e.file_name()) }
+        fail usage_trouble("UnknownHookEvent", "unknown event \"{safe(word)}\". The events are: {names.join(", ")}")
+    }
+    let fields = input_fields(if input is Some(text) { text.as_str() } else { "\{\}" })?
+    var place = home.clone()
+    place.enabled = true
+    place.trust_required = by_agent
+    let skipped = if by_agent { count_waiting(place, name, value) } else { 0 }
+    let event = Event {
+        name, scope: Scope { surface: Ask, folder: home.workspace.clone(), project: home.workspace.clone(), permission_mode: "" }, match_value: value.clone(), move fields
+    }
+    let outcome = dispatch(place, event)? else { Outcome {} }
+    if json { test_json(name, outcome, refused, skipped) } else { test_text(name, value, outcome, refused, skipped) }
+}
+
+fn test_json(name: EventName, outcome: Outcome, refused: bool, skipped: usize) -> String
+    needs Alloc
+{
+    var out = Writer.new()
+    out.begin_object()
+    text_field(mut out, "kind", "hook_test")
+    text_field(mut out, "event", name.file_name())
+    out.key("ran")
+    out.raw("{outcome.ran}")
+    text_field(mut out, "decision", outcome.decision_name())
+    maybe_field(mut out, "reason", outcome.reason)
+    maybe_field(mut out, "decided_by", outcome.decided_by)
+    if outcome.updated_input is Some(text) && name == PreToolUse {
+        out.key("updated_input")
+        out.raw(text)
+    } else {
+        maybe_field(mut out, "updated_input", outcome.updated_input)
+    }
+    maybe_field(mut out, "additional_context", outcome.additional_context)
+    maybe_field(mut out, "continue_reason", outcome.continue_reason)
+    maybe_field(mut out, "stop_reason", outcome.stop_reason)
+    maybe_field(mut out, "updated_output", outcome.updated_output)
+    flag_field(mut out, "retry", outcome.retry)
+    out.key("notices")
+    out.begin_list()
+    for n in outcome.notices {
+        out.item()
+        out.begin_object()
+        text_field(mut out, "kind", n.kind.name())
+        text_field(mut out, "hook_id", n.hook_id)
+        text_field(mut out, "text", n.text)
+        out.end_object()
+    }
+    out.end_list()
+    flag_field(mut out, "trust_refused", refused)
+    out.key("skipped_waiting")
+    out.raw("{skipped}")
+    out.end_object()
+    out.finish()
+}
+
+fn test_text(name: EventName, value: Option<String>, outcome: Outcome, refused: bool, skipped: usize) -> String
+    needs Alloc
+{
+    let event = name.file_name()
+    let left = if skipped == 0 { "".to_string() } else { "Skipped {skipped} waiting hook{if skipped == 1 { "" } else { "s" }}: vouy's own agent runs only trusted hooks.\n" }
+    if outcome.ran == 0 {
+        var out = "No hook matched {event}".to_string()
+        if value is Some(text) { out.push_str(" for \"{safe(text)}\"") }
+        out.push_str(".\n")
+        if refused { out.push_str("The trust file was refused, so no hook runs.\n") }
+        out.push_str(left)
+        return out
+    }
+    var out = "Ran {outcome.ran} hook{if outcome.ran == 1 { "" } else { "s" }} for {event}.\n{left}decision: {outcome.decision_name()}\n".to_string()
+    let rows = [
+        ("reason", outcome.reason.clone()), ("decided_by", outcome.decided_by.clone()), ("updated_input", outcome.updated_input.clone()),
+        ("additional_context", outcome.additional_context.clone()), ("continue_reason", outcome.continue_reason.clone()),
+        ("stop_reason", outcome.stop_reason.clone()), ("updated_output", outcome.updated_output.clone())
+    ]
+    for (key, text) in rows { if text is Some(t) { out.push_str("{key}: {safe(t)}\n") } }
+    if outcome.retry { out.push_str("retry: true\n") }
+    for n in outcome.notices { out.push_str("notice: {n.kind.name()} from {safe(n.hook_id)}: {safe(n.text)}\n") }
+    out
+}
+
+struct Run {
+    time_ms: i64
+    event: String
+    value: Option<String>
+    surface: String
+    session: Option<String>
+    ran: usize
+    decision: String
+    decided_by: Option<String>
+    reason: Option<String>
+    notices: usize
+}
+
+fn optional_text(tree: Tree, key: str) -> Option<Option<String>>
+    needs Alloc
+{
+    let value = tree.get(key)?
+    if value.is_nothing() { return Some(None) }
+    Some(Some(value.text()?.to_string()))
+}
+
+fn count_at(tree: Tree, key: str) -> Option<usize> {
+    let n = tree.whole_at(key)?
+    if n < 0 { None } else { Some(n as usize) }
+}
+
+fn read_run(line: str) -> Option<Run>
+    needs Alloc
+{
+    let tree = read_strict(line) catch { _ => return None }
+    Some(Run {
+        time_ms: tree.whole_at("time_ms")?, event: tree.text_at("event")?.to_string(), value: optional_text(tree, "match")?,
+        surface: tree.text_at("surface")?.to_string(), session: optional_text(tree, "session_id")?, ran: count_at(tree, "ran")?,
+        decision: tree.text_at("decision")?.to_string(), decided_by: optional_text(tree, "decided_by")?, reason: optional_text(tree, "reason")?,
+        notices: count_at(tree, "notices")?
+    })
+}
+
+fn log_lines(path: str, mut lines: Vec<String>)
+    needs Alloc, Fs
+    fails Failure
+{
+    let info = Fs.info(path) catch {
+        NotFound => return
+        why => fail trouble("ReadFailed", "could not read the run log: {why}")
+    }
+    if info.size > LOG_READ_BYTES { fail trouble("StreamTooLong", "could not read the run log: StreamTooLong") }
+    let bytes = Fs.load(path) catch { why => fail trouble("ReadFailed", "could not read the run log: {why}") }
+    for line in str.from_utf8_lossy(bytes).split("\n") { if !line.is_empty() { lines.push(line.to_string()) } }
+}
+
+fn log_time(ms: i64, zone: Zone) -> String
+    needs Alloc
+{
+    Time { seconds: ms.div_floor(1000), nanos: 0 }.format("%Y-%m-%d %H:%M:%S", zone)
+}
+
+fn show_log(home: HookHome, most: usize, json: bool) -> String
+    needs Alloc, Fs, Env
+    fails Failure
+{
+    let path = log_path(home.root)
+    var lines: Vec<String> = []
+    log_lines("{path}.1", mut lines)?
+    log_lines(path, mut lines)?
+    var runs: Vec<Run> = []
+    var skipped = 0
+    for line in lines[lines.len -| most..] {
+        if read_run(line) is Some(run) { runs.push(move run) } else { skipped += 1 }
+    }
+    if json {
+        var out = Writer.new()
+        out.begin_object()
+        text_field(mut out, "kind", "hook_log")
+        text_field(mut out, "file", path)
+        out.key("entries")
+        out.begin_list()
+        for r in runs {
+            out.item()
+            out.begin_object()
+            out.key("time_ms")
+            out.raw("{r.time_ms}")
+            text_field(mut out, "event", r.event)
+            maybe_field(mut out, "match", r.value)
+            text_field(mut out, "surface", r.surface)
+            maybe_field(mut out, "session_id", r.session)
+            out.key("ran")
+            out.raw("{r.ran}")
+            text_field(mut out, "decision", r.decision)
+            maybe_field(mut out, "decided_by", r.decided_by)
+            maybe_field(mut out, "reason", r.reason)
+            out.key("notices")
+            out.raw("{r.notices}")
+            out.end_object()
+        }
+        out.end_list()
+        out.key("skipped_lines")
+        out.raw("{skipped}")
+        out.end_object()
+        return out.finish()
+    }
+    var out: String = ""
+    if runs.is_empty() {
+        out.push_str("No hook has run yet.\nLog: {shown_path(path, home)}\n")
+    } else {
+        let zone = Zone.local()
+        var rows: Vec<Vec<String>> = [strings(["TIME", "EVENT", "MATCH", "RAN", "DECISION", "BY"])]
+        var reasons: Vec<Option<String>> = [None]
+        for r in runs {
+            rows.push([
+                log_time(r.time_ms, zone), safe(r.event), safe(if r.value is Some(v) { v.as_str() } else { "-" }), "{r.ran}", safe(r.decision),
+                safe(if r.decided_by is Some(v) { v.as_str() } else { "-" })
+            ])
+            reasons.push(r.reason.clone())
+        }
+        out.push_str(table(rows, reasons))
+    }
+    if skipped > 0 { out.push_str("{skipped} line{if skipped == 1 { "" } else { "s" }} could not be read.\n") }
+    out
+}
+
+test "a line of the run log that is not a run is skipped" {
+    let line = r#"{"time_ms":1,"event":"Stop","match":null,"surface":"ask","session_id":null,"ran":1,"decision":"proceed","decided_by":null,"reason":null,"notices":0}"#
+    expect read_run(line) is Some(run) && run.event == "Stop" && run.value is None
+    expect read_run("not json") is None
+    expect read_run("\{\"time_ms\":1\}") is None
+}
+
+test "seconds are written without rounding" {
+    expect seconds_text(60000) == "60" && seconds_text(1500) == "1.5" && seconds_text(1) == "0.001" && seconds_text(1050) == "1.05"
+}

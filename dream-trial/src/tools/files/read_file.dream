@@ -1,0 +1,315 @@
+use core.toolkit.{Location, Need, ToolContext, ToolFace, ToolOutput, ToolPicture, done, refused}
+use json.tree.quoted
+use std.checksum.to_base64
+use std.os.{FileKind, IoError}
+use std.path.join
+use tools.files.arguments.{BadCall, READ_SCHEMA, ReadCall, read_call, tidy}
+use tools.files.picture.{Still, dimensions, first_frame, largest_encoded, largest_side, media_type}
+use tools.files.target.{asked_path, read_trouble, readable, relative_to, test_context, workspace_root}
+
+const MOST_FILE: usize = 10 * 1024 * 1024
+const MOST_LINE: usize = 2000
+const MOST_OUTPUT: usize = 256 * 1024
+const CUT_LINE: str = "... (line truncated)"
+const SMALLER_COPY: str = "Use an available image tool to save a smaller copy to a new file, then read_file the copy."
+const SAVE_FRAME: str = "Use an available image tool to save its first frame as a PNG file, then read_file the copy."
+
+struct Seen {
+    number: usize
+    text: str
+    cut: bool
+}
+
+struct View {
+    lines: Vec<Seen>
+    total: usize
+    cut: bool
+}
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "read_file"
+        description: "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count."
+        schema: READ_SCHEMA.to_string()
+        title: "Reading"
+        kind: "read"
+    }
+}
+
+pub fn tidied(arguments: str) -> String
+    needs Alloc
+{
+    tidy("read_file", arguments)
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs
+{
+    let call = read_call(arguments) else { return Nothing }
+    let root = workspace_root(context)
+    let path = readable(context, root, call.path) catch {
+        _ => {
+            let asked = asked_path(context, root, call.path) else { return Nothing }
+            asked.path.clone()
+        }
+    }
+    ReadFile { move path }
+}
+
+pub fn preflight(context: ToolContext, arguments: str) -> Option<ToolOutput>
+    needs Alloc, Fs
+{
+    let call = read_call(arguments) catch { Refused(text) => return Some(refused(text)) }
+    readable(context, workspace_root(context), call.path) catch { e => return Some(refused(read_trouble(e, call.path))) }
+    None
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs
+{
+    let call = read_call(arguments) catch { Refused(text) => return refused(text) }
+    let root = workspace_root(context)
+    let path = readable(context, root, call.path) catch { e => return refused(read_trouble(e, call.path)) }
+    if context.approved_path is Some(approved) && approved != path { return refused("read_file failed: the approved path no longer matches the call") }
+    let info = Fs.info(path) catch { e => return refused(io_trouble(e, path)) }
+    if info.kind != Regular { return refused(not_regular(path)) }
+    var output = read_regular(path, relative_to(root, path), call) catch { e => return refused(io_trouble(e, path)) }
+    output.locations.push(Location { path: path.clone(), line: if call.start > 1 { Some(call.start as u64) } else { None } })
+    output
+}
+
+fn failure(message: str, path: str, error: str, suggestion: str, field: bool) -> String
+    needs Alloc
+{
+    let head = if field { "\"field\":\"path\"," } else { "" }
+    "\{\"error\":\{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":{quoted(message)},\"details\":\{{head}\"path\":{quoted(path)},\"error\":{quoted(error)}\},\"suggestion\":{quoted(suggestion)}\}\}"
+}
+
+fn not_regular(path: str) -> String
+    needs Alloc
+{
+    failure("read_file requires a regular file", path, "NotRegularFile", "Use glob_files to inspect directory contents, then choose a regular file.", true)
+}
+
+fn io_trouble(error: IoError, path: str) -> String
+    needs Alloc
+{
+    let name = match error {
+        PermissionDenied => return failure("Operating system denied filesystem access", path, "AccessDenied", "Do not retry this path unchanged or propose a symlink. vouy permissions cannot override the operating system. Ask the user to correct OS filesystem permissions or move/copy the project to an accessible location.", false)
+        IsADirectory => return not_regular(path)
+        NotFound => "FileNotFound"
+        NotADirectory => "NotDir"
+        TooManyOpen => "ProcessFdQuotaExceeded"
+        _ => "InputOutput"
+    }
+    failure("read_file failed", path, name, "Run glob_files to discover matching paths, or check the path relative to the workspace.", true)
+}
+
+fn read_regular(path: str, shown: str, call: ReadCall) -> ToolOutput
+    needs Alloc, Fs
+    fails IoError
+{
+    let file = Fs.open(path)?
+    defer Fs.close(move file)
+    let info = Fs.info_of(file)?
+    if info.kind != Regular { return refused(not_regular(path)) }
+    let most: usize = if info.size > MOST_FILE as u64 { MOST_FILE } else { info.size as usize }
+    var bytes: Vec<u8> = []
+    while bytes.len < most {
+        if Fs.read_more(file, mut bytes, most - bytes.len)? == 0 { break }
+    }
+    let whole = bytes.len as u64 == info.size
+    if str.from_utf8(bytes) is Some(text) && !text.contains('\0') { return done(numbered(shown, text, call, whole)) }
+    if media_type(bytes) is Some(kind) { return picture(shown, bytes, kind, info.size, whole) }
+    done("<path>{shown}</path>\n<content>binary or non-utf8 file omitted ({info.size} bytes)</content>")
+}
+
+fn not_attached(shown: str, kind: str, size: u64, reason: str, advice: str) -> ToolOutput
+    needs Alloc
+{
+    done("<path>{shown}</path>\n<content>image not attached: {kind} ({size} bytes); {reason}. {advice} If no image tool is available, ask the user before installing one.</content>")
+}
+
+fn picture(shown: str, bytes: [u8], kind: str, size: u64, whole: bool) -> ToolOutput
+    needs Alloc
+{
+    match first_frame(bytes) {
+        Unreadable => not_attached(shown, kind, size, "the image is animated and its first frame could not be read", SAVE_FRAME)
+        AlreadyStill => attached(shown, bytes, kind, size, whole, "")
+        FirstFrame(frame) => attached(shown, frame, kind, size, true, ": the first frame only, since the image is animated")
+    }
+}
+
+fn attached(shown: str, bytes: [u8], kind: str, size: u64, whole: bool, note: str) -> ToolOutput
+    needs Alloc
+{
+    if !whole { return not_attached(shown, kind, size, "the file exceeds read_file's 10 MiB read limit", SMALLER_COPY) }
+    let (width, height) = dimensions(bytes) else { return not_attached(shown, kind, size, "the image dimensions could not be verified", SMALLER_COPY) }
+    if (bytes.len + 2) / 3 * 4 > largest_encoded() { return not_attached(shown, kind, size, "the image exceeds the 5 MiB encoded attach limit", SMALLER_COPY) }
+    if width > largest_side() || height > largest_side() { return not_attached(shown, kind, size, "the image exceeds {largest_side()} pixels per side", SMALLER_COPY) }
+    var output = done("<path>{shown}</path>\n<content>image attached ({kind}, {size} bytes){note}</content>")
+    output.pictures.push(ToolPicture { media_type: kind.to_string(), base64: to_base64(bytes) })
+    output
+}
+
+fn digits(number: usize) -> usize {
+    var rest = number
+    var count = 1usize
+    while rest >= 10 { rest /= 10; count += 1 }
+    count
+}
+
+fn view_of(text: str, call: ReadCall) -> View
+    needs Alloc
+{
+    var view = View { lines: [], total: 0, cut: false }
+    var (width, used) = (1usize, 0usize)
+    var full = false
+    var at = 0usize
+    while at < text.len {
+        let step = text[at..].find('\n') else { text.len - at }
+        let line = text[at..at + step]
+        at += step + 1
+        view.total += 1
+        if full || view.total < call.start { continue }
+        if view.lines.len >= call.count { view.cut = true; full = true; continue }
+        let now = digits(view.total)
+        if now > width {
+            used += view.lines.len * (now - width)
+            width = now
+        }
+        let cut = line.len > MOST_LINE
+        var end = if cut { MOST_LINE } else { line.len }
+        while !line.is_boundary(end) { end -= 1 }
+        let size = used + width + 2 + end + if cut { CUT_LINE.len } else { 0 }
+        if size > MOST_OUTPUT { view.cut = true; full = true; continue }
+        used = size
+        if cut { view.cut = true }
+        view.lines.push(Seen { number: view.total, text: line[..end], cut })
+    }
+    view
+}
+
+fn numbered(shown: str, text: str, call: ReadCall, whole: bool) -> String
+    needs Alloc
+{
+    let view = view_of(text, call)
+    var out: String = "<path>{shown}</path>\n<content>\n"
+    let width = if view.lines.last() is Some(l) { digits(l.number) } else { 1 }
+    for line in view.lines {
+        out.push_str("{line.number}")
+        for _ in digits(line.number)..width { out.push(' ') }
+        out.push_str("\t{line.text}{if line.cut { CUT_LINE } else { "" }}\n")
+    }
+    if view.lines.is_empty() && !view.cut {
+        if view.total == 0 || call.start <= view.total { out.push_str("</content>"); return move out }
+        if whole {
+            out.push_str("... [start_line {call.start} is beyond end of file; total lines {view.total}]\n")
+        } else {
+            out.push_str("... [read_file reads only the first 10 MiB of this file, up to line {view.total}; for line {call.start}, use shell, such as sed -n]\n")
+        }
+    } else if !whole {
+        out.push_str("... [showing {view.lines.len} of at least {view.total} lines; file snapshot was capped before EOF.]\n")
+    } else if view.cut || view.lines.len < view.total {
+        out.push_str("... [showing {view.lines.len} of {view.total} lines; use start_line/line_count to read more.]\n")
+    }
+    out.push_str("</content>")
+    out
+}
+
+fn ask(context: ToolContext, arguments: str) -> String
+    needs Alloc, Fs
+{
+    let output = run(context, arguments)
+    output.text.clone()
+}
+
+fn with_place(body: fn(ToolContext, str) fails IoError)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        body(context, context.workspace)?
+    })?
+}
+
+test "text comes as numbered lines" {
+    with_place(|context, ws| {
+        Fs.write_text(join(ws, "a"), "one\r\ntwo\n\nfour")?
+        expect ask(context, r#"{"path":"a"}"#) == "<path>a</path>\n<content>\n1\tone\r\n2\ttwo\n3\t\n4\tfour\n</content>"
+        expect ask(context, r#"{"path":"a","start_line":2,"line_count":1}"#) == "<path>a</path>\n<content>\n2\ttwo\n... [showing 1 of 4 lines; use start_line/line_count to read more.]\n</content>"
+        expect ask(context, r#"{"path":"a","start_line":9}"#) == "<path>a</path>\n<content>\n... [start_line 9 is beyond end of file; total lines 4]\n</content>"
+        Fs.write_text(join(ws, "e"), "")?
+        expect ask(context, r#"{"path":"e"}"#) == "<path>e</path>\n<content>\n</content>"
+        Fs.write_text(join(ws, "t"), "x\n".repeat(10))?
+        expect ask(context, r#"{"path":"t","start_line":9}"#).contains("9 \tx\n10\tx\n")
+    })?
+}
+
+test "long lines and many lines are cut" {
+    with_place(|context, ws| {
+        Fs.write_text(join(ws, "a"), "{"y".repeat(1999)}é")?
+        let text = ask(context, r#"{"path":"a"}"#)
+        expect text.ends_with("y... (line truncated)\n... [showing 1 of 1 lines; use start_line/line_count to read more.]\n</content>")
+        Fs.write_text(join(ws, "b"), "z\n".repeat(1000))?
+        expect ask(context, r#"{"path":"b","line_count":5000}"#).contains("[showing 400 of 1000 lines;")
+        Fs.write_text(join(ws, "c"), "{"w".repeat(1500)}\n".repeat(400))?
+        expect ask(context, r#"{"path":"c"}"#).len < MOST_OUTPUT + 200
+    })?
+}
+
+test "a file over 10 MiB is read in part" {
+    with_place(|context, ws| {
+        Fs.write_text(join(ws, "a"), "{"v".repeat(1023)}\n".repeat(10 * 1024 + 5))?
+        expect ask(context, r#"{"path":"a","line_count":1}"#).contains("[showing 1 of at least 10240 lines; file snapshot was capped before EOF.]")
+        expect ask(context, r#"{"path":"a","start_line":10242}"#).contains("up to line 10240; for line 10242, use shell")
+    })?
+}
+
+test "folders, missing files and bytes that are not text" {
+    with_place(|context, ws| {
+        Fs.save(join(ws, "bin"), b"a\x00b")?
+        Fs.create_dir(join(ws, "d"))?
+        Fs.create_link(join(ws, "out"), context.home)?
+        Fs.create_dir(context.home)?
+        expect ask(context, r#"{"path":"bin"}"#) == "<path>bin</path>\n<content>binary or non-utf8 file omitted (3 bytes)</content>"
+        expect run(context, r#"{"path":"d"}"#).failed
+        expect ask(context, r#"{"path":"d"}"#) == not_regular(join(ws, "d"))
+        expect ask(context, r#"{"path":"none"}"#) == "Path not found: none"
+        expect ask(context, r#"{"path":"out"}"#) == "Path is outside the workspace: out"
+        expect need(context, r#"{"path":"bin"}"#) == Need.ReadFile { path: join(ws, "bin") }
+        expect need(context, r#"{"path":"/none/x"}"#) == Need.ReadFile { path: "/none/x" }
+        expect need(context, "[]") == Need.Nothing
+        expect preflight(context, r#"{"path":"bin"}"#) is None && preflight(context, r#"{"path":"none"}"#) is Some(_)
+    })?
+}
+
+test "a picture is attached and one that is too large is not" {
+    with_place(|context, ws| {
+        var png: Vec<u8> = []
+        png.extend(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x03\x08\x02\x00\x00\x00\x00\x00\x00\x00")
+        Fs.save(join(ws, "p.png"), png)?
+        let seen = run(context, r#"{"path":"p.png"}"#)
+        expect seen.text == "<path>p.png</path>\n<content>image attached (image/png, 33 bytes)</content>"
+        expect seen.pictures.len == 1 && seen.pictures[0].media_type == "image/png"
+        png[18] = 0x20
+        Fs.save(join(ws, "p.png"), png)?
+        let refusal = run(context, r#"{"path":"p.png"}"#)
+        expect refusal.pictures.is_empty() && refusal.text.contains("the image exceeds 8000 pixels per side. Use an available image tool to save a smaller copy")
+        Fs.save(join(ws, "g"), b"\x89PNG\r\n\x1a\n")?
+        expect ask(context, r#"{"path":"g"}"#).contains("the image dimensions could not be verified")
+    })?
+}
+
+test "a path that now leads to another file than the approved one is refused" {
+    with_place(|context, ws| {
+        Fs.write_text(join(ws, "a"), "one")?
+        var other = context.clone()
+        other.approved_path = Some(join(ws, "b"))
+        expect run(other, r#"{"path":"a"}"#).failed
+    })?
+}

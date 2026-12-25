@@ -1,0 +1,305 @@
+const ROWS: usize = 24
+const COLUMNS: usize = 80
+
+enum Reading {
+    Plain
+    Escape
+    Bracket
+    Title
+    TitleEnd
+    Skip
+}
+
+pub struct Screen {
+    cells: Vec<char>
+    row: usize = 0
+    column: usize = 0
+    kept_row: usize = 0
+    kept_column: usize = 0
+    top: usize = 0
+    bottom: usize = ROWS - 1
+    reading: Reading = Plain
+    words: Vec<u8> = []
+    letter: Vec<u8> = []
+    wraps: bool = false
+    behind: Vec<char> = []
+}
+
+fn blank() -> Vec<char>
+    needs Alloc
+{
+    [' '; ROWS * COLUMNS].to_vec()
+}
+
+fn width_of(letter: char) -> usize {
+    let code = letter as u32
+    let is_mark = (code >= 0x300 && code < 0x370) || (code >= 0x200b && code <= 0x200f) || (code >= 0xfe00 && code <= 0xfe0f)
+    let is_wide = (code >= 0x1100 && code < 0x1160) || (code >= 0x2e80 && code < 0xa4d0) || (code >= 0xac00 && code < 0xd7a4)
+        || (code >= 0xf900 && code < 0xfb00) || (code >= 0xff00 && code < 0xff61) || (code >= 0x1f300 && code < 0x1fb00)
+    if is_mark { 0 } else if is_wide { 2 } else { 1 }
+}
+
+impl Screen {
+    pub fn new() -> Screen
+        needs Alloc
+    {
+        Screen { cells: blank() }
+    }
+    fn fill(mut self, from: usize, to: usize) {
+        for i in from..min(to, self.cells.len) { self.cells[i] = ' ' }
+    }
+    fn scroll_up(mut self, count: usize) {
+        for _ in 0..min(count, ROWS) {
+            for row in self.top..self.bottom {
+                for column in 0..COLUMNS { self.cells[row * COLUMNS + column] = self.cells[(row + 1) * COLUMNS + column] }
+            }
+            self.fill(self.bottom * COLUMNS, (self.bottom + 1) * COLUMNS)
+        }
+    }
+    fn scroll_down(mut self, count: usize) {
+        for _ in 0..min(count, ROWS) {
+            var row = self.bottom
+            while row > self.top {
+                for column in 0..COLUMNS { self.cells[row * COLUMNS + column] = self.cells[(row - 1) * COLUMNS + column] }
+                row -= 1
+            }
+            self.fill(self.top * COLUMNS, (self.top + 1) * COLUMNS)
+        }
+    }
+    fn line_down(mut self) {
+        self.wraps = false
+        if self.row == self.bottom { self.scroll_up(1) } else if self.row + 1 < ROWS { self.row += 1 }
+    }
+    fn go(mut self, row: usize, column: usize) {
+        self.row = min(row, ROWS - 1)
+        self.column = min(column, COLUMNS - 1)
+        self.wraps = false
+    }
+    fn show(mut self, letter: char) {
+        let width = width_of(letter)
+        if width == 0 { return }
+        if self.wraps || self.column + width > COLUMNS {
+            self.column = 0
+            self.line_down()
+        }
+        let at = self.row * COLUMNS + self.column
+        self.cells[at] = letter
+        if width == 2 && at + 1 < self.cells.len { self.cells[at + 1] = '\0' }
+        if self.column + width >= COLUMNS { self.wraps = true } else { self.column += width }
+    }
+    fn control(mut self, byte: u8) {
+        match byte {
+            8 => { self.column = self.column -| 1; self.wraps = false }
+            9 => self.go(self.row, (self.column / 8 + 1) * 8)
+            10 | 11 | 12 => self.line_down()
+            13 => self.go(self.row, 0)
+            27 => self.reading = Escape
+            _ => {}
+        }
+    }
+    fn number(self, index: usize, default: usize) -> usize {
+        var i = 0usize
+        for word in self.words.split(b';') {
+            if i == index {
+                var value = 0usize
+                for b in word { if b >= b'0' && b <= b'9' { value = min(value * 10 + (b - b'0') as usize, 9999) } }
+                return if value == 0 { default } else { value }
+            }
+            i += 1
+        }
+        default
+    }
+    fn change_mode(mut self, is_on: bool)
+        needs Alloc
+    {
+        let mode = self.number(0, 0)
+        if !self.words.starts_with(b"?") || !(mode == 1049 || mode == 47 || mode == 1047) { return }
+        if is_on && self.behind.is_empty() {
+            self.behind = self.cells.clone()
+            self.kept_row = self.row
+            self.kept_column = self.column
+            self.fill(0, ROWS * COLUMNS)
+        } else if !is_on && !self.behind.is_empty() {
+            self.cells = self.behind.clone()
+            self.behind.clear()
+            self.go(self.kept_row, self.kept_column)
+        }
+    }
+    fn act(mut self, last: u8)
+        needs Alloc
+    {
+        let count = self.number(0, 1)
+        let here = self.row * COLUMNS + self.column
+        let line = self.row * COLUMNS
+        match last {
+            b'A' => self.go(self.row -| count, self.column)
+            b'B' | b'e' => self.go(self.row + count, self.column)
+            b'C' | b'a' => self.go(self.row, self.column + count)
+            b'D' => self.go(self.row, self.column -| count)
+            b'E' => self.go(self.row + count, 0)
+            b'F' => self.go(self.row -| count, 0)
+            b'G' | b'`' => self.go(self.row, count - 1)
+            b'd' => self.go(count - 1, self.column)
+            b'H' | b'f' => self.go(count - 1, self.number(1, 1) - 1)
+            b'J' => match self.number(0, 0) {
+                0 => self.fill(here, ROWS * COLUMNS)
+                1 => self.fill(0, here + 1)
+                _ => self.fill(0, ROWS * COLUMNS)
+            }
+            b'K' => match self.number(0, 0) {
+                0 => self.fill(here, line + COLUMNS)
+                1 => self.fill(line, here + 1)
+                _ => self.fill(line, line + COLUMNS)
+            }
+            b'X' => self.fill(here, min(here + count, line + COLUMNS))
+            b'P' => {
+                for i in here..line + COLUMNS {
+                    self.cells[i] = if i + count < line + COLUMNS { self.cells[i + count] } else { ' ' }
+                }
+            }
+            b'@' => {
+                var i = line + COLUMNS
+                while i > here {
+                    i -= 1
+                    self.cells[i] = if i >= here + count { self.cells[i - count] } else { ' ' }
+                }
+            }
+            b'S' => self.scroll_up(count)
+            b'T' => self.scroll_down(count)
+            b'L' | b'M' => {
+                if self.row >= self.top && self.row <= self.bottom {
+                    let top = self.top
+                    self.top = self.row
+                    if last == b'L' { self.scroll_down(count) } else { self.scroll_up(count) }
+                    self.top = top
+                }
+            }
+            b'r' => {
+                let top = min(count, ROWS) - 1
+                let bottom = min(self.number(1, ROWS), ROWS) - 1
+                if top < bottom { self.top = top; self.bottom = bottom; self.go(0, 0) }
+            }
+            b's' => { self.kept_row = self.row; self.kept_column = self.column }
+            b'u' => self.go(self.kept_row, self.kept_column)
+            b'h' => self.change_mode(true)
+            b'l' => self.change_mode(false)
+            _ => {}
+        }
+    }
+    fn after_escape(mut self, byte: u8) {
+        self.reading = Plain
+        match byte {
+            b'[' => { self.words.clear(); self.reading = Bracket }
+            b']' | b'P' | b'_' | b'^' => self.reading = Title
+            b'(' | b')' | b'#' | b'%' | b' ' => self.reading = Skip
+            b'7' => { self.kept_row = self.row; self.kept_column = self.column }
+            b'8' => self.go(self.kept_row, self.kept_column)
+            b'D' => self.line_down()
+            b'E' => { self.line_down(); self.column = 0 }
+            b'M' => if self.row == self.top { self.scroll_down(1) } else { self.row = self.row -| 1 }
+            b'c' => { self.fill(0, ROWS * COLUMNS); self.go(0, 0); self.top = 0; self.bottom = ROWS - 1 }
+            _ => {}
+        }
+    }
+    fn take_letter(mut self, byte: u8)
+        needs Alloc
+    {
+        if byte < 0x80 {
+            self.letter.clear()
+            self.show(byte as char)
+            return
+        }
+        self.letter.push(byte)
+        var whole: char? = None
+        if str.from_utf8(self.letter) is Some(text) { whole = text.chars().next() }
+        if whole is Some(letter) {
+            self.letter.clear()
+            self.show(letter)
+        } else if self.letter.len >= 4 {
+            self.letter.clear()
+            self.show('\u{fffd}')
+        }
+    }
+    pub fn put(mut self, bytes: [u8])
+        needs Alloc
+    {
+        for byte in bytes {
+            match self.reading {
+                Plain => if byte < 0x20 || byte == 0x7f { self.control(byte) } else { self.take_letter(byte) }
+                Escape => self.after_escape(byte)
+                Bracket => {
+                    if byte >= 0x40 && byte <= 0x7e {
+                        self.reading = Plain
+                        self.act(byte)
+                    } else if byte < 0x20 {
+                        self.control(byte)
+                    } else if self.words.len < 64 {
+                        self.words.push(byte)
+                    }
+                }
+                Title => if byte == 7 { self.reading = Plain } else if byte == 27 { self.reading = TitleEnd }
+                TitleEnd | Skip => self.reading = Plain
+            }
+        }
+    }
+    pub fn put_text(self, mut into: Vec<u8>)
+        needs Alloc
+    {
+        var held = 0usize
+        var is_first = true
+        for row in 0..ROWS {
+            var end = COLUMNS
+            while end > 0 && self.cells[row * COLUMNS + end - 1] == ' ' { end -= 1 }
+            if end == 0 { held += 1; continue }
+            if !is_first { held += 1 }
+            for _ in 0..held { into.push(b'\n') }
+            held = 0
+            is_first = false
+            for column in 0..end {
+                let letter = self.cells[row * COLUMNS + column]
+                if letter != '\0' { into.push_str("{letter}") }
+            }
+        }
+    }
+    pub fn text(self) -> String
+        needs Alloc
+    {
+        var bytes: Vec<u8> = []
+        self.put_text(mut bytes)
+        str.from_utf8(bytes).or("").to_string()
+    }
+}
+
+fn shown(bytes: str) -> String
+    needs Alloc
+{
+    var screen = Screen.new()
+    screen.put(bytes.bytes())
+    screen.text()
+}
+
+test "text after moves of the cursor reads as on a terminal" {
+    expect shown("\x1b[2J\x1b[3;4Hhello\x1b[1mBOLD\x1b[0m\r\nx\ty\n") == "\n\n   helloBOLD\nx       y"
+    expect shown("10%\r20%\r\x1b[Kdone") == "done"
+    expect shown("one\r\n\r\ntwo\r\n") == "one\n\ntwo"
+}
+
+test "long lines wrap and old lines scroll away" {
+    let long = "ab".repeat(41)
+    let text = shown(long)
+    expect text.split_once('\n') is Some((first, second)) && first.len == 80 && second == "ab"
+    var many: String = ""
+    for i in 0..30 { many.push_str("{i}\r\n") }
+    expect shown(many).starts_with("7\n8\n") && shown(many).ends_with("29")
+}
+
+test "titles, other screens and cut letters do not leave marks" {
+    expect shown("a\x1b]0;title\x07b\x1b]2;x\x1b\\c") == "abc"
+    expect shown("a\x1b[?1049hfull\x1b[?1049lb") == "ab"
+    var screen = Screen.new()
+    screen.put([0xc3])
+    screen.put([0xa9])
+    screen.put([27, b'['])
+    screen.put(b"9999;9999H.")
+    expect screen.text().starts_with("é") && screen.text().ends_with(".")
+}

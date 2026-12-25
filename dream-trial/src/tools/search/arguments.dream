@@ -1,0 +1,141 @@
+use json.tree.{Tree, read_tree}
+use tools.files.repair.{contract_of, repair}
+
+pub struct BadArguments {
+    text: String
+}
+
+pub struct Arguments {
+    tool: str
+    values: Tree
+}
+
+pub fn open_arguments(tool: str, schema: str, text: str, accepts: fn(Arguments) -> bool) -> Arguments
+    needs Alloc
+    fails BadArguments
+{
+    if contract_of(schema) is Some(contract) {
+        let good = |values: Tree| accepts(Arguments { tool, values: values.clone() })
+        if repair(contract, text, good) is Some(values) { return Arguments { tool, move values } }
+    }
+    read_arguments(tool, text)?
+}
+
+pub fn read_arguments(tool: str, text: str) -> Arguments
+    needs Alloc
+    fails BadArguments
+{
+    let values = read_tree(text) catch { _ => fail BadArguments { text: "{tool} arguments must be valid JSON" } }
+    let members = values.members()
+    for i in 0..members.len {
+        for j in i + 1..members.len {
+            if members[i].name == members[j].name { fail BadArguments { text: "{tool} arguments must be valid JSON" } }
+        }
+    }
+    if !values.is_object() { fail BadArguments { text: "{tool} arguments must be an object" } }
+    Arguments { tool, values: move values }
+}
+
+impl Arguments {
+    pub fn need_text(self, name: str) -> String
+        needs Alloc
+        fails BadArguments
+    {
+        let value = self.values.get(name) else {
+            fail BadArguments { text: "{self.tool} requires string field \"{name}\"" }
+        }
+        let text = value.text() else { fail self.bad(name, "must be a string") }
+        text.to_string()
+    }
+
+    pub fn text(self, name: str) -> Option<String>
+        needs Alloc
+        fails BadArguments
+    {
+        let value = self.values.get(name) else { return None }
+        if value.is_nothing() { return None }
+        let text = value.text() else { fail self.bad(name, "must be a string") }
+        Some(text.to_string())
+    }
+
+    pub fn path(self) -> String
+        needs Alloc
+        fails BadArguments
+    {
+        let path = self.text("path")?.or("")
+        if path == "" { "." } else { path }
+    }
+
+    pub fn truth(self, name: str) -> bool
+        needs Alloc
+        fails BadArguments
+    {
+        let value = self.values.get(name) else { return false }
+        if value.is_nothing() { return false }
+        value.truth() else { fail self.bad(name, "must be a boolean") }
+    }
+
+    pub fn whole(self, name: str, null_is_absent: bool) -> Number {
+        let value = self.values.get(name) else { return Number.Absent }
+        if value.is_nothing() && null_is_absent { return Number.Absent }
+        match value {
+            Number(digits) => {
+                if digits.contains(".") || digits.contains("e") || digits.contains("E") { return Number.NotWhole }
+                match digits.to_i64() {
+                    Some(number) => Number.Whole(number)
+                    None => Number.NotWhole
+                }
+            }
+            _ => Number.NotWhole
+        }
+    }
+
+    pub fn count(self, name: str, least: i64 = 0) -> Option<usize>
+        needs Alloc
+        fails BadArguments
+    {
+        match self.whole(name, true) {
+            Absent => None
+            Whole(number) => {
+                if number < least {
+                    fail self.bad(name, if least == 0 { "must not be negative" } else { "must be at least {least}" })
+                }
+                Some(number as usize)
+            }
+            NotWhole => fail self.bad(name, "must be an integer")
+        }
+    }
+
+    pub fn bad(self, name: str, wrong: str) -> BadArguments
+        needs Alloc
+    {
+        BadArguments { text: "{self.tool} field \"{name}\" {wrong}" }
+    }
+}
+
+pub enum Number {
+    Absent
+    Whole(i64)
+    NotWhole
+}
+
+fn complaint(text: str) -> String
+    needs Alloc
+{
+    let read = read_arguments("t", text) catch { e => return e.text.clone() }
+    let first = read.need_text("a") catch { e => return e.text.clone() }
+    let second = read.text("b") catch { e => return e.text.clone() }
+    let third = read.truth("c") catch { e => return e.text.clone() }
+    "{first} {second.or("-")} {third}"
+}
+
+test "arguments are refused with the reason" {
+    expect complaint("\{") == "t arguments must be valid JSON"
+    expect complaint("\{\"a\":\"x\",\"a\":\"y\"\}") == "t arguments must be valid JSON"
+    expect complaint("[]") == "t arguments must be an object"
+    expect complaint("\{\}") == "t requires string field \"a\""
+    expect complaint("\{\"a\":null\}") == "t field \"a\" must be a string"
+    expect complaint("\{\"a\":\"x\",\"b\":1\}") == "t field \"b\" must be a string"
+    expect complaint("\{\"a\":\"x\",\"b\":null,\"c\":1\}") == "t field \"c\" must be a boolean"
+    expect complaint("\{\"a\":\"x\",\"b\":\"y\",\"c\":true\}") == "x y true"
+}

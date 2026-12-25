@@ -1,0 +1,1026 @@
+use auth.web.{RealWeb, Web}
+use json.tree.{Member, Tree, quoted, read_tree}
+use mcp.config.{Pair, ServerSpec}
+use mcp.credentials.{Bearer, Key, ask_more, bearer, key_of, now_ms, why_gone}
+use mcp.dropped.{LoginWhy, cause}
+use mcp.login.{Challenge, read_challenge}
+use mcp.post.{Hub, Letter, Parcel, signal_group}
+use mcp.result.{shown_error, shown_result}
+use mcp.rpc.{LEGACY, MODERN, PROBE_MS, after_probe, header_value, notice, reply_to, request, sort_message, text_field}
+use mcp.tools.{Dropped, MOST_PAGES, Page, Tool, drop_repeats, read_arguments, read_page, value_at}
+use mcp.transport.{run_exchange, run_process}
+use core.toolkit.{ToolOutput, refused}
+use std.alloc.{Arena, Heap}
+use std.json.parse
+use std.task.{Cancelled, Task}
+use std.time.{Instant, millis}
+
+const HARD_MS: i64 = 600000
+const REFRESH_MS: i64 = 30000
+const LONGEST_WAIT: i64 = 30000
+const STABLE_MS: i64 = 60000
+const IDLE_MS: i64 = 600000
+const MOST_TRIES: i64 = 8
+const MOST_LOST: i64 = 2
+const NO_VERSION: str = "it answered with an MCP version vouy doesn't support (vouy speaks 2025-03-26 and newer)"
+const NO_ANSWER: str = "it refused or never answered vouy's initialize request"
+const STOP_MS: i64 = 4000
+const MOST_LISTENS: usize = 8
+
+@derive(Clone, Debug, Json)
+pub struct Report {
+    pub state: String = ""
+    pub why: String = ""
+    pub version: String = ""
+    pub tools: Vec<Tool> = []
+    pub dropped: Vec<Dropped> = []
+    pub list_problem: String = ""
+    pub leader: i64 = 0
+    pub signed_in: bool = false
+    pub instructions: String = ""
+    pub login: LoginWhy = LoginWhy {}
+}
+
+@derive(Clone, Json)
+pub struct Reply {
+    pub text: String = ""
+    pub failed: bool = false
+    pub pictures: Vec<Pair> = []
+}
+
+@derive(Clone)
+struct Pending {
+    id: i64
+    ticket: usize
+    tool: String
+    alias: String
+    arguments: String
+    cap: usize
+    idle_at: i64
+    hard_at: i64
+    tries: usize = 0
+}
+
+linear struct Running {
+    id: i64
+    work: Task<(), never>
+}
+
+enum Outcome {
+    Message { tree: Tree, status: i64 }
+    Trouble { status: i64, why: String }
+    Late
+    Broken
+}
+
+struct Ending {
+    why: String = ""
+    how: String = ""
+    code: usize = 0
+    tail: String = ""
+}
+
+struct Host {
+    hub: Hub
+    inbox: usize
+    outbox: usize
+    key: u64
+    spec: ServerSpec
+    home: String
+    version: String
+    began: Instant
+    is_http: bool
+    modern: bool = true
+    protocol: String = ""
+    session: String = ""
+    link: u64 = 0
+    leader: i64 = 0
+    next_id: i64 = 1
+    tools: Vec<Tool> = []
+    dropped: Vec<Dropped> = []
+    list_problem: String = ""
+    server_version: String = ""
+    ending: Ending = Ending {}
+    lost: i64 = 0
+    is_idle: bool = false
+    is_lossy: bool = false
+    tries: i64 = 0
+    idle_ms: i64 = IDLE_MS
+    instructions: String = ""
+    login: LoginWhy = LoginWhy {}
+    said: LoginWhy = LoginWhy {}
+    asks_more: String = ""
+    is_fresh: bool = false
+    is_unread: bool = false
+    pending: Vec<Pending> = []
+    again: Vec<Pending> = []
+    waiting: Vec<Letter> = []
+    ready: bool = false
+    closing: bool = false
+    broken: bool = false
+    why: String = ""
+    relist: bool = false
+    session_gone: bool = false
+    login_refused: bool = false
+    needs_login: bool = false
+    token: String = ""
+    refused_token: String = ""
+    listens: usize = 0
+    listen_at: i64 = -1
+    listening: i64 = 0
+    http_status: i64 = 0
+}
+
+fn login_step(spec: ServerSpec) -> String
+    needs Alloc
+{
+    if spec.source == "editor" { "add an Authorization header for {spec.name} in the editor's MCP server settings" } else { "run vouy mcp login {spec.name} in a terminal" }
+}
+
+pub fn login_text(spec: ServerSpec, why: str) -> String
+    needs Alloc
+{
+    if !why.is_empty() { return "MCP server '{spec.name}' needs a login: {why}. Ask the user to {login_step(spec)}, then try again." }
+    "MCP server '{spec.name}' needs a login. Ask the user to {login_step(spec)}, then try again."
+}
+
+pub fn unavailable_text(name: str, why: str) -> String
+    needs Alloc
+{
+    "MCP server '{name}' is unavailable: {if why.is_empty() { "it did not start" } else { why }}"
+}
+
+fn ended_text(name: str, why: str, may_have_run: bool) -> String
+    needs Alloc
+{
+    "MCP server '{name}' ended the call: {why}{if may_have_run { ". The tool may have run." } else { "." }}"
+}
+
+fn late_text(spec: ServerSpec) -> String
+    needs Alloc
+{
+    "vouy stopped waiting for MCP server '{spec.name}': it did not answer within its operation timeout. The tool may have run.{if spec.source == "editor" { "" } else { " Raise operation_timeout_ms for this server in its MCP config if it needs longer." }}"
+}
+
+pub fn send_final(hub: Hub, ticket: usize, output: ToolOutput)
+    needs Io
+{
+    let packed = {
+        provide Alloc = Heap {}
+        var pictures: Vec<Pair> = []
+        for p in output.pictures { pictures.push(Pair { name: p.media_type.clone(), value: p.base64.clone() }) }
+        let reply = Reply { text: output.text.clone(), failed: output.failed, move pictures }
+        let text = reply.to_json()
+        hub.pack(text)
+    }
+    hub.reply(ticket, Letter { kind: Final, ticket, a: packed })
+}
+
+fn is_mine(letter: Letter, link: u64) -> bool { letter.key == link }
+
+impl Host {
+    fn now(self) -> i64
+        needs Io
+    {
+        (Io.now() - self.began).as_millis()
+    }
+    fn report(self, state: str, why: str)
+        needs Io
+    {
+        let packed = {
+            provide Alloc = Heap {}
+            let it = Report {
+                state: state.to_string(), why: why.to_string(), version: self.protocol.clone(), tools: self.tools.clone(), dropped: self.dropped.clone(),
+                list_problem: self.list_problem.clone(), leader: self.leader, signed_in: !self.token.is_empty(), instructions: self.instructions.clone(), login: self.login.clone()
+            }
+            let text = it.to_json()
+            self.hub.pack(text)
+        }
+        self.hub.post(Letter { kind: Note, key: self.key, a: packed })
+    }
+    fn header_lines(self, method: str, name: str, tool: Option<Tool>, arguments: Tree, legacy_start: bool) -> String
+        needs Alloc
+    {
+        var out: String = "Content-Type\tapplication/json\nAccept\tapplication/json, text/event-stream\n"
+        for h in self.spec.headers { out.push_str("{h.name}\t{h.value}\n") }
+        if !self.token.is_empty() { out.push_str("Authorization\tBearer {self.token}\n") }
+        if self.modern {
+            out.push_str("MCP-Protocol-Version\t{MODERN}\nMcp-Method\t{header_value(method)}\n")
+            if !name.is_empty() { out.push_str("Mcp-Name\t{header_value(name)}\n") }
+            if tool is Some(t) {
+                for h in t.headers { if value_at(arguments, h.name) is Some(v) { out.push_str("Mcp-Param-{h.value}\t{header_value(v)}\n") } }
+            }
+            return out
+        }
+        if !legacy_start && !self.protocol.is_empty() { out.push_str("MCP-Protocol-Version\t{self.protocol}\n") }
+        if !self.session.is_empty() { out.push_str("Mcp-Session-Id\t{self.session}\n") }
+        out
+    }
+}
+
+fn post_http(host: Host, mut running: Vec<Running>, id: i64, how: i64, lines: str, body: str)
+    needs Alloc, Io, Net
+{
+    let hub = host.hub
+    let inbox = host.inbox
+    let job = Letter { kind: Call, key: host.link, ticket: id as usize, count: how, a: hub.pack(host.spec.url), b: hub.pack(lines), c: hub.pack(body) }
+    running.push(Running { id, work: Io.spawn(move || run_exchange(hub, job, inbox)) })
+}
+
+fn send_text(host: Host, mut running: Vec<Running>, id: i64, method: str, body: str, starts: bool)
+    needs Alloc, Io, Net
+{
+    if !host.is_http {
+        host.hub.feed(host.outbox, Letter { kind: Line, a: host.hub.pack(body) })
+        return
+    }
+    let lines = host.header_lines(method, "", None, Nothing, starts)
+    post_http(host, mut running, id, 0, lines, body)
+}
+
+fn take_id(mut host: Host) -> i64 {
+    let id = host.next_id
+    host.next_id += 1
+    id
+}
+
+fn finish(mut host: Host, at: usize, output: ToolOutput)
+    needs Alloc, Io
+{
+    let p = host.pending.remove(at)
+    send_final(host.hub, p.ticket, output)
+}
+
+fn start_call(mut host: Host, mut running: Vec<Running>, letter: Letter)
+    needs Alloc, Io, Net
+{
+    let tool = letter.a.open()
+    let alias = letter.b.open()
+    let arguments = letter.c.open()
+    let now = host.now()
+    let p = Pending { id: 0, ticket: letter.ticket, move tool, move alias, move arguments, cap: letter.limit, idle_at: now + host.spec.operation_ms, hard_at: now + max(HARD_MS, host.spec.operation_ms) }
+    send_call(mut host, mut running, move p)
+}
+
+fn send_call(mut host: Host, mut running: Vec<Running>, move p: Pending)
+    needs Alloc, Io, Net
+{
+    var one = move p
+    let found = host.tools.iter().position(|t| t.name == one.tool)
+    let schema = if found is Some(i) { host.tools[i].schema.clone() } else { "" }
+    let arguments = read_arguments(one.arguments, schema) catch {
+        e => { send_final(host.hub, one.ticket, refused("Invalid arguments for MCP tool {one.alias}: {e:?}")); return }
+    }
+    one.id = take_id(mut host)
+    let id = one.id
+    let fields: Vec<Member> = [text_field("name", one.tool), Member { name: "arguments".to_string(), value: arguments.clone() }]
+    let body = request(id, "tools/call", fields, host.modern, host.version, true)
+    if !host.is_http {
+        if !host.hub.feed(host.outbox, Letter { kind: Line, a: host.hub.pack(body) }) {
+            send_final(host.hub, one.ticket, refused(ended_text(host.spec.name, "the server doesn't read its input", false)))
+            return
+        }
+    } else {
+        let tool = if found is Some(i) { Some(host.tools[i].clone()) } else { None }
+        let lines = host.header_lines("tools/call", one.tool, tool, arguments, false)
+        post_http(host, mut running, id, 0, lines, body)
+    }
+    host.pending.push(move one)
+}
+
+fn tell_cancelled(host: Host, mut running: Vec<Running>, id: i64)
+    needs Alloc, Io, Net
+{
+    if !(host.is_http && host.modern) {
+        let body = notice("notifications/cancelled", "\{\"requestId\":{id},\"reason\":\"cancelled\"\}")
+        send_text(host, mut running, 0, "notifications/cancelled", body, false)
+    }
+    if host.is_http { drop_running(mut running, id) }
+}
+
+fn drop_running(mut running: Vec<Running>, id: i64)
+    needs Io
+{
+    let at = running.iter().position(|r| r.id == id) else { return }
+    let Running { work, .. } = running.swap_remove(at)
+    Io.cancel(work)
+    Io.wait(move work)
+}
+
+fn cancel_call(mut host: Host, mut running: Vec<Running>, ticket: usize)
+    needs Alloc, Io, Net
+{
+    if host.pending.iter().position(|p| p.ticket == ticket) is Some(at) {
+        let p = host.pending.remove(at)
+        tell_cancelled(host, mut running, p.id)
+    }
+    host.again.retain(|p| p.ticket != ticket)
+    if host.waiting.iter().position(|l| l.ticket == ticket) is Some(at) { host.waiting.remove(at).free() }
+    host.hub.give_ticket(ticket)
+}
+
+fn first_deadline(host: Host) -> i64 {
+    var at = i64.MAX
+    for p in host.pending { at = min(at, min(p.idle_at, p.hard_at)) }
+    if host.listen_at >= 0 { at = min(at, host.listen_at) }
+    at
+}
+
+fn expire(mut host: Host, mut running: Vec<Running>)
+    needs Alloc, Io, Net
+{
+    let now = host.now()
+    var at = 0usize
+    while at < host.pending.len {
+        if min(host.pending[at].idle_at, host.pending[at].hard_at) > now { at += 1; continue }
+        let id = host.pending[at].id
+        finish(mut host, at, refused(late_text(host.spec)))
+        tell_cancelled(host, mut running, id)
+    }
+    if host.listen_at >= 0 && host.listen_at <= now {
+        host.listen_at = -1
+        listen(mut host, mut running)
+    }
+}
+
+fn listen(mut host: Host, mut running: Vec<Running>)
+    needs Alloc, Io, Net
+{
+    if !host.is_http || host.modern || host.listens >= MOST_LISTENS { return }
+    host.listens += 1
+    let id = take_id(mut host)
+    host.listening = id
+    let lines = host.header_lines("", "", None, Nothing, false)
+    post_http(host, mut running, id, 1, lines, "")
+}
+
+fn progress(mut host: Host, message: Tree)
+    needs Alloc, Io
+{
+    let params = message.get("params") else { return }
+    let token = params.whole_at("progressToken") else { return }
+    let at = host.pending.iter().position(|p| p.id == token) else { return }
+    host.pending[at].idle_at = host.now() + host.spec.operation_ms
+    let text = params.text_at("message") else { return }
+    if text.is_empty() { return }
+    host.hub.reply(host.pending[at].ticket, Letter { kind: Progress, a: host.hub.pack("{text}\n") })
+}
+
+fn answer_call(mut host: Host, at: usize, message: Tree)
+    needs Alloc, Io
+{
+    let p = host.pending[at].clone()
+    let output = if message.get("result") is Some(result) { shown_result(host.spec.name, p.alias, result, p.cap) } else if message.get("error") is Some(error) { shown_error(p.alias, error, p.cap) } else { refused("MCP protocol failure: InvalidEnvelope") }
+    finish(mut host, at, output)
+}
+
+fn take_message(mut host: Host, mut running: Vec<Running>, text: str, wanted: i64, from: usize, refused: i64) -> Option<Outcome>
+    needs Alloc, Io, Net
+{
+    if refused == 401 || (refused == 403 && !host.asks_more.is_empty()) || (refused == 404 && !host.session.is_empty()) { return settle_http(mut host, from as i64, refused, "", wanted) }
+    let tree = read_tree(text) else {
+        return if host.is_http { settle_http(mut host, from as i64, 0, "the server's answer was malformed", wanted) } else { None }
+    }
+    if tree.is_list() && host.is_http {
+        for one in tree.items() { if take_tree(mut host, mut running, one, wanted) is Some(o) { return Some(move o) } }
+        return None
+    }
+    if refused >= 400 && wanted == from as i64 { return Some(Message { move tree, status: refused }) }
+    take_tree(mut host, mut running, tree, wanted)
+}
+
+fn read_said(mut host: Host, challenge: str, status: i64)
+    needs Alloc
+{
+    if status != 401 && status != 403 { return }
+    let c = read_challenge(challenge).or(Challenge {})
+    if status == 401 { host.said = LoginWhy { code: c.code.clone().or(""), said: c.description.clone().or("") } }
+    if status == 403 && c.code == Some("insufficient_scope") {
+        host.asks_more = " {c.scope.clone().or("")}"
+        host.login = LoginWhy { kind: "more_scopes" }
+    }
+}
+
+fn settle_http(mut host: Host, id: i64, status: i64, why: str, wanted: i64) -> Option<Outcome>
+    needs Alloc, Io
+{
+    if id == wanted { return Some(Trouble { status, why: why.to_string() }) }
+    let at = host.pending.iter().position(|p| p.id == id) else { return None }
+    if status == 401 && host.pending[at].tries < 1 {
+        host.pending[at].tries += 1
+        host.refused_token = host.token.clone()
+        host.login_refused = true
+        host.again.push(host.pending.remove(at))
+        return None
+    }
+    if status == 404 && !host.session.is_empty() && host.pending[at].tries < 1 {
+        host.pending[at].tries += 1
+        host.session_gone = true
+        host.again.push(host.pending.remove(at))
+        return None
+    }
+    if status < 400 && why != "the server's answer was malformed" { host.lost += 1 }
+    let text = if status == 401 || (status == 403 && !host.asks_more.is_empty()) { login_text(host.spec, cause(host.spec.name, host.login)) } else if status >= 400 { ended_text(host.spec.name, "the server answered with HTTP {status}", false) } else { ended_text(host.spec.name, if why == "the server's answer was malformed" { why } else { "the connection failed" }, true) }
+    finish(mut host, at, refused(text))
+    None
+}
+
+fn take_tree(mut host: Host, mut running: Vec<Running>, tree: Tree, wanted: i64) -> Option<Outcome>
+    needs Alloc, Io, Net
+{
+    match sort_message(tree) {
+        Answer { id } => {
+            host.is_fresh = false
+            if id == wanted { return Some(Message { tree: tree.clone(), status: 200 }) }
+            if host.pending.iter().position(|p| p.id == id) is Some(at) { answer_call(mut host, at, tree) }
+        }
+        Asked { id, method } => {
+            let body = reply_to(id, method)
+            send_text(host, mut running, 0, method, body, false)
+        }
+        Told { method } => {
+            if method == "notifications/progress" { progress(mut host, tree) }
+            if method == "notifications/tools/list_changed" { host.relist = true }
+        }
+        Refused => {
+            let id = tree.whole_at("id") else { return None }
+            if tree.get("method") is Some(_) { return None }
+            if id == wanted { return Some(Trouble { status: 0, why: "the server's answer was malformed" }) }
+            if host.pending.iter().position(|p| p.id == id) is Some(at) { finish(mut host, at, refused(ended_text(host.spec.name, "the server's answer was malformed", true))) }
+        }
+    }
+    None
+}
+
+fn take_letter(mut host: Host, mut running: Vec<Running>, letter: Letter, wanted: i64) -> Option<Outcome>
+    needs Alloc, Io, Net
+{
+    match letter.kind {
+        Call => {
+            if host.ready && !host.login_refused && !host.session_gone { start_call(mut host, mut running, letter) } else { host.waiting.push(letter) }
+            return None
+        }
+        Cancel => { cancel_call(mut host, mut running, letter.ticket); return None }
+        Close => { host.closing = true; return Some(Broken) }
+        Signed => { letter.free(); return None }
+        _ => {}
+    }
+    if !is_mine(letter, host.link) { letter.free(); return None }
+    match letter.kind {
+        Line => {
+            let text = letter.a.open()
+            take_message(mut host, mut running, text, wanted, 0, 0)
+        }
+        Head => {
+            if !host.is_http { host.leader = letter.count; return None }
+            host.http_status = letter.count
+            let session = letter.a.open()
+            if letter.count < 400 && !session.is_empty() && session.len <= 1024 && session.bytes().iter().all(|b| b > 32 && b < 127) { host.session = move session }
+            if letter.limit as i64 == host.listening && letter.count == 200 { host.listens = 0 }
+            None
+        }
+        Message => {
+            let text = letter.a.open()
+            read_said(mut host, letter.b.open(), letter.count)
+            take_message(mut host, mut running, text, wanted, letter.limit, letter.count)
+        }
+        Finished => {
+            let why = letter.a.open()
+            read_said(mut host, letter.b.open(), letter.count)
+            let id = letter.limit as i64
+            drop_running(mut running, id)
+            if id == host.listening && id != 0 {
+                host.listening = 0
+                if letter.count != 405 && letter.count != 404 && letter.count != 401 && letter.count != 400 { host.listen_at = host.now() + min(LONGEST_WAIT, 1000i64 << min(host.listens as u32, 5)) }
+                return None
+            }
+            if letter.ticket == 1 || id == 0 { return None }
+            settle_http(mut host, id, letter.count, why, wanted)
+        }
+        Ended => {
+            host.broken = true
+            host.ending = Ending { why: letter.a.open(), how: letter.b.open(), code: letter.ticket, tail: letter.c.open() }
+            Some(Broken)
+        }
+        _ => { letter.free(); None }
+    }
+}
+
+fn pump(mut host: Host, mut running: Vec<Running>, wanted: i64, until: i64) -> Outcome
+    needs Alloc, Io, Net
+    fails Cancelled
+{
+    loop {
+        if host.closing || host.broken { return Broken }
+        let now = host.now()
+        if now >= until { return Late }
+        expire(mut host, mut running)
+        if wanted == 0 && until != i64.MAX && !(host.pending.is_empty() && host.waiting.is_empty()) { return Late }
+        if wanted == 0 && host.lost >= MOST_LOST && host.pending.is_empty() { return Late }
+        if wanted == 0 && (host.relist || host.session_gone || host.login_refused || !host.asks_more.is_empty()) { return Late }
+        let limit = min(until, first_deadline(host)) - host.now()
+        let hub = host.hub
+        let inbox = host.inbox
+        let got = Io.within(millis(max(1, min(limit, 3600000))), || hub.fed(inbox)?)?
+        let inner = got else { continue }
+        let letter = inner else { return Broken }
+        let done = take_letter(mut host, mut running, letter, wanted)
+        match move done { Some(o) => return move o, None => {} }
+    }
+}
+
+fn ask(mut host: Host, mut running: Vec<Running>, method: str, fields: [Member], limit: i64) -> Outcome
+    needs Alloc, Io, Net
+    fails Cancelled
+{
+    let id = take_id(mut host)
+    let body = request(id, method, fields, host.modern, host.version, false)
+    send_text(host, mut running, id, method, body, method == "initialize")
+    let until = host.now() + limit
+    let got = pump(mut host, mut running, id, until)?
+    if got is Late {
+        if method != "initialize" { tell_cancelled(host, mut running, id) } else if host.is_http { drop_running(mut running, id) }
+    }
+    got
+}
+
+fn renew_token(mut host: Host) -> bool
+    needs Alloc, Io, Fs, Clock, Web
+{
+    let key = key_of(host.spec.name, host.spec.url, host.spec.source, host.spec.workspace)
+    if host.spec.source == "editor" { host.needs_login = true; return false }
+    if host.is_fresh && !host.token.is_empty() && host.refused_token == host.token { return refuse_saved(mut host) }
+    let got = bearer(host.home, key, host.refused_token, host.said)
+    match got {
+        Token(t) => {
+            host.is_fresh = !host.refused_token.is_empty()
+            host.token = t.clone()
+            host.needs_login = false
+            host.login = LoginWhy {}
+            true
+        }
+        NoLogin => {
+            host.token = ""
+            host.needs_login = true
+            let old = why_gone(host.home, key)
+            if !old.kind.is_empty() && host.login.kind != old.kind { host.login = move old }
+            false
+        }
+        Dropped(why) => {
+            host.token = ""
+            host.needs_login = true
+            host.login = why.clone()
+            false
+        }
+        Unreadable => { host.token = ""; host.is_unread = true; host.needs_login = true; false }
+        Trouble(why) => { host.token = ""; host.why = why.clone(); false }
+    }
+}
+
+fn refuse_saved(mut host: Host) -> bool
+    needs Alloc, Clock
+{
+    host.login = LoginWhy { kind: "login_refused", status: 401, at_ms: now_ms(), .. host.said.clone() }
+    host.token = ""
+    host.needs_login = true
+    host.is_fresh = false
+    false
+}
+
+fn note_more(mut host: Host)
+    needs Alloc, Io, Fs, Clock
+{
+    let key = key_of(host.spec.name, host.spec.url, host.spec.source, host.spec.workspace)
+    host.login = LoginWhy { kind: "more_scopes", at_ms: now_ms() }
+    ask_more(host.home, key, host.token, host.asks_more.trim())
+    host.asks_more = ""
+}
+
+fn trouble_text(status: i64, why: str) -> String
+    needs Alloc
+{
+    if status >= 400 { "the server answered with HTTP {status}" } else if why.is_empty() { "the connection failed" } else { why.to_string() }
+}
+
+fn shake_hands(mut host: Host, mut running: Vec<Running>, limit: i64) -> bool
+    needs Alloc, Io, Net, Fs, Clock, Web
+    fails Cancelled
+{
+    let until = host.now() + limit
+    host.session = ""
+    host.protocol = ""
+    host.modern = true
+    var renewed = false
+    loop {
+        var initialize = false
+        match ask(mut host, mut running, "server/discover", [], min(PROBE_MS, until - host.now()))? {
+            Message { tree, status } => match after_probe(tree, status) {
+                Modern => {
+                    host.protocol = MODERN.to_string()
+                    if tree.get("result") is Some(r) {
+                        host.instructions = r.text_at("instructions").or("").to_string()
+                        if r.get("serverInfo") is Some(i) { host.server_version = i.text_at("version").or("").to_string() }
+                    }
+                    return true
+                }
+                Initialize => initialize = true
+                Fail => { host.why = "it supports no MCP version vouy speaks".to_string(); return false }
+            }
+            Trouble { status, .. } => {
+                if status == 401 {
+                    host.refused_token = host.token.clone()
+                    if !renew_token(mut host) || renewed { host.needs_login = host.why.is_empty(); return false }
+                    renewed = true
+                    continue
+                }
+                initialize = true
+            }
+            Late => initialize = true
+            Broken => return false
+        }
+        if initialize { break }
+    }
+    host.modern = false
+    loop {
+        let fields: Vec<Member> = [
+            text_field("protocolVersion", LEGACY[0]), Member { name: "capabilities".to_string(), value: Members([]) },
+            Member { name: "clientInfo".to_string(), value: Members([text_field("name", "vouy"), text_field("version", host.version)]) }
+        ]
+        match ask(mut host, mut running, "initialize", fields, until - host.now())? {
+            Message { tree, .. } => {
+                let result = tree.get("result") else {
+                    host.why = NO_ANSWER.to_string()
+                    return false
+                }
+                let version = result.text_at("protocolVersion").or("")
+                if !LEGACY.contains(version) { host.why = NO_VERSION.to_string(); return false }
+                host.protocol = version.to_string()
+                host.instructions = result.text_at("instructions").or("").to_string()
+                if result.get("serverInfo") is Some(i) { host.server_version = i.text_at("version").or("").to_string() }
+                let body = notice("notifications/initialized", "")
+                send_text(host, mut running, 0, "notifications/initialized", body, false)
+                return true
+            }
+            Trouble { status, .. } => {
+                if status == 401 {
+                    host.refused_token = host.token.clone()
+                    if !renew_token(mut host) || renewed { host.needs_login = host.why.is_empty(); return false }
+                    renewed = true
+                    continue
+                }
+                host.why = NO_ANSWER.to_string()
+                return false
+            }
+            Late => { host.why = NO_ANSWER.to_string(); return false }
+            Broken => return false
+        }
+    }
+}
+
+fn list_tools(mut host: Host, mut running: Vec<Running>, limit: i64) -> bool
+    needs Alloc, Io, Net
+    fails Cancelled
+{
+    let until = host.now() + limit
+    var all = Page {}
+    var cursor: Option<String> = None
+    var problem = "".to_string()
+    for _ in 0..MOST_PAGES {
+        let fields: Vec<Member> = if cursor is Some(c) { [text_field("cursor", c)] } else { [] }
+        match ask(mut host, mut running, "tools/list", fields, until - host.now())? {
+            Message { tree, .. } => {
+                let result = tree.get("result") else { problem = "the server answered the list with an error".to_string(); break }
+                let read = try read_page(result, host.is_http && host.modern)
+                let page = match move read {
+                    Ok(p) => move p
+                    Err(NotFinished) => { problem = "the server's answer was not a finished list".to_string(); break }
+                    Err(NotAList) => { problem = "\"tools\" is not a list".to_string(); break }
+                    Err(Unreadable) => { problem = "the answer is not a readable tool list".to_string(); break }
+                }
+                var mine = move page
+                all.tools.append(mut mine.tools)
+                all.dropped.append(mut mine.dropped)
+                cursor = mine.next.clone()
+                if cursor is None { break }
+            }
+            Trouble { status, why } => {
+                if status == 401 { host.refused_token = host.token.clone(); host.login_refused = true }
+                problem = if status >= 400 { "the server answered the list with HTTP {status}{if status == 429 || status == 503 { ", which is temporary" } else { "" }}" } else if why.contains("malformed") { "the list is not valid JSON" } else { trouble_text(status, why) }
+                break
+            }
+            Late => { problem = "the server did not answer in time".to_string(); break }
+            Broken => return false
+        }
+    }
+    host.list_problem = problem.clone()
+    if !problem.is_empty() { return false }
+    drop_repeats(mut all)
+    host.tools = replace(mut all.tools, [])
+    host.dropped = replace(mut all.dropped, [])
+    true
+}
+
+fn answer_waiting(mut host: Host, text: str)
+    needs Alloc, Io
+{
+    let all = replace(mut host.waiting, [])
+    for l in all { l.free(); send_final(host.hub, l.ticket, refused(text)) }
+    let more = replace(mut host.again, [])
+    for p in more { send_final(host.hub, p.ticket, refused(text)) }
+}
+
+fn send_waiting(mut host: Host, mut running: Vec<Running>)
+    needs Alloc, Io, Net
+{
+    let more = replace(mut host.again, [])
+    for p in move more { send_call(mut host, mut running, move p) }
+    let all = replace(mut host.waiting, [])
+    for l in all { start_call(mut host, mut running, l) }
+}
+
+fn serve(mut host: Host, mut running: Vec<Running>)
+    needs Alloc, Io, Net, Fs, Clock, Web
+    fails Cancelled
+{
+    loop {
+        if host.closing || host.broken { return }
+        if !host.asks_more.is_empty() {
+            note_more(mut host)
+            host.report("ready", "")
+            continue
+        }
+        if host.login_refused {
+            host.login_refused = false
+            if !renew_token(mut host) {
+                if host.needs_login { return }
+                answer_waiting(mut host, ended_text(host.spec.name, "its login couldn't be renewed because the sign-in server didn't answer. The tool didn't run; try again shortly", false))
+            }
+            send_waiting(mut host, mut running)
+            continue
+        }
+        if host.session_gone {
+            host.session_gone = false
+            if !shake_hands(mut host, mut running, host.spec.startup_ms)? { host.broken = true; return }
+            send_waiting(mut host, mut running)
+            continue
+        }
+        if host.relist {
+            host.relist = false
+            if list_tools(mut host, mut running, REFRESH_MS)? || !host.login_refused { host.report("ready", "") }
+            continue
+        }
+        if !host.waiting.is_empty() { send_waiting(mut host, mut running) }
+        let is_quiet = !host.is_http && host.pending.is_empty() && host.waiting.is_empty()
+        let until = if is_quiet { host.now() + host.idle_ms } else { i64.MAX }
+        let woke = pump(mut host, mut running, 0, until)?
+        if woke is Late && is_quiet && host.now() >= until {
+            host.is_idle = true
+            return
+        }
+        if host.lost >= MOST_LOST && host.pending.is_empty() {
+            host.tries = 0
+            host.is_lossy = true
+            return
+        }
+    }
+}
+
+fn take_aside(mut host: Host, letter: Letter)
+    needs Alloc, Io
+{
+    match letter.kind {
+        Call => host.waiting.push(letter)
+        Cancel => {
+            host.again.retain(|p| p.ticket != letter.ticket)
+            if host.pending.iter().position(|p| p.ticket == letter.ticket) is Some(at) { host.pending.remove(at) }
+            if host.waiting.iter().position(|l| l.ticket == letter.ticket) is Some(at) { host.waiting.remove(at).free() }
+            host.hub.give_ticket(letter.ticket)
+        }
+        Close => { host.closing = true; letter.free() }
+        _ => letter.free()
+    }
+}
+
+fn wait_for_end(mut host: Host)
+    needs Alloc, Io
+{
+    let hub = host.hub
+    let inbox = host.inbox
+    if !hub.feed(host.outbox, Letter { kind: Close }) { signal_group(host.leader as u32, 9) }
+    let until = host.now() + STOP_MS
+    var killed = false
+    loop {
+        if host.now() >= until + 1000 { return }
+        if !killed && host.now() >= until {
+            signal_group(host.leader as u32, 9)
+            killed = true
+        }
+        let got = Io.within(millis(200), || hub.fed(inbox)?) else { signal_group(host.leader as u32, 9); return }
+        let inner = got else { continue }
+        let letter = inner else { return }
+        if letter.kind is Ended && letter.key == host.link {
+            let how = letter.b.open()
+            let tail = letter.c.open()
+            letter.a.free()
+            host.ending = Ending { how: "", move tail }
+            let _ = how
+            return
+        }
+        take_aside(mut host, letter)
+    }
+}
+
+fn stop_link(mut host: Host, mut running: Vec<Running>)
+    needs Alloc, Io, Net
+{
+    if !host.is_http {
+        if !host.broken { wait_for_end(mut host) }
+        host.broken = true
+        let all = replace(mut running, [])
+        for r in move all { let Running { work, .. } = move r; Io.cancel(work); Io.wait(move work) }
+        host.hub.clear_pipe(host.outbox)
+        host.leader = 0
+        return
+    }
+    let all = replace(mut running, [])
+    for r in move all { let Running { work, .. } = move r; Io.cancel(work); Io.wait(move work) }
+    if host.session.is_empty() || host.modern || host.session_gone { return }
+    let lines = host.header_lines("", "", None, Nothing, false)
+    let job = Letter { kind: Call, key: 0, ticket: 0, count: 2, a: host.hub.pack(host.spec.url), b: host.hub.pack(lines) }
+    let hub = host.hub
+    let outbox = host.outbox
+    Io.within(millis(2000), || run_exchange(hub, job, outbox)) else {}
+    hub.clear_pipe(outbox)
+    host.session = ""
+}
+
+fn one_life(mut host: Host, mut running: Vec<Running>) -> bool
+    needs Alloc, Io, Net, Fs, Clock, Web, Proc
+    fails Cancelled
+{
+    host.link += 1
+    host.broken = false
+    host.why = ""
+    host.ending = Ending {}
+    host.lost = 0
+    host.needs_login = false
+    host.login_refused = false
+    host.session_gone = false
+    host.relist = false
+    host.listens = 0
+    host.listen_at = -1
+    host.listening = 0
+    host.report("connecting", "")
+    let hub = host.hub
+    let (inbox, outbox) = (host.inbox, host.outbox)
+    if !host.is_http {
+        hub.clear_pipe(outbox)
+        let text = host.spec.to_json()
+        let job = Letter { kind: Open, key: host.link, a: hub.pack(text) }
+        running.push(Running { id: -1, work: Io.spawn(move || run_process(hub, job, inbox, outbox)) })
+    } else if host.spec.stores_login || host.spec.source != "editor" {
+        host.refused_token = ""
+        host.is_unread = false
+        host.is_fresh = false
+        renew_token(mut host)
+        host.needs_login = false
+        host.why = ""
+    }
+    let until = host.now() + host.spec.startup_ms
+    if !shake_hands(mut host, mut running, host.spec.startup_ms)? { return false }
+    let listed = list_tools(mut host, mut running, max(1, until - host.now()))?
+    if host.broken || host.closing { return false }
+    if host.login_refused { host.needs_login = true; return false }
+    if !listed && host.tools.is_empty() { host.report("ready", "") }
+    host.ready = true
+    host.report("ready", "")
+    listen(mut host, mut running)
+    serve(mut host, mut running)?
+    true
+}
+
+fn wait_for_need(mut host: Host, limit: i64, wakes: bool)
+    needs Alloc, Io, Net, Fs, Clock, Web
+    fails Cancelled
+{
+    let until = if limit < 0 { i64.MAX } else { host.now() + limit }
+    loop {
+        let left = until - host.now()
+        if left <= 0 { return }
+        let hub = host.hub
+        let inbox = host.inbox
+        let got = Io.within(millis(min(left, 3600000)), || hub.fed(inbox)?)?
+        let inner = got else { continue }
+        let l = inner else { host.closing = true; return }
+        match l.kind {
+            Call => { host.waiting.push(l); if wakes { return } }
+            Cancel => { l.free(); host.hub.give_ticket(l.ticket) }
+            Close => { host.closing = true; return }
+            Signed => { l.free(); return }
+            Look => { l.free(); if wakes { return } }
+            _ => l.free()
+        }
+    }
+}
+
+pub fn run_host(hub: Hub, job: Letter, inbox: usize, outbox: usize)
+    needs Io, Proc, Fs, Net, Clock
+{
+    provide Alloc = Heap {}
+    provide Web = RealWeb {}
+    let text = job.a.open()
+    let home = job.b.open()
+    let version = job.c.open()
+    let spec = parse<ServerSpec>(text) else { return }
+    let is_http = spec.kind == "http"
+    let spec_idle = spec.idle_ms
+    var host = Host { hub, inbox, outbox, key: job.key, move spec, move home, move version, began: Io.now(), is_http, idle_ms: if spec_idle > 0 { spec_idle } else { IDLE_MS } }
+    var running: Vec<Running> = []
+    let _ = try live(mut host, mut running)
+    host.ready = false
+    if host.closing { stop_link(mut host, mut running) } else {
+        if host.leader > 1 { signal_group(host.leader as u32, 9) }
+        let all = replace(mut running, [])
+        for r in move all { let Running { work, .. } = move r; Io.cancel(work); Io.wait(move work) }
+    }
+    let gone = ended_text(host.spec.name, "the server went away", true)
+    while !host.pending.is_empty() { finish(mut host, 0, refused(gone)) }
+    answer_waiting(mut host, unavailable_text(host.spec.name, "it was stopped"))
+    for r in move running { let Running { work, .. } = move r; Io.cancel(work); Io.wait(move work) }
+    hub.post(Letter { kind: Ended, key: job.key })
+}
+
+fn failure_text(host: Host) -> String
+    needs Alloc
+{
+    var out: Vec<String> = []
+    let own = host.why.is_empty() && host.ending.why.is_empty()
+    let why = if !host.ending.why.is_empty() { host.ending.why.as_str() } else { host.why.as_str() }
+    out.push(if own { "its process exited".to_string() } else { why.to_string() })
+    if !host.ending.how.is_empty() {
+        out.push("{if own { "" } else { "; its process exited" }} {if host.ending.how == "code" { "with code" } else { "on signal" }} {host.ending.code}")
+    }
+    if !host.ending.tail.is_empty() { out.push("; its last stderr lines: \"{host.ending.tail}\"") }
+    out.join("")
+}
+
+fn live(mut host: Host, mut running: Vec<Running>)
+    needs Alloc, Io, Proc, Fs, Net, Clock, Web
+    fails Cancelled
+{
+    loop {
+        host.tries += 1
+        let started = host.now()
+        let was_ready = one_life(mut host, mut running)?
+        host.ready = false
+        if host.closing { return }
+        stop_link(mut host, mut running)
+        let gone = ended_text(host.spec.name, "the server went away", true)
+        while !host.pending.is_empty() { finish(mut host, 0, refused(gone)) }
+        if host.is_idle {
+            host.is_idle = false
+            host.tries = 0
+            host.report("idle", "")
+            if host.waiting.is_empty() { wait_for_need(mut host, -1, true)? }
+            if host.closing { return }
+            continue
+        }
+        if host.is_lossy {
+            host.is_lossy = false
+            continue
+        }
+        if host.is_unread && host.needs_login {
+            let why: String = "~/.vouy/mcp-credentials/credentials-v3.json couldn't be read: a newer vouy saved it, or it's damaged"
+            host.report("failed", why)
+            answer_waiting(mut host, unavailable_text(host.spec.name, why))
+            wait_for_need(mut host, -1, true)?
+            if host.closing { return }
+            host.tries = 0
+            continue
+        }
+        if !host.asks_more.is_empty() {
+            note_more(mut host)
+            host.needs_login = true
+        }
+        if host.needs_login {
+            host.report("needs login", cause(host.spec.name, host.login))
+            answer_waiting(mut host, login_text(host.spec, cause(host.spec.name, host.login)))
+            wait_for_need(mut host, -1, true)?
+            if host.closing { return }
+            host.tries = 0
+            continue
+        }
+        if was_ready && host.now() - started > STABLE_MS { host.tries = 0 }
+        let why = failure_text(host)
+        if !was_ready { answer_waiting(mut host, unavailable_text(host.spec.name, why)) }
+        if host.tries >= MOST_TRIES {
+            host.report("failed", why)
+            wait_for_need(mut host, -1, true)?
+            host.tries = MOST_TRIES - 1
+        } else {
+            host.report("retrying", why)
+            wait_for_need(mut host, min(LONGEST_WAIT, 1000 << max(0, min(host.tries - 1, 5))), false)?
+        }
+        if host.closing { return }
+    }
+}

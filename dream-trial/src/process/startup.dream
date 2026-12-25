@@ -1,0 +1,321 @@
+use process.launch.{Launch, launch}
+use std.process.Environment
+use std.task.Cancelled
+use std.time.seconds
+use std.users.Users
+
+const CAPTURE_BASH: str = file_text! { "src/process/capture_bash.txt" }
+const CAPTURE_ZSH: str = file_text! { "src/process/capture_zsh.txt" }
+const CAPTURE_SECONDS: i64 = 10
+const CAPTURE_BYTES: usize = 8388608
+pub const REPLAY_FAILED: str = "vouy-shell-snapshot-replay-failed:"
+const NOTICE: str = "shell snapshot unavailable "
+const BEFORE_ZSH: str = "(( $\{+functions[builtin]\} )) && \\unfunction builtin; \\builtin unsetopt equals; "
+const BASH_PLACES: [str; 3] = ["/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash"]
+const REMOVED: [str; 5] = [
+    "VOUY_PARENT_PID", "VOUY_AGENT", "VOUY_PARENT_SESSION_ID", "VOUY_MCP_CALL_SOCKET", "VOUY_MCP_CALL_TOKEN"
+]
+const OWN: [str; 3] = ["AI_AGENT", "VOUY_SESSION_ID", "VOUY_BIN"]
+const NOT_CAPTURED: [str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"]
+
+pub fn login_shell() -> String
+    needs Alloc, Users
+{
+    let found = Users.user(Users.me()) else { return "" }
+    if found is Some(user) { user.shell.clone() } else { "" }
+}
+
+fn base_name(path: str) -> str {
+    if path.rsplit_once('/') is Some((_, last)) { last } else { path }
+}
+
+pub fn is_zsh(path: str) -> bool { base_name(path) == "zsh" }
+
+fn is_supported(path: str) -> bool { base_name(path) == "zsh" || base_name(path) == "bash" }
+
+pub fn usable_shell(login: str) -> Option<String>
+    needs Alloc, Fs
+{
+    if login.starts_with("/") && is_supported(login) { return Some(login.to_string()) }
+    for place in BASH_PLACES { if Fs.exists(place) { return Some(place.to_string()) } }
+    None
+}
+
+pub fn chosen_shell(path: str) -> Option<String>
+    needs Alloc, Fs
+{
+    if path.starts_with("/") && is_supported(path) && Fs.exists(path) { Some(path.to_string()) } else { None }
+}
+
+pub fn screen_script(shell: str, command: str, place: str) -> String
+    needs Alloc
+{
+    "/bin/rm -rf -- {quoted_word(place)}\n{if is_zsh(shell) { BEFORE_ZSH } else { "" }}\n{command}\n"
+}
+
+pub fn plain_command(shell: str, is_clean: bool, on_screen: bool, command: str) -> Vec<String>
+    needs Alloc
+{
+    var words: Vec<String> = [shell.to_string()]
+    let zsh = is_zsh(shell)
+    if zsh {
+        words.push(if is_clean { "-f" } else { "-l" })
+    } else if is_clean {
+        words.push("--noprofile")
+        words.push("--norc")
+    } else {
+        words.push("--login")
+    }
+    if on_screen || (zsh && !is_clean) { words.push("-i") }
+    if !zsh && !is_clean && !on_screen {
+        words.push("-O")
+        words.push("expand_aliases")
+    }
+    words.push("-c")
+    if zsh {
+        let trap = if is_clean { "" } else { "\\builtin trap - TERM; " }
+        words.push(if on_screen { ". {quoted_word(command)}" } else { "{BEFORE_ZSH}{trap}{command}" })
+    } else if on_screen {
+        words.push(". {quoted_word(command)}")
+    } else {
+        words.push(command.to_string())
+    }
+    words
+}
+
+fn set_variable(mut all: Vec<(String, String)>, name: str, value: str)
+    needs Alloc
+{
+    all.retain(|v| v.0 != name)
+    all.push((name.to_string(), value.to_string()))
+}
+
+pub fn own_program() -> String
+    needs Alloc, Fs
+{
+    Fs.read_link("/proc/self/exe") else { "" }
+}
+
+fn add_own(mut all: Vec<(String, String)>, session: str)
+    needs Alloc, Fs
+{
+    set_variable(mut all, "AI_AGENT", "vouy")
+    if !session.is_empty() { set_variable(mut all, "VOUY_SESSION_ID", session) }
+    let program = own_program()
+    if !program.is_empty() { set_variable(mut all, "VOUY_BIN", program) }
+}
+
+pub fn command_environment(session: str) -> Vec<(String, String)>
+    needs Alloc, Fs, Env
+{
+    var all: Vec<(String, String)> = []
+    for (name, value) in Env.all() {
+        if REMOVED.contains(name) || OWN.contains(name) { continue }
+        all.push((name.to_string(), value.to_string()))
+    }
+    add_own(mut all, session)
+    all
+}
+
+pub fn snapshot_environment(snapshot: Snapshot, session: str) -> Vec<(String, String)>
+    needs Alloc, Fs
+{
+    var all = snapshot.environment.clone()
+    add_own(mut all, session)
+    all
+}
+
+@derive(Clone)
+pub struct Snapshot {
+    pub shell: String
+    pub environment: Vec<(String, String)>
+    pub replay: String
+    pub stamp: String
+}
+
+const ZSH_FILES: [str; 4] = [".zshenv", ".zprofile", ".zshrc", ".zlogin"]
+const BASH_FILES: [str; 4] = [".bash_profile", ".bash_login", ".profile", ".bashrc"]
+const ZSH_SYSTEM: [str; 8] = [
+    "/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/zlogin", "/etc/zsh/zshenv", "/etc/zsh/zprofile",
+    "/etc/zsh/zshrc", "/etc/zsh/zlogin"
+]
+const BASH_SYSTEM: [str; 3] = ["/etc/profile", "/etc/bash.bashrc", "/etc/bashrc"]
+
+fn stamp_one(path: str, mut into: String)
+    needs Alloc, Fs
+{
+    if try Fs.info(path) is Ok(info) {
+        into.push_str("{info.device}.{info.inode}.{info.size}.{info.modified:?}.{info.changed:?};")
+    } else {
+        into.push_str("-;")
+    }
+}
+
+pub fn stamp_of(shell: str) -> String
+    needs Alloc, Fs, Env
+{
+    var out: String = ""
+    let home = Env.get("HOME").or("")
+    if is_zsh(shell) {
+        for path in ZSH_SYSTEM { stamp_one(path, mut out) }
+        for folder in [home, Env.get("ZDOTDIR").or(home)] {
+            for name in ZSH_FILES { stamp_one("{folder}/{name}", mut out) }
+        }
+    } else {
+        for path in BASH_SYSTEM { stamp_one(path, mut out) }
+        for name in BASH_FILES { stamp_one("{home}/{name}", mut out) }
+    }
+    out
+}
+
+fn find_bytes(bytes: [u8], wanted: [u8], from: usize) -> usize? {
+    var at = from
+    while at + wanted.len <= bytes.len {
+        if bytes[at..at + wanted.len] == wanted { return Some(at) }
+        at += 1
+    }
+    None
+}
+
+fn section(bytes: [u8], nonce: str, name: str, next: str) -> [u8]?
+    needs Alloc
+{
+    let head: String = "FXSNAP:{nonce}:{name}\x00"
+    let tail: String = "FXSNAP:{nonce}:{next}\x00"
+    let start = find_bytes(bytes, head.bytes(), 0)? + head.len
+    let end = find_bytes(bytes, tail.bytes(), start)?
+    Some(bytes[start..end])
+}
+
+pub fn read_payload(bytes: [u8], nonce: str) -> Option<(Vec<(String, String)>, String)>
+    needs Alloc
+{
+    let variables = section(bytes, nonce, "ENV", "NAMES")?
+    let replay = section(bytes, nonce, "REPLAY", "END")?
+    var all: Vec<(String, String)> = []
+    for part in variables.split(0) {
+        let text = str.from_utf8(part) else { continue }
+        let (name, value) = text.split_once('=') else { continue }
+        if name.is_empty() || NOT_CAPTURED.contains(name) || REMOVED.contains(name) || OWN.contains(name) { continue }
+        all.push((name.to_string(), value.to_string()))
+    }
+    let text = str.from_utf8(replay)?.trim_matches(|c| c == '\0')
+    Some((move all, text.to_string()))
+}
+
+pub fn quoted_word(word: str) -> String
+    needs Alloc
+{
+    let inside = word.replace("'", "'\"'\"'")
+    "'{inside}'"
+}
+
+pub enum CaptureTrouble {
+    Failed(String)
+    Stopped
+}
+
+pub fn capture(shell: str, nonce: str) -> Snapshot
+    needs Alloc, Io, Proc, Fs, Env
+    fails CaptureTrouble
+{
+    let stamp = stamp_of(shell)
+    let template = if is_zsh(shell) { CAPTURE_ZSH } else { CAPTURE_BASH }
+    let words = plain_command(shell, false, false, template.replace("@NONCE@", nonce))
+    let argv: Vec<str> = words.iter().map(|w| w.as_str()).collect()
+    let variables = command_environment("")
+    let pairs: Vec<(str, str)> = variables.iter().map(|v| (v.0.as_str(), v.1.as_str())).collect()
+    let home = Env.get("HOME").or("/")
+    let done = launch(Launch {
+        command: argv, environment: Only(pairs), folder: if Fs.is_dir(home) { home } else { "/" },
+        limit: seconds(CAPTURE_SECONDS), most_bytes: CAPTURE_BYTES
+    }) catch {
+        NotStarted(_) => fail Failed("the login shell could not start".to_string())
+        Cancelled => fail Stopped
+    }
+    if done.timed_out { fail Failed("the login shell did not finish within {CAPTURE_SECONDS} s".to_string()) }
+    if done.was_cut { fail Failed("the captured state exceeded 8 MiB".to_string()) }
+    let (environment, replay) = read_payload(done.out, nonce) else {
+        fail Failed("the login shell exited before reporting its state".to_string())
+    }
+    Snapshot { shell: shell.to_string(), move environment, move replay, move stamp }
+}
+
+pub fn failure_notice(reason: str) -> String
+    needs Alloc
+{
+    "{NOTICE}({reason}); startup files run for every command"
+}
+
+pub fn snapshot_command(shell: str, nonce: str) -> Vec<String>
+    needs Alloc
+{
+    let zsh = is_zsh(shell)
+    var words: Vec<String> = [shell.to_string()]
+    if zsh {
+        words.push("-f")
+    } else {
+        for flag in ["--noprofile", "--norc", "-O", "expand_aliases"] { words.push(flag.to_string()) }
+    }
+    words.push("-c")
+    let park = if zsh { "\\builtin exec 9>&2 2>/dev/null; " } else { "exec 9>&2 2>/dev/null; " }
+    let back = if zsh { "\\builtin exec 2>&9 9>&-; " } else { "\\builtin unset -f exec; exec 2>&9 9>&-; " }
+    let load = if zsh {
+        "\\builtin source /dev/fd/0; "
+    } else {
+        "if (( BASH_VERSINFO[0] < 4 )); then \\builtin eval -- \"$(< /dev/fd/0)\"; else \\builtin source /dev/fd/0; fi; "
+    }
+    var script: String = "{park}{load}__vouy_snapshot_status=$?; {back}"
+    script.push_str("if [[ -z $\{__vouy_snapshot_restored-\} ]]; then \\builtin printf '%s' '{REPLAY_FAILED}{nonce}'")
+    script.push_str(" >&2; \\builtin exit 125; fi; case $__vouy_snapshot_status in 129|130|137|143) ")
+    script.push_str("\\builtin kill -$((__vouy_snapshot_status - 128)) $$;; esac; \\builtin exit $__vouy_snapshot_status")
+    words.push(move script)
+    words
+}
+
+pub fn snapshot_script(snapshot: Snapshot, command: str) -> String
+    needs Alloc
+{
+    var out = snapshot.replay.clone()
+    if !out.is_empty() && !out.ends_with("\n") { out.push('\n') }
+    out.push_str("__vouy_snapshot_restored=1\n")
+    if is_zsh(snapshot.shell) { out.push_str(BEFORE_ZSH) }
+    out.push_str("\\builtin eval -- {quoted_word(command)} </dev/null 2>&9 9>&-\n")
+    out
+}
+
+test "the shell gets the flags of the engine" {
+    expect plain_command("/bin/bash", false, false, "ls").join(" ") == "/bin/bash --login -O expand_aliases -c ls"
+    expect plain_command("/bin/bash", true, false, "ls").join(" ") == "/bin/bash --noprofile --norc -c ls"
+    expect plain_command("/bin/bash", false, true, "ls").join(" ") == "/bin/bash --login -i -c . 'ls'"
+    let zsh = plain_command("/bin/zsh", false, false, "ls").join(" ")
+    expect zsh.starts_with("/bin/zsh -l -i -c (( $\{+functions[builtin]\} ))") && zsh.ends_with("unsetopt equals; \\builtin trap - TERM; ls")
+}
+
+test "a payload is read and output of startup files is ignored" {
+    let bytes = "welcome\nFXSNAP:other:ENV\x00FXSNAP:ab:ENV\x00PATH=/x\x00PWD=/y\x00M=a\nb\x00FXSNAP:ab:NAMES\x00ll\x00FXSNAP:ab:REPLAY\x00alias ll='ls -l'\n\x00FXSNAP:ab:END\x00"
+    let (variables, replay) = read_payload(bytes.bytes(), "ab") else { panic("not read") }
+    expect variables.len == 2 && variables[0].1 == "/x" && variables[1].1 == "a\nb"
+    expect replay == "alias ll='ls -l'\n"
+    expect read_payload(bytes.bytes(), "cd") is None
+}
+
+test "a command gets the engine's own variables and no bridge or parent" {
+    use std.os.FakeEnv
+    provide Env = FakeEnv { entries: [("PATH", "/bin"), ("VOUY_PARENT_PID", "7"), ("VOUY_MCP_CALL_TOKEN", "secret"), ("VOUY_AGENT", "x")] }
+    let all = command_environment("s1")
+    expect !all.iter().any(|v| v.0 == "VOUY_PARENT_PID" || v.0 == "VOUY_MCP_CALL_TOKEN" || v.0 == "VOUY_AGENT")
+    expect all.iter().any(|v| v.0 == "AI_AGENT" && v.1 == "vouy")
+    expect all.iter().any(|v| v.0 == "VOUY_SESSION_ID" && v.1 == "s1")
+    expect all.iter().any(|v| v.0 == "PATH")
+}
+
+test "bash gives its state" {
+    let taken = try capture("/bin/bash", "00ff")
+    expect taken is Ok(_)
+    if taken is Ok(state) {
+        expect state.environment.iter().any(|v| v.0 == "PATH")
+        let script = snapshot_script(state, "echo 'a b'")
+        expect script.ends_with("eval -- 'echo '\"'\"'a b'\"'\"'' </dev/null 2>&9 9>&-\n")
+    }
+}

@@ -1,0 +1,450 @@
+pub const MOST_HEADER_BYTES: usize = 65536
+pub const MOST_NAME_BYTES: usize = 256
+
+@derive(Clone, Debug, Eq)
+pub enum MetadataFault {
+    HeaderTooLong
+    MissingEnd
+    MissingName
+    DuplicateKey
+    BadName
+    NameTooLong
+    BadQuote
+    BadMultiline
+    NotUtf8
+    ControlByte
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Metadata {
+    pub name: String
+    pub description: String
+}
+
+struct Line {
+    start: usize
+    bytes: [u8]
+    next: usize
+}
+
+struct Fault {
+    first: Option<MetadataFault> = None
+}
+
+impl Fault {
+    fn note(mut self, cause: MetadataFault) {
+        if self.first is None { self.first = Some(cause) }
+    }
+    fn check(mut self, text: [u8]) {
+        if text_fault(text) is Some(cause) { self.note(cause) }
+    }
+}
+
+struct Described {
+    value: Vec<u8>
+    next: usize
+}
+
+fn is_blank(b: u8) -> bool { b == b' ' || b == b'\t' }
+
+fn trimmed_end(bytes: [u8]) -> [u8] {
+    var end = bytes.len
+    while end > 0 && is_blank(bytes[end - 1]) { end -= 1 }
+    bytes[..end]
+}
+
+fn trimmed(bytes: [u8]) -> [u8] {
+    let text = trimmed_end(bytes)
+    var start = 0usize
+    while start < text.len && is_blank(text[start]) { start += 1 }
+    text[start..]
+}
+
+fn text_fault(text: [u8]) -> Option<MetadataFault> {
+    if str.from_utf8(text) is None { return Some(NotUtf8) }
+    for b in text { if b < 0x20 || b == 0x7f { return Some(ControlByte) } }
+    None
+}
+
+pub fn name_fault(name: [u8]) -> Option<MetadataFault> {
+    if name.is_empty() { return Some(MissingName) }
+    if name.len > MOST_NAME_BYTES { return Some(NameTooLong) }
+    if text_fault(name) is Some(cause) { return Some(cause) }
+    if name == b"." || name == b".." || name.contains(b'/') || name.contains(b'\\') { return Some(BadName) }
+    None
+}
+
+pub fn header_start(content: [u8]) -> Option<usize> {
+    if content.starts_with(b"---\r\n") { return Some(5) }
+    if content.starts_with(b"---\n") { return Some(4) }
+    if content == b"---" { return Some(3) }
+    None
+}
+
+fn line_at(header: [u8], start: usize) -> Option<Line> {
+    if start >= header.len { return None }
+    let rest = header[start..]
+    let newline = rest.find(b'\n')
+    let end = newline.or(rest.len)
+    var bytes = rest[..end]
+    if bytes.len > 0 && bytes[bytes.len - 1] == b'\r' { bytes = bytes[..bytes.len - 1] }
+    Some(Line { start, bytes, next: start + end + (if newline is Some(_) { 1usize } else { 0usize }) })
+}
+
+pub fn header_end(content: [u8], start: usize) -> Option<(usize, usize)> {
+    var at = start
+    while at <= content.len {
+        let rest = content[at..]
+        let newline = rest.find(b'\n')
+        let end = newline.or(rest.len)
+        let raw = rest[..end]
+        let closes = raw == b"---" || (newline is Some(_) && raw == b"---\r")
+        if closes { return Some((at, if newline is Some(_) { at + end + 1 } else { at + end })) }
+        if newline is None { return None }
+        at += end + 1
+    }
+    None
+}
+
+pub fn body_of(content: [u8]) -> [u8] {
+    let start = header_start(content) else { return content }
+    let (_, from) = header_end(content, start) else { return content }
+    var at = from
+    while at < content.len && (content[at] == b'\r' || content[at] == b'\n') { at += 1 }
+    content[at..]
+}
+
+fn leading_spaces(line: [u8]) -> usize {
+    var count = 0usize
+    while count < line.len && line[count] == b' ' { count += 1 }
+    count
+}
+
+fn single_value(value: [u8], mut fault: Fault) -> [u8] from value {
+    if value.is_empty() { return value }
+    let (first, last) = (value[0], value[value.len - 1])
+    if first == b'|' || first == b'>' {
+        fault.note(BadMultiline)
+        return value
+    }
+    let quoted = first == b'\'' || first == b'"' || last == b'\'' || last == b'"'
+    if !quoted { return value }
+    if value.len >= 2 && first == last { return value[1..value.len - 1] }
+    fault.note(BadQuote)
+    value
+}
+
+@derive(Clone, Eq)
+enum Style { Folded, FoldedStrip, Literal }
+
+fn style_of(value: [u8]) -> Option<Style> {
+    if value == b">" { return Some(Folded) }
+    if value == b">-" { return Some(FoldedStrip) }
+    if value == b"|" { return Some(Literal) }
+    None
+}
+
+fn read_block(header: [u8], start: usize, style: Style, mut fault: Fault) -> Described
+    needs Alloc
+{
+    var base: Option<usize> = None
+    var readable = true
+    var at = start
+    var end = header.len
+    while line_at(header, at) is Some(line) {
+        at = line.next
+        if trimmed(line.bytes).is_empty() { continue }
+        let indent = leading_spaces(line.bytes)
+        if indent == 0 && line.bytes[0] != b'\t' {
+            end = line.start
+            at = line.start
+            break
+        }
+        if indent == 0 || line.bytes[indent] == b'\t' || indent < base.or(indent) {
+            fault.note(BadMultiline)
+            readable = false
+            continue
+        }
+        let from = base.or(indent)
+        base = Some(from)
+        fault.check(line.bytes[from..])
+    }
+    let value: Vec<u8> = if readable { decode_block(header[start..end], base.or(0), style) } else { [] }
+    Described { move value, next: at }
+}
+
+fn decode_block(raw: [u8], base: usize, style: Style) -> Vec<u8>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    var last = 0usize
+    var at = 0usize
+    while line_at(raw, at) is Some(line) {
+        at = line.next
+        if !trimmed(line.bytes).is_empty() { last = line.next }
+    }
+    if last == 0 { return out }
+    var before = false
+    var first = true
+    at = 0
+    while at < last {
+        let line = line_at(raw, at) else { break }
+        at = line.next
+        let filled = !trimmed(line.bytes).is_empty()
+        if !first { out.push(if style != Literal && before && filled { b' ' } else { b'\n' }) }
+        if filled { out.extend(line.bytes[base..]) }
+        before = filled
+        first = false
+    }
+    if style != FoldedStrip { out.push(b'\n') }
+    out
+}
+
+fn without_comment(value: [u8]) -> [u8] {
+    for i in 0..value.len {
+        if value[i] == b'#' && (i == 0 || is_blank(value[i - 1])) { return trimmed_end(value[..i]) }
+    }
+    value
+}
+
+struct PlainState {
+    filled: bool = false
+    ended: bool = false
+}
+
+fn check_plain(value: [u8], mut state: PlainState, mut fault: Fault) {
+    let content = without_comment(value)
+    fault.check(content)
+    if content.len != value.len && (state.filled || content.len > 0) { state.ended = true }
+    if content.is_empty() { return }
+    if !state.filled {
+        let sign = content[0]
+        let alone = content.len == 1 || is_blank(content[1])
+        let marks = "[]\{\} ,&*!|>'\"%@`".bytes()
+        if marks.contains(sign) || ((sign == b'-' || sign == b'?' || sign == b':') && alone) { fault.note(BadMultiline) }
+    }
+    state.filled = true
+    for i in 0..content.len {
+        if content[i] == b':' && (i + 1 == content.len || is_blank(content[i + 1])) { fault.note(BadMultiline) }
+    }
+}
+
+fn read_plain(header: [u8], first: Line, initial: [u8], mut fault: Fault) -> Option<Described>
+    needs Alloc
+{
+    var at = first.next
+    var continued = false
+    while line_at(header, at) is Some(line) {
+        at = line.next
+        if trimmed(line.bytes).is_empty() { continue }
+        let indent = leading_spaces(line.bytes)
+        if line.bytes[indent] == b'#' { continue }
+        if indent == 0 { return None }
+        continued = true
+        break
+    }
+    if !continued { return None }
+    var state = PlainState {}
+    check_plain(initial, mut state, mut fault)
+    at = first.next
+    while line_at(header, at) is Some(line) {
+        if trimmed(line.bytes).is_empty() {
+            at = line.next
+            continue
+        }
+        let indent = leading_spaces(line.bytes)
+        if line.bytes[indent] == b'#' {
+            at = line.next
+            check_plain(line.bytes[indent..], mut state, mut fault)
+            continue
+        }
+        if indent == 0 {
+            if line.bytes[0] != b'\t' {
+                if !line.bytes.contains(b':') { fault.note(BadMultiline) }
+                break
+            }
+            fault.note(BadMultiline)
+            at = line.next
+            continue
+        }
+        at = line.next
+        let value = trimmed(line.bytes[indent..])
+        if state.ended && value.len > 0 && value[0] != b'#' { fault.note(BadMultiline) }
+        check_plain(value, mut state, mut fault)
+    }
+    Some(Described { value: decode_plain(header[first.next..at], initial), next: at })
+}
+
+fn add_plain(text: [u8], mut out: Vec<u8>, mut blanks: usize)
+    needs Alloc
+{
+    let value = trimmed(text)
+    let content = without_comment(value)
+    if content.is_empty() {
+        if out.len > 0 && value.is_empty() { blanks += 1 }
+        return
+    }
+    if out.len > 0 {
+        if blanks == 0 { out.push(b' ') }
+        for _ in 0..blanks { out.push(b'\n') }
+    }
+    out.extend(content)
+    blanks = 0
+}
+
+fn decode_plain(raw: [u8], initial: [u8]) -> Vec<u8>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    var blanks = 0usize
+    add_plain(initial, mut out, mut blanks)
+    var at = 0usize
+    while line_at(raw, at) is Some(line) {
+        at = line.next
+        add_plain(line.bytes, mut out, mut blanks)
+    }
+    out
+}
+
+pub fn read_metadata(content: [u8], fallback: str) -> Metadata
+    needs Alloc
+    fails MetadataFault
+{
+    let start = header_start(content) else {
+        if name_fault(fallback.bytes()) is Some(cause) { fail cause }
+        return Metadata { name: fallback.to_string(), description: "" }
+    }
+    let seen = content[..content.len.min(MOST_HEADER_BYTES + 1)]
+    let (end, body) = header_end(seen, start) else {
+        if content.len > MOST_HEADER_BYTES { fail HeaderTooLong }
+        fail MissingEnd
+    }
+    if body > MOST_HEADER_BYTES { fail HeaderTooLong }
+    let header = content[start..end]
+    var fault = Fault {}
+    var name: Option<Vec<u8>> = None
+    var description: Vec<u8> = []
+    var described = false
+    var after_key = false
+    var at = 0usize
+    while line_at(header, at) is Some(line) {
+        at = line.next
+        let text = trimmed(line.bytes)
+        if text.is_empty() || text[0] == b'#' { continue }
+        if is_blank(line.bytes[0]) {
+            if after_key { fault.note(BadMultiline) }
+            after_key = false
+            continue
+        }
+        after_key = false
+        let colon = text.find(b':') else { continue }
+        let key = trimmed(text[..colon])
+        let value = trimmed(text[colon + 1..])
+        if key == b"name" {
+            after_key = true
+            if name is Some(_) { fault.note(DuplicateKey) }
+            name = Some(single_value(value, mut fault).to_vec())
+        } else if key == b"description" {
+            if described { fault.note(DuplicateKey) }
+            described = true
+            if style_of(value) is Some(style) {
+                let block = read_block(header, at, style, mut fault)
+                at = block.next
+                description = block.value.to_vec()
+            } else if read_plain(header, line, value, mut fault) is Some(plain) {
+                at = plain.next
+                description = plain.value.to_vec()
+            } else {
+                after_key = true
+                let one = single_value(value, mut fault)
+                fault.check(one)
+                description = one.to_vec()
+            }
+        }
+    }
+    let found = name.or([])
+    if name_fault(found) is Some(cause) { fault.note(cause) }
+    if fault.first is Some(cause) { fail cause.clone() }
+    Metadata { name: String.from_utf8_lossy(found.clone()), description: String.from_utf8_lossy(description.clone()) }
+}
+
+fn described_as(content: str) -> String
+    needs Alloc
+    fails MetadataFault
+{
+    let found = read_metadata(content.bytes(), "fallback")?
+    found.description.clone()
+}
+
+fn fault_of(content: [u8]) -> Option<MetadataFault>
+    needs Alloc
+{
+    match try read_metadata(content, "fallback") {
+        Ok(_) => None
+        Err(cause) => Some(cause.clone())
+    }
+}
+
+test "the header gives the name, the description and the body" {
+    let content = "---\nname: my-skill\ndescription: Helps with testing\n---\n\n# My Skill\n\nDo the thing."
+    let found = read_metadata(content.bytes(), "folder")?
+    expect found.name == "my-skill"
+    expect found.description == "Helps with testing"
+    expect body_of(content.bytes()) == b"# My Skill\n\nDo the thing."
+}
+
+test "description blocks keep folded, literal and last newline meaning" {
+    expect described_as("---\nname: a\ndescription: >\n  Fold this\n  onto one line.\n\n  Keep this paragraph.\n---\nBody")? == "Fold this onto one line.\n\nKeep this paragraph.\n"
+    expect described_as("---\nname: a\ndescription: >-\n  Fold without\n  a trailing newline.\n---\nBody")? == "Fold without a trailing newline."
+    expect described_as("---\nname: a\ndescription: |\n  Keep this\n  on two lines.\n---\nBody")? == "Keep this\non two lines.\n"
+    expect described_as("---\r\nname: a\r\ndescription: |\r\n  first\r\n  second\r\n---\r\nBody")? == "first\nsecond\n"
+    expect described_as("---\nname: a\ndescription: >\n\n---\nBody")? == ""
+    expect described_as("---\ndescription: >-\n  first\n    extra indent\nname: after-block\n---\nBody")? == "first   extra indent"
+}
+
+test "malformed headers are refused with their first cause" {
+    expect fault_of(b"---\nname: a\ndescription: >+\n  value\n---\n") == Some(BadMultiline)
+    expect fault_of(b"---\nname: >\n  block names stay invalid\n---\n") == Some(BadMultiline)
+    expect fault_of(b"---\nname: a\ndescription: >\n\tvalue\n---\n") == Some(BadMultiline)
+    expect fault_of(b"---\nname: a\ndescription: >\n   first\n  smaller indent\n---\n") == Some(BadMultiline)
+    expect fault_of(b"---\nname: a\ndescription: >\n  bad\xff\n---\n") == Some(NotUtf8)
+    expect fault_of(b"---\nname: a\ndescription: >\n  bad\x01\n---\n") == Some(ControlByte)
+    expect fault_of(b"---\nname: first\nname: second\n---\nbody") == Some(DuplicateKey)
+    expect fault_of(b"---\ndescription: x\n---\n") == Some(MissingName)
+    expect fault_of(b"---\nname: a\n") == Some(MissingEnd)
+    expect fault_of(b"---\nname: 'a\n---\n") == Some(BadQuote)
+    expect fault_of(b"---\nname: ../a\n---\n") == Some(BadName)
+}
+
+test "a plain description may go on over more lines" {
+    expect described_as("---\nname: a\ndescription: Use this\n  for reviews.\n\n  And more # note\nother: x\n---\n")? == "Use this for reviews.\nAnd more"
+    expect fault_of(b"---\nname: a\ndescription: one\n  key: value\n---\n") == Some(BadMultiline)
+    expect described_as("---\nname: a\nmetadata:\n  name: inner\n  description: inner\ndescription: outer\n---\n")? == "outer"
+}
+
+test "limits hold at the exact byte" {
+    let name = "n".repeat(MOST_NAME_BYTES)
+    expect fault_of("---\nname: {name}\n---\n".bytes()) is None
+    expect fault_of("---\nname: {name}n\n---\n".bytes()) == Some(NameTooLong)
+    let (before, after) = ("---\nname: valid\ndescription: ", "\n---\n")
+    let text = "d".repeat(MOST_HEADER_BYTES - before.len - after.len)
+    expect fault_of("{before}{text}{after}".bytes()) is None
+    expect fault_of("{before}{text}d{after}".bytes()) == Some(HeaderTooLong)
+    expect fault_of("{before}{text}more text\n".bytes()) == Some(HeaderTooLong)
+}
+
+test "a file without a header takes the name of its folder" {
+    expect read_metadata(b"# Legacy\n", "legacy")? == Metadata { name: "legacy", description: "" }
+    expect (try read_metadata(b"# Legacy\n", "../unsafe")) is Err(BadName)
+    expect read_metadata(b"---\nname: eof-close\n---", "x")?.name == "eof-close"
+    expect read_metadata(b"---\r\nname: \"windows\"\r\ndescription: 'quoted'\r\n---\r\nBody", "x")?.description == "quoted"
+}
+
+test "no input stops the reader"(content: [u8]) {
+    let _ = fault_of(content)
+    var with = b"---\n".to_vec()
+    with.extend(content)
+    with.extend(b"\n---\n")
+    let _ = fault_of(with)
+    let _ = body_of(content)
+}

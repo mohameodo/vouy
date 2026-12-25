@@ -1,0 +1,587 @@
+use auth.browser.{read_line_from, show_page}
+use auth.encoding.{form, is_loopback_url, pair}
+use auth.fault.AuthError
+use auth.revocations.{Lease, Source, Tokens, forget, keep, release}
+use auth.storage.{Hold, check_writable, delete_secret, open_folder, read_secret, take_hold, write_secret}
+use auth.subscription.{Freshness, SignedOut, full_text, now_ms, send_form}
+use auth.web.{Web, WebAnswer, WebRequest}
+use json.tree.{Tree, quoted, read_tree}
+use std.path.join
+use std.time.millis
+use auth.fake.{Asked, FakeWeb}
+
+const FILE: str = "auth.json"
+const LOCK: str = "auth.lock"
+const TEAM_FILE: str = "woozlit-team.json"
+const ISSUER: str = "https://vo.uy"
+const TEAMS_URL: str = "https://api.vo.uy/v2/teams"
+const CLIENT: str = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0"
+const SCOPES: str = "openid offline_access"
+const MOST_SESSION: usize = 65536
+const EARLY_MS: i64 = 60000
+const MOST_WAIT_MS: i64 = 3600000
+const MOST_PAGES: usize = 10
+
+@derive(Clone, Debug, Eq)
+pub struct Login {
+    pub issuer: String
+    pub client_id: String
+    pub access_token: String
+    pub refresh_token: String
+    pub expires_at_ms: i64
+    pub scope: String
+    pub token_type: String
+    pub team_slug: String = ""
+    pub team_id: String = ""
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Team {
+    pub id: String
+    pub slug: String
+    pub name: String
+    pub needs_sign_in: bool = false
+    pub needs_saml: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+struct Places {
+    issuer: String
+    device: String
+    token: String
+    revoke: String
+}
+
+fn is_team_name(text: str) -> bool {
+    if text.is_empty() || text.len > 128 { return false }
+    for b in text.bytes() { if !(b.is_alnum() || b == b'-' || b == b'_') { return false } }
+    true
+}
+
+fn is_test_issuer(url: str) -> bool {
+    let rest = url.strip_prefix("http://") else { return false }
+    url != ISSUER && is_loopback_url(url) && !rest.contains("/")
+}
+
+fn issuer() -> String
+    needs Env, Alloc
+    fails AuthError
+{
+    let given = Env.get("VOUY_TEST_OAUTH_ISSUER_URL") else { return ISSUER.to_string() }
+    var end = given.len
+    while end > 0 && given.bytes()[end - 1] == b'/' { end -= 1 }
+    if !is_test_issuer(given[..end]) { fail BadTestEndpoint }
+    given[..end].to_string()
+}
+
+fn check_place(issuer: str, url: str)
+    fails AuthError
+{
+    if is_test_issuer(issuer) && !is_loopback_url(url) { fail BadTestEndpoint }
+}
+
+fn read_login(text: str) -> Option<Login>
+    needs Alloc
+{
+    let tree = read_tree(text) else { return None }
+    if tree.whole_at("version") != Some(1) { return None }
+    let from = full_text(tree, "issuer")?
+    if from != ISSUER && !is_test_issuer(from) { return None }
+    var login = Login {
+        issuer: move from, client_id: full_text(tree, "client_id")?, access_token: full_text(tree, "access_token")?, refresh_token: full_text(tree, "refresh_token")?,
+        expires_at_ms: tree.whole_at("expires_at_ms")?, scope: full_text(tree, "scope")?, token_type: full_text(tree, "token_type")?
+    }
+    if tree.get("team_slug") is Some(value) { login.team_slug = value.text()?.to_string() }
+    if tree.get("team_id") is Some(value) { login.team_id = value.text()?.to_string() }
+    Some(move login)
+}
+
+impl Login {
+    fn is_expired(self, now: i64) -> bool { (self.expires_at_ms -| EARLY_MS).max(0) <= now }
+    fn text(self) -> String
+        needs Alloc
+    {
+        var out: String = "\{\"version\":1,\"issuer\":{quoted(self.issuer)},\"client_id\":{quoted(self.client_id)},\"access_token\":{quoted(self.access_token)}"
+        out.push_str(",\"refresh_token\":{quoted(self.refresh_token)},\"expires_at_ms\":{self.expires_at_ms},\"scope\":{quoted(self.scope)},\"token_type\":{quoted(self.token_type)}")
+        if !self.team_slug.is_empty() { out.push_str(",\"team_slug\":{quoted(self.team_slug)}") }
+        if !self.team_id.is_empty() { out.push_str(",\"team_id\":{quoted(self.team_id)}") }
+        out.push_str("\}\n")
+        out
+    }
+}
+
+pub fn load_login(folder: str) -> Option<Login>
+    needs Fs, Alloc
+    fails AuthError
+{
+    let text = read_secret(folder, FILE, MOST_SESSION)? else { return None }
+    let login = read_login(text) else { fail SessionDamaged }
+    Some(move login)
+}
+
+pub fn save_login(folder: str, login: Login)
+    needs Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    open_folder(folder, true)?
+    let hold = take_hold(folder, LOCK)?
+    defer hold.release()
+    write_secret(folder, FILE, login.text())?
+}
+
+fn get(url: str, token: str, limit: usize) -> WebAnswer
+    needs Web, Alloc
+    fails AuthError
+{
+    var request = WebRequest { method: "GET", url: url.to_string(), limit }
+    if !token.is_empty() { request.headers.push(pair("Authorization", "Bearer {token}")) }
+    Web.send(request)?
+}
+
+fn discover(issuer: str) -> Places
+    needs Web, Alloc
+    fails AuthError
+{
+    let answer = get("{issuer}/.well-known/openid-configuration", "", 1048576)?
+    if answer.status != 200 { fail Refused }
+    let tree = read_tree(answer.body) else { fail BadAnswer }
+    let named = full_text(tree, "issuer") else { fail BadAnswer }
+    if named != issuer { fail BadAnswer }
+    let device = full_text(tree, "device_authorization_endpoint") else { fail BadAnswer }
+    let token = full_text(tree, "token_endpoint") else { fail BadAnswer }
+    Places { issuer: move named, device: move device, token: move token, revoke: full_text(tree, "revocation_endpoint") else { "" } }
+}
+
+fn error_of(answer: WebAnswer) -> String
+    needs Alloc
+{
+    if answer.status < 400 || answer.status > 499 || answer.status == 429 { return "" }
+    let tree = read_tree(answer.body) else { return "" }
+    (tree.text_at("error") else { "" }).to_string()
+}
+
+fn fault_named(name: str) -> AuthError {
+    match name {
+        "access_denied" => Denied
+        "expired_token" => TimedOut
+        "invalid_client" => ClientRejected
+        "invalid_grant" => SignInAgain
+        _ => Refused
+    }
+}
+
+struct Device {
+    code: String
+    shown_code: String
+    page: String
+    ends_ms: i64
+    every_ms: i64
+}
+
+fn after_seconds(seconds: i64) -> Option<i64>
+    needs Clock
+{
+    let now = now_ms()
+    if seconds <= 0 || seconds > (i64.MAX - now) / 1000 { None } else { Some(now + seconds * 1000) }
+}
+
+fn ask_device(url: str, client_id: str) -> Device
+    needs Web, Clock, Alloc
+    fails AuthError
+{
+    let answer = send_form(url, form([pair("client_id", client_id), pair("scope", SCOPES)]))?
+    if answer.status != 200 { fail fault_named(error_of(answer)) }
+    let tree = read_tree(answer.body) else { fail BadAnswer }
+    let lasts = tree.whole_at("expires_in") else { fail BadAnswer }
+    let every = tree.whole_at("interval") else { 5 }
+    let code = full_text(tree, "device_code") else { fail BadAnswer }
+    let shown_code = full_text(tree, "user_code") else { fail BadAnswer }
+    let plain = full_text(tree, "verification_uri") else { fail BadAnswer }
+    let ends_ms = after_seconds(lasts) else { fail BadAnswer }
+    if every > MOST_WAIT_MS / 1000 { fail BadAnswer }
+    Device { code: move code, shown_code: move shown_code, page: full_text(tree, "verification_uri_complete") else { plain }, ends_ms, every_ms: every.max(1) * 1000 }
+}
+
+struct Tokenset {
+    access_token: String
+    refresh_token: String
+    expires_at_ms: i64
+    scope: String
+    token_type: String
+}
+
+fn read_tokens(text: str) -> Option<Tokenset>
+    needs Clock, Alloc
+{
+    let tree = read_tree(text) else { return None }
+    let token_type = full_text(tree, "token_type")?
+    if !token_type.eq_ignore_case("Bearer") { return None }
+    Some(Tokenset {
+        access_token: full_text(tree, "access_token")?, refresh_token: full_text(tree, "refresh_token")?, expires_at_ms: after_seconds(tree.whole_at("expires_in")?)?,
+        scope: (tree.text_at("scope") else { "" }).to_string(), token_type: move token_type
+    })
+}
+
+fn wait_for_tokens(url: str, client_id: str, device: Device, can_open: bool) -> Tokenset
+    needs Web, Env, Io, Fs, Proc, Clock, Alloc
+    fails AuthError
+{
+    let body = form([pair("client_id", client_id), pair("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), pair("device_code", device.code)])
+    var every = device.every_ms
+    var opened = !can_open
+    loop {
+        if now_ms() >= device.ends_ms { fail TimedOut }
+        let answer = send_form(url, body)?
+        if answer.status == 200 { return read_tokens(answer.body) else { fail BadAnswer } }
+        match error_of(answer) {
+            "authorization_pending" => {}
+            "slow_down" => {
+                every += 5000
+                if every > MOST_WAIT_MS { fail BadAnswer }
+            }
+            other => fail fault_named(other)
+        }
+        if opened {
+            Io.sleep(millis(every)) catch { _ => fail Stopped }
+        } else {
+            let pressed = Io.within(millis(every)) || { press_enter() } catch { _ => fail Stopped }
+            if pressed == Some(true) { opened = true; show_page(device.page) }
+        }
+    }
+}
+
+fn press_enter() -> bool
+    needs Fs, Alloc
+{
+    let input = Fs.open("/dev/stdin") else { return false }
+    defer Fs.close(move input)
+    try read_line_from(input, 4096) is Ok(Some(_))
+}
+
+fn read_teams(text: str, mut teams: Vec<Team>) -> Option<Option<i64>>
+    needs Alloc
+{
+    let tree = read_tree(text) else { return None }
+    let list = tree.get("teams")?
+    if !list.is_list() { return None }
+    for entry in list.items() {
+        let id = entry.text_at("id") else { continue }
+        let slug = entry.text_at("slug") else { continue }
+        if !is_team_name(id) || !is_team_name(slug) { continue }
+        let name = entry.text_at("name") else { slug }
+        let shown = if name.is_empty() || !is_plain(name) { slug } else { name }
+        let is_limited = entry.truth_at("limited") == Some(true)
+        let saml = entry.get("saml") is Some(value) && value.truth_at("enforced") == Some(true)
+        teams.push(Team { id: id.to_string(), slug: slug.to_string(), name: shown.to_string(), needs_sign_in: is_limited, needs_saml: saml })
+    }
+    let next = tree.get("pagination") else { return Some(None) }
+    let cursor = next.whole_at("next") else { return Some(None) }
+    Some(if cursor > 0 { Some(cursor) } else { None })
+}
+
+fn is_plain(text: str) -> bool {
+    for b in text.bytes() { if b < 0x20 || b == 0x7f { return false } }
+    !text.contains("\u{9b}")
+}
+
+fn load_teams(issuer: str, token: str) -> Vec<Team>
+    needs Web, Alloc
+    fails AuthError
+{
+    let base: String = if is_test_issuer(issuer) { "{issuer}/v2/teams" } else { TEAMS_URL.to_string() }
+    var teams: Vec<Team> = []
+    var until: Option<i64> = None
+    for _ in 0..MOST_PAGES {
+        let url: String = if until is Some(cursor) { "{base}?until={cursor}" } else { base.clone() }
+        let answer = get(url, token, 8388608) catch {
+            Stopped => fail Stopped
+            _ => fail TeamsUnavailable
+        }
+        if answer.status != 200 { fail TeamsUnavailable }
+        let next = read_teams(answer.body, mut teams) else { fail TeamsUnavailable }
+        let cursor = next else { break }
+        if until is Some(before) && cursor >= before { break }
+        until = Some(cursor)
+    }
+    teams
+}
+
+fn first_choice(teams: [Team], known: Option<usize>) -> usize {
+    if known is Some(at) && !teams[at].needs_sign_in { return at }
+    for (i, team) in teams.iter().enumerate() { if !team.needs_sign_in { return i } }
+    known else { 0 }
+}
+
+fn known_team(folder: str, teams: [Team]) -> Option<usize>
+    needs Fs, Alloc
+{
+    var id: String = ""
+    var slug: String = ""
+    if try load_login(folder) is Ok(Some(login)) {
+        id = login.team_id.clone()
+        slug = login.team_slug.clone()
+    }
+    if id.is_empty() && slug.is_empty() {
+        let text = read_secret(folder, TEAM_FILE, 1024) else { return None }
+        let tree = read_tree(text?) else { return None }
+        id = full_text(tree, "team_id") else { "" }
+        slug = full_text(tree, "team_slug") else { "" }
+    }
+    for (i, team) in teams.iter().enumerate() { if !id.is_empty() && team.id == id { return Some(i) } }
+    for (i, team) in teams.iter().enumerate() { if !slug.is_empty() && team.slug == slug { return Some(i) } }
+    None
+}
+
+fn choose_team(folder: str, teams: [Team]) -> Option<usize>
+    needs Fs, Out, Alloc
+    fails AuthError
+{
+    if teams.is_empty() { return None }
+    if teams.len == 1 { return Some(0) }
+    let usual = first_choice(teams, known_team(folder, teams))
+    var list: String = "\nSelect a Woozlit team for AI Gateway:\nModel requests will use the selected team; Gateway access may still require billing or API setup.\n\n"
+    for (i, team) in teams.iter().enumerate() {
+        let mark = if !team.needs_sign_in { "" } else if team.needs_saml { " (needs SSO sign-in)" } else { " (needs sign-in)" }
+        let default = if i == usual { " (default)" } else { "" }
+        list.push_str("  {i + 1}. {team.name} ({team.slug}){mark}{default}\n")
+    }
+    Out.print(list)
+    let input = Fs.open("/dev/stdin") else { return Some(usual) }
+    defer Fs.close(move input)
+    var held: Vec<u8> = []
+    loop {
+        Out.print("Team [{usual + 1}]: ")
+        Out.flush()
+        while held.find(b'\n') is None {
+            let got = Fs.read_more(input, mut held) else { 0 }
+            if got == 0 { held.push(b'\n'); break }
+            if held.len > 65536 { fail CodeTooLong }
+        }
+        let end = held.find(b'\n') else { held.len }
+        let line = (str.from_utf8(held[..end]) else { "?" }).trim().to_string()
+        held.drain_front((end + 1).min(held.len))
+        if line.is_empty() { return Some(usual) }
+        if line.to_usize() is Some(number) && number >= 1 && number <= teams.len { return Some(number - 1) }
+        Out.print("Enter a team number from the list.\n")
+    }
+}
+
+pub fn sign_in_woozlit(folder: str)
+    needs Web, Env, Fs, Io, Clock, Proc, Out, Alloc
+    fails AuthError
+{
+    open_folder(folder, true)?
+    check_writable(folder, FILE)?
+    let from = issuer()?
+    let places = discover(from)?
+    check_place(from, places.device)?
+    check_place(from, places.token)?
+    var client_id: String = (Env.get("VOUY_OAUTH_CLIENT_ID") else { "" }).to_string()
+    if client_id.trim().is_empty() { client_id = CLIENT.to_string() }
+    let device = ask_device(places.device, client_id) catch {
+        ClientRejected => {
+            if client_id == CLIENT { fail ClientRejected }
+            client_id = CLIENT.to_string()
+            ask_device(places.device, client_id)?
+        }
+        e => fail e
+    }
+    let can_open = Env.get("VOUY_NO_OPEN_BROWSER") is None && Proc.on_terminal(0)
+    let waiting = if can_open { "Waiting for authentication. press enter to open this in your browser, or use the URL manually." } else { "Waiting for authentication..." }
+    Out.print("Open {device.page}\nCode: {device.shown_code}\n\n{waiting}\n")
+    Out.flush()
+    let tokens = wait_for_tokens(places.token, client_id, device, can_open)?
+    finish(folder, places.issuer, client_id, tokens) catch {
+        why => {
+            let kept = Tokens { refresh_token: tokens.refresh_token.clone(), access_token: tokens.access_token.clone(), issuer: places.issuer.clone(), client_id: client_id.clone() }
+            if keep(folder, Woozlit, kept) is Some(lease) { release(folder, Woozlit, tokens.refresh_token, lease) }
+            fail why
+        }
+    }
+}
+
+fn finish(folder: str, issuer: str, client_id: str, tokens: Tokenset)
+    needs Web, Fs, Io, Clock, Out, Alloc
+    fails AuthError
+{
+    let teams = load_teams(issuer, tokens.access_token)?
+    var login = Login {
+        issuer: issuer.to_string(), client_id: client_id.to_string(), access_token: tokens.access_token.clone(), refresh_token: tokens.refresh_token.clone(),
+        expires_at_ms: tokens.expires_at_ms, scope: tokens.scope.clone(), token_type: tokens.token_type.clone()
+    }
+    if choose_team(folder, teams)? is Some(at) {
+        login.team_id = teams[at].id.clone()
+        login.team_slug = teams[at].slug.clone()
+    }
+    save_login(folder, login)?
+}
+
+fn retire(folder: str, login: Login)
+    needs Fs, Alloc
+    fails AuthError
+{
+    var parts: Vec<String> = []
+    if is_team_name(login.team_id) { parts.push("\"team_id\":{quoted(login.team_id)}") }
+    if is_team_name(login.team_slug) { parts.push("\"team_slug\":{quoted(login.team_slug)}") }
+    if !parts.is_empty() { let _ = try write_secret(folder, TEAM_FILE, "\{{parts.join(",")}\}\n") }
+    let gone = delete_secret(folder, FILE) catch { _ => fail SaveUncertain }
+    if gone is NotDurable { fail SaveUncertain }
+}
+
+fn rotate(folder: str, hold: Hold, old: Login) -> Login
+    needs Web, Fs, Clock, Alloc
+    fails AuthError
+{
+    check_writable(folder, FILE)?
+    hold.restamp()
+    let places = discover(old.issuer)?
+    check_place(old.issuer, places.token)?
+    hold.restamp()
+    let answer = send_form(places.token, form([pair("client_id", old.client_id), pair("grant_type", "refresh_token"), pair("refresh_token", old.refresh_token)]))?
+    if answer.status != 200 {
+        if fault_named(error_of(answer)) == Refused { fail NotAnswered }
+        retire(folder, old)?
+        fail SignInAgain
+    }
+    let tokens = read_tokens(answer.body) else { retire(folder, old)?; fail SignInAgain }
+    var fresh = old.clone()
+    fresh.access_token = tokens.access_token.clone()
+    fresh.refresh_token = tokens.refresh_token.clone()
+    fresh.expires_at_ms = tokens.expires_at_ms
+    fresh.scope = tokens.scope.clone()
+    fresh.token_type = tokens.token_type.clone()
+    write_secret(folder, FILE, fresh.text()) catch {
+        _ => { let _ = try retire(folder, old); fail SaveUncertain }
+    }
+    fresh
+}
+
+pub fn open_login(folder: str, how: Freshness) -> Option<Login>
+    needs Web, Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    if how is Stored { return load_login(folder)? }
+    if !open_folder(folder, false)? || !Fs.exists(join(folder, FILE)) { return None }
+    let hold = take_hold(folder, LOCK)?
+    defer hold.release()
+    let login = load_login(folder)? else { return None }
+    let is_old = login.is_expired(now_ms())
+    let should = match how {
+        Force => true
+        Rejected(token) => is_old || token == login.access_token
+        _ => is_old
+    }
+    if should { Some(rotate(folder, hold, login)?) } else { Some(move login) }
+}
+
+pub fn revoke_woozlit(tokens: Tokens)
+    needs Web, Alloc
+    fails AuthError
+{
+    if tokens.access_token.is_empty() || tokens.issuer.is_empty() || tokens.client_id.is_empty() { fail NotConfigured }
+    let places = discover(tokens.issuer)?
+    if places.revoke.is_empty() { fail NotConfigured }
+    check_place(tokens.issuer, places.revoke)?
+    let first = try send_form(places.revoke, form([pair("client_id", tokens.client_id), pair("token", tokens.refresh_token), pair("token_type_hint", "refresh_token")]))
+    let second = try send_form(places.revoke, form([pair("client_id", tokens.client_id), pair("token", tokens.access_token), pair("token_type_hint", "access_token")]))
+    for sent in [move first, move second] {
+        match sent {
+            Ok(answer) => if answer.status != 200 { fail Refused }
+            Err(why) => fail why
+        }
+    }
+}
+
+pub fn sign_out_woozlit(folder: str) -> SignedOut
+    needs Web, Fs, Io, Clock, Proc, Alloc
+    fails AuthError
+{
+    if !open_folder(folder, false)? { return SignedOut { was_there: false } }
+    var result = SignedOut { was_there: false }
+    var tokens = Tokens {}
+    var kept: Option<Lease> = None
+    {
+        let hold = take_hold(folder, LOCK)?
+        defer hold.release()
+        match try load_login(folder) {
+            Ok(Some(login)) => {
+                tokens = Tokens { refresh_token: login.refresh_token.clone(), access_token: login.access_token.clone(), issuer: login.issuer.clone(), client_id: login.client_id.clone() }
+                kept = keep(folder, Woozlit, tokens)
+            }
+            Ok(None) => {}
+            Err(SessionDamaged) => {}
+            Err(_) => result.unconfirmed = true
+        }
+        match try delete_secret(folder, FILE) {
+            Ok(Deleted) => result.was_there = true
+            Ok(Missing) => {}
+            Ok(NotDurable) => { result.was_there = true; result.is_durable = false }
+            Err(_) => result.is_durable = false
+        }
+        let _ = try Fs.remove(join(folder, TEAM_FILE))
+        if !result.was_there && kept.is_some() {
+            forget(folder, Woozlit, tokens.refresh_token)
+            kept = None
+        }
+    }
+    if tokens.refresh_token.is_empty() { return result }
+    match try revoke_woozlit(tokens) {
+        Ok(_) => if kept.is_some() { forget(folder, Woozlit, tokens.refresh_token) }
+        Err(why) => {
+            result.unconfirmed = true
+            if kept is Some(lease) {
+                result.will_retry = why != BadTestEndpoint && why != NotConfigured
+                if result.will_retry { release(folder, Woozlit, tokens.refresh_token, lease) } else { forget(folder, Woozlit, tokens.refresh_token) }
+            }
+        }
+    }
+    result
+}
+
+fn sample_login(refresh: str, ends: i64) -> Login
+    needs Alloc
+{
+    Login { issuer: "http://127.0.0.1:9", client_id: "cl", access_token: "at", refresh_token: refresh.to_string(), expires_at_ms: ends, scope: "openid", token_type: "Bearer", team_slug: "alpha", team_id: "team_1" }
+}
+
+const PLACES: str = r#"{"issuer":"http://127.0.0.1:9","device_authorization_endpoint":"http://127.0.0.1:9/device","token_endpoint":"http://127.0.0.1:9/token","revocation_endpoint":"http://127.0.0.1:9/revoke","introspection_endpoint":"http://127.0.0.1:9/intro"}"#
+
+test "a login is written and read back, and a damaged one is told" {
+    Fs.with_temporary_dir(|home| {
+        let folder = join(home, ".vouy")
+        expect load_login(folder)? is None
+        let login = sample_login("rt", 5)
+        save_login(folder, login)?
+        expect load_login(folder)? == Some(login.clone())
+        write_secret(folder, FILE, "\{\"version\":1\}")?
+        expect try load_login(folder) is Err(SessionDamaged)
+    })?
+}
+
+test "an old login is refreshed once and keeps its team" {
+    Fs.with_temporary_dir(|home| {
+        let folder = join(home, ".vouy")
+        save_login(folder, sample_login("rt", 5))?
+        var asked = Asked {}
+        provide Web = FakeWeb { answers: [WebAnswer { status: 200, body: PLACES.to_string() }, WebAnswer { status: 200, body: r#"{"access_token":"at2","refresh_token":"rt2","expires_in":3600,"token_type":"Bearer","scope":"openid"}"# }], asked: mut asked }
+        let fresh = open_login(folder, IfNeeded)?.unwrap()
+        expect fresh.access_token == "at2" && fresh.refresh_token == "rt2" && fresh.team_slug == "alpha" && fresh.team_id == "team_1"
+        expect open_login(folder, IfNeeded)? == Some(fresh.clone())
+        expect load_login(folder)? == Some(fresh.clone())
+        expect asked.count == 2 && asked.text().contains("grant_type=refresh_token") && asked.text().contains("refresh_token=rt")
+    })?
+}
+
+test "sign-out removes the file and sends both tokens" {
+    Fs.with_temporary_dir(|home| {
+        let folder = join(home, ".vouy")
+        save_login(folder, sample_login("rt", 5))?
+        var asked = Asked {}
+        provide Web = FakeWeb { answers: [WebAnswer { status: 200, body: PLACES.to_string() }, WebAnswer { status: 200 }, WebAnswer { status: 200 }], asked: mut asked }
+        let done = sign_out_woozlit(folder)?
+        expect done.was_there && !done.unconfirmed
+        expect !Fs.exists(join(folder, FILE))
+        expect !sign_out_woozlit(folder)?.was_there
+        expect asked.count == 3 && asked.text().contains("token=rt&") && asked.text().contains("token=at&")
+    })?
+}

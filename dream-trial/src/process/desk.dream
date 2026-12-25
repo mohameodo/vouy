@@ -1,0 +1,811 @@
+use acp.cell.Cell
+use process.group.{KILL, TERMINATE, family_of, file_of, group_lives, ignore_broken_pipes, number_of, signal_family, signal_group}
+use process.replay.{Spool, random_hex}
+use process.screen.Screen
+use process.startup.{
+    REPLAY_FAILED, Snapshot, capture, chosen_shell, command_environment, failure_notice, login_shell, plain_command, screen_script,
+    snapshot_command, snapshot_environment, snapshot_script, stamp_of, usable_shell
+}
+use std.checksum.to_base64
+use std.os.IoError
+use std.process.{Child, Ending, Environment}
+use std.rand.Rand
+use std.task.{Cancelled, Channel}
+use std.time.{Duration, Instant, millis, seconds}
+use std.users.Users
+
+pub const MOST_LIVE: usize = 64
+pub const MOST_ENDED: usize = 32
+const MOST_WAITING_BYTES: usize = 65536
+const STOP_GRACE: Duration = millis(700)
+const SCREEN_GRACE: Duration = seconds(2)
+const SETTLE_LIMIT: Duration = seconds(5)
+const DRAIN_LIMIT: Duration = seconds(1)
+const LEAVE_TIME: Duration = millis(40)
+const STEP: Duration = millis(15)
+const SAMPLE_EVERY: Duration = seconds(10)
+const GUARD: str = file_text! { "src/process/guard.txt" }
+
+@derive(Clone, Debug, Eq)
+pub enum Phase {
+    Running
+    Completed
+    Stopped
+    Lost
+    NotStarted
+}
+
+pub struct Order {
+    pub owner: str
+    pub command: str
+    pub folder: str
+    pub session_folder: str = ""
+    pub shell: str = ""
+    pub is_clean: bool = false
+    pub on_screen: bool = false
+    pub reload: bool = false
+    pub timeout: Option<u64> = None
+}
+
+pub enum Begun {
+    Started(u32)
+    Refused(str)
+}
+
+pub struct Seen {
+    pub id: String = ""
+    pub phase: Phase = Running
+    pub on_screen: bool = false
+    pub retained: bool = false
+    pub code: Option<i32> = None
+    pub signal: Option<i32> = None
+    pub truncated: bool = false
+    pub incomplete: bool = false
+    pub is_whole: bool = true
+    pub output: Vec<u8> = []
+    pub handle: String = ""
+    pub trouble: String = ""
+    pub ran: u64 = 0
+    pub quiet: u64 = 0
+    pub has_times: bool = false
+    pub uses_processor: bool = false
+    pub command: String = ""
+    pub folder: String = ""
+    pub total: u64 = 0
+}
+
+pub service Shells {
+    fn begin(order: Order) -> Begun
+    fn find(owner: str, id: str) -> Option<u32>
+    fn is_over(number: u32) -> bool
+    fn is_on_screen(number: u32) -> bool
+    fn quiet_time(number: u32) -> u64
+    fn take_fresh(number: u32, mut into: Vec<u8>)
+        needs Alloc
+    fn observe(number: u32) -> Seen
+        needs Alloc
+    fn take_notice() -> String
+        needs Alloc
+    fn write(number: u32, text: str)
+    fn stop(number: u32, force: bool)
+    fn abandon(number: u32)
+    fn close_owner(session: str)
+    fn login() -> String
+        needs Alloc
+    fn serve()
+        fails Cancelled
+}
+
+struct Entry {
+    number: u32
+    owner: String
+    id: String
+    command: String
+    folder: String
+    session_folder: String
+    shell: String
+    is_clean: bool
+    on_screen: bool
+    reload: bool
+    timeout: Option<u64>
+    phase: Phase = Running
+    started: Instant
+    printed: Instant
+    ended: Instant
+    ending: Option<Ending> = None
+    trouble: String = ""
+    handle: String = ""
+    waiting: Vec<u8> = []
+    gap: usize = 0
+    dropped: u64 = 0
+    total: u64 = 0
+    fresh: Vec<u8> = []
+    typed: Vec<u8> = []
+    screen: Option<Screen> = None
+    is_published: bool = false
+    was_cut: bool = false
+    wants_stop: bool = false
+    wants_kill: bool = false
+    is_forgotten: bool = false
+    is_incomplete: bool = false
+    uses_processor: bool = false
+}
+
+impl Entry {
+    fn is_over(self) -> bool { self.phase != Running }
+    fn keep_output(mut self, bytes: [u8])
+        needs Alloc
+    {
+        self.total += bytes.len as u64
+        if self.fresh.len + bytes.len <= MOST_WAITING_BYTES { self.fresh.extend(bytes) }
+        if self.dropped == 0 && self.waiting.len + bytes.len <= MOST_WAITING_BYTES {
+            self.waiting.extend(bytes)
+            return
+        }
+        self.was_cut = true
+        let half = MOST_WAITING_BYTES / 2
+        var rest = bytes
+        if self.dropped == 0 {
+            if self.waiting.len < half {
+                let count = min(half - self.waiting.len, rest.len)
+                self.waiting.extend(rest[..count])
+                rest = rest[count..]
+            }
+            self.gap = half
+        }
+        let tail = self.waiting.len -| self.gap
+        let room = MOST_WAITING_BYTES - self.gap
+        if rest.len >= room {
+            self.dropped += (tail + rest.len - room) as u64
+            self.waiting.truncate(self.gap)
+            self.waiting.extend(rest[rest.len - room..])
+        } else {
+            let excess = (tail + rest.len) -| room
+            if excess > 0 {
+                let _ = self.waiting.drain(self.gap, self.gap + excess)
+                self.dropped += excess as u64
+            }
+            self.waiting.extend(rest)
+        }
+    }
+    fn put_delta(self, mut into: Vec<u8>)
+        needs Alloc
+    {
+        if self.dropped == 0 {
+            into.extend(self.waiting)
+        } else {
+            let head = self.waiting[..min(self.gap, self.waiting.len)]
+            let tail = self.waiting[min(self.gap, self.waiting.len)..]
+            let shown_head = whole_letters(head)
+            var from = 0usize
+            while from < tail.len && from < 4 && tail[from] & 0xc0 == 0x80 { from += 1 }
+            let omitted = self.dropped + (head.len - shown_head + from) as u64
+            into.extend(head[..shown_head])
+            if shown_head > 0 && head[shown_head - 1] != b'\n' { into.push(b'\n') }
+            let note: String = "[... {omitted} bytes truncated ...]\n"
+            into.extend(note.bytes())
+            into.extend(tail[from..])
+        }
+    }
+    fn clear_delta(mut self) {
+        self.waiting.clear()
+        self.dropped = 0
+        self.gap = 0
+    }
+}
+
+fn whole_letters(bytes: [u8]) -> usize {
+    var at = bytes.len
+    var back = 0usize
+    while at > 0 && back < 4 {
+        at -= 1
+        back += 1
+        let byte = bytes[at]
+        if byte & 0xc0 == 0x80 { continue }
+        let wanted = if byte < 0x80 { 1 } else if byte >= 0xf0 { 4 } else if byte >= 0xe0 { 3 } else { 2 }
+        return if wanted > back { at } else { bytes.len }
+    }
+    bytes.len
+}
+
+struct Startup {
+    snapshot: Option<Snapshot> = None
+    failed_stamp: String = ""
+    is_busy: bool = false
+    notice: String = ""
+}
+
+struct Book {
+    entries: Vec<Entry> = []
+    next_number: u32 = 0
+    next_id: u32 = 0
+}
+
+struct Guarded {
+    id: u32
+    is_new: bool
+}
+
+pub struct Desk {
+    book: Cell<Book>
+    startup: Cell<Startup>
+    orders: Channel<u32>
+    guarded: Channel<Guarded>
+    login: String
+}
+
+pub fn new_desk() -> Desk
+    needs Alloc, Io, Users
+{
+    ignore_broken_pipes()
+    Desk {
+        book: Cell.of(Book {}), startup: Cell.of(Startup {}), orders: Channel.new(256), guarded: Channel.new(256),
+        login: login_shell()
+    }
+}
+
+fn find_entry(book: Book, number: u32) -> usize? { book.entries.iter().position(|e| e.number == number) }
+
+fn change(desk: view Desk, number: u32, body: fn(mut Entry))
+    needs Io
+{
+    desk.book.with(|mut book| {
+        if find_entry(book, number) is Some(i) { body(mut book.entries[i]) }
+    })
+}
+
+fn forget_oldest(mut book: Book) {
+    while book.entries.iter().filter(|e| e.is_over()).count() > MOST_ENDED {
+        let at = book.entries.iter().position(|e| e.is_over()) else { return }
+        let _ = book.entries.remove(at)
+    }
+}
+
+impl Shells for Desk {
+    fn begin(self, order: Order) -> Begun
+        needs Alloc, Io, Rand
+    {
+        let now = Io.now()
+        var bytes = [0u8; 16]
+        Rand.fill(mut bytes)
+        let random = to_base64(bytes).replace("+", "-").replace("/", "_").replace("=", "")
+        let number = self.book.with(|mut book| {
+            if book.entries.iter().filter(|e| !e.is_over()).count() >= MOST_LIVE {
+                0
+            } else {
+                forget_oldest(mut book)
+                book.next_number += 1
+                var id: String = "shell-{random}"
+                if !order.on_screen { book.next_id += 1; id = "shell-{book.next_id}" }
+                book.entries.push(Entry {
+                    number: book.next_number, owner: order.owner.to_string(), move id, command: order.command.to_string(),
+                    folder: order.folder.to_string(), session_folder: order.session_folder.to_string(), shell: order.shell.to_string(),
+                    is_clean: order.is_clean, on_screen: order.on_screen, reload: order.reload, timeout: order.timeout,
+                    started: now, printed: now, ended: now, screen: if order.on_screen { Some(Screen.new()) } else { None }
+                })
+                book.next_number
+            }
+        })
+        if number == 0 { return Refused("ExecutionCapacityExceeded") }
+        self.orders.send(number) else { return Refused("RuntimeStopping") }
+        Started(number)
+    }
+    fn find(self, owner: str, id: str) -> Option<u32>
+        needs Io
+    {
+        self.book.with(|mut book| {
+            let at = book.entries.iter().position(|e| e.id == id && e.owner == owner && !e.is_forgotten)
+            if at is Some(i) { Some(book.entries[i].number) } else { None }
+        })
+    }
+    fn is_over(self, number: u32) -> bool
+        needs Io
+    {
+        self.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].is_over() } else { true })
+    }
+    fn is_on_screen(self, number: u32) -> bool
+        needs Io
+    {
+        self.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].on_screen } else { false })
+    }
+    fn quiet_time(self, number: u32) -> u64
+        needs Io
+    {
+        let now = Io.now()
+        self.book.with(|mut book| if find_entry(book, number) is Some(i) { millis_between(book.entries[i].printed, now) } else { 0 })
+    }
+    fn take_fresh(self, number: u32, mut into: Vec<u8>)
+        needs Alloc, Io
+    {
+        self.book.with(|mut book| {
+            if find_entry(book, number) is Some(i) {
+                into.extend(book.entries[i].fresh)
+                book.entries[i].fresh.clear()
+            }
+        })
+    }
+    fn observe(self, number: u32) -> Seen
+        needs Alloc, Io
+    {
+        let now = Io.now()
+        var seen = Seen {}
+        self.book.with(|mut book| {
+            let i = find_entry(book, number) else { return }
+            let total = book.entries[i].total
+            seen.id.push_str(book.entries[i].id)
+            seen.phase = book.entries[i].phase
+            seen.on_screen = book.entries[i].on_screen
+            seen.trouble.push_str(book.entries[i].trouble)
+            seen.command.push_str(book.entries[i].command)
+            seen.folder.push_str(book.entries[i].folder)
+            seen.total = total
+            seen.incomplete = book.entries[i].is_incomplete
+            seen.truncated = book.entries[i].was_cut
+            seen.uses_processor = book.entries[i].uses_processor
+            if book.entries[i].screen is Some(screen) && book.entries[i].waiting.contains(27) {
+                screen.put_text(mut seen.output)
+            } else {
+                book.entries[i].put_delta(mut seen.output)
+            }
+            book.entries[i].clear_delta()
+            seen.is_whole = seen.output.len as u64 == total
+            match book.entries[i].ending {
+                Some(Code(code)) => seen.code = Some(code)
+                Some(Signal(signal)) => seen.signal = Some(signal)
+                None => {}
+            }
+            if seen.phase == Running {
+                book.entries[i].is_published = true
+                seen.has_times = !seen.on_screen
+                seen.ran = millis_between(book.entries[i].started, now)
+                seen.quiet = millis_between(book.entries[i].printed, now)
+            } else {
+                seen.handle.push_str(book.entries[i].handle)
+                seen.has_times = !seen.on_screen && book.entries[i].ending is Some(_)
+                seen.ran = millis_between(book.entries[i].started, book.entries[i].ended)
+            }
+            seen.retained = book.entries[i].is_published
+            if !seen.retained { let _ = book.entries.remove(i) }
+        })
+        seen
+    }
+    fn take_notice(self) -> String
+        needs Alloc, Io
+    {
+        var text: String = ""
+        self.startup.with(|mut s| {
+            text.push_str(s.notice)
+            s.notice.clear()
+        })
+        text
+    }
+    fn write(self, number: u32, text: str)
+        needs Alloc, Io
+    {
+        self.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].typed.extend(text.bytes()) })
+    }
+    fn stop(self, number: u32, force: bool)
+        needs Io
+    {
+        change(self, number, |mut e| {
+            e.wants_stop = true
+            if force { e.wants_kill = true }
+        })
+    }
+    fn abandon(self, number: u32)
+        needs Io
+    {
+        self.book.with(|mut book| {
+            let i = find_entry(book, number) else { return }
+            if book.entries[i].is_over() {
+                let _ = book.entries.remove(i)
+            } else {
+                book.entries[i].wants_stop = true
+                book.entries[i].wants_kill = true
+                book.entries[i].is_forgotten = true
+            }
+        })
+    }
+    fn close_owner(self, session: str)
+        needs Io
+    {
+        self.book.with(|mut book| {
+            book.entries.retain(|e| !e.is_over() || e.owner != session)
+            for mut e in mut book.entries {
+                if e.owner == session {
+                    e.wants_stop = true
+                    e.wants_kill = true
+                    e.is_forgotten = true
+                }
+            }
+        })
+    }
+    fn login(self) -> String
+        needs Alloc
+    {
+        self.login.clone()
+    }
+    fn serve(self)
+        needs Alloc, Io, Proc, Fs, Env, Rand
+        fails Cancelled
+    {
+        serve_all(self)?
+    }
+}
+
+fn millis_between(from: Instant, to: Instant) -> u64 { max(to.since(from).as_millis(), 0) as u64 }
+
+fn serve_all(desk: view Desk)
+    needs Alloc, Io, Proc, Fs, Env, Rand
+    fails Cancelled
+{
+    Io.scope |mut tasks| {
+        tasks.spawn(|| stand_guard(desk)?)
+        while desk.orders.receive()? is Some(number) { tasks.spawn(move || host(desk, number)?) }
+    }?
+}
+
+fn stand_guard(desk: view Desk)
+    needs Alloc, Io, Proc, Fs
+    fails Cancelled
+{
+    let first = desk.guarded.receive()? else { return }
+    let started = try Proc.start(["/bin/sh", "-c", GUARD], input: Piped, out: Nothing, err: Nothing, folder: "/",
+        environment: Only([("PATH", "/usr/bin:/bin")]), group: Detached)
+    match move started {
+        Err(_) => while desk.guarded.receive()? is Some(_) {}
+        Ok(c) => {
+            var child = move c
+            defer Proc.leave(move child)
+            let input = child.take_input()
+            defer Fs.close(move input)
+            var next = Some(first)
+            while next is Some(one) {
+                let line: String = "{if one.is_new { "+" } else { "-" }} {one.id}\n"
+                Fs.write_all(input, line.bytes()) else {}
+                next = desk.guarded.receive()?
+            }
+        }
+    }
+}
+
+struct Job {
+    owner: String = ""
+    command: String = ""
+    folder: String = ""
+    session_folder: String = ""
+    shell: String = ""
+    is_clean: bool = false
+    on_screen: bool = false
+    reload: bool = false
+    timeout: Option<u64> = None
+}
+
+struct Plan {
+    words: Vec<String>
+    variables: Vec<(String, String)>
+    script: Option<String> = None
+    marker: String = ""
+    place: String = ""
+}
+
+fn job_of(desk: view Desk, number: u32) -> Job
+    needs Alloc, Io
+{
+    var job = Job {}
+    desk.book.with(|mut book| {
+        let i = find_entry(book, number) else { return }
+        job.owner.push_str(book.entries[i].owner)
+        job.command.push_str(book.entries[i].command)
+        job.folder.push_str(book.entries[i].folder)
+        job.session_folder.push_str(book.entries[i].session_folder)
+        job.shell.push_str(book.entries[i].shell)
+        job.is_clean = book.entries[i].is_clean
+        job.on_screen = book.entries[i].on_screen
+        job.reload = book.entries[i].reload
+        job.timeout = book.entries[i].timeout
+    })
+    job
+}
+
+fn end_entry(desk: view Desk, number: u32, phase: Phase, ending: Option<Ending>, trouble: str, handle: str)
+    needs Alloc, Io
+{
+    let now = Io.now()
+    desk.book.with(|mut book| {
+        let i = find_entry(book, number) else { return }
+        book.entries[i].phase = phase
+        book.entries[i].ending = ending
+        book.entries[i].ended = now
+        book.entries[i].trouble = trouble.to_string()
+        book.entries[i].handle = handle.to_string()
+        if book.entries[i].is_forgotten { let _ = book.entries.remove(i) }
+    })
+}
+
+fn note_failure(desk: view Desk, stamp: str, reason: str)
+    needs Alloc, Io
+{
+    let text = failure_notice(reason)
+    desk.startup.with(|mut s| {
+        s.snapshot = None
+        s.failed_stamp = stamp.to_string()
+        s.notice = text.clone()
+        s.is_busy = false
+    })
+}
+
+fn snapshot_for(desk: view Desk, shell: str, reload: bool) -> Option<Snapshot>
+    needs Alloc, Io, Proc, Fs, Env, Rand
+    fails Cancelled
+{
+    while desk.startup.with(|mut s| s.is_busy) { Io.sleep(millis(5))? }
+    let stamp = "{shell}:{stamp_of(shell)}".to_string()
+    var ready: Option<Snapshot> = None
+    let must_capture = desk.startup.with(|mut s| {
+        if !reload && s.failed_stamp == stamp { return false }
+        if !reload && s.snapshot is Some(kept) && kept.shell == shell && stamp.ends_with(kept.stamp) {
+            ready = Some(kept.clone())
+            return false
+        }
+        s.is_busy = true
+        true
+    })
+    if !must_capture { return ready }
+    let taken = capture(shell, random_hex(16)) catch {
+        Failed(reason) => { note_failure(desk, stamp, reason); return None }
+        Stopped => { desk.startup.with(|mut s| s.is_busy = false); fail Cancelled }
+    }
+    let kept = taken.clone()
+    desk.startup.with(|mut s| {
+        s.snapshot = Some(move kept)
+        s.failed_stamp.clear()
+        s.is_busy = false
+    })
+    Some(move taken)
+}
+
+fn plan_for(desk: view Desk, job: Job, shell: str) -> Plan
+    needs Alloc, Io, Proc, Fs, Env, Rand
+    fails Cancelled
+{
+    if !job.on_screen && !job.is_clean {
+        if snapshot_for(desk, shell, job.reload)? is Some(snapshot) {
+            let nonce = random_hex(16)
+            return Plan {
+                words: snapshot_command(shell, nonce), variables: snapshot_environment(snapshot, job.owner),
+                script: Some(snapshot_script(snapshot, job.command)), marker: "{REPLAY_FAILED}{nonce}"
+            }
+        }
+    }
+    if job.on_screen { screen_plan(job, shell) } else { full_plan(job, shell) }
+}
+
+fn screen_plan(job: Job, shell: str) -> Plan
+    needs Alloc, Fs, Env
+{
+    let place = Fs.create_temporary_dir("vouy-terminal") else { return Plan { words: [], variables: [] } }
+    let file: String = "{place}/command"
+    Fs.save(file, screen_script(shell, job.command, place).bytes()) else {}
+    Plan { words: plain_command(shell, job.is_clean, true, file), variables: command_environment(job.owner), place: move place }
+}
+
+fn full_plan(job: Job, shell: str) -> Plan
+    needs Alloc, Fs, Env
+{
+    Plan { words: plain_command(shell, job.is_clean, job.on_screen, job.command), variables: command_environment(job.owner) }
+}
+
+fn host(desk: view Desk, number: u32)
+    needs Alloc, Io, Proc, Fs, Env, Rand
+    fails Cancelled
+{
+    let job = job_of(desk, number)
+    let shell = (if job.shell.is_empty() { usable_shell(desk.login) } else { chosen_shell(job.shell) }) else {
+        end_entry(desk, number, NotStarted, None, "UnsupportedShell", "")
+        return
+    }
+    let plan = plan_for(desk, job, shell)?
+    if plan.words.is_empty() {
+        end_entry(desk, number, NotStarted, None, "CommandStartFailed", "")
+        return
+    }
+    let must_repeat = try run_child(desk, number, job, plan)
+    if !plan.place.is_empty() { Fs.remove_all(plan.place) else {} }
+    if !must_repeat? { return }
+    note_failure(desk, "{shell}:{stamp_of(shell)}", "the captured state could not be restored")
+    let _ = run_child(desk, number, job, full_plan(job, shell))?
+}
+
+struct Outcome {
+    ending: Option<Ending> = None
+    timed_out: bool = false
+    is_lost: bool = false
+    is_cancelled: bool = false
+    is_incomplete: bool = false
+}
+
+fn run_child(desk: view Desk, number: u32, job: Job, plan: Plan) -> bool
+    needs Alloc, Io, Proc, Fs, Rand
+    fails Cancelled
+{
+    let words: Vec<str> = plan.words.iter().map(|w| w.as_str()).collect()
+    let pairs: Vec<(str, str)> = plan.variables.iter().map(|v| (v.0.as_str(), v.1.as_str())).collect()
+    let started = if job.on_screen {
+        try Proc.start_on_screen(words, folder: job.folder, environment: Only(pairs))
+    } else {
+        try Proc.start(words, input: if plan.script is Some(_) { Piped } else { Nothing }, out: Piped, err: WithOut,
+            folder: job.folder, environment: Only(pairs), group: Own)
+    }
+    var child = match move started {
+        Ok(c) => move c
+        Err(_) => { end_entry(desk, number, NotStarted, None, "CommandStartFailed", ""); return false }
+    }
+    let id = child.id()
+    desk.guarded.send(Guarded { id, is_new: true }) else {}
+    let begun = Io.now()
+    change(desk, number, |mut e| { e.started = begun; e.printed = begun })
+    var spool = Spool.new(job.session_folder)
+    var outcome = Outcome {}
+    if plan.script is Some(script) {
+        let input = number_of(child.take_input())
+        Io.both(|| feed(input, script.bytes()), || outcome = tend(desk, number, job, mut child, mut spool, begun))
+    } else {
+        outcome = tend(desk, number, job, mut child, mut spool, begun)
+    }
+    if outcome.is_lost { Proc.leave(move child) } else { let _ = Proc.stop(move child, grace: Duration.ZERO) }
+    if outcome.is_cancelled {
+        spool.throw_away()
+        desk.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].phase = Lost })
+        fail Cancelled
+    }
+    desk.guarded.send(Guarded { id, is_new: false }) else {}
+    if !plan.marker.is_empty() && outcome.ending == Some(Code(125)) && take_marker(desk, number, plan.marker) {
+        spool.throw_away()
+        return true
+    }
+    let handle = spool.finish()
+    if outcome.is_incomplete { change(desk, number, |mut e| e.is_incomplete = true) }
+    let was_stopped = desk.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].wants_stop } else { false })
+    if outcome.is_lost {
+        end_entry(desk, number, Lost, None, "StopSettlementTimedOut", handle)
+    } else if outcome.timed_out {
+        if job.on_screen {
+            end_entry(desk, number, Completed, outcome.ending, "TimeoutExpired", handle)
+        } else {
+            end_entry(desk, number, Stopped, None, "TimeoutExpired", handle)
+        }
+    } else {
+        end_entry(desk, number, if was_stopped { Stopped } else { Completed }, outcome.ending, "", handle)
+    }
+    false
+}
+
+fn take_marker(desk: view Desk, number: u32, marker: str) -> bool
+    needs Io
+{
+    desk.book.with(|mut book| {
+        let i = find_entry(book, number) else { return false }
+        if !book.entries[i].waiting.ends_with(marker.bytes()) { return false }
+        book.entries[i].waiting.clear()
+        book.entries[i].fresh.clear()
+        book.entries[i].dropped = 0
+        book.entries[i].was_cut = false
+        book.entries[i].total = 0
+        true
+    })
+}
+
+fn feed(number: i32, input: [u8])
+    needs Fs
+{
+    let file = file_of(number)
+    Fs.write_all(file, input) else {}
+    Fs.close(move file)
+}
+
+fn keep_piece(desk: view Desk, number: u32, bytes: [u8], mut spool: Spool)
+    needs Alloc, Io, Fs, Rand
+{
+    let now = Io.now()
+    spool.put(bytes)
+    desk.book.with(|mut book| {
+        let i = find_entry(book, number) else { return }
+        book.entries[i].printed = now
+        book.entries[i].uses_processor = false
+        book.entries[i].keep_output(bytes)
+        if book.entries[i].screen is Some(mut screen) { screen.put(bytes) }
+    })
+}
+
+fn ticks_of(leader: u32) -> u64
+    needs Alloc, Fs
+{
+    var sum = 0u64
+    for one in family_of(leader) { sum +|= one.ticks }
+    sum
+}
+
+fn tend(desk: view Desk, number: u32, job: Job, mut child: Child, mut spool: Spool, begun: Instant) -> Outcome
+    needs Alloc, Io, Proc, Fs, Rand
+{
+    let id = child.id()
+    var outcome = Outcome {}
+    var piece = [0u8; 65536]
+    var is_closed = false
+    var drain_until = begun
+    var clear_at = begun
+    var asked_at: Instant? = None
+    var killed_at: Instant? = None
+    var sampled_at = begun
+    var ticks = 0u64
+    loop {
+        var got = 0usize
+        if !is_closed {
+            let read = try Io.within(STEP, || {
+                if job.on_screen { Proc.read_screen(child, mut piece)? } else { Fs.read(child.out(), mut piece)? }
+            })
+            match read {
+                Ok(Some(count)) => { got = count; if count == 0 { is_closed = true } }
+                Ok(None) => {}
+                Err(IoError.Cancelled | Cancelled.Cancelled) => outcome.is_cancelled = true
+                Err(_) => is_closed = true
+            }
+        } else {
+            Io.sleep(millis(2)) else { outcome.is_cancelled = true }
+        }
+        if got > 0 { keep_piece(desk, number, piece[..got], mut spool) }
+        Io.yield() else { outcome.is_cancelled = true }
+        if outcome.is_cancelled { signal_family(id, KILL); return outcome }
+        let now = Io.now()
+        if outcome.ending is None {
+            if (Proc.wait_within(mut child, Duration.ZERO) else { None }) is Some(ending) {
+                outcome.ending = Some(ending)
+                if job.on_screen { signal_family(id, KILL) }
+                drain_until = now.after(DRAIN_LIMIT)
+                clear_at = now.after(LEAVE_TIME)
+            }
+        }
+        if outcome.ending is Some(_) {
+            let is_left = group_lives(id)
+            if is_left && now >= clear_at { signal_group(id, KILL) }
+            if is_closed && !is_left { return outcome }
+            if now >= drain_until { outcome.is_incomplete = false; return outcome }
+            continue
+        }
+        var typed: Vec<u8> = []
+        let (wants_stop, wants_kill) = desk.book.with(|mut book| {
+            let i = find_entry(book, number) else { return (true, true) }
+            typed.extend(book.entries[i].typed)
+            book.entries[i].typed.clear()
+            (book.entries[i].wants_stop, book.entries[i].wants_kill)
+        })
+        if !typed.is_empty() && job.on_screen { Proc.write_screen(child, typed) else {} }
+        var must_kill = wants_kill
+        if job.timeout is Some(limit) && !wants_stop && killed_at is None && millis_between(begun, now) >= limit {
+            outcome.timed_out = true
+            must_kill = true
+        }
+        if wants_stop && !must_kill {
+            if asked_at is Some(asked) {
+                if now >= asked.after(if job.on_screen { SCREEN_GRACE } else { STOP_GRACE }) { must_kill = true }
+            } else {
+                asked_at = Some(now)
+                if job.on_screen { signal_family(id, TERMINATE) } else { signal_group(id, TERMINATE) }
+            }
+        }
+        if killed_at is Some(killed) {
+            if now >= killed.after(SETTLE_LIMIT) { outcome.is_lost = true; return outcome }
+        } else if must_kill {
+            signal_family(id, KILL)
+            killed_at = Some(now)
+        }
+        if now >= sampled_at.after(SAMPLE_EVERY) {
+            sampled_at = now
+            let next = ticks_of(id)
+            let grew = next > ticks
+            ticks = next
+            change(desk, number, |mut e| e.uses_processor = grew)
+        }
+    }
+}

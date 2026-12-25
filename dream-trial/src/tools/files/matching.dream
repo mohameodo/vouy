@@ -1,0 +1,539 @@
+pub const MOST_CONTENT: usize = 16 * 1024 * 1024
+const MOST_HINT_LINES: usize = 40
+const MOST_HINT_BYTES: usize = 4096
+const MOST_SNIPPET_BYTES: usize = 2048
+const LEAST_ANCHOR: usize = 4
+const LEAST_SHARED: usize = 8
+const MOST_LISTED: usize = 5
+const MOST_SHOWN: usize = 3
+const MOST_COMPARED: usize = 256
+const MOST_HINT_FILE_LINES: usize = 100000
+const CARRIED: [str] = ["scoped-rules", "vouy-context-update", "vouy-skill-used"]
+const NOT_FOUND: str = "edit_file failed: old_string not found in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit."
+const TOO_LARGE: str = "edit_file failed: the edit would make the file larger than the 16 MiB limit for edit_file; make the change with a shell command instead"
+
+@derive(Clone, Debug)
+pub struct Edit {
+    pub old: String
+    pub new: String
+    pub all: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub enum EditError {
+    Refused(String)
+}
+
+impl Display for EditError {
+    fn fmt(self, mut out: Fmt) {
+        match self { Refused(text) => out.write("{text}") }
+    }
+}
+
+struct Span {
+    start: usize
+    text_end: usize
+    end: usize
+}
+
+fn refuse(text: str) -> EditError
+    needs Alloc
+{
+    Refused(text.to_string())
+}
+
+fn places(content: [u8], wanted: [u8]) -> usize {
+    if wanted.is_empty() { return 0 }
+    var count = 0usize
+    var at = 0usize
+    while content[at..].find_bytes(wanted) is Some(step) {
+        count += 1
+        at += step + wanted.len
+    }
+    count
+}
+
+fn unescaped(text: [u8]) -> Option<Vec<u8>>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    var copied = 0usize
+    var from = 0usize
+    while text[from..].find_bytes(b"&lt;") is Some(step) {
+        let at = from + step
+        from = at + 4
+        let name = if text.at(from) == Some(b'/') { from + 1 } else { from }
+        let known = CARRIED.iter().any(|t| text.len - name >= t.len && text[name..name + t.len].eq_ignore_case(t.bytes()))
+        if !known { continue }
+        out.extend(text[copied..at])
+        out.push(b'<')
+        copied = from
+    }
+    if copied == 0 { return None }
+    out.extend(text[copied..])
+    Some(move out)
+}
+
+pub fn uses_only_crlf(content: [u8]) -> bool {
+    var lines = 0usize
+    for (i, b) in content.iter().enumerate() {
+        if b != b'\n' { continue }
+        if i == 0 || content[i - 1] != b'\r' { return false }
+        lines += 1
+    }
+    lines > 0
+}
+
+pub fn with_crlf(text: [u8]) -> Vec<u8>
+    needs Alloc
+{
+    var out: Vec<u8> = Vec.with_capacity(text.len)
+    for (i, b) in text.iter().enumerate() {
+        if b == b'\n' && (i == 0 || text[i - 1] != b'\r') { out.push(b'\r') }
+        out.push(b)
+    }
+    out
+}
+
+fn with_lf(text: [u8]) -> Vec<u8>
+    needs Alloc
+{
+    var out: Vec<u8> = Vec.with_capacity(text.len)
+    for (i, b) in text.iter().enumerate() {
+        if b == b'\r' && text.at(i + 1) == Some(b'\n') { continue }
+        out.push(b)
+    }
+    out
+}
+
+fn spans_of(text: [u8]) -> Vec<Span>
+    needs Alloc
+{
+    var spans: Vec<Span> = []
+    var start = 0usize
+    while start < text.len {
+        let line_end = start + (text[start..].find(b'\n') else { text.len - start })
+        let text_end = if line_end > start && text[line_end - 1] == b'\r' { line_end - 1 } else { line_end }
+        let end = if line_end < text.len { line_end + 1 } else { line_end }
+        spans.push(Span { start, text_end, end })
+        start = end
+    }
+    spans
+}
+
+fn is_blank(b: u8) -> bool { b == b' ' || b == b'\t' }
+
+fn without_end(line: [u8]) -> [u8] {
+    var end = line.len
+    while end > 0 && is_blank(line[end - 1]) { end -= 1 }
+    line[..end]
+}
+
+fn indent_of(line: [u8]) -> [u8] {
+    var end = 0usize
+    while end < line.len && is_blank(line[end]) { end += 1 }
+    line[..end]
+}
+
+fn trimmed(line: [u8]) -> [u8] {
+    let short = without_end(line)
+    short[indent_of(short).len..]
+}
+
+fn only_window(content: [u8], file: [Span], old: [u8], wanted: [Span], loose: bool) -> Option<usize> {
+    var hit: Option<usize> = None
+    for first in 0..file.len - wanted.len + 1 {
+        var same = true
+        for (k, w) in wanted.iter().enumerate() {
+            let f = file[first + k]
+            let (a, b) = (content[f.start..f.text_end], old[w.start..w.text_end])
+            same = if loose { trimmed(a) == trimmed(b) } else { without_end(a) == without_end(b) }
+            if !same { break }
+        }
+        if !same { continue }
+        if hit is Some(_) { return None }
+        hit = Some(first)
+    }
+    hit
+}
+
+fn by_lines(content: [u8], old: [u8], new: [u8]) -> Option<Vec<u8>>
+    needs Alloc
+{
+    let file = spans_of(content)
+    let wanted = spans_of(old)
+    if wanted.is_empty() || wanted.len > file.len { return None }
+    var filled = 0usize
+    var weight = 0usize
+    for w in wanted {
+        let size = trimmed(old[w.start..w.text_end]).len
+        if size > 0 { filled += 1 }
+        weight += size
+    }
+    if filled == 0 { return None }
+    var loose = false
+    var hit = only_window(content, file, old, wanted, false)
+    if hit is None && (filled >= 2 || weight >= 8) {
+        loose = true
+        hit = only_window(content, file, old, wanted, true)
+    }
+    let first = hit?
+    let last = file[first + wanted.len - 1]
+    var (file_indent, old_indent): ([u8], [u8]) = (b"", b"")
+    if loose {
+        for (k, w) in wanted.iter().enumerate() {
+            let line = old[w.start..w.text_end]
+            if trimmed(line).is_empty() { continue }
+            let f = file[first + k]
+            file_indent = indent_of(content[f.start..f.text_end])
+            old_indent = indent_of(line)
+            break
+        }
+    }
+    let line_end: [u8] = if uses_only_crlf(content) { b"\r\n" } else { b"\n" }
+    var out: Vec<u8> = []
+    out.extend(content[..file[first].start])
+    let added = spans_of(new)
+    for (k, n) in added.iter().enumerate() {
+        let line = new[n.start..n.text_end]
+        if loose && file_indent != old_indent && !trimmed(line).is_empty() {
+            out.extend(file_indent)
+            out.extend(line.strip_prefix(old_indent).or(line))
+        } else {
+            out.extend(line)
+        }
+        if k + 1 < added.len || new.ends_with(b"\n") { out.extend(line_end) }
+    }
+    out.extend(content[if old.ends_with(b"\n") { last.end } else { last.text_end }..])
+    Some(move out)
+}
+
+fn replaced(content: [u8], old: [u8], new: [u8], count: usize) -> Vec<u8>
+    needs Alloc
+    fails EditError
+{
+    let kept = content.len - count * old.len
+    if new.len > 0 && count > (MOST_CONTENT -| kept) / new.len || kept > MOST_CONTENT { fail refuse(TOO_LARGE) }
+    var out: Vec<u8> = Vec.with_capacity(kept + count * new.len)
+    var at = 0usize
+    while content[at..].find_bytes(old) is Some(step) {
+        out.extend(content[at..at + step])
+        out.extend(new)
+        at += step + old.len
+    }
+    out.extend(content[at..])
+    out
+}
+
+pub fn apply_edit(content: [u8], edit: Edit, hints: bool) -> Vec<u8>
+    needs Alloc
+    fails EditError
+{
+    if edit.old == edit.new { fail refuse("edit_file failed: old_string and new_string are identical") }
+    var old = edit.old.bytes().to_vec()
+    var new = edit.new.bytes().to_vec()
+    var count = places(content, old)
+    if count == 0 {
+        if unescaped(old) is Some(shown) {
+            let found = places(content, shown)
+            if found > 0 {
+                count = found
+                old = move shown
+                if unescaped(new) is Some(plain) { new = move plain }
+            }
+        }
+    }
+    if count == 0 && content.find_bytes(b"\r\n") is Some(_) {
+        let other = with_crlf(old)
+        let found = places(content, other)
+        if found > 0 {
+            count = found
+            old = move other
+            new = with_crlf(new)
+        }
+    }
+    if count == 0 && old.as_slice().find_bytes(b"\r\n") is Some(_) {
+        let other = with_lf(old)
+        let found = places(content, other)
+        if found > 0 {
+            count = found
+            old = move other
+            new = with_lf(new)
+        }
+    }
+    if count == 0 && !edit.all {
+        if by_lines(content, old, new) is Some(out) {
+            if out.len > MOST_CONTENT { fail refuse(TOO_LARGE) }
+            return move out
+        }
+    }
+    if count == 0 { fail Refused(if hints { not_found(content, old) } else { NOT_FOUND.to_string() }) }
+    if count > 1 && !edit.all {
+        fail Refused(if hints { not_unique(content, old, count) } else { "edit_file failed: old_string is not unique (found {count} occurrences), provide more context" })
+    }
+    replaced(content, old, new, count)?
+}
+
+pub fn apply_edits(content: [u8], edits: [Edit], hints: bool) -> Vec<u8>
+    needs Alloc
+    fails EditError
+{
+    var current = content.to_vec()
+    for edit in edits { current = apply_edit(current, edit, hints)? }
+    current
+}
+
+fn push_text(mut out: String, bytes: [u8])
+    needs Alloc
+{
+    out.push_lossy(bytes)
+}
+
+fn not_found(content: [u8], old: [u8]) -> String
+    needs Alloc
+{
+    let near = closest(content, old) else { return NOT_FOUND.to_string() }
+    var out: String = "edit_file failed: old_string not found in file; the closest match is "
+    if near.first == near.last {
+        out.push_str("line {near.first + 1}.\nIt currently reads:\n")
+    } else {
+        out.push_str("lines {near.first + 1}-{near.last + 1}.\nThey currently read:\n")
+    }
+    push_text(mut out, content[near.start..near.end])
+    out.push_str("\nIf the change is already applied, do not retry this edit.")
+    out
+}
+
+fn not_unique(content: [u8], old: [u8], count: usize) -> String
+    needs Alloc
+{
+    var numbers: Vec<usize> = []
+    var more = false
+    var (line, scanned, at) = (1usize, 0usize, 0usize)
+    while content[at..].find_bytes(old) is Some(step) {
+        let place = at + step
+        line += content[scanned..place].count(b'\n')
+        scanned = place
+        at = place + old.len
+        if numbers.last() == Some(line) { continue }
+        if numbers.len == MOST_LISTED { more = true; break }
+        numbers.push(line)
+    }
+    let word = if numbers.len == 1 { "line" } else { "lines" }
+    var out: String = "edit_file failed: old_string is not unique (found {count} occurrences, on {word} {numbers.iter().join(", ")}"
+    if more { out.push_str(", ...") }
+    out.push_str("), provide more context")
+    push_snippets(mut out, content, old)
+    out
+}
+
+fn two_lines_up(content: [u8], place: usize) -> usize {
+    var begin = place
+    var back = 0usize
+    while begin > 0 {
+        if content[begin - 1] == b'\n' {
+            if back == 2 { break }
+            back += 1
+        }
+        begin -= 1
+    }
+    begin
+}
+
+fn push_snippets(mut out: String, content: [u8], old: [u8])
+    needs Alloc
+{
+    var (shown, bytes, previous, at) = (0usize, 0usize, 0usize, 0usize)
+    while shown < MOST_SHOWN {
+        let step = content[at..].find_bytes(old) else { return }
+        let place = at + step
+        at = place + old.len
+        if shown > 0 && place < previous { continue }
+        var begin = two_lines_up(content, place)
+        if shown > 0 {
+            if begin < previous + 1 { begin = previous + 1 }
+            if begin > place { begin = place }
+        }
+        let line_end = if old.ends_with(b"\n") { at - 1 } else { at + (content[at..].find(b'\n') else { content.len - at }) }
+        let end = if line_end > begin && content[line_end - 1] == b'\r' { line_end - 1 } else { line_end }
+        if end < begin || bytes + (end - begin) > MOST_SNIPPET_BYTES { return }
+        let first = 1 + content[..begin].count(b'\n')
+        let last = first + content[begin..end].count(b'\n')
+        out.push_str(if first == last { "\nLine {first} reads:\n" } else { "\nLines {first}-{last} read:\n" })
+        push_text(mut out, content[begin..end])
+        shown += 1
+        bytes += end - begin
+        previous = line_end
+    }
+}
+
+struct Near {
+    first: usize
+    last: usize
+    start: usize
+    end: usize
+}
+
+fn bare(line: [u8]) -> [u8] {
+    var (from, to) = (0usize, line.len)
+    while from < to && (is_blank(line[from]) || line[from] == b'\r') { from += 1 }
+    while to > from && (is_blank(line[to - 1]) || line[to - 1] == b'\r') { to -= 1 }
+    line[from..to]
+}
+
+fn closest(content: [u8], old: [u8]) -> Option<Near>
+    needs Alloc
+{
+    var end = old.len
+    while end > 0 && old[end - 1] == b'\n' { end -= 1 }
+    let wanted: Vec<[u8]> = old[..end].split(b'\n').take(MOST_COMPARED).map(|l| bare(l)).collect()
+    if wanted.is_empty() || content.count(b'\n') >= MOST_HINT_FILE_LINES { return None }
+    var file = spans_of(content)
+    if file.is_empty() { file.push(Span { start: 0, text_end: 0, end: 0 }) }
+    let first = voted(content, file, wanted) else { by_longest(content, file, wanted)? }
+    if first >= file.len { return None }
+    var last = first + wanted.len - 1
+    if last > file.len - 1 { last = file.len - 1 }
+    if last > first + MOST_HINT_LINES - 1 { last = first + MOST_HINT_LINES - 1 }
+    let start = file[first].start
+    loop {
+        let finish = file[last].text_end
+        if finish - start <= MOST_HINT_BYTES { return Some(Near { first, last, start, end: finish }) }
+        if last == first { return None }
+        last -= 1
+    }
+}
+
+fn voted(content: [u8], file: [Span], wanted: [[u8]]) -> Option<usize>
+    needs Alloc
+{
+    var votes: Vec<u32> = [0u32; file.len + wanted.len]
+    var best: Option<usize> = None
+    for (i, f) in file.iter().enumerate() {
+        let line = bare(content[f.start..f.text_end])
+        if line.len < LEAST_ANCHOR { continue }
+        for (k, w) in wanted.iter().enumerate() {
+            if line != w { continue }
+            let slot = i + wanted.len - 1 - k
+            votes[slot] += 1
+            let better = if best is Some(b) { votes[slot] > votes[b] } else { true }
+            if better { best = Some(slot) }
+        }
+    }
+    Some((best? + 1) -| wanted.len)
+}
+
+fn by_longest(content: [u8], file: [Span], wanted: [[u8]]) -> Option<usize> {
+    var longest = 0usize
+    for (k, w) in wanted.iter().enumerate() { if w.len > wanted[longest].len { longest = k } }
+    let anchor = wanted[longest]
+    if anchor.len < LEAST_SHARED { return None }
+    var (shared, place) = (0usize, 0usize)
+    for (i, f) in file.iter().enumerate() {
+        let size = shared_edge(bare(content[f.start..f.text_end]), anchor)
+        if size > shared { shared = size; place = i }
+    }
+    if shared < LEAST_SHARED || shared * 2 < anchor.len { return None }
+    Some(place -| longest)
+}
+
+fn shared_edge(a: [u8], b: [u8]) -> usize {
+    let most = if a.len < b.len { a.len } else { b.len }
+    var head = 0usize
+    while head < most && a[head] == b[head] { head += 1 }
+    var tail = 0usize
+    while tail < most && a[a.len - 1 - tail] == b[b.len - 1 - tail] { tail += 1 }
+    if head > tail { head } else { tail }
+}
+
+fn outcome(content: str, old: str, new: str, all: bool = false) -> String
+    needs Alloc
+{
+    let out = apply_edit(content.bytes(), Edit { old: old.to_string(), new: new.to_string(), all }, true) catch {
+        Refused(text) => return move text
+    }
+    String.from_utf8_lossy(move out)
+}
+
+test "an exact match is replaced once" {
+    expect outcome("a b c", "b", "x") == "a x c"
+    expect outcome("a b c", "b ", "") == "a c"
+    expect outcome("aXbX", "X", "yy", true) == "ayybyy"
+}
+
+test "a file with CRLF keeps its line ends" {
+    let content = "a = 1\r\nb = 2\r\nc = 3\r\n"
+    expect outcome(content, "a = 1\nb = 2\n", "a = 1\nb = 20\nd = 4\n") == "a = 1\r\nb = 20\r\nd = 4\r\nc = 3\r\n"
+    expect outcome(content, "b = 2", "b = 3") == "a = 1\r\nb = 3\r\nc = 3\r\n"
+    expect outcome("a\nb\nc\n", "a\r\nb\r\n", "x\r\ny\r\n") == "x\ny\nc\n"
+}
+
+test "spaces at line ends and another indentation still match" {
+    expect outcome("fn a() \{  \n    one()\n\}\n", "fn a() \{\n    one()\n", "fn a() \{\n    two()\n") == "fn a() \{\n    two()\n\}\n"
+    expect outcome("    if x \{\n        go()\n    \}\n", "if x \{\n    go()\n\}", "if x \{\n    stop()\n\}") == "    if x \{\n        stop()\n    \}\n"
+}
+
+test "a loose match must be the only one" {
+    let text = outcome("    first(1)\n    x\n      first(1)\n", "\tfirst(1)\n", "y\n")
+    expect text.contains("not found")
+}
+
+test "tags that tool output escaped mean the tags of the file" {
+    expect outcome("a <scoped-rules> b", "&lt;scoped-rules> b", "&lt;/Scoped-Rules>") == "a </Scoped-Rules>"
+    expect outcome("a &lt;scoped-rules>", "&lt;scoped-rules>", "x") == "a x"
+    expect unescaped(b"&lt;b> &lt;scoped-rule &lt;/ &lt;") is None
+}
+
+test "refusals say what is wrong" {
+    expect outcome("a", "a", "a") == "edit_file failed: old_string and new_string are identical"
+    expect outcome("abc", "", "x") == NOT_FOUND
+    expect outcome("abc", "zzz", "x") == NOT_FOUND
+    expect outcome("abc", "zzz", "x", true) == NOT_FOUND
+}
+
+test "a failed edit shows the lines that it most likely meant" {
+    expect outcome("alpha = 1\nbeta = 2\ngamma = 3\n", "alpha = 1\nbeta = 5\n", "x") == "edit_file failed: old_string not found in file; the closest match is lines 1-2.\nThey currently read:\nalpha = 1\nbeta = 2\nIf the change is already applied, do not retry this edit."
+    expect outcome("one\nlet timeout_ms = 30;\r\n", "let timeout_ms = 60;", "x") == "edit_file failed: old_string not found in file; the closest match is line 2.\nIt currently reads:\nlet timeout_ms = 30;\nIf the change is already applied, do not retry this edit."
+}
+
+test "a text found several times names its lines" {
+    expect outcome("x\nx\nx\n", "x", "y") == "edit_file failed: old_string is not unique (found 3 occurrences, on lines 1, 2, 3), provide more context\nLine 1 reads:\nx\nLine 2 reads:\nx\nLine 3 reads:\nx"
+    expect outcome("xx\n", "x", "y") == "edit_file failed: old_string is not unique (found 2 occurrences, on line 1), provide more context\nLine 1 reads:\nxx"
+    let many = outcome("1\n2\n3\nk\n5\n6\n7\nk\nk\nk\nk\nk\nk\n", "k", "y")
+    expect many.contains("on lines 4, 8, 9, 10, 11, ...)") && many.contains("\nLines 2-4 read:\n2\n3\nk\nLines 6-8 read:\n6\n7\nk\nLine 9 reads:\nk")
+}
+
+test "hints stay short" {
+    var long: String = "anchor line\n"
+    for i in 0..200 { long.push_str("row {i} of the file\n") }
+    let text = outcome(long, long.replace("anchor line", "other thing"), "x")
+    expect text.contains("lines 1-40.") && text.len < 4096 + 400
+    let wide: String = "start of a line {"y".repeat(5000)}\n"
+    expect outcome(wide, "start of a line {"z".repeat(10)}", "x") == NOT_FOUND
+    let tall: String = "{"q\n".repeat(100001)}let timeout_ms = 30;\n"
+    expect outcome(tall, "let timeout_ms = 60;", "x") == NOT_FOUND
+}
+
+test "a result that is too large is refused" {
+    expect outcome("aaaaa", "a", "b".repeat(4 * 1024 * 1024), true) == TOO_LARGE
+}
+
+test "several edits run in order and all or none" {
+    let edits: Vec<Edit> = [Edit { old: "a", new: "b" }, Edit { old: "bc", new: "d" }]
+    expect apply_edits(b"ac", edits, true)? == b"d"
+    expect try apply_edits(b"a", edits, true) is Err(_)
+}
+
+test "no text makes an edit stop the program"(content: String, old: String, new: String, all: bool) {
+    let edit = Edit { old: old.clone(), new: new.clone(), all }
+    if try apply_edit(content.bytes(), edit, true) is Err(Refused(text)) { expect text.len < 4096 + 400 }
+}
+
+test "small alphabets make an edit find much"(content: [u8], old: [u8]) requires content.len < 60 && old.len < 12 {
+    var a: String = ""
+    var b: String = ""
+    for x in content { a.push(match x % 4 { 0 => '\n', 1 => '\r', 2 => ' ', _ => 'k' }) }
+    for x in old { b.push(match x % 4 { 0 => '\n', 1 => '\r', 2 => ' ', _ => 'k' }) }
+    outcome(a, b, "zz\n")
+    outcome(a, b, "zz\n", true)
+}

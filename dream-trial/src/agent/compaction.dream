@@ -1,0 +1,401 @@
+use agent.compaction_checkpoint.{Payload, ToolboxMenu, blank_payload, encode, model_text, parse, render, saved_runtime_context}
+use agent.compaction_notes.{CompactTrouble, NoteAnswer, NotePrompt, NoteWriter, NotesRequest, write_summary}
+use agent.compaction_records.{Highest, RecordTrouble, Records, highest_saved}
+use agent.compaction_window.{DEFAULT_PERCENT, LEAST_PERCENT, MOST_PERCENT, PastTurn, Size, Window, choose, choose_everything}
+use agent.context_text.{head_of, trimmed}
+use core.conversation.{Item, Picture, ToolCall}
+use std.task.Cancelled
+
+pub enum PercentChoice {
+    Unset
+    Percent(u64)
+    Refused
+}
+
+pub const PERCENT_RULE: str = "a whole number from 10 to 80"
+
+pub fn percent_override(text: Option<str>) -> PercentChoice {
+    let given = trimmed(text.or(""))
+    if given.is_empty() { return Unset }
+    let value = given.to_u64() else { return Refused }
+    if value >= LEAST_PERCENT && value <= MOST_PERCENT { Percent(value) } else { Refused }
+}
+
+pub fn is_compact_command(prompt: str) -> bool { trimmed(prompt) == "/compact" }
+
+pub enum CompactChoice {
+    Leave
+    Compact
+    CannotFit
+}
+
+pub struct CompactSigns {
+    pub size: Size
+    pub something_old: bool
+    pub requested: bool = false
+    pub overflow_pending: bool = false
+}
+
+pub fn compact_choice(signs: CompactSigns) -> CompactChoice {
+    if signs.something_old && (signs.requested || signs.overflow_pending || signs.size.due()) { return Compact }
+    if signs.overflow_pending { return CannotFit }
+    if !signs.something_old && signs.size.too_large() { return CannotFit }
+    Leave
+}
+
+pub fn fallback_model(gateway: bool, model: str) -> Option<str> {
+    if !gateway { return None }
+    Some(if model.starts_with("anthropic/") { "openai/gpt-6-sol" } else { "anthropic/claude-sonnet-5" })
+}
+
+pub fn notes_effort(listed: [String]) -> Option<String>
+    needs Alloc
+{
+    for effort in listed { if effort == "none" { return Some(effort.clone()) } }
+    Some(listed.first()?.clone())
+}
+
+pub struct CompactRequest {
+    pub turns: Vec<PastTurn>
+    pub running: bool = false
+    pub summary: Option<String> = None
+    pub count: usize = 0
+    pub size: Size
+    pub model: String
+    pub fallback: Option<String> = None
+    pub after_conversation: bool = false
+    pub keeps_turns: bool = true
+    pub records: bool = true
+    pub instructions: Option<String> = None
+    pub toolbox: Option<String> = None
+    pub runtime_context: Vec<String> = []
+    pub toolbox_menu: Option<ToolboxMenu> = None
+}
+
+pub struct Compacted {
+    pub summary: String
+    pub text: String
+    pub kept: Vec<PastTurn>
+    pub removed_turns: usize
+    pub removed_items: usize
+    pub kept_turns: usize
+    pub count: usize
+    pub tool_count: usize
+    pub open_in_parts: bool
+}
+
+pub fn earlier_of(summary: str, records: bool) -> Payload
+    needs Alloc, Records
+    fails RecordTrouble
+{
+    if parse(summary) is Some(payload) { return payload }
+    let highest = if records { highest_saved()? } else { Highest {} }
+    var out = blank_payload()
+    out.earlier = summary.to_string()
+    out.turn_count = highest.turns
+    out.tool_count = highest.tools
+    out.ledger_count = highest.ledgers
+    out
+}
+
+pub fn compact(request: CompactRequest) -> Compacted
+    needs Alloc, Records, NoteWriter
+    fails CompactTrouble
+{
+    var window: Option<Window> = None
+    if request.keeps_turns {
+        match try choose(request.turns, request.running, request.size) {
+            Ok(found) => { window = move found }
+            Err(_) => fail NoRoom
+        }
+    } else {
+        window = choose_everything(request.turns, request.running, request.size)
+    }
+    let chosen = (move window) else { fail NothingOld }
+    let earlier: Option<Payload> = if request.summary is Some(text) { Some(earlier_of(text, request.records)?) } else { None }
+    var payload = write_summary(NotesRequest {
+        model: request.model.clone()
+        fallback: request.fallback.clone()
+        move earlier
+        turns: chosen.older.clone()
+        running: chosen.splits_last_turn()
+        kept: chosen.kept.clone()
+        most_prompt: request.size.notes_request_tokens()
+        conversation_room: if request.after_conversation { request.size.room_after_conversation() } else { None }
+        most_text: request.size.compacted_tokens(chosen.kept_used)
+        instructions: request.instructions.clone().or("")
+        toolbox: request.toolbox.clone().or("")
+        records: request.records
+    })?
+    payload.runtime_context = request.runtime_context.clone()
+    payload.toolbox_menu = request.toolbox_menu.clone()
+    let running_kept = if request.running && !chosen.kept.is_empty() { 1 } else { 0 }
+    Compacted {
+        summary: encode(payload)
+        text: render(payload)
+        kept: chosen.kept.clone()
+        removed_turns: chosen.cut.turns
+        removed_items: chosen.cut.items
+        kept_turns: chosen.kept.len - running_kept
+        count: request.count + 1
+        tool_count: payload.tool_count
+        open_in_parts: if payload.open is Some(open) { open.last_part > 0 } else { false }
+    }
+}
+
+const OLD_OPENING: str = "This session is being continued from earlier compacted context. The summary below covers the earlier portion of the conversation.\n\n"
+const OLD_CLOSING: str = "\n\nRecent conversation turns are preserved verbatim.\nContinue the conversation from where it left off without asking the user to repeat context. Resume directly."
+
+pub fn summary_text(summary: str) -> String
+    needs Alloc
+{
+    if model_text(summary) is Some(text) { return text }
+    "{OLD_OPENING}{summary}{OLD_CLOSING}"
+}
+
+pub fn summary_item(summary: str) -> Item
+    needs Alloc
+{
+    Item.User { text: summary_text(summary), pictures: [] }
+}
+
+pub fn failure_text(trouble: CompactTrouble) -> str {
+    match trouble {
+        NothingOld => "No context to compact."
+        NoRoom => "Context is too large to compact. Choose a model with a larger context window."
+        Stopped => "Compaction cancelled. Try /compact again when ready."
+        Unsaved => "Compaction could not confirm saved context. Reopen the session before retrying."
+        _ => "Compaction failed. Try /compact again."
+    }
+}
+
+pub const NOT_STARTED: str = "Compaction was not started. Check authentication and try /compact again."
+pub const SCHEDULED: str = "Context will be compacted before your next message."
+
+pub fn thinking_note(model: str, in_editor: bool) -> Option<String>
+    needs Alloc
+{
+    if !model.starts_with("anthropic/") && !model.starts_with("openai/") { return None }
+    var shown: String = ""
+    for c in model.chars() { if c >= ' ' && (c as u32) != 127 && !((c as u32) >= 128 && (c as u32) < 160) { shown.push(c) } }
+    let stop = if in_editor { "Stop this prompt to cancel." } else { "Press Esc to cancel." }
+    Some("Compaction can drop the saved thinking of {shown}, so the next reply may miss some context. {stop}")
+}
+
+pub struct PictureLimits {
+    pub request_bytes: usize = 31457280
+    pub pictures: usize = 100
+}
+
+const NOTICE_ROOM: usize = 320
+
+pub fn pictures_to_hold_back(sizes: [usize], request_bytes: usize, limits: PictureLimits) -> usize {
+    var held = 0usize
+    var bytes = request_bytes
+    while held < sizes.len {
+        if sizes.len - held <= limits.pictures && bytes <= limits.request_bytes { break }
+        bytes = (bytes -| sizes[held]) +| NOTICE_ROOM
+        held += 1
+    }
+    held
+}
+
+fn block_cut(sizes: [usize], least: usize, limits: PictureLimits) -> usize {
+    if least == 0 || least >= sizes.len { return least }
+    let most_count = (limits.pictures / 4).max(1)
+    let most_bytes = (limits.request_bytes / 4).max(1)
+    var count = 0usize
+    var bytes = 0usize
+    for (i, size) in sizes.iter().enumerate() {
+        count += 1
+        bytes = bytes +| size
+        if count < most_count && bytes < most_bytes { continue }
+        let end = i + 1
+        if end >= sizes.len { return least }
+        if end >= least { return end }
+        count = 0
+        bytes = 0
+    }
+    least
+}
+
+fn pictures_of(item: Item) -> [Picture] {
+    match item {
+        User { pictures, .. } => pictures
+        Result { pictures, .. } => pictures
+        _ => []
+    }
+}
+
+pub fn hold_back_old_pictures(items: [Item], request_bytes: usize, limits: PictureLimits, most_result_bytes: usize) -> Vec<Item>
+    needs Alloc
+{
+    var sizes: Vec<usize> = []
+    for item in items { for picture in pictures_of(item) { sizes.push(picture.base64.len) } }
+    var left = block_cut(sizes, pictures_to_hold_back(sizes, request_bytes, limits), limits)
+    var out: Vec<Item> = []
+    var shown_id = 0usize
+    for item in items {
+        let count = left.min(pictures_of(item).len)
+        left -= count
+        match item {
+            User { text, pictures } => {
+                var notice: String = ""
+                for i in 0..count { notice.push_str("[Image #{shown_id + i + 1} not sent to keep the request under the provider's size limit.]\n") }
+                shown_id += pictures.len
+                out.push(if count == 0 { item.clone() } else { Item.User { text: "{notice}{text}", pictures: later(pictures, count) } })
+            }
+            Result { call_id, name, text, failed, pictures } => {
+                if count == 0 {
+                    out.push(item.clone())
+                    continue
+                }
+                let subject: String = if count == 1 { "1 image" } else { "{count} images" }
+                let notice: String = "[{subject} from this result not sent to keep the request under the provider's size limit.]\n"
+                let body = head_of(text, most_result_bytes -| notice.len)
+                out.push(Item.Result { call_id: call_id.clone(), name: name.clone(), text: "{head_of(notice, most_result_bytes)}{body}", failed, pictures: later(pictures, count) })
+            }
+            _ => out.push(item.clone())
+        }
+    }
+    out
+}
+
+fn later(pictures: [Picture], from: usize) -> Vec<Picture>
+    needs Alloc
+{
+    var out: Vec<Picture> = []
+    for picture in pictures[from..] { out.push(picture.clone()) }
+    out
+}
+
+struct OneAnswer { text: String }
+
+impl NoteWriter for OneAnswer {
+    fn write_notes(self, prompt: NotePrompt) -> NoteAnswer
+        needs Alloc
+        fails Cancelled
+    {
+        Notes(self.text.clone())
+    }
+}
+
+struct NoRecords {}
+
+impl Records for NoRecords {
+    fn write(self, name: str, content: str)
+        needs Alloc
+        fails RecordTrouble
+    {}
+    fn names(self) -> Vec<String>
+        needs Alloc
+        fails RecordTrouble
+    {
+        ["compacted-T9.txt", "compacted-M4.txt", "other"]
+    }
+    fn read(self, name: str, most: usize) -> String
+        needs Alloc
+        fails RecordTrouble
+    {
+        fail Missing
+    }
+}
+
+fn long_talk(count: usize) -> Vec<PastTurn>
+    needs Alloc
+{
+    var out: Vec<PastTurn> = []
+    for i in 0..count {
+        out.push(PastTurn {
+            user: "question {i}"
+            items: [
+                Item.Call(ToolCall { id: "c{i}", name: "shell", arguments: "\{\"command\":\"make\"\}" }),
+                Item.Result { call_id: "c{i}", name: "shell", text: "word ".repeat(50), failed: false, pictures: [] },
+                Item.Assistant { text: "answer {i}", replay: None },
+            ]
+        })
+    }
+    out
+}
+
+test "the setting takes only whole numbers from 10 to 80" {
+    expect percent_override(None) is Unset
+    expect percent_override(Some("  \n")) is Unset
+    expect percent_override(Some(" 50\n")) is Percent(50)
+    for bad in ["5", "9", "81", "half", "-20", "50%", "5 0", "256"] { expect percent_override(Some(bad)) is Refused }
+}
+
+test "when to compact" {
+    let calm = Size { point: Some(100), usable: Some(200), request: Some(50) }
+    let due = Size { point: Some(100), usable: Some(200), request: Some(100) }
+    let over = Size { point: Some(100), usable: Some(200), request: Some(201) }
+    expect compact_choice(CompactSigns { size: calm, something_old: true }) is Leave
+    expect compact_choice(CompactSigns { size: calm, something_old: true, requested: true }) is Compact
+    expect compact_choice(CompactSigns { size: due, something_old: true }) is Compact
+    expect compact_choice(CompactSigns { size: due, something_old: false }) is Leave
+    expect compact_choice(CompactSigns { size: over, something_old: false }) is CannotFit
+    expect compact_choice(CompactSigns { size: calm, something_old: true, overflow_pending: true }) is Compact
+    expect compact_choice(CompactSigns { size: calm, something_old: false, overflow_pending: true }) is CannotFit
+}
+
+test "a long talk becomes a summary and its newest turns" {
+    provide NoteWriter = OneAnswer { text: "Turn 1\nIn between: Ran make." }
+    provide Records = NoRecords {}
+    let size = Size { point: Some(5000), usable: Some(8000), request: Some(6000) }
+    let done = compact(CompactRequest { turns: long_talk(12), size, model: "m", count: 2, runtime_context: ["now"] })?
+    expect done.count == 3 && done.removed_turns + done.kept.len == 12
+    expect done.kept.len >= 1 && done.kept.len <= 4 && done.kept_turns == done.kept.len
+    expect saved_runtime_context(done.summary) == ["now"]
+    expect summary_text(done.summary) == done.text
+    expect parse(done.summary)?.turns.len == done.removed_turns
+    let again = compact(CompactRequest { turns: long_talk(12), size, model: "m", summary: Some(done.summary.clone()) })?
+    expect again.text.contains("Earlier compactions are saved whole as L1, with")
+    let all = compact(CompactRequest { turns: long_talk(3), size, model: "m", keeps_turns: false })?
+    expect all.kept.is_empty() && all.removed_turns == 3
+}
+
+test "nothing old, no room and an unreadable summary" {
+    provide NoteWriter = OneAnswer { text: "Earlier: short" }
+    provide Records = NoRecords {}
+    let size = Size { point: Some(5000), usable: Some(8000), request: Some(100) }
+    expect try compact(CompactRequest { turns: long_talk(1), size, model: "m" }) is Err(NothingOld)
+    let full = Size { point: Some(50), usable: Some(80), request: Some(100) }
+    expect try compact(CompactRequest { turns: [], size: full, model: "m" }) is Err(NoRoom)
+    let old = earlier_of("some old text", true)?
+    expect old.earlier == "some old text" && old.turn_count == 4 && old.tool_count == 9
+    expect summary_text("some old text").starts_with("This session is being continued from earlier compacted context.")
+}
+
+test "the text for each failure" {
+    expect failure_text(NothingOld) == "No context to compact."
+    expect failure_text(ModelFailed) == "Compaction failed. Try /compact again."
+    expect thinking_note("openai/gpt-6.1-sol\u{1b}[2J", true)? == "Compaction can drop the saved thinking of openai/gpt-6.1-sol[2J, so the next reply may miss some context. Stop this prompt to cancel."
+    expect thinking_note("google/gemini-3-flash", false) is None
+}
+
+test "the other model and the lowest effort" {
+    expect fallback_model(true, "anthropic/claude-opus-5.5")? == "openai/gpt-6-sol"
+    expect fallback_model(true, "openai/gpt-6-sol")? == "anthropic/claude-sonnet-5"
+    expect fallback_model(false, "x") is None
+    expect notes_effort(["low", "high"])? == "low"
+    expect notes_effort(["low", "none"])? == "none"
+    expect notes_effort([]) is None
+}
+
+test "old pictures are held back with a notice, newest ones stay" {
+    let picture = Picture { media_type: "image/png", base64: "A".repeat(1000) }
+    let items: Vec<Item> = [
+        Item.User { text: "look", pictures: [picture.clone(), picture.clone()] },
+        Item.Result { call_id: "c", name: "read_file", text: "x".repeat(100), failed: false, pictures: [picture.clone()] },
+        Item.User { text: "and this", pictures: [picture.clone()] },
+    ]
+    let limits = PictureLimits { request_bytes: 3000 }
+    let out = hold_back_old_pictures(items, 4200, limits, 120)
+    expect out[0] is User { text, pictures } && pictures.is_empty() && text == "[Image #1 not sent to keep the request under the provider's size limit.]\n[Image #2 not sent to keep the request under the provider's size limit.]\nlook"
+    expect out[1] is Result { pictures: rest, .. } && rest.len == 1
+    expect out[2] is User { pictures: newest, .. } && newest.len == 1
+    let same = hold_back_old_pictures(items, 2000, limits, 120)
+    expect same[0] is User { pictures: both, .. } && both.len == 2
+    let few = hold_back_old_pictures(items, 5200, limits, 120)
+    expect few[1] is Result { text: cut, .. } && cut.starts_with("[1 image from this result not sent to keep the request under the provider's size limit.]\n") && cut.len == 120
+}

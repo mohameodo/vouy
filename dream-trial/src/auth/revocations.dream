@@ -1,0 +1,375 @@
+use auth.storage.{Hold, StoreFault, delete_secret, open_folder, read_secret, take_hold, write_secret}
+use json.tree.{Tree, quoted, read_tree}
+use std.os.IoError
+use std.path.join
+
+pub const RETRY_LATER: str = "vouy will try again later"
+const MOST_AGE_MS: i64 = 2592000000
+const MOST_ENTRIES: usize = 8
+const MOST_BYTES: usize = 262144
+const MOST_FIELD: usize = 4096
+
+@derive(Clone, Debug, Eq)
+pub enum Source { Codex, Grok, Google, Woozlit, Mcp }
+
+impl Source {
+    fn stem(self) -> str {
+        match self {
+            Codex => "chatgpt-revocations"
+            Grok => "grok-revocations"
+            Google => "google-revocations"
+            Woozlit => "auth-revocations"
+            Mcp => "mcp-revocations"
+        }
+    }
+    pub fn label(self) -> str {
+        match self {
+            Codex => "Codex"
+            Grok => "Grok"
+            Google => "Google"
+            Woozlit => "Woozlit"
+            Mcp => ""
+        }
+    }
+    fn budget_ms(self) -> i64 { if self is Woozlit { 47000 } else { 17000 } }
+}
+
+@derive(Clone, Debug, Default, Eq)
+pub struct Tokens {
+    pub refresh_token: String = ""
+    pub access_token: String = ""
+    pub issuer: String = ""
+    pub client_id: String = ""
+    pub token_type_hint: String = ""
+    pub revocation_endpoint: String = ""
+    pub client_secret: String = ""
+    pub client_auth: String = ""
+    pub server_url: String = ""
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Lease {
+    pid: i64
+    until_ms: i64
+}
+
+@derive(Clone, Debug)
+struct Entry {
+    saved_at_ms: i64
+    tokens: Tokens
+    lease: Option<Lease> = None
+}
+
+@derive(Clone, Debug)
+struct Record {
+    entries: Vec<Entry> = []
+    dropped: i64 = 0
+    telling: i64 = 0
+    teller: Option<Lease> = None
+    unreadable: bool = false
+}
+
+pub struct Claimed {
+    pub tokens: Vec<Tokens> = []
+    pub dropped: i64 = 0
+    pub lease: Lease
+}
+
+fn wall_ms() -> i64
+    needs Clock
+{
+    let t = Clock.time()
+    t.seconds * 1000 + (t.nanos / 1000000) as i64
+}
+
+fn is_alive(lease: Lease, now: i64) -> bool
+    needs Fs
+{
+    if lease.until_ms <= now || lease.pid <= 0 { return false }
+    if !Fs.is_dir("/proc/self") { return true }
+    Fs.is_dir("/proc/{lease.pid}")
+}
+
+fn is_valid(tokens: Tokens) -> bool {
+    if tokens.refresh_token.is_empty() { return false }
+    for part in [
+        tokens.refresh_token.len, tokens.access_token.len, tokens.issuer.len, tokens.client_id.len, tokens.token_type_hint.len,
+        tokens.revocation_endpoint.len, tokens.client_secret.len, tokens.client_auth.len, tokens.server_url.len
+    ] { if part > MOST_FIELD { return false } }
+    true
+}
+
+fn whole_or_zero(from: Tree, name: str) -> Option<i64> {
+    let value = from.get(name) else { return Some(0) }
+    value.whole()
+}
+
+fn text_or_empty(from: Tree, name: str) -> Option<String>
+    needs Alloc
+{
+    let value = from.get(name) else { return Some("") }
+    Some(value.text()?.to_string())
+}
+
+fn read_entry(from: Tree) -> Option<Entry>
+    needs Alloc
+{
+    if !from.is_object() || from.get("refresh_token") is None { return None }
+    let saved_at_ms = from.whole_at("saved_at_ms")?
+    let tokens = Tokens {
+        refresh_token: text_or_empty(from, "refresh_token")?,
+        access_token: text_or_empty(from, "access_token")?,
+        issuer: text_or_empty(from, "issuer")?,
+        client_id: text_or_empty(from, "client_id")?,
+        token_type_hint: text_or_empty(from, "token_type_hint")?,
+        revocation_endpoint: text_or_empty(from, "revocation_endpoint")?,
+        client_secret: text_or_empty(from, "client_secret")?,
+        client_auth: text_or_empty(from, "client_auth")?,
+        server_url: text_or_empty(from, "server_url")?
+    }
+    if !is_valid(tokens) { return None }
+    let pid = whole_or_zero(from, "sender_pid")?
+    let until_ms = whole_or_zero(from, "sending_until_ms")?
+    let lease = if pid == 0 { None } else { Some(Lease { pid, until_ms }) }
+    Some(Entry { saved_at_ms, tokens: move tokens, lease })
+}
+
+fn read_record(text: str) -> Option<Record>
+    needs Alloc
+{
+    let tree = read_tree(text) else { return None }
+    if tree.whole_at("version") != Some(1) { return None }
+    let list = tree.get("entries")?
+    if !list.is_list() { return None }
+    var record = Record { dropped: whole_or_zero(tree, "dropped")? }
+    let telling = whole_or_zero(tree, "telling")?
+    let pid = whole_or_zero(tree, "teller_pid")?
+    let until_ms = whole_or_zero(tree, "telling_until_ms")?
+    if record.dropped < 0 || telling < 0 { return None }
+    record.telling = telling.min(record.dropped)
+    if record.telling != 0 && pid != 0 { record.teller = Some(Lease { pid, until_ms }) } else { record.telling = 0 }
+    for item in list.items() {
+        let entry = read_entry(item)?
+        if record.find(entry.tokens.refresh_token) is None { record.entries.push(move entry) }
+    }
+    while record.entries.len > MOST_ENTRIES { record.drop_oldest() }
+    Some(move record)
+}
+
+fn put_field(mut out: String, name: str, value: str)
+    needs Alloc
+{
+    if !value.is_empty() { out.push_str(",\"{name}\":{quoted(value)}") }
+}
+
+impl Record {
+    fn find(self, refresh_token: str) -> Option<usize> {
+        for (i, e) in self.entries.iter().enumerate() { if e.tokens.refresh_token == refresh_token { return Some(i) } }
+        None
+    }
+    fn drop_oldest(mut self) {
+        if !self.entries.is_empty() { self.entries.remove(0) }
+        self.dropped = self.dropped +| 1
+    }
+    fn expire(mut self, now: i64) {
+        var i = 0usize
+        while i < self.entries.len {
+            if self.entries[i].saved_at_ms > now { self.entries[i].saved_at_ms = now }
+            if now -| self.entries[i].saved_at_ms > MOST_AGE_MS { self.entries.remove(i) } else { i += 1 }
+        }
+    }
+    fn text(self) -> String
+        needs Alloc
+    {
+        var out: String = "\{\"version\":1,\"entries\":["
+        for (i, e) in self.entries.iter().enumerate() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("\{\"saved_at_ms\":{e.saved_at_ms},\"refresh_token\":{quoted(e.tokens.refresh_token)}")
+            put_field(mut out, "access_token", e.tokens.access_token)
+            put_field(mut out, "issuer", e.tokens.issuer)
+            put_field(mut out, "client_id", e.tokens.client_id)
+            put_field(mut out, "token_type_hint", e.tokens.token_type_hint)
+            put_field(mut out, "revocation_endpoint", e.tokens.revocation_endpoint)
+            put_field(mut out, "client_secret", e.tokens.client_secret)
+            put_field(mut out, "client_auth", e.tokens.client_auth)
+            put_field(mut out, "server_url", e.tokens.server_url)
+            if e.lease is Some(lease) { out.push_str(",\"sender_pid\":{lease.pid},\"sending_until_ms\":{lease.until_ms}") }
+            out.push_str("\}")
+        }
+        out.push_str("]")
+        if self.dropped != 0 { out.push_str(",\"dropped\":{self.dropped}") }
+        if self.teller is Some(lease) { out.push_str(",\"telling\":{self.telling},\"teller_pid\":{lease.pid},\"telling_until_ms\":{lease.until_ms}") }
+        out.push_str("\}\n")
+        out
+    }
+}
+
+fn change<T>(folder: str, source: Source, create: bool, body: once fn(mut Record) -> T) -> Option<T>
+    needs Alloc, Fs, Io, Clock
+    fails StoreFault
+{
+    if !open_folder(folder, create)? { return None }
+    let name: String = "{source.stem()}.json"
+    let hold = take_hold(folder, "{source.stem()}.lock")?
+    defer hold.release()
+    var record = load(folder, name)?
+    let before = record.text()
+    let result = body(mut record)
+    if record.unreadable || record.text() != before { save(folder, name, mut record)? }
+    Some(move result)
+}
+
+fn load(folder: str, name: str) -> Record
+    needs Alloc, Fs
+    fails StoreFault
+{
+    let text = read_secret(folder, name, MOST_BYTES) catch {
+        Insecure => return Record { dropped: 1, unreadable: true }
+        TooLarge => return Record { dropped: 1, unreadable: true }
+        e => fail e
+    }
+    let there = text else { return Record {} }
+    read_record(there) else { Record { dropped: 1, unreadable: true } }
+}
+
+fn save(folder: str, name: str, mut record: Record)
+    needs Alloc, Fs
+    fails StoreFault
+{
+    if record.entries.is_empty() && record.dropped == 0 {
+        delete_secret(folder, name)?
+        return
+    }
+    var text = record.text()
+    while text.len > MOST_BYTES && record.entries.len > 1 {
+        record.drop_oldest()
+        text = record.text()
+    }
+    write_secret(folder, name, text)?
+}
+
+pub fn keep(folder: str, source: Source, tokens: Tokens) -> Option<Lease>
+    needs Alloc, Fs, Io, Clock, Proc
+{
+    if !is_valid(tokens) { return None }
+    let now = wall_ms()
+    let lease = Lease { pid: Proc.id() as i64, until_ms: now + source.budget_ms() }
+    let done = try change(folder, source, true) |mut record| {
+        record.expire(now)
+        match record.find(tokens.refresh_token) {
+            Some(at) => record.entries[at].lease = Some(lease)
+            None => record.entries.push(Entry { saved_at_ms: now, tokens: tokens.clone(), lease: Some(lease) })
+        }
+        while record.entries.len > MOST_ENTRIES { record.drop_oldest() }
+    }
+    if done is Ok(Some(_)) { Some(lease) } else { None }
+}
+
+pub fn forget(folder: str, source: Source, refresh_token: str)
+    needs Alloc, Fs, Io, Clock
+{
+    let _ = try change(folder, source, false) |mut record| {
+        if record.find(refresh_token) is Some(at) { record.entries.remove(at) }
+    }
+}
+
+pub fn release(folder: str, source: Source, refresh_token: str, lease: Lease)
+    needs Alloc, Fs, Io, Clock
+{
+    let _ = try change(folder, source, false) |mut record| {
+        if record.find(refresh_token) is Some(at) && record.entries[at].lease == Some(lease) { record.entries[at].lease = None }
+    }
+}
+
+pub fn claim(folder: str, source: Source) -> Option<Claimed>
+    needs Alloc, Fs, Io, Clock, Proc
+{
+    if !Fs.exists(join(folder, "{source.stem()}.json")) { return None }
+    let now = wall_ms()
+    let lease = Lease { pid: Proc.id() as i64, until_ms: now + source.budget_ms() }
+    let done = try change(folder, source, false) |mut record| {
+        record.expire(now)
+        var claimed = Claimed { lease }
+        for i in 0..record.entries.len {
+            if record.entries[i].lease is Some(held) && is_alive(held, now) { continue }
+            record.entries[i].lease = Some(lease)
+            claimed.tokens.push(record.entries[i].tokens.clone())
+        }
+        let is_told = if record.teller is Some(held) { is_alive(held, now) } else { false }
+        if record.dropped > 0 && !is_told {
+            record.telling = record.dropped
+            record.teller = Some(lease)
+            claimed.dropped = record.dropped
+        }
+        claimed
+    }
+    match move done {
+        Ok(found) => move found
+        Err(_) => None
+    }
+}
+
+pub fn end_telling(folder: str, source: Source, lease: Lease, told: bool)
+    needs Alloc, Fs, Io, Clock
+{
+    let _ = try change(folder, source, false) |mut record| {
+        if record.teller == Some(lease) {
+            if told { record.dropped = record.dropped -| record.telling }
+            record.teller = None
+            record.telling = 0
+        }
+    }
+}
+
+pub fn dropped_notice(source: Source, count: i64) -> String
+    needs Alloc
+{
+    let name: String = if source.label().is_empty() { "" } else { "{source.label()} " }
+    if count == 1 {
+        "1 earlier {name}sign-out was dropped before vouy could revoke it; it may stay active until it expires."
+    } else {
+        "{count} earlier {name}sign-outs were dropped before vouy could revoke them; they may stay active until they expire."
+    }
+}
+
+test "a sign-out is kept, claimed once and forgotten" {
+    Fs.with_temporary_dir(|folder| {
+        let lease = keep(folder, Codex, Tokens { refresh_token: "r1", client_id: "c" }) else { panic("not kept") }
+        let busy = claim(folder, Codex) else { panic("no record") }
+        expect busy.tokens.is_empty()
+        release(folder, Codex, "r1", lease)
+        let mine = claim(folder, Codex) else { panic("no record") }
+        expect mine.tokens.len == 1 && mine.tokens[0].refresh_token == "r1" && mine.tokens[0].client_id == "c"
+        forget(folder, Codex, "r1")
+        expect !Fs.exists(join(folder, "chatgpt-revocations.json"))
+        expect claim(folder, Codex) is None
+    })?
+}
+
+test "the oldest is dropped and told once" {
+    Fs.with_temporary_dir(|folder| {
+        for i in 0..9 { keep(folder, Grok, Tokens { refresh_token: "r{i}" }) }
+        let mine = claim(folder, Grok) else { panic("no record") }
+        expect mine.dropped == 1
+        end_telling(folder, Grok, mine.lease, true)
+        let again = claim(folder, Grok) else { panic("no record") }
+        expect again.dropped == 0
+        expect dropped_notice(Grok, 1) == "1 earlier Grok sign-out was dropped before vouy could revoke it; it may stay active until it expires."
+    })?
+}
+
+test "the text is that of the real engine" {
+    let record = Record { entries: [Entry { saved_at_ms: 5, tokens: Tokens { refresh_token: "r", client_id: "c" }, lease: Some(Lease { pid: 7, until_ms: 9 }) }], dropped: 2 }
+    let text = record.text()
+    expect text == "\{\"version\":1,\"entries\":[\{\"saved_at_ms\":5,\"refresh_token\":\"r\",\"client_id\":\"c\",\"sender_pid\":7,\"sending_until_ms\":9\}],\"dropped\":2\}\n"
+    let again = read_record(text) else { panic("not read") }
+    expect again.text() == text
+}
+
+test "a record that cannot be read counts as one dropped" {
+    Fs.with_temporary_dir(|folder| {
+        write_secret(folder, "grok-revocations.json", "nonsense")?
+        let mine = claim(folder, Grok) else { panic("no record") }
+        expect mine.dropped == 1 && mine.tokens.is_empty()
+    })?
+}

@@ -1,0 +1,278 @@
+use std.path.join
+use std.time.Instant
+use agent.context_text.{head_of, trimmed}
+
+const MOST_METADATA: u64 = 4096
+const MOST_CONFIG: u64 = 16384
+const MOST_INDEX: u64 = 16384
+const MOST_ENTRIES: u32 = 32
+const BUDGET_NANOS: i64 = 50000000
+
+@derive(Clone, Debug)
+pub struct GitFacts {
+    pub branch: Option<String> = None
+    pub dirty: bool = false
+    pub repo: Option<String> = None
+    pub repo_name: Option<String> = None
+}
+
+fn expired(started: Instant) -> bool
+    needs Clock
+{
+    Clock.now().since(started).as_nanos() > BUDGET_NANOS
+}
+
+fn small_bytes(path: str, most: u64) -> Option<Vec<u8>>
+    needs Alloc, Fs
+{
+    let info = try Fs.info(path) else { return None }
+    if info.kind != Regular || info.size >= most { return None }
+    let bytes = try Fs.load(path) else { return None }
+    Some(move bytes)
+}
+
+fn small_text(path: str, most: u64) -> Option<String>
+    needs Alloc, Fs
+{
+    let bytes = small_bytes(path, most) else { return None }
+    String.from_utf8(move bytes)
+}
+
+fn placed(base: str, path: str) -> String
+    needs Alloc
+{
+    if path.starts_with("/") { path.to_string() } else { join(base, path) }
+}
+
+fn git_folder(workspace: str) -> Option<String>
+    needs Alloc, Fs
+{
+    let dot = join(workspace, ".git")
+    let info = try Fs.link_info(dot) else { return None }
+    if info.kind == Directory { return Some(move dot) }
+    if info.kind != Regular { return None }
+    let text = small_text(dot, MOST_METADATA) else { return None }
+    let rest = trimmed(text).strip_prefix("gitdir:") else { return None }
+    let path = trimmed(rest)
+    if path.is_empty() { None } else { Some(placed(workspace, path)) }
+}
+
+fn common_folder(git: str) -> String
+    needs Alloc, Fs
+{
+    let text = small_text(join(git, "commondir"), MOST_METADATA) else { return git.to_string() }
+    let path = trimmed(text)
+    if path.is_empty() { git.to_string() } else { placed(git, path) }
+}
+
+pub fn branch_of(head: str) -> Option<String>
+    needs Alloc
+{
+    let text = trimmed(head)
+    if text.is_empty() { return None }
+    let rest = text.strip_prefix("ref:") else { return Some("detached:{head_of(text, 12)}") }
+    let name = trimmed(rest)
+    if name.strip_prefix("refs/heads/") is Some(branch) { return Some(branch.to_string()) }
+    Some(name.to_string())
+}
+
+fn is_gap(c: char) -> bool { c == ' ' || c == '\t' }
+
+fn is_origin(line: str) -> bool {
+    let open = line.strip_prefix("[") else { return false }
+    let section = open.strip_suffix("]") else { return false }
+    let rest = section.trim_matches(is_gap).strip_prefix("remote") else { return false }
+    let quoted = rest.trim_matches(is_gap).strip_prefix("\"") else { return false }
+    let (name, after) = quoted.split_once("\"") else { return false }
+    name == "origin" && after.trim_matches(is_gap).is_empty()
+}
+
+fn safe_part(part: str) -> bool {
+    if part.is_empty() || part == "." || part == ".." { return false }
+    for b in part.bytes() {
+        let fine = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'.' || b == b'_' || b == b'-'
+        if !fine { return false }
+    }
+    true
+}
+
+pub fn github_repo(url: str) -> Option<(str, str)> {
+    var path = ""
+    if url.strip_prefix("https://github.com/") is Some(rest) {
+        path = rest
+    } else if url.strip_prefix("git@github.com:") is Some(rest) {
+        path = rest
+    } else if url.strip_prefix("ssh://git@github.com/") is Some(rest) {
+        path = rest
+    } else {
+        return None
+    }
+    path = trimmed(path)
+    if path.strip_suffix(".git") is Some(rest) { path = rest }
+    let (owner, name) = path.split_once('/') else { return None }
+    if safe_part(owner) && safe_part(name) { Some((owner, name)) } else { None }
+}
+
+pub fn origin_url(config: str) -> Option<str> {
+    var inside = false
+    for raw in config.split('\n') {
+        let line = trimmed(raw)
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            inside = is_origin(line)
+            continue
+        }
+        if !inside { continue }
+        let (key, value) = line.split_once('=') else { continue }
+        if key.trim_matches(is_gap) == "url" { return Some(value.trim_matches(is_gap)) }
+    }
+    None
+}
+
+fn number_at(bytes: [u8], at: usize, count: usize) -> Option<u32> {
+    var value = 0u32
+    for i in 0..count {
+        let b = bytes.at(at +| i)?
+        value = (value << 8) | (b as u32)
+    }
+    Some(value)
+}
+
+fn safe_index_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") { return false }
+    for part in path.split('/') { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+enum Match {
+    Clean
+    Dirty
+    Unknown
+}
+
+fn compare_entry(workspace: str, entry: [u8], path: str) -> Match
+    needs Alloc, Fs
+{
+    let mode = number_at(entry, 24, 4) else { return Unknown }
+    let seconds = number_at(entry, 8, 4) else { return Unknown }
+    let nanos = number_at(entry, 12, 4) else { return Unknown }
+    let size = number_at(entry, 36, 4) else { return Unknown }
+    if mode & 0o170000 != 0o100000 { return Unknown }
+    let info = Fs.link_info(join(workspace, path)) catch {
+        NotFound => return Dirty
+        _ => return Unknown
+    }
+    if info.kind != Regular || info.size != size as u64 { return Dirty }
+    if info.modified.seconds < 0 || info.modified.seconds > u32.MAX as i64 { return Unknown }
+    if info.modified.seconds != seconds as i64 || info.modified.nanos != nanos { return Dirty }
+    Clean
+}
+
+fn index_is_dirty(workspace: str, bytes: [u8], started: Instant) -> bool
+    needs Alloc, Fs, Clock
+{
+    if bytes.len < 12 || !bytes.starts_with(b"DIRC") { return false }
+    let version = number_at(bytes, 4, 4) else { return false }
+    if version != 2 && version != 3 { return false }
+    let count = number_at(bytes, 8, 4) else { return false }
+    if count > MOST_ENTRIES { return false }
+    var offset = 12usize
+    for _ in 0..count {
+        if expired(started) || offset > bytes.len || bytes.len - offset < 62 { return false }
+        let entry = bytes[offset..]
+        let flags = number_at(entry, 60, 2) else { return false }
+        if (flags >> 12) & 3 != 0 { return true }
+        let named = (flags & 0xfff) as usize
+        var length = named
+        if named == 0xfff {
+            let end = entry[62..].find(0u8) else { return false }
+            length = end
+        }
+        if entry.at(62 + length) != Some(0u8) { return false }
+        let path = str.from_utf8(entry[62..62 + length]) else { return false }
+        if !safe_index_path(path) { return false }
+        match compare_entry(workspace, entry, path) {
+            Clean => {}
+            Dirty => return true
+            Unknown => return false
+        }
+        offset += (62 + length + 8) / 8 * 8
+    }
+    false
+}
+
+fn is_dirty(workspace: str, git: str, started: Instant) -> bool
+    needs Alloc, Fs, Clock
+{
+    if expired(started) { return false }
+    for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        let found = Fs.link_info(join(git, marker)) catch {
+            NotFound => continue
+            _ => return false
+        }
+        let _ = found
+        return true
+    }
+    let locked = Fs.link_info(join(git, "index.lock")) catch {
+        NotFound => {
+            let path = join(git, "index")
+            let info = try Fs.link_info(path) else { return false }
+            if info.kind != Regular || info.size > MOST_INDEX { return false }
+            let bytes = small_bytes(path, MOST_INDEX + 1) else { return false }
+            return index_is_dirty(workspace, bytes, started)
+        }
+        _ => return false
+    }
+    let _ = locked
+    false
+}
+
+pub fn git_facts(workspace: str) -> GitFacts
+    needs Alloc, Fs, Clock
+{
+    var facts = GitFacts {}
+    if workspace.is_empty() { return facts }
+    let started = Clock.now()
+    let git = git_folder(workspace) else { return facts }
+    if expired(started) { return facts }
+    let head = small_text(join(git, "HEAD"), MOST_METADATA) else { return facts }
+    if expired(started) { return facts }
+    facts.branch = branch_of(head)
+    if small_text(join(common_folder(git), "config"), MOST_CONFIG) is Some(config) {
+        if !expired(started) && origin_url(config) is Some(url) && github_repo(url) is Some((owner, name)) {
+            facts.repo = Some("{owner}/{name}")
+            facts.repo_name = Some(name.to_string())
+        }
+    }
+    facts.dirty = is_dirty(workspace, git, started)
+    facts
+}
+
+test "a branch is read from HEAD" {
+    expect branch_of("ref: refs/heads/feature/x\n")? == "feature/x"
+    expect branch_of("ref: refs/remotes/a\n")? == "refs/remotes/a"
+    expect branch_of("0123456789abcdef0123\n")? == "detached:0123456789ab"
+    expect branch_of(" \n").is_none()
+}
+
+test "only plain github addresses count" {
+    expect github_repo("https://github.com/a/b.git") == Some(("a", "b"))
+    expect github_repo("git@github.com:a/b") == Some(("a", "b"))
+    expect github_repo("ssh://git@github.com/a/b.git") == Some(("a", "b"))
+    expect github_repo("https://token@github.com/a/b").is_none()
+    expect github_repo("https://github.com/a/b/c").is_none()
+    expect github_repo("https://github.com/a/b?x").is_none()
+    expect github_repo("https://github.com/../b").is_none()
+    expect github_repo("https://example.com/a/b").is_none()
+}
+
+test "the address of origin is found" {
+    let config = "[core]\n\turl = no\n[remote \"up\"]\n\turl = x\n[remote \"origin\"]\n\tfetch = a\n\turl = https://github.com/a/b\n"
+    expect origin_url(config)? == "https://github.com/a/b"
+    expect origin_url("[remote \"up\"]\nurl = x").is_none()
+}
+
+test "a broken index is not dirty and stops nothing"(bytes: [u8]) {
+    let whole: Vec<u8> = b"DIRC\0\0\0\x02\0\0\0\x05".concat(bytes)
+    let _ = index_is_dirty("/no-such-folder", whole, Clock.now())
+}

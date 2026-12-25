@@ -1,0 +1,310 @@
+use agents.words.{Answer, MOST_CHILDREN, MOST_MESSAGE, MOST_MODEL, MOST_NAME, Refusal, bad, refuse}
+use config.effort.parse_effort
+use json.tree.{Tree, read_tree}
+
+const FIELDS: str = "message takes agent, message, instructions, report, model, effort, and profile; wait and status take an optional agent; stop and approve take agent; close takes agent or agents; deny takes agent and an optional message."
+const MESSAGE_FIELDS: [str; 8] = ["action", "agent", "instructions", "message", "report", "model", "effort", "profile"]
+
+@derive(Clone, Debug, Eq)
+pub enum Rule { Final, EveryTurn, Never }
+
+@derive(Clone, Debug)
+pub struct Message {
+    pub agent: String
+    pub text: String
+    pub instructions: Option<String> = None
+    pub report: Option<Rule> = None
+    pub model: Option<String> = None
+    pub effort: Option<String> = None
+    pub profile: Option<String> = None
+}
+
+@derive(Clone, Debug)
+pub enum Request {
+    Message(Message)
+    Wait
+    Status(Option<String>)
+    Stop(String)
+    CloseOne(String)
+    CloseMany(Vec<String>)
+    Approve(String)
+    Deny { agent: String, message: Option<String> }
+}
+
+pub fn rule_name(rule: Rule) -> str {
+    match rule { Final => "final", EveryTurn => "every_turn", Never => "never" }
+}
+
+pub fn rule_of(name: str) -> Option<Rule> {
+    match name { "final" => Some(Final), "every_turn" => Some(EveryTurn), "never" => Some(Never), _ => None }
+}
+
+pub fn valid_agent(name: str) -> bool {
+    let bytes = name.bytes()
+    if bytes.is_empty() || bytes.len > MOST_NAME { return false }
+    if bytes[0] == b'_' || bytes[0] == b'-' { return false }
+    bytes.iter().all(|b| b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-')
+}
+
+pub fn valid_profile(name: str) -> bool {
+    let bytes = name.bytes()
+    !bytes.is_empty() && bytes.len <= MOST_NAME && bytes.iter().all(|b| b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-')
+}
+
+pub fn valid_model(name: str) -> bool {
+    !name.is_empty() && name.len <= MOST_MODEL && name.trim().len == name.len && name.bytes().iter().all(|b| b >= 32 && b != 127)
+}
+
+fn valid_text(text: str) -> bool { !text.is_empty() && text.len <= MOST_MESSAGE && !text.contains("\0") }
+
+enum Slip {
+    Wrong(Answer)
+}
+
+struct Form { root: view Tree, action: str }
+
+fn wrong_type(field: str) -> Slip
+    needs Alloc
+{
+    Wrong(bad("invalid_field_type", if field == "agents" { "agents must be a list of strings.".to_string() } else { "{field} must be a string." }))
+}
+
+fn refused(refusal: Refusal) -> Slip
+    needs Alloc
+{
+    Wrong(refuse(refusal))
+}
+
+fn missing(action: str) -> Slip
+    needs Alloc
+{
+    let text = match action {
+        "" => "action is required: \"message\" with agent and message, \"wait\", \"status\", or \"stop\" or \"close\" or \"approve\" or \"deny\" with agent."
+        "stop" => "stop needs agent."
+        "close" => "close needs agent or agents."
+        "approve" => "approve needs agent."
+        "deny" => "deny needs agent."
+        _ => "message needs agent and message."
+    }
+    Wrong(bad("missing_field", text.to_string()))
+}
+
+fn is_blank(value: Tree) -> bool {
+    match value {
+        Truth(yes) => !yes
+        Text(text) => text.is_empty()
+        _ => false
+    }
+}
+
+impl Form {
+    fn needed(self, key: str) -> String
+        needs Alloc
+        fails Slip
+    {
+        let value = self.root.get(key) else { fail missing(self.action) }
+        let text = value.text() else { fail wrong_type(key) }
+        text.to_string()
+    }
+
+    fn filled(self, key: str) -> Option<String>
+        needs Alloc
+        fails Slip
+    {
+        let value = self.root.get(key) else { return None }
+        let text = value.text() else { fail wrong_type(key) }
+        if is_blank(value) { None } else { Some(text.to_string()) }
+    }
+
+    fn only(self, allowed: [str])
+        needs Alloc
+        fails Slip
+    {
+        for one in self.root.members() {
+            if allowed.iter().any(|a| a == one.name) { continue }
+            if one.name != "action" && MESSAGE_FIELDS.iter().any(|a| a == one.name) && is_blank(one.value) { continue }
+            fail Wrong(bad("unknown_field", "{one.name} does not apply to {self.action}. {FIELDS}"))
+        }
+    }
+
+    fn child(self) -> String
+        needs Alloc
+        fails Slip
+    {
+        let agent = self.needed("agent")?
+        check_child(agent)?
+        move agent
+    }
+}
+
+fn check_child(agent: str)
+    needs Alloc
+    fails Slip
+{
+    if !valid_agent(agent) { fail refused(AgentName) }
+    if agent == "parent" { fail refused(ParentTarget) }
+}
+
+fn read_message(form: Form) -> Request
+    needs Alloc
+    fails Slip
+{
+    let agent = form.needed("agent")?
+    let instructions = form.filled("instructions")?
+    let text = form.needed("message")?
+    let report = form.filled("report")?
+    let model = form.filled("model")?
+    let effort = form.filled("effort")?
+    let profile = form.filled("profile")?
+    if !valid_agent(agent) { fail refused(AgentName) }
+    if agent == "parent" && (instructions is Some(_) || report is Some(_) || model is Some(_) || effort is Some(_) || profile is Some(_)) {
+        fail refused(InvalidParentMessage)
+    }
+    if instructions is Some(given) && !valid_text(given) { fail refused(InvalidInstructions) }
+    if !valid_text(text) { fail refused(InvalidMessage) }
+    var rule: Option<Rule> = None
+    if report is Some(name) {
+        rule = rule_of(name)
+        if rule is None { fail refused(InvalidReport) }
+    }
+    if model is Some(name) && !valid_model(name) { fail refused(InvalidModel) }
+    var level: Option<String> = None
+    if effort is Some(name) {
+        level = parse_effort(name)
+        if level is None { fail refused(InvalidEffort) }
+    }
+    if profile is Some(name) && !valid_profile(name) { fail refused(InvalidProfile) }
+    Message(Message { move agent, move text, move instructions, report: move rule, move model, effort: move level, move profile })
+}
+
+fn read_close(form: Form) -> Request
+    needs Alloc
+    fails Slip
+{
+    let list = form.root.get("agents") else { return CloseOne(form.child()?) }
+    if form.root.get("agent") is Some(_) { fail Wrong(bad("conflicting_fields", "close takes either agent or agents, not both.")) }
+    if !list.is_list() { fail wrong_type("agents") }
+    for item in list.items() { if item.text() is None { fail wrong_type("agents") } }
+    if list.items().is_empty() { fail refused(EmptyList) }
+    if list.items().len > MOST_CHILDREN { fail refused(TooMany) }
+    var names: Vec<String> = []
+    for item in list.items() {
+        let name = item.text() else { continue }
+        check_child(name)?
+        if !names.iter().any(|n| n == name) { names.push(name.to_string()) }
+    }
+    CloseMany(move names)
+}
+
+fn read_form(root: Tree) -> Request
+    needs Alloc
+    fails Slip
+{
+    let first = Form { root, action: "" }
+    let action = first.needed("action")?
+    let form = Form { root, action }
+    match action {
+        "message" => {
+            form.only(MESSAGE_FIELDS)?
+            read_message(form)?
+        }
+        "wait" => {
+            form.only(["action", "agent"])?
+            let _ = form.filled("agent")?
+            Wait
+        }
+        "status" => {
+            form.only(["action", "agent"])?
+            let agent = form.filled("agent")?
+            if agent is Some(name) && !valid_agent(name) { fail refused(AgentName) }
+            Status(move agent)
+        }
+        "stop" => {
+            form.only(["action", "agent"])?
+            Stop(form.child()?)
+        }
+        "close" => {
+            form.only(["action", "agent", "agents"])?
+            read_close(form)?
+        }
+        "approve" => {
+            form.only(["action", "agent"])?
+            Approve(form.child()?)
+        }
+        "deny" => {
+            form.only(["action", "agent", "message"])?
+            let agent = form.needed("agent")?
+            let message = form.filled("message")?
+            check_child(agent)?
+            if message is Some(text) && !valid_text(text) { fail refused(InvalidMessage) }
+            Deny { move agent, move message }
+        }
+        _ => fail Wrong(bad("invalid_enum", "action must be \"message\", \"wait\", \"status\", \"stop\", \"close\", \"approve\", or \"deny\"."))
+    }
+}
+
+pub fn read_request(arguments: str) -> Result<Request, Answer>
+    needs Alloc
+{
+    let root = (try read_tree(arguments)) else { return Err(refuse(InvalidJson)) }
+    if !root.is_object() { return Err(bad("invalid_field_type", "subagent arguments must be a JSON object.")) }
+    let read: Result<Request, Slip> = if root.get("request") is Some(inner) {
+        for one in root.members() {
+            if one.name != "request" { return Err(bad("unknown_field", "{one.name} cannot sit beside request. Put every field at the top level without request.")) }
+        }
+        if !inner.is_object() { return Err(bad("invalid_field_type", "request must be an object. Put the fields at the top level instead.")) }
+        try read_form(inner)
+    } else {
+        try read_form(root)
+    }
+    match move read {
+        Ok(request) => Ok(move request)
+        Err(Wrong(answer)) => Err(move answer)
+    }
+}
+
+fn code(arguments: str) -> String
+    needs Alloc
+{
+    if read_request(arguments) is Err(answer) && answer.code is Some(name) { name.clone() } else { "" }
+}
+
+test "wrong arguments give the code of the mistake" {
+    expect code("nope") == "invalid_json"
+    expect code("[]") == "invalid_field_type"
+    expect code("\{\}") == "missing_field"
+    expect code(r#"{"action":"dance"}"#) == "invalid_enum"
+    expect code(r#"{"action":"message","agent":"a"}"#) == "missing_field"
+    expect code(r#"{"action":"message","agent":"A","message":"x"}"#) == "invalid_agent"
+    expect code(r#"{"action":"message","agent":"a","message":""}"#) == "invalid_message"
+    expect code(r#"{"action":"message","agent":"a","message":"x","report":"often"}"#) == "invalid_report"
+    expect code(r#"{"action":"message","agent":"a","message":"x","model":" m"}"#) == "invalid_model"
+    expect code(r#"{"action":"message","agent":"a","message":"x","effort":"very high"}"#) == "invalid_effort"
+    expect code(r#"{"action":"message","agent":"a","message":"x","profile":"A b"}"#) == "invalid_profile"
+    expect code(r#"{"action":"message","agent":"parent","message":"x","model":"m"}"#) == "invalid_parent_message"
+    expect code(r#"{"action":"stop","agent":"parent"}"#) == "invalid_agent"
+    expect code(r#"{"action":"stop","agent":"a","message":"x"}"#) == "unknown_field"
+    expect code(r#"{"action":"close","agent":"a","agents":["b"]}"#) == "conflicting_fields"
+    expect code(r#"{"action":"close","agents":[]}"#) == "invalid_agent"
+    expect code(r#"{"action":"close","agents":[1]}"#) == "invalid_field_type"
+    expect code(r#"{"request":{"action":"wait"},"agent":"a"}"#) == "unknown_field"
+    expect code(r#"{"action":"stop","agent":"a","model":null}"#) == "unknown_field"
+    expect code(r#"{"action":"status","agent":7}"#) == "invalid_field_type"
+}
+
+test "empty fields of another action are left out and a nested request is read" {
+    expect code(r#"{"action":"stop","agent":"a","message":"","model":"","report":false}"#) == ""
+    expect read_request(r#"{"request":{"action":"wait"}}"#) is Ok(Wait)
+    expect read_request(r#"{"action":"status","agent":""}"#) is Ok(Status(None))
+    let many = read_request(r#"{"action":"close","agents":["a","b","a"]}"#)
+    expect many is Ok(CloseMany(names)) && names.len == 2
+    let message = read_request(r#"{"action":"message","agent":"a","message":"x","report":"never","effort":"Default","instructions":""}"#)
+    expect message is Ok(Message(m)) && m.report == Some(Rule.Never) && m.effort == Some("auto".to_string()) && m.instructions is None
+}
+
+test "texts of field mistakes are those of vouy" {
+    let text = |arguments: str| if read_request(arguments) is Err(answer) { answer.text.clone() } else { "" }
+    expect text(r#"{"action":"stop"}"#) == "stop needs agent."
+    expect text(r#"{"action":"message","agent":7}"#) == "agent must be a string."
+    expect text(r#"{"action":"wait","x":1}"#) == "x does not apply to wait. {FIELDS}"
+}

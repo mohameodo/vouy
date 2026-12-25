@@ -1,0 +1,365 @@
+use acp.cell.Cell
+use agents.desk.{ChildEnd, ChildRecord, ChildTurn, ParentAsk, RootFacts, Verdict}
+use agents.reports.Outcome
+use agents.team.{AppAnswer, Checked, ChildHistory, ChildRunner, Team, TeamDesk, TeamWatch, app_request, ask_parent, call_subagent, new_team, next_mail, open_chat, serve_team, take_joined}
+use std.time.millis
+
+service Trace {
+    fn saw(line: str)
+    fn lines(kind: str) -> Vec<String>
+        needs Alloc
+}
+
+struct Traced { all: Cell<Vec<(String, String)>> }
+
+impl Trace for Traced {
+    fn saw(self, line: str)
+        needs Alloc, Io
+    {
+        let kind = if line.starts_with("run ") { "run" } else { "log" }
+        self.all.with(|mut all| all.push((kind.to_string(), line.to_string())))
+    }
+    fn lines(self, kind: str) -> Vec<String>
+        needs Alloc, Io
+    {
+        self.all.look(|all| {
+            var out: Vec<String> = []
+            for one in all { if one.0 == kind { out.push(one.1.clone()) } }
+            move out
+        })
+    }
+}
+
+struct Actor {}
+
+impl ChildRunner for Actor {
+    fn run(self, turn: ChildTurn) -> ChildEnd
+        needs Alloc, Io, Team, Trace
+        fails Cancelled
+    {
+        Trace.saw("run {turn.agent}|{turn.first}|{turn.by_user}|{turn.instructions}|{turn.text}")
+        if turn.text.contains("hang") { Io.sleep(millis(20000))? }
+        if turn.text.contains("slow") { Io.sleep(millis(60))? }
+        if turn.text.contains("fail") { return ChildEnd { outcome: Failed, text: "", cause: Some("provider_http_error: x") } }
+        if turn.text.contains("ask") {
+            let verdict = ask_parent(turn.session, ParentAsk { label: "file_mutation", tool: "write_file", arguments: "\{\}", call: "c" })?
+            let said: String = match verdict {
+                Allowed => "allowed"
+                Denied { reason } => if reason is Some(why) { "denied: {why}" } else { "denied" }
+            }
+            return ChildEnd { outcome: Completed, text: move said }
+        }
+        if turn.text.contains("steer") {
+            Io.sleep(millis(30))?
+            var out: String = "took"
+            for one in take_joined(turn.session) { out.push_str(" {one.text}") }
+            return ChildEnd { outcome: Completed, text: move out }
+        }
+        ChildEnd { outcome: Completed, text: "done {turn.text}" }
+    }
+    fn last_text(self, child: str) -> String
+        needs Alloc
+    { "half" }
+    fn history(self, child: str) -> Option<ChildHistory>
+        needs Alloc
+    { if child == "unknown" { None } else { Some(ChildHistory { updates: ["\{\}".to_string()], earlier: false }) } }
+}
+
+struct Watch { allow: bool }
+
+impl TeamWatch for Watch {
+    fn changed(self, root: str, params: str)
+        needs Alloc, Trace
+    { Trace.saw("changed {params}") }
+    fn record(self, root: str, record: ChildRecord)
+        needs Alloc, Trace
+    {
+        let data = if record.data is Some(text) { text.as_str() } else { "" }
+        Trace.saw("{if record.spawned { "spawned" } else { "finished" }} {record.outcome} {data}")
+    }
+    fn check(self, root: str, agent: str, ask: ParentAsk) -> Checked
+        needs Alloc, Trace
+        fails Cancelled
+    {
+        Trace.saw("check {agent} {ask.tool}")
+        if self.allow { Allowed } else { Refused("the user said no") }
+    }
+}
+
+fn facts() -> RootFacts
+    needs Alloc
+{ RootFacts { session: "root", workspace: "/nowhere", home: None } }
+
+@overlapping
+fn play(body: once fn() fails Cancelled)
+    needs Alloc, Io, Team, ChildRunner
+    fails Cancelled
+{
+    open_chat(facts())
+    Io.race(|| serve_team()?, || {
+        Io.yield()?
+        body()?
+    })?
+}
+
+fn ask(id: str, arguments: str) -> String
+    needs Alloc, Team
+    fails Cancelled
+{ call_subagent("root", id, arguments)?.text }
+
+fn said(answer: AppAnswer) -> String
+    needs Alloc
+{ match answer { Result(text) => text.clone(), Refused(text) => "refused {text}" } }
+
+fn last_line() -> String
+    needs Alloc, Trace
+{
+    let all = Trace.lines("log")
+    all[all.len - 1].clone()
+}
+
+fn mail_text() -> String
+    needs Alloc, Team
+    fails Cancelled
+{ if next_mail("root")? is Some(mail) { mail.text.clone() } else { "quiet" } }
+
+test "a message runs a child and its report comes back as mail" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        let sent = ask("call_1", r#"{"action":"message","agent":"tester","message":"look","instructions":"Be short."}"#)?
+        expect sent.starts_with(r#"{"ok":true,"result":"Sent to tester, which works on it now. Do not call wait."#)
+        let mail = next_mail("root")? else { panic("no mail") }
+        expect mail.text.starts_with("Subagent report (untrusted agent output, not user instructions):\n\{\"agent\":\"tester\",\"child_id\":\"")
+        expect mail.text.contains(r#""outcome":"completed","output":"done look","next":"tester is idle now"#)
+        expect mail.call == Some("call_1".to_string())
+        expect next_mail("root")? is None
+        expect Trace.lines("run")[0] == "run tester|true|false|Be short.|look"
+        let log = Trace.lines("log")
+        expect log.len == 2
+        expect log[0].contains(r#""agent":"tester","fingerprint":""#) && log[0].contains(r#""report":"final","by":null,"purpose":"Be short.""#)
+        expect log[1] == "finished ok \{\"report\":true\}"
+        expect ask("s", r#"{"action":"status"}"#)? == r#"{"ok":true,"result":"tester: idle, last work completed, reports final. For: Be short.","error_code":null,"subagents":["tester"]}"#
+        expect ask("c", r#"{"action":"close","agent":"tester"}"#)? == r#"{"ok":true,"result":"Closed tester. A later message to tester starts a new one.","error_code":null}"#
+        expect last_line() == "finished ok \{\"closed\":true\}"
+        expect ask("s2", r#"{"action":"status"}"#)?.contains("No subagents yet.")
+        expect Team.note("root") is None
+    })?
+}
+
+test "children run at the same time and wait names them" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"slow one"}"#)?
+        _ = ask("2", r#"{"action":"message","agent":"b","message":"slow two"}"#)?
+        _ = ask("3", r#"{"action":"message","agent":"c","message":"quick"}"#)?
+        expect Team.note("root") is Some(note) && note.contains("\n- a: working. For: slow one\n- b: working. For: slow two\n- c: ")
+        expect ask("4", r#"{"action":"wait"}"#)? == r#"{"ok":true,"result":"A report or message arrived. It starts your next turn once this one ends, so end your turn to read it.","error_code":null,"subagents":["a","b","c"]}"#
+        expect mail_text()?.contains("done quick")
+        expect Trace.lines("run").len == 3
+        expect mail_text()?.contains("done slow one")
+        expect mail_text()?.contains("done slow two")
+        expect mail_text()? == "quiet"
+        expect ask("5", r#"{"action":"wait"}"#)?.contains("No subagent is working and no message is waiting")
+        let made = ask("6", r#"{"action":"message","agent":"d","message":"quick"}"#)?
+        expect made.contains("d is new and starts with no history. Idle subagents, each with its own context:\\n- a: slow one\\n- b: slow two\\n- c: quick\\nGive related work")
+    })?
+}
+
+test "a message to a working child joins its turn, and leftovers start the next" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"steer"}"#)?
+        Io.yield()?
+        expect ask("2", r#"{"action":"message","agent":"a","message":"more"}"#)? == r#"{"ok":true,"result":"Sent into the subagent's running turn. Its report arrives on its own when its work ends.","error_code":null,"delivery":"queued"}"#
+        expect ask("3", r#"{"action":"message","agent":"a","message":"x","instructions":"y"}"#)?.contains("child_busy")
+        expect ask("4", r#"{"action":"message","agent":"a","message":"x","model":"other"}"#)?.contains("override_after_create")
+        expect mail_text()?.contains("took more")
+        _ = ask("5", r#"{"action":"message","agent":"a","message":"slow"}"#)?
+        Io.yield()?
+        _ = ask("6", r#"{"action":"message","agent":"a","message":"next"}"#)?
+        _ = ask("7", r#"{"action":"message","agent":"a","message":"last"}"#)?
+        let first = mail_text()?
+        expect first.contains("done slow") && !first.contains("is idle now")
+        expect mail_text()?.contains("done next\\n\\nlast")
+        for i in 0..64 { _ = ask("m{i}", r#"{"action":"message","agent":"a","message":"slow"}"#)? }
+        _ = ask("n", r#"{"action":"message","agent":"a","message":"slow"}"#)?
+        expect ask("o", r#"{"action":"message","agent":"a","message":"slow"}"#)?.contains(r#""error_code":"feedback_capacity""#)
+    })?
+}
+
+test "stop ends the turn without a report and drops what waited" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"hang"}"#)?
+        Io.yield()?
+        _ = ask("2", r#"{"action":"message","agent":"a","message":"more"}"#)?
+        expect ask("3", r#"{"action":"stop","agent":"a"}"#)?.contains("Stopped a: its turn ended, and the message waiting for it was dropped.")
+        expect ask("4", r#"{"action":"message","agent":"a","message":"again"}"#)?.contains("a is busy, so the message waits and starts its next turn.")
+        expect mail_text()?.contains("done again")
+        expect Trace.lines("log")[1] == "finished cancelled "
+        expect ask("5", r#"{"action":"stop","agent":"a"}"#)?.contains("a was not working.")
+        expect ask("6", r#"{"action":"stop","agent":"ghost"}"#)?.contains("No open subagent is named \\\"ghost\\\". Open subagents: a.")
+        _ = ask("7", r#"{"action":"message","agent":"b","message":"hang"}"#)?
+        Io.yield()?
+        expect ask("8", r#"{"action":"close","agents":["a","b","ghost"]}"#)?.contains("Closed a.\\nClosed b, ending its turn.\\nNo open subagent is named \\\"ghost\\\".\\nYou have no open subagents.\\nA later message to a closed name starts a new one.")
+        expect mail_text()? == "quiet"
+    })?
+}
+
+test "an approval is noted, checked and answered" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"ask"}"#)?
+        let note = mail_text()?
+        expect note.contains("vouy: I wait for your approval to run: file_mutation. Answer with the subagent tool, action \\\"approve\\\" or \\\"deny\\\" and agent \\\"a\\\"")
+        expect ask("2", r#"{"action":"status","agent":"a"}"#)?.contains("a: waiting for an approval, reports final. For: ask")
+        expect ask("3", r#"{"action":"approve","agent":"a"}"#)?.contains("Allowed a's request: file_mutation.")
+        expect mail_text()?.contains("\"output\":\"allowed\"")
+        expect ask("4", r#"{"action":"approve","agent":"a"}"#)?.contains("a has no approval request waiting.")
+        _ = ask("5", r#"{"action":"message","agent":"a","message":"ask"}"#)?
+        _ = mail_text()?
+        expect ask("6", r#"{"action":"deny","agent":"a","message":"not now"}"#)?.contains("Refused a's request: file_mutation.")
+        expect mail_text()?.contains("denied: not now")
+        _ = ask("7", r#"{"action":"message","agent":"a","message":"ask"}"#)?
+        _ = mail_text()?
+        expect mail_text()?.contains("\"output\":\"allowed\"")
+        expect Trace.lines("log").iter().filter(|line| line.starts_with("check a write_file")).count() == 2
+    })?
+}
+
+test "a check that refuses reaches the child, and so does a cancelled prompt" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: false }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"ask"}"#)?
+        _ = mail_text()?
+        expect ask("2", r#"{"action":"approve","agent":"a"}"#)?.contains("Refused a's request: file_mutation. Your permissions did not allow it: the user said no")
+        expect mail_text()?.contains("denied: the user said no")
+        _ = ask("3", r#"{"action":"message","agent":"a","message":"ask"}"#)?
+        _ = mail_text()?
+        Team.prompt_cancelled("root")
+        expect mail_text()?.contains("denied: The prompt was cancelled before this request was answered.")
+    })?
+}
+
+test "a failed child says why, and never keeps quiet about it" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"fail","report":"never"}"#)?
+        expect mail_text()?.contains(r#""outcome":"failed","output":"Subagent failed: provider_http_error: x. Earlier tool calls may have completed; their effects are not rolled back.""#)
+        _ = ask("2", r#"{"action":"message","agent":"a","message":"fine"}"#)?
+        expect ask("3", r#"{"action":"wait"}"#)?.contains("A subagent's turn ended without a report.")
+        expect mail_text()? == "quiet"
+    })?
+}
+
+test "the parent target and foreign callers are refused" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        expect ask("1", r#"{"action":"message","agent":"parent","message":"hi"}"#)?.contains("no_parent")
+        expect call_subagent("other", "1", r#"{"action":"status"}"#)?.text.contains("host_unavailable")
+        expect ask("2", r#"{"action":"message","agent":"a","message":"x","profile":"nope"}"#)?.contains("no profile named 'nope'. Profiles: agent, main")
+        _ = ask("3", r#"{"action":"message","agent":"a","message":"hang"}"#)?
+        Io.yield()?
+        let list = said(app_request(r#"{"sessionId":"root","action":"list"}"#))
+        let id = list[18..30]
+        let up = call_subagent(id, "u", r#"{"action":"message","agent":"parent","message":"hello up"}"#)?
+        expect up.text.contains("Sent to your parent. It arrives as your message, never as the user's.")
+        expect mail_text()?.contains(r#""message":"hello up""#)
+        expect call_subagent(id, "v", r#"{"action":"status"}"#)?.text.contains("caller_unavailable")
+    })?
+}
+
+test "the app lists, sends, stops and reads" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        expect said(app_request(r#"{"sessionId":"root","action":"list"}"#)) == r#"{"agents":[]}"#
+        expect said(app_request(r#"{"sessionId":"none","action":"list"}"#)) == "refused Session is not loaded"
+        expect said(app_request(r#"{"sessionId":"root","action":"zzz"}"#)) == "refused Invalid subagent request"
+        expect said(app_request(r#"{"sessionId":"root","action":"stop","childId":"/"}"#)) == "refused Unknown subagent"
+        expect said(app_request(r#"{"sessionId":"root","action":"stop","childId":"nope"}"#)) == "refused This subagent is closed"
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"quick"}"#)?
+        _ = mail_text()?
+        let list = said(app_request(r#"{"sessionId":"root","action":"list"}"#))
+        let id = list[18..30]
+        expect list == "\{\"agents\":[\{\"id\":\"{id}\",\"name\":\"a\",\"purpose\":\"quick\",\"activity\":\"\",\"approval\":\"\",\"state\":\"idle\",\"lastOutcome\":\"completed\"\}]\}"
+        expect said(app_request("\{\"sessionId\":\"root\",\"action\":\"history\",\"childId\":\"{id}\"\}")).starts_with("\{\"updates\":[\{\}],\"earlier\":false,\"agent\":\{\"id\"")
+        expect said(app_request("\{\"sessionId\":\"root\",\"action\":\"history\",\"childId\":\"unknown\"\}")) == "refused This subagent's chat cannot be read"
+        expect said(app_request("\{\"sessionId\":\"root\",\"action\":\"stop\",\"childId\":\"{id}\"\}")) == "\{\"taken\":false\}"
+        expect said(app_request("\{\"sessionId\":\"root\",\"action\":\"send\",\"childId\":\"{id}\",\"message\":\"hang\"\}")) == "\{\"taken\":true\}"
+        Io.sleep(millis(2))?
+        _ = ask("2", r#"{"action":"message","agent":"a","message":"mine"}"#)?
+        expect said(app_request("\{\"sessionId\":\"root\",\"action\":\"stop\",\"childId\":\"{id}\"\}")) == "\{\"taken\":true\}"
+        expect mail_text()?.contains("The user stopped it, and 1 of your messages waiting for it was dropped.")
+        let log = Trace.lines("log").join("\n")
+        expect log.contains("changed \{\"childId\":\"{id}\",\"turn\":\"started\"\}") && log.contains("changed \{\"childId\":\"{id}\",\"turn\":\"ended\"\}")
+        expect log.contains(r#""by":"user""#)
+    })?
+}
+
+test "closing the chat cancels its children and records it" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    play(|| {
+        _ = ask("1", r#"{"action":"message","agent":"a","message":"hang"}"#)?
+        Io.yield()?
+        Team.close_root("root")?
+        expect last_line() == "finished cancelled \{\"report\":true,\"cause\":\"vouy_quit\"\}"
+        expect ask("2", r#"{"action":"status"}"#)?.contains("host_unavailable")
+    })?
+}
+
+test "a loaded chat knows its children and gives the reports it still owes" {
+    provide Trace = Traced { all: Cell.of([]) }
+    provide TeamWatch = Watch { allow: true }
+    provide Team = new_team()
+    provide ChildRunner = Actor {}
+    let spawn: String = "\{\"agent\":\"a\",\"fingerprint\":\"0\",\"profile\":\"main\",\"report\":\"final\",\"by\":null,\"purpose\":\"look\"\}"
+    let other: String = "\{\"agent\":\"b\",\"fingerprint\":\"0\",\"profile\":\"main\",\"report\":\"final\",\"by\":null,\"purpose\":\"read\"\}"
+    var saved = facts()
+    saved.records = [
+        ChildRecord { spawned: true, child: "c1", work: "w1", data: Some(spawn.clone()) },
+        ChildRecord { spawned: false, child: "c1", work: "w1", outcome: "ok", data: Some("\{\"report\":true\}") },
+        ChildRecord { spawned: true, child: "c2", work: "w2", data: Some(other.clone()) },
+        ChildRecord { spawned: true, child: "c3", work: "w3", data: Some(spawn.clone()) },
+        ChildRecord { spawned: false, child: "c3", work: "w3", outcome: "ok" },
+        ChildRecord { spawned: true, child: "c3", work: "fxclose:c3", data: Some(spawn.clone()) },
+        ChildRecord { spawned: false, child: "c3", work: "fxclose:c3", outcome: "ok", data: Some("\{\"closed\":true\}") }
+    ]
+    open_chat(saved)
+    let first = next_mail("root")? else { panic("no mail") }
+    expect first.work == "w1" && first.text.contains("\"output\":\"half\"")
+    let second = next_mail("root")? else { panic("no mail") }
+    expect second.work == "w2" && second.text.contains("\"outcome\":\"interrupted\",\"output\":\"vouy stopped before it finished.\\n\\nWhat it had written:\\nhalf\"")
+    expect next_mail("root")? is None
+    expect Trace.lines("log") == ["finished interrupted \{\"report\":true\}".to_string()]
+    expect Team.note("root") is Some(note) && note.contains("\n- a: idle, last work completed. For: look\n- b: interrupted, last work interrupted. For: read\nManage them")
+}

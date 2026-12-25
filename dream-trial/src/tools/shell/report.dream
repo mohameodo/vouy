@@ -1,0 +1,314 @@
+use json.tree.quoted
+use process.desk.{Phase, Seen}
+
+pub const MOST_RESULT_BYTES: usize = 16384
+const CUT_MARK: str = "\n... bytes omitted; use full_output_handle for exact output ...\n"
+const ZSH_PARSE: str = "The shell could not parse this command (unmatched quote or syntax error), so nothing executed. Rewrite the command with corrected quoting or escaping and submit the full corrected command instead of rerunning the same text."
+const LINE_PARSE: str = "The shell could not parse this command (unmatched quote or syntax error). This shell runs a command line by line, so other lines may already have run. Check the output, then submit a corrected command instead of rerunning the same text, without repeating side effects that already happened."
+const USAGE: str = "The command exited with a usage error (missing or invalid arguments). Rebuild the command with the required arguments explicitly set, then submit the corrected command instead of rerunning it unchanged."
+const INCOMPLETE: str = "Command output is incomplete. Inspect external state and available output before retrying; do not blindly rerun a command that may have changed state."
+const UNKNOWN_END: str = "Execution status is indeterminate. Inspect external state before retrying; do not blindly rerun a command that may have changed state."
+const QUIET_CHECK: str = "Check whether this command is still working or has hung; a server or watcher can stay quiet while it works."
+const PARSE_WORDS: [str; 5] = [
+    "unmatched", "unexpected eof while looking for matching", "syntax error", "parse error", "unterminated quoted string"
+]
+
+enum Family {
+    Zsh
+    LineByLine
+}
+
+fn family_of_error(line: str) -> Family? {
+    let (token, rest) = line.split_once(':')?
+    if token.is_empty() || token.contains(" ") { return None }
+    if token == "(eval)" { return Some(Zsh) }
+    if token == "/dev/fd/0" && rest.starts_with(" eval:") { return Some(LineByLine) }
+    let base = if token.rsplit_once('/') is Some((_, last)) { last } else { token }
+    match base {
+        "zsh" => Some(Zsh)
+        "bash" | "sh" | "dash" => Some(LineByLine)
+        _ => None
+    }
+}
+
+fn parse_advice(output: str, is_whole: bool) -> str?
+    needs Alloc
+{
+    for line in output.split('\n') {
+        let trimmed = line.trim()
+        let family = family_of_error(trimmed) else { continue }
+        let lower = trimmed.to_lower()
+        if lower.contains("condition expected") { continue }
+        if !PARSE_WORDS.iter().any(|w| lower.contains(w)) { continue }
+        match family {
+            Zsh => if is_whole && output.trim() == trimmed { return Some(ZSH_PARSE) }
+            LineByLine => return Some(LINE_PARSE)
+        }
+    }
+    None
+}
+
+fn has_usage(output: str) -> bool {
+    var scanned = 0usize
+    for line in output.split('\n') {
+        let trimmed = line.trim_start()
+        if trimmed.is_empty() { continue }
+        if scanned >= 4 { return false }
+        scanned += 1
+        if trimmed.len >= 6 && trimmed.bytes()[..6].iter().map(|b| b | 32).eq(b"usage:".iter().map(|b| b | 32)) { return true }
+    }
+    false
+}
+
+pub fn retry_advice(code: Option<i32>, output: str, is_whole: bool) -> str?
+    needs Alloc
+{
+    let status = code?
+    if status == 0 { return None }
+    if parse_advice(output, is_whole) is Some(advice) { return Some(advice) }
+    if has_usage(output) { Some(USAGE) } else { None }
+}
+
+fn is_hidden(code: u32) -> bool {
+    (code >= 0x80 && code <= 0x9f) || code == 0x61c || (code >= 0x200b && code <= 0x200f) || (code >= 0x2028 && code <= 0x202e)
+        || (code >= 0x2060 && code <= 0x206f) || code == 0xfeff || (code >= 0xe0000 && code <= 0xe007f)
+        || (code >= 0xe0100 && code <= 0xe01ef)
+}
+
+pub fn escaped(bytes: [u8]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var at = 0usize
+    while at < bytes.len {
+        let byte = bytes[at]
+        if byte < 0x20 || byte == 0x7f { out.push_str("\\x{byte:02x}"); at += 1; continue }
+        if byte < 0x80 { out.push(byte as char); at += 1; continue }
+        let size = if byte >= 0xf0 { 4usize } else if byte >= 0xe0 { 3 } else { 2 }
+        let end = min(at + size, bytes.len)
+        if str.from_utf8(bytes[at..end]) is Some(text) && text.chars().next() is Some(letter) {
+            if is_hidden(letter as u32) { out.push_str("\\u\{{letter as u32:x}\}") } else { out.push(letter) }
+            at = end
+        } else {
+            out.push_str("\\x{byte:02x}")
+            at += 1
+        }
+    }
+    out
+}
+
+fn is_safe(bytes: [u8]) -> bool { !bytes.contains(0) && str.from_utf8(bytes) is Some(_) }
+
+fn head_and_tail(bytes: [u8], budget: usize) -> Vec<u8>
+    needs Alloc
+{
+    if bytes.len <= budget { return bytes.to_vec() }
+    let mark = CUT_MARK.bytes()
+    if budget <= mark.len { return mark[..budget].to_vec() }
+    let kept = budget - mark.len
+    var head = (kept + 1) / 2
+    var tail = bytes.len - kept / 2
+    while head > 0 && bytes[head] & 0xc0 == 0x80 { head -= 1 }
+    while tail < bytes.len && bytes[tail] & 0xc0 == 0x80 { tail += 1 }
+    var out: Vec<u8> = bytes[..head].to_vec()
+    out.extend(mark)
+    out.extend(bytes[tail..])
+    out
+}
+
+fn phase_name(phase: Phase) -> str {
+    match phase {
+        Running => "running"
+        Completed => "completed"
+        Stopped => "stopped"
+        Lost | NotStarted => "lost"
+    }
+}
+
+fn number_or_null<T: Display>(value: Option<T>) -> String
+    needs Alloc
+{
+    if value is Some(number) { "{number}" } else { "null" }
+}
+
+pub fn command_result(seen: Seen) -> Option<String>
+    needs Alloc
+{
+    if seen.phase == Running || seen.phase == NotStarted { return None }
+    let is_lost = seen.phase == Lost
+    let code: Option<i32> = if is_lost { None } else { seen.code }
+    let signal: Option<i32> = if is_lost { None } else { seen.signal }
+    let ran: Option<u64> = if seen.has_times { Some(seen.ran) } else { None }
+    let unsure = if is_lost { ",\"termination_indeterminate\":true" } else { "" }
+    let missing = if seen.incomplete { ",\"output_incomplete\":true" } else { "" }
+    let file: String = if seen.handle.is_empty() { "null" } else { quoted(seen.handle) }
+    Some("\{\"kind\":\"command\",\"command\":{quoted(seen.command)},\"cwd\":{quoted(seen.folder)},\"exit_code\":{number_or_null(code)},\"signal\":{number_or_null(signal)},\"timed_out\":{seen.trouble == "TimeoutExpired"}{unsure}{missing},\"duration_ms\":{number_or_null(ran)},\"stdout_bytes\":{seen.total},\"stderr_bytes\":0,\"truncated\":{seen.truncated},\"output_file\":{file},\"stdout_file\":null,\"stderr_file\":null\}")
+}
+
+pub struct Extra {
+    pub accepted: Option<usize> = None
+    pub quiet_notice: bool = false
+    pub notice: str = ""
+}
+
+pub fn quiet_text(quiet: u64, is_active: bool) -> String
+    needs Alloc
+{
+    let minutes = quiet / 60000
+    let time: String = if minutes > 0 { "{minutes} min" } else { "{quiet / 1000} s" }
+    if is_active { "No output for {time}, still active (using CPU)." } else { "No output for {time}. {QUIET_CHECK}" }
+}
+
+fn text_field(mut out: String, name: str, value: str)
+    needs Alloc
+{
+    out.push_str("\"{name}\":{quoted(value)},")
+}
+
+fn layout(seen: Seen, extra: Extra, advice: str, output: [u8], truncated: bool, is_escaped: bool) -> String
+    needs Alloc
+{
+    var out: String = "\{"
+    let is_lost = seen.phase == Lost
+    if seen.retained { text_field(mut out, "session_id", seen.id) }
+    text_field(mut out, "state", phase_name(seen.phase))
+    if seen.retained || seen.on_screen {
+        text_field(mut out, "backend", if seen.on_screen { "tty" } else { "captured" })
+        text_field(mut out, "persistence", if seen.on_screen { "session" } else { "process" })
+    }
+    if truncated { out.push_str("\"output_truncated\":true,") }
+    if seen.incomplete { out.push_str("\"output_incomplete\":true,") }
+    if is_escaped { out.push_str("\"output_terminal_safe\":true,") }
+    if (truncated || seen.incomplete || is_escaped) && !seen.handle.is_empty() { text_field(mut out, "full_output_handle", seen.handle) }
+    if seen.code is Some(code) { out.push_str("\"exit_code\":{code},") }
+    if seen.signal is Some(signal) { out.push_str("\"signal\":{signal},") }
+    if is_lost { out.push_str("\"termination_indeterminate\":true,") }
+    if seen.has_times {
+        if seen.phase == Running {
+            out.push_str("\"running_ms\":{seen.ran},\"quiet_ms\":{seen.quiet},")
+        } else {
+            out.push_str("\"duration_ms\":{seen.ran},")
+        }
+    }
+    if extra.quiet_notice { text_field(mut out, "quiet_notice", quiet_text(seen.quiet, seen.uses_processor)) }
+    if extra.accepted is Some(count) { out.push_str("\"accepted_bytes\":{count},") }
+    if !seen.trouble.is_empty() { text_field(mut out, "error", seen.trouble) }
+    if !advice.is_empty() { text_field(mut out, "retry_guidance", advice) }
+    out.push_str("\"output_delta\":")
+    out.push_str(if is_escaped { quoted(escaped(output)) } else { quoted(str.from_utf8(output).or("")) })
+    if !extra.notice.is_empty() { out.push_str(",\"notice\":{quoted(extra.notice)}") }
+    out.push('}')
+    out
+}
+
+pub fn report(seen: Seen, extra: Extra) -> String
+    needs Alloc
+{
+    let bytes = seen.output.as_slice()
+    let text = str.from_utf8_lossy(bytes).to_string()
+    var advice = ""
+    if seen.incomplete {
+        advice = INCOMPLETE
+    } else if seen.phase == Lost {
+        advice = UNKNOWN_END
+    } else if seen.phase == Completed {
+        advice = retry_advice(seen.code, text, seen.is_whole).or("")
+    }
+    let bare = Extra { accepted: extra.accepted, quiet_notice: extra.quiet_notice }
+    let whole = layout(seen, bare, advice, bytes, seen.truncated, !is_safe(bytes))
+    if whole.len <= MOST_RESULT_BYTES { return layout(seen, extra, advice, bytes, seen.truncated, !is_safe(bytes)) }
+    var low = 0usize
+    var high = min(bytes.len, MOST_RESULT_BYTES)
+    var best = 0usize
+    while low <= high {
+        let budget = low + (high - low) / 2
+        let part = head_and_tail(bytes, budget)
+        if layout(seen, bare, advice, part, true, !is_safe(part)).len <= MOST_RESULT_BYTES {
+            best = budget
+            low = budget + 1
+        } else {
+            if budget == 0 { break }
+            high = budget - 1
+        }
+    }
+    let part = head_and_tail(bytes, best)
+    layout(seen, extra, advice, part, true, !is_safe(part))
+}
+
+pub fn has_failed(seen: Seen, is_stop: bool) -> bool {
+    if is_stop { return seen.phase == Lost }
+    if seen.incomplete { return true }
+    match seen.phase {
+        Running => false
+        Completed => seen.code != Some(0)
+        _ => true
+    }
+}
+
+fn completed(code: i32, output: str) -> Seen
+    needs Alloc
+{
+    Seen { phase: Completed, code: Some(code), output: output.bytes().to_vec(), has_times: true, ran: 12 }
+}
+
+test "a plain result holds only what says something" {
+    expect report(completed(0, ""), Extra {}) == "\{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":12,\"output_delta\":\"\"\}"
+    var running = Seen { id: "shell-3", retained: true, has_times: true, ran: 301, quiet: 293, output: "a\n".bytes().to_vec() }
+    expect report(running, Extra {}) == "\{\"session_id\":\"shell-3\",\"state\":\"running\",\"backend\":\"captured\",\"persistence\":\"process\",\"running_ms\":301,\"quiet_ms\":293,\"output_delta\":\"a\\n\"\}"
+    running.on_screen = true
+    running.has_times = false
+    expect report(running, Extra { accepted: Some(3) }).contains("\"backend\":\"tty\",\"persistence\":\"session\",\"accepted_bytes\":3,\"output_delta\"")
+}
+
+test "bytes that are not text are written as escapes" {
+    var seen = completed(0, "")
+    seen.output = [97, 0, 98, 255, 27, 91, 49, 109, 122]
+    seen.handle = "h"
+    expect report(seen, Extra {}) == "\{\"state\":\"completed\",\"output_terminal_safe\":true,\"full_output_handle\":\"h\",\"exit_code\":0,\"duration_ms\":12,\"output_delta\":\"a\\\\x00b\\\\xff\\\\x1b[1mz\"\}"
+    expect escaped("é\u{200b}".bytes()) == "é\\u\{200b\}"
+}
+
+test "a long result stays within the limit and keeps both ends" {
+    var long: String = "first\n"
+    for i in 0..9000 { long.push_str("ü{i}\n") }
+    long.push_str("last")
+    var seen = completed(0, long)
+    seen.handle = "h"
+    let text = report(seen, Extra {})
+    expect text.len <= MOST_RESULT_BYTES && text.len > MOST_RESULT_BYTES - 40
+    expect text.contains("\"output_truncated\":true,\"full_output_handle\":\"h\"")
+    expect text.contains("\"output_delta\":\"first\\n") && text.ends_with("last\"\}")
+    expect text.contains("\\n... bytes omitted; use full_output_handle for exact output ...\\n")
+}
+
+test "advice names the shell that could not read the command" {
+    expect retry_advice(Some(2), "/dev/fd/0: eval: line 37: unexpected EOF while looking for matching `''\n", true) == Some(LINE_PARSE)
+    expect retry_advice(Some(1), "(eval):1: unmatched '\n", true) == Some(ZSH_PARSE)
+    expect retry_advice(Some(1), "ran\n(eval):1: unmatched '\n", true) is None
+    expect retry_advice(Some(1), "\nUsage: sed [OPTION]\n", true) == Some(USAGE)
+    expect retry_advice(Some(1), "a\nb\nc\nd\nusage: x\n", true) is None
+    expect retry_advice(Some(0), "usage: x\n", true) is None
+    expect retry_advice(Some(1), "python: syntax error\n", true) is None
+}
+
+test "a quiet command gets the check" {
+    expect quiet_text(125000, false).starts_with("No output for 2 min. Check whether")
+    expect quiet_text(5000, true) == "No output for 5 s, still active (using CPU)."
+}
+
+test "a stop is only bad when the end is unknown" {
+    var seen = completed(0, "")
+    seen.phase = Stopped
+    seen.code = None
+    seen.signal = Some(9)
+    expect !has_failed(seen, true) && has_failed(seen, false)
+    seen.phase = Lost
+    expect has_failed(seen, true)
+    expect has_failed(completed(1, ""), false) && !has_failed(completed(0, ""), false)
+}
+
+test "the facts about a command that ended" {
+    let ended = Seen { phase: Completed, code: Some(7), has_times: true, ran: 12, total: 7, command: "printf hello", folder: "/tmp" }
+    expect command_result(ended) == Some("\{\"kind\":\"command\",\"command\":\"printf hello\",\"cwd\":\"/tmp\",\"exit_code\":7,\"signal\":null,\"timed_out\":false,\"duration_ms\":12,\"stdout_bytes\":7,\"stderr_bytes\":0,\"truncated\":false,\"output_file\":null,\"stdout_file\":null,\"stderr_file\":null\}")
+    expect command_result(Seen {}) is None
+}

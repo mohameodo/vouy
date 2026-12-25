@@ -1,0 +1,312 @@
+use std.json.Writer
+
+pub const MOST_DEPTH: usize = 256
+
+@derive(Clone, Debug, Eq)
+pub enum TreeError {
+    Bad { at: usize }
+    TooDeep
+}
+
+impl Display for TreeError {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            Bad { at } => out.write("the JSON is not valid at byte {at}")
+            TooDeep => out.write("the JSON nests too deeply")
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Member {
+    pub name: String
+    pub value: Tree
+}
+
+@derive(Clone, Debug)
+pub enum Tree {
+    Nothing
+    Truth(bool)
+    Number(String)
+    Text(String)
+    Items(Vec<Tree>)
+    Members(Vec<Member>)
+}
+
+impl Tree {
+    pub fn get(self, name: str) -> view Tree? {
+        match self {
+            Members(all) => {
+                var found: view Tree? = None
+                for m in all { if m.name == name { found = Some(m.value) } }
+                found
+            }
+            _ => None
+        }
+    }
+    pub fn text(self) -> str? {
+        match self {
+            Text(t) => Some(t.as_str())
+            _ => None
+        }
+    }
+    pub fn truth(self) -> bool? {
+        match self {
+            Truth(b) => Some(b)
+            _ => None
+        }
+    }
+    pub fn whole(self) -> i64? {
+        match self {
+            Number(n) => n.to_i64()
+            _ => None
+        }
+    }
+    pub fn items(self) -> [Tree] {
+        match self {
+            Items(all) => all
+            _ => []
+        }
+    }
+    pub fn members(self) -> [Member] {
+        match self {
+            Members(all) => all
+            _ => []
+        }
+    }
+    pub fn is_object(self) -> bool { self is Members(_) }
+    pub fn is_list(self) -> bool { self is Items(_) }
+    pub fn is_nothing(self) -> bool { self is Nothing }
+    pub fn text_at(self, name: str) -> str? { self.get(name)?.text() }
+    pub fn truth_at(self, name: str) -> bool? { self.get(name)?.truth() }
+    pub fn whole_at(self, name: str) -> i64? { self.get(name)?.whole() }
+    pub fn compact(self) -> String
+        needs Alloc
+    {
+        var out = Writer.new()
+        self.put(mut out)
+        out.finish()
+    }
+    pub fn put(self, mut out: Writer)
+        needs Alloc
+    {
+        match self {
+            Nothing => out.raw("null")
+            Truth(b) => out.raw(if b { "true" } else { "false" })
+            Number(n) => out.raw(n)
+            Text(t) => out.string(t)
+            Items(all) => {
+                out.raw("[")
+                for (i, v) in all.iter().enumerate() {
+                    if i > 0 { out.raw(",") }
+                    v.put(mut out)
+                }
+                out.raw("]")
+            }
+            Members(all) => {
+                out.raw("\{")
+                for (i, m) in all.iter().enumerate() {
+                    if i > 0 { out.raw(",") }
+                    out.string(m.name)
+                    out.raw(":")
+                    m.value.put(mut out)
+                }
+                out.raw("\}")
+            }
+        }
+    }
+}
+
+struct Scan {
+    bytes: [u8]
+    at: usize = 0
+    too_deep: bool = false
+}
+
+impl Scan {
+    fn look(self) -> u8 { if self.at < self.bytes.len { self.bytes[self.at] } else { 0 } }
+    fn blank(mut self) {
+        while self.at < self.bytes.len {
+            let b = self.bytes[self.at]
+            if b != b' ' && b != b'\n' && b != b'\t' && b != b'\r' { return }
+            self.at += 1
+        }
+    }
+    fn word(mut self, word: str)
+        fails TreeError
+    {
+        if !self.bytes[self.at..].starts_with(word.bytes()) { fail Bad { at: self.at } }
+        self.at += word.len
+    }
+    fn digits(mut self)
+        fails TreeError
+    {
+        let from = self.at
+        while self.look() >= b'0' && self.look() <= b'9' { self.at += 1 }
+        if self.at == from { fail Bad { at: self.at } }
+    }
+    fn number(mut self) -> String
+        needs Alloc
+        fails TreeError
+    {
+        let from = self.at
+        if self.look() == b'-' { self.at += 1 }
+        if self.look() == b'0' { self.at += 1 } else { self.digits()? }
+        if self.look() == b'.' {
+            self.at += 1
+            self.digits()?
+        }
+        if self.look() | 32 == b'e' {
+            self.at += 1
+            if self.look() == b'+' || self.look() == b'-' { self.at += 1 }
+            self.digits()?
+        }
+        (str.from_utf8(self.bytes[from..self.at]) else { "0" }).to_string()
+    }
+    fn hex(mut self) -> u32
+        fails TreeError
+    {
+        if self.bytes.len - self.at < 4 { fail Bad { at: self.at } }
+        var n = 0u32
+        for i in 0..4 {
+            let b = self.bytes[self.at + i]
+            let digit = if b >= b'0' && b <= b'9' { b - b'0' } else if b | 32 >= b'a' && b | 32 <= b'f' { (b | 32) - b'a' + 10 } else { fail Bad { at: self.at } }
+            n = n * 16 + digit as u32
+        }
+        self.at += 4
+        n
+    }
+    fn string(mut self) -> String
+        needs Alloc
+        fails TreeError
+    {
+        if self.look() != b'"' { fail Bad { at: self.at } }
+        self.at += 1
+        var out: String = ""
+        loop {
+            let from = self.at
+            while self.at < self.bytes.len && self.bytes[self.at] != b'"' && self.bytes[self.at] != b'\\' && self.bytes[self.at] >= 0x20 { self.at += 1 }
+            if self.at >= self.bytes.len { fail Bad { at: self.at } }
+            let part = str.from_utf8(self.bytes[from..self.at]) else { fail Bad { at: from } }
+            out.push_str(part)
+            let b = self.bytes[self.at]
+            if b < 0x20 { fail Bad { at: self.at } }
+            self.at += 1
+            if b == b'"' { return move out }
+            let kind = self.look()
+            self.at += 1
+            match kind {
+                b'"' => out.push('"')
+                b'\\' => out.push('\\')
+                b'/' => out.push('/')
+                b'b' => out.push('\u{8}')
+                b'f' => out.push('\u{c}')
+                b'n' => out.push('\n')
+                b'r' => out.push('\r')
+                b't' => out.push('\t')
+                b'u' => {
+                    var code = self.hex()?
+                    if code >= 0xD800 && code < 0xDC00 {
+                        self.word("\\u")?
+                        let low = self.hex()?
+                        if low < 0xDC00 || low > 0xDFFF { fail Bad { at: self.at } }
+                        code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+                    }
+                    let c = char.from_u32(code) else { fail Bad { at: self.at } }
+                    out.push(c)
+                }
+                _ => fail Bad { at: self.at }
+            }
+        }
+    }
+    fn value(mut self, depth: usize) -> Tree
+        needs Alloc
+        fails TreeError
+    {
+        self.blank()
+        match self.look() {
+            b'n' => { self.word("null")?; Nothing }
+            b't' => { self.word("true")?; Truth(true) }
+            b'f' => { self.word("false")?; Truth(false) }
+            b'"' => Text(self.string()?)
+            b'[' => {
+                if depth >= MOST_DEPTH { fail TooDeep }
+                self.at += 1
+                var all: Vec<Tree> = []
+                self.blank()
+                if self.look() == b']' { self.at += 1; return Items(move all) }
+                loop {
+                    all.push(self.value(depth + 1)?)
+                    self.blank()
+                    let b = self.look()
+                    if b != b',' && b != b']' { fail Bad { at: self.at } }
+                    self.at += 1
+                    if b == b']' { return Items(move all) }
+                }
+            }
+            b'\{' => {
+                if depth >= MOST_DEPTH { fail TooDeep }
+                self.at += 1
+                var all: Vec<Member> = []
+                self.blank()
+                if self.look() == b'\}' { self.at += 1; return Members(move all) }
+                loop {
+                    self.blank()
+                    let name = self.string()?
+                    self.blank()
+                    if self.look() != b':' { fail Bad { at: self.at } }
+                    self.at += 1
+                    let value = self.value(depth + 1)?
+                    all.push(Member { move name, move value })
+                    self.blank()
+                    let b = self.look()
+                    if b != b',' && b != b'\}' { fail Bad { at: self.at } }
+                    self.at += 1
+                    if b == b'\}' { return Members(move all) }
+                }
+            }
+            _ => Number(self.number()?)
+        }
+    }
+}
+
+pub fn read_tree(text: str) -> Tree
+    needs Alloc
+    fails TreeError
+{
+    var scan = Scan { bytes: text.bytes() }
+    let value = scan.value(0)?
+    scan.blank()
+    if scan.at != text.len { fail Bad { at: scan.at } }
+    move value
+}
+
+pub fn quoted(text: str) -> String
+    needs Alloc
+{
+    var out = Writer.new()
+    out.string(text)
+    out.finish()
+}
+
+test "a tree keeps numbers, order and unknown members" {
+    let text = r#"{"b":[1,-2.50e+3,true,null],"a":"x\"\n\u00e9\ud83d\ude00","c":{}}"#
+    let tree = read_tree(text)?
+    expect tree.compact() == "\{\"b\":[1,-2.50e+3,true,null],\"a\":\"x\\\"\\né😀\",\"c\":\{\}\}"
+    expect tree.text_at("a")? == "x\"\né😀"
+    expect tree.get("b")?.items()[0].whole()? == 1
+    expect tree.get("zz") is None
+}
+
+test "bad JSON is refused" {
+    for bad in ["", "\{", "[1,]", "01", "\"\\x\"", "\"a", "1 2", "\{\"a\" 1\}", "tru", "-", "1.", "\"\\ud800\"", "\"\n\""] {
+        expect try read_tree(bad) is Err(_)
+    }
+}
+
+test "deep JSON is told apart" {
+    let deep = "{"[".repeat(257)}{"]".repeat(257)}"
+    expect try read_tree(deep) is Err(TooDeep)
+    let fine = "{"[".repeat(256)}{"]".repeat(256)}"
+    expect try read_tree(fine) is Ok(_)
+}

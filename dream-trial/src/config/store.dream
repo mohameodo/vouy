@@ -1,0 +1,986 @@
+use config.connections.model_id_fault
+use config.effort.parse_effort
+use config.home.{Home, home_from}
+use config.keys.{is_credential_source, limits_fit, KEYS, Key, current_path, find_key, fits_resource_name, older_name, split_path}
+use config.tree.{Entry, Node, empty_group, read_tree, text_node, write_tree}
+use std.checksum.sha256
+use std.os.File
+use std.path.join
+use std.time.millis
+
+const MOST_BYTES: usize = 65536
+const KEPT_BACKUPS: usize = 5
+const KEPT_CORRUPT: usize = 3
+const MOST_FOLDERS: usize = 16
+
+@derive(Clone, Debug, Eq)
+pub enum RuleScope { AllRules, Commands, Urls, FetchDomains, Tools }
+
+@derive(Clone, Debug)
+pub enum Change {
+    Put { path: String, value: Node }
+    Drop { path: String }
+    Model { provider: String, model: String }
+    AddRule { workspace: Option<String>, category: String, pattern: String, action: String }
+    DropRule { workspace: Option<String>, category: String, pattern: String }
+    ResetRules { workspace: Option<String>, scope: RuleScope }
+    AddFolder { workspace: String, folder: String }
+    DropFolder { workspace: String, folder: String }
+    ClearFolders { workspace: String }
+    Servers { workspace: String, approved: Vec<String>, rejected: Vec<String>, all: bool }
+    ServerChoice { workspace: String, step: ServerStep }
+}
+
+@derive(Clone, Debug)
+pub enum ServerStep { Approve(String), Reject(String), ApproveAll, RevokeAll, Reset }
+
+@derive(Clone, Debug)
+pub enum StoreError {
+    Unsafe
+    TooLarge
+    WouldBeTooLarge
+    LockBusy
+    NotPrivate
+    NotJson
+    BadChange
+    TooManyFolders
+    ChangedMeanwhile
+    SnapshotFailed
+    CommitFailed
+    CommitUnclear
+    Io(IoError)
+}
+
+impl From<IoError> for StoreError {
+    fn from(move e: IoError) -> StoreError { Io(e) }
+}
+
+impl Display for StoreError {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            Unsafe => out.write("vouy keeps settings only in a regular file in a folder it owns, not through a symlink or a hard link")
+            TooLarge => out.write("it is larger than 64 KiB; remove settings you no longer use")
+            WouldBeTooLarge => out.write("SettingsTooLarge")
+            LockBusy => out.write("another vouy is saving settings; try again")
+            NotPrivate => out.write("the file system can't keep the file private")
+            NotJson => out.write("it isn't valid JSON; fix it or move it aside")
+            BadChange => out.write("it isn't valid JSON; fix it or move it aside")
+            TooManyFolders => out.write("TooManyDirectories")
+            ChangedMeanwhile => out.write("SettingsConcurrentModification")
+            SnapshotFailed => out.write("SettingsMigrationSnapshotFailed")
+            CommitFailed => out.write("SettingsCommitFailed")
+            CommitUnclear => out.write("SettingsCommitIndeterminate")
+            Io(e) => match e {
+                PermissionDenied => out.write("permission denied")
+                NoSpace => out.write("the disk is full")
+                NotADirectory => out.write("a folder in its path is a file")
+                _ => out.write("{e}")
+            }
+        }
+    }
+}
+
+struct Outcome {
+    changed: bool = false
+    snapshots: Vec<String> = []
+}
+
+fn group_at(mut root: Node, name: str) -> Option<mut Node> from root {
+    match mut root {
+        Group(entries) => {
+            for i in 0..entries.len {
+                if entries[i].key == name && entries[i].value.is_group() { return Some(mut entries[i].value) }
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+fn children_count(node: Node) -> usize { node.entries().len }
+
+fn take(mut root: Node, name: str) -> Option<Node> {
+    match mut root {
+        Group(entries) => {
+            for i in 0..entries.len {
+                if entries[i].key == name {
+                    let entry = entries.remove(i)
+                    return Some(move entry.value)
+                }
+            }
+            None
+        }
+        _ => None
+    }
+}
+
+fn drop_child(mut root: Node, parent: str, child: str) -> bool {
+    var empty = false
+    var removed = false
+    if group_at(mut root, parent) is Some(mut group) {
+        removed = group.remove(child)
+        empty = children_count(group) == 0
+    }
+    if removed && empty { root.remove(parent) }
+    removed
+}
+
+fn drop_path(mut root: Node, path: str) -> bool {
+    let (head, child) = split_path(path)
+    if !path.contains(".") {
+        let removed = root.remove(path)
+        if removed && path == "fast_mode" { root.remove("fast_mode_model_bound") }
+        return removed
+    }
+    drop_child(mut root, head, child)
+}
+
+fn workspace_names(root: Node) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    if root.get("workspaces") is Some(all) {
+        for entry in all.entries() { if entry.value.is_group() { out.push(entry.key.clone()) } }
+    }
+    out
+}
+
+fn drop_older_spelling(mut root: Node, path: str) -> bool
+    needs Alloc
+{
+    let (head, child) = split_path(path)
+    let older = older_name(head) else { return false }
+    let whole = !path.contains(".")
+    var removed = if whole { root.remove(older) } else { drop_child(mut root, older, child) }
+    for name in workspace_names(root).iter() {
+        if group_at(mut root, "workspaces") is Some(mut all) {
+            var emptied = false
+            if group_at(mut all, name) is Some(mut entry) {
+                let gone = if whole { entry.remove(older) } else { drop_child(mut entry, older, child) }
+                if gone { removed = true; emptied = children_count(entry) == 0 }
+            }
+            if emptied { all.remove(name) }
+        }
+    }
+    removed
+}
+
+fn merge_older(key: Key, older: Node, mut group: Node)
+    needs Alloc
+{
+    for child in older.entries() {
+        if group.has(child.key) { continue }
+        if key.has_child(child.key) && child.value.flag() is None { continue }
+        group.set(child.key, child.value.clone())
+    }
+}
+
+fn rename_older(mut object: Node)
+    needs Alloc
+{
+    for key in KEYS {
+        if key.renamed_to.is_empty() { continue }
+        let older = take(mut object, key.name) else { continue }
+        let present = object.has(key.renamed_to)
+        if !older.is_group() {
+            if !present { object.set(key.renamed_to, move older) }
+            continue
+        }
+        if group_at(mut object, key.renamed_to) is Some(mut group) {
+            merge_older(key, older, mut group)
+            continue
+        }
+        var group = empty_group()
+        merge_older(key, older, mut group)
+        if children_count(group) > 0 { object.set(key.renamed_to, move group) }
+    }
+}
+
+fn each_workspace(mut root: Node, work: fn(mut Node))
+    needs Alloc
+{
+    let names = workspace_names(root)
+    if group_at(mut root, "workspaces") is Some(mut all) {
+        for name in names.iter() { if group_at(mut all, name) is Some(mut entry) { work(mut entry) } }
+    }
+}
+
+fn drop_retired(mut root: Node) -> bool
+    needs Alloc
+{
+    var changed = false
+    for name in ["input_appearance", "maxxing_mode"] {
+        if root.remove(name) { changed = true }
+        for workspace in workspace_names(root).iter() {
+            if group_at(mut root, "workspaces") is Some(mut all) {
+                if group_at(mut all, workspace) is Some(mut entry) { if entry.remove(name) { changed = true } }
+            }
+        }
+    }
+    changed
+}
+
+fn put_path(mut root: Node, path: str, move value: Node) -> bool
+    needs Alloc
+    fails StoreError
+{
+    let (head, child) = split_path(path)
+    if !path.contains(".") { return root.set(path, move value) }
+    var changed = false
+    if root.get(head) is Some(present) && !present.is_group() {
+        if head != "status_line" && head != "sound" { fail BadChange }
+        root.set(head, empty_group())
+        changed = true
+    } else if !root.has(head) {
+        root.set(head, empty_group())
+    }
+    if group_at(mut root, head) is Some(mut group) { if group.set(child, move value) { changed = true } }
+    changed
+}
+
+fn put_model(mut root: Node, provider: str, model: str) -> bool
+    needs Alloc
+    fails StoreError
+{
+    if model_id_fault(model) is Some(_) { fail BadChange }
+    var changed = false
+    if root.get("models") is Some(models) {
+        if !models.is_group() { fail BadChange }
+    } else {
+        root.set("models", empty_group())
+        changed = true
+    }
+    if group_at(mut root, "models") is Some(mut models) { if models.set(provider, text_node(model)) { changed = true } }
+    let older = match provider {
+        "gateway" => "model"
+        "codex" => "codex_model"
+        "grok" => "grok_model"
+        _ => ""
+    }
+    if !older.is_empty() && root.remove(older) { changed = true }
+    changed
+}
+
+fn note_snapshot(mut outcome: Outcome, name: str)
+    needs Alloc
+{
+    for known in outcome.snapshots.iter() { if known == name { return } }
+    outcome.snapshots.push(name.to_string())
+}
+
+fn snapshot_field(path: str) -> str {
+    match path {
+        "permission_mode" | "effort" | "fast_mode" | "ultrafast_mode" | "slash_menu_categories" | "collapse_tool_calls" | "update_channel" | "session_titles" => path
+        "prompt_history.enabled" => "prompt_history_enabled"
+        "status_line.context" => "statusline_context"
+        "status_line.session" => "statusline_session"
+        _ => ""
+    }
+}
+
+fn cleans_quietly(path: str, by_command: bool) -> bool {
+    match path {
+        "theme" | "sandbox_team" | "sandbox_project" | "auto_upgrade" | "rex_resume_rule" | "max_agent_steps" | "max_tool_result_bytes" | "auto_compact_percent" | "provider_strict" | "context" | "cache_warming" | "rex_session_rename" | "message_background" => true
+        "sound.turn_end" | "sound.attention_required" | "sound.max" => by_command
+        _ => false
+    }
+}
+
+fn clean_workspaces(mut root: Node, changes: [Change], by_command: bool, mut outcome: Outcome)
+    needs Alloc
+    fails StoreError
+{
+    if root.get("workspaces") is Some(all) { if !all.is_group() { fail BadChange } } else { return }
+    var emptied: Vec<String> = []
+    for name in workspace_names(root).iter() {
+        let all = mut group_at(mut root, "workspaces") else { return }
+        let entry = mut group_at(mut all, name) else { continue }
+        var removed = false
+        for change in changes {
+            var speed = false
+            match change {
+                Model { provider, .. } => {
+                    speed = true
+                    if provider == "gateway" && entry.remove("model") {
+                        removed = true
+                        note_snapshot(mut outcome, "model")
+                    }
+                }
+                Put { path, .. } => {
+                    let field = snapshot_field(path)
+                    speed = path == "fast_mode"
+                    if !field.is_empty() {
+                        let (head, child) = split_path(path)
+                        let gone = if path.contains(".") { drop_child(mut entry, head, child) } else { entry.remove(path) }
+                        if gone { removed = true; note_snapshot(mut outcome, field) }
+                    } else if cleans_quietly(path, by_command) && drop_path(mut entry, path) {
+                        removed = true
+                    }
+                }
+                Drop { path } => if drop_path(mut entry, path) { removed = true }
+                _ => {}
+            }
+            if speed && entry.remove("fast_mode_model_bound") { removed = true }
+        }
+        if removed {
+            outcome.changed = true
+            if children_count(entry) == 0 { emptied.push(name.clone()) }
+        }
+    }
+    for name in emptied.iter() { if group_at(mut root, "workspaces") is Some(mut all) { all.remove(name) } }
+}
+
+fn open_workspace(mut root: Node, workspace: str)
+    needs Alloc
+    fails StoreError
+{
+    if workspace.is_empty() || !workspace.starts_with("/") || workspace.len > 4096 { fail BadChange }
+    if root.get("workspaces") is Some(all) { if !all.is_group() { fail BadChange } } else { root.set("workspaces", empty_group()) }
+    if group_at(mut root, "workspaces") is Some(mut all) {
+        if all.get(workspace) is Some(entry) { if !entry.is_group() { fail BadChange } } else { all.set(workspace, empty_group()) }
+    }
+}
+
+fn close_workspace(mut root: Node, workspace: str) {
+    var none_left = false
+    if group_at(mut root, "workspaces") is Some(mut all) {
+        var empty = false
+        if group_at(mut all, workspace) is Some(mut entry) { empty = children_count(entry) == 0 }
+        if !empty { return }
+        all.remove(workspace)
+        none_left = children_count(all) == 0
+    }
+    if none_left { root.remove("workspaces") }
+}
+
+fn trimmed_key(object: Node, wanted: str) -> Option<String>
+    needs Alloc
+{
+    for entry in object.entries() { if entry.key.trim() == wanted { return Some(entry.key.clone()) } }
+    None
+}
+
+fn in_scope(scope: RuleScope, category: str) -> bool {
+    let name = category.trim()
+    let url = name == "url" || name == "open_url" || name == "browser_navigate"
+    match scope {
+        AllRules => true
+        Commands => name == "bash"
+        Urls => url
+        FetchDomains => name == "web_fetch"
+        Tools => name != "bash" && !url && name != "web_fetch" && name != "*"
+    }
+}
+
+fn change_rules(mut target: Node, change: Change) -> bool
+    needs Alloc
+    fails StoreError
+{
+    if target.get("permission") is Some(rules) { if !rules.is_group() { fail BadChange } } else {
+        if !(change is AddRule { .. }) { return false }
+        target.set("permission", empty_group())
+    }
+    var changed = false
+    var empty = false
+    if group_at(mut target, "permission") is Some(mut rules) {
+        match change {
+            AddRule { category, pattern, action, .. } => {
+                if rules.get(category) is Some(present) && !present.is_group() {
+                    var wider = empty_group()
+                    wider.set("*", present.clone())
+                    rules.set(category, move wider)
+                } else if !rules.has(category) {
+                    rules.set(category, empty_group())
+                }
+                if group_at(mut rules, category) is Some(mut group) { changed = group.set(pattern, text_node(action)) }
+            }
+            DropRule { category, pattern, .. } => {
+                let key = trimmed_key(rules, category) else { return false }
+                var gone = false
+                if group_at(mut rules, key) is Some(mut group) {
+                    let rule = trimmed_key(group, pattern) else { return false }
+                    group.remove(rule)
+                    changed = true
+                    gone = children_count(group) == 0
+                }
+                if gone { rules.remove(key) }
+            }
+            ResetRules { scope, .. } => {
+                var names: Vec<String> = []
+                for entry in rules.entries() { if in_scope(scope, entry.key) { names.push(entry.key.clone()) } }
+                for name in names.iter() {
+                    if rules.get(name) is Some(value) && value.text() is Some(action) && action.eq_ignore_case("allow") {
+                        rules.remove(name)
+                        changed = true
+                        continue
+                    }
+                    var gone = false
+                    if group_at(mut rules, name) is Some(mut group) {
+                        var allowed: Vec<String> = []
+                        for rule in group.entries() {
+                            if rule.value.text() is Some(action) && action.eq_ignore_case("allow") { allowed.push(rule.key.clone()) }
+                        }
+                        for pattern in allowed.iter() { group.remove(pattern); changed = true }
+                        gone = !allowed.is_empty() && children_count(group) == 0
+                    }
+                    if gone { rules.remove(name) }
+                }
+                empty = children_count(rules) == 0
+            }
+            _ => {}
+        }
+    }
+    if empty { target.remove("permission") }
+    changed
+}
+
+fn list_node(words: [String]) -> Node
+    needs Alloc
+{
+    var items: Vec<Node> = []
+    for word in words { items.push(text_node(word)) }
+    List(move items)
+}
+
+fn change_folders(mut entry: Node, change: Change) -> bool
+    needs Alloc
+    fails StoreError
+{
+    var folders: Vec<String> = []
+    if entry.get("additional_directories") is Some(present) {
+        let items = present.items()
+        if !(present is List(_)) { fail BadChange }
+        for item in items { folders.push((item.text() else { fail BadChange }).to_string()) }
+    }
+    var changed = false
+    match change {
+        AddFolder { folder, .. } => {
+            if !folder.starts_with("/") || folder.contains("\0") || folder.len > 4096 { fail BadChange }
+            for known in folders.iter() { if known == folder { return false } }
+            if folders.len >= MOST_FOLDERS { fail TooManyFolders }
+            folders.push(folder.clone())
+            changed = true
+        }
+        DropFolder { folder, .. } => {
+            let before = folders.len
+            folders.retain(|known| { known != folder })
+            changed = folders.len != before
+        }
+        ClearFolders { .. } => return entry.remove("additional_directories")
+        _ => {}
+    }
+    if folders.is_empty() { entry.remove("additional_directories") } else { entry.set("additional_directories", list_node(folders)) }
+    changed
+}
+
+fn in_workspace(mut root: Node, workspace: str, change: Change) -> bool
+    needs Alloc
+    fails StoreError
+{
+    open_workspace(mut root, workspace)?
+    var changed = false
+    if group_at(mut root, "workspaces") is Some(mut all) && group_at(mut all, workspace) is Some(mut entry) {
+        match change {
+            Servers { approved, rejected, all: every, .. } => {
+                for (key, names) in [("enabledMcpjsonServers", approved.clone()), ("disabledMcpjsonServers", rejected.clone())] {
+                    let step = if names.is_empty() { entry.remove(key) } else { entry.set(key, list_node(names)) }
+                    if step { changed = true }
+                }
+                let step = if every { entry.set("enableAllProjectMcpServers", Flag(true)) } else { entry.remove("enableAllProjectMcpServers") }
+                if step { changed = true }
+            }
+            ServerChoice { step, .. } => changed = choose_servers(mut entry, step)?
+            AddFolder { .. } | DropFolder { .. } | ClearFolders { .. } => changed = change_folders(mut entry, change)?
+            _ => changed = change_rules(mut entry, change)?
+        }
+    }
+    close_workspace(mut root, workspace)
+    changed
+}
+
+fn server_names(entry: Node, key: str) -> Vec<String>
+    needs Alloc
+    fails StoreError
+{
+    var out: Vec<String> = []
+    let node = entry.get(key) else { return out }
+    if !(node is List(_)) { fail BadChange }
+    for item in node.items() {
+        let name = item.text() else { fail BadChange }
+        out.push(name.to_string())
+    }
+    out
+}
+
+fn choose_servers(mut entry: Node, step: ServerStep) -> bool
+    needs Alloc
+    fails StoreError
+{
+    var approved = server_names(entry, "enabledMcpjsonServers")?
+    var rejected = server_names(entry, "disabledMcpjsonServers")?
+    let before = entry.get("enableAllProjectMcpServers")
+    var every = if before is Some(node) { if node.flag() is Some(on) { on } else { fail BadChange } } else { false }
+    for name in rejected.iter() { approved.retain(|one| { one != name }) }
+    match step {
+        Approve(name) => {
+            rejected.retain(|one| { one != name })
+            if !approved.iter().any(|one| { one == name }) { approved.push(name.clone()) }
+        }
+        Reject(name) => {
+            approved.retain(|one| { one != name })
+            if !rejected.iter().any(|one| { one == name }) { rejected.push(name.clone()) }
+        }
+        ApproveAll => every = true
+        RevokeAll => every = false
+        Reset => {
+            approved.clear()
+            rejected.clear()
+            every = false
+        }
+    }
+    let changed = if approved.is_empty() { entry.remove("enabledMcpjsonServers") } else { entry.set("enabledMcpjsonServers", list_node(approved)) }
+    let dropped = if rejected.is_empty() { entry.remove("disabledMcpjsonServers") } else { entry.set("disabledMcpjsonServers", list_node(rejected)) }
+    let switched = if every { entry.set("enableAllProjectMcpServers", Flag(true)) } else { entry.remove("enableAllProjectMcpServers") }
+    changed || dropped || switched
+}
+
+fn apply(mut root: Node, changes: [Change], by_command: bool) -> Outcome
+    needs Alloc
+    fails StoreError
+{
+    var outcome = Outcome {}
+    for change in changes { if change is Drop { path } && drop_older_spelling(mut root, path) { outcome.changed = true } }
+    rename_older(mut root)
+    for name in workspace_names(root).iter() {
+        if group_at(mut root, "workspaces") is Some(mut all) && group_at(mut all, name) is Some(mut entry) { rename_older(mut entry) }
+    }
+    if drop_retired(mut root) { outcome.changed = true }
+    var model = false
+    var speed = false
+    var preference = false
+    for change in changes {
+        let step = match change {
+            Put { path, value } => {
+                preference = true
+                if path == "fast_mode" { speed = true }
+                put_path(mut root, path, value.clone())?
+            }
+            Drop { path } => { preference = true; drop_path(mut root, path) }
+            Model { provider, model: id } => { preference = true; model = true; put_model(mut root, provider, id)? }
+            AddRule { workspace, .. } | DropRule { workspace, .. } | ResetRules { workspace, .. } => {
+                if workspace is Some(place) { in_workspace(mut root, place, change)? } else { change_rules(mut root, change)? }
+            }
+            AddFolder { workspace, .. } | DropFolder { workspace, .. } | ClearFolders { workspace } | Servers { workspace, .. } | ServerChoice { workspace, .. } => in_workspace(mut root, workspace, change)?
+        }
+        if step { outcome.changed = true }
+    }
+    if model && speed {
+        if root.set("fast_mode_model_bound", Flag(true)) { outcome.changed = true }
+    } else if (model || speed) && root.remove("fast_mode_model_bound") {
+        outcome.changed = true
+    }
+    if preference { clean_workspaces(mut root, changes, by_command, mut outcome)? }
+    outcome
+}
+
+pub fn known_provider(name: str) -> Option<String>
+    needs Alloc
+{
+    for own in ["gateway", "google", "codex", "grok"] { if name.eq_ignore_case(own) { return Some(own.to_string()) } }
+    if name.is_empty() || name.len > 64 || !name.bytes()[0].is_alpha() { return None }
+    for b in name.bytes() { if !b.is_alnum() && b != b'_' && b != b'-' { return None } }
+    Some(name.to_string())
+}
+
+pub fn parse_mode(text: str) -> Option<str> {
+    if text.eq_ignore_case("ask") { return Some("ask") }
+    if text.eq_ignore_case("auto") { return Some("auto") }
+    if text.eq_ignore_case("full-access") || text.eq_ignore_case("full access") || text.eq_ignore_case("yolo") { return Some("full-access") }
+    None
+}
+
+pub fn valid_order(items: [str]) -> bool {
+    if items.len > 8 { return false }
+    for (i, item) in items.iter().enumerate() {
+        if item.is_empty() || item.len > 64 || !item.bytes()[0].is_alnum() { return false }
+        for b in item.bytes() { if !b.is_alnum() && b != b'-' { return false } }
+        for earlier in items[..i] { if earlier == item { return false } }
+    }
+    true
+}
+
+fn valid_model(node: Node) -> bool { if node.text() is Some(id) { model_id_fault(id) is None } else { false } }
+
+fn folders_fit(node: Node) -> bool {
+    if !(node is List(_)) || node.items().len > MOST_FOLDERS { return false }
+    for (i, item) in node.items().iter().enumerate() {
+        let folder = item.text() else { return false }
+        if !folder.starts_with("/") { return false }
+        for earlier in node.items()[..i] { if earlier.text() == Some(folder) { return false } }
+    }
+    true
+}
+
+fn valid_settings(root: Node) -> bool
+    needs Alloc
+{
+    for entry in root.entries() {
+        let value = entry.value
+        let good = match entry.key.as_str() {
+            "model" | "codex_model" | "grok_model" => valid_model(value)
+            "provider" => if value.text() is Some(name) { known_provider(name).is_some() } else { false }
+            "models" => {
+                var fine = value.is_group()
+                for model in value.entries() {
+                    if known_provider(model.key) is Some(name) { if name != model.key { fine = false } } else { fine = false }
+                    if !valid_model(model.value) { fine = false }
+                }
+                fine
+            }
+            "permission_mode" => if value.text() is Some(mode) { parse_mode(mode).is_some() } else { false }
+            "theme" => value.text().is_some()
+            "context_limits" => limits_fit(value)
+            "credential_source" => is_credential_source(value)
+            "additional_directories" => folders_fit(value)
+            "max_agent_steps" => if value.whole() is Some(n) { n >= 0 } else { false }
+            "max_tool_result_bytes" => if value.whole() is Some(n) { n >= 1024 } else { false }
+            "auto_compact_percent" => if value.whole() is Some(n) { n >= 10 && n <= 80 } else { false }
+            "provider_order" => {
+                var words: Vec<str> = []
+                var fine = value is List(_)
+                for item in value.items() { if item.text() is Some(word) { words.push(word) } else { fine = false } }
+                fine && valid_order(words)
+            }
+            "context" | "fast_mode" | "ultrafast_mode" | "auto_upgrade" | "rex_resume_rule" | "slash_menu_categories" | "yolo_acknowledged" | "provider_strict" | "skill_match_fuzzy" => value.flag().is_some()
+            "update_channel" => value.text() == Some("stable") || value.text() == Some("dev")
+            "effort" => value is Null || (if value.text() is Some(name) { parse_effort(name).is_some() } else { false })
+            "prompt_history" => value.is_group() && (value.get("enabled") is None || value.get("enabled").unwrap().flag().is_some())
+            "status_line" => {
+                var fine = true
+                for name in ["context", "workspace"] { if value.get(name) is Some(v) && v.flag() is None { fine = false } }
+                fine
+            }
+            _ => true
+        }
+        if !good { return false }
+    }
+    true
+}
+
+fn same_bytes(a: Option<String>, b: Option<String>) -> bool { a == b }
+
+fn read_primary(path: str) -> Option<String>
+    needs Alloc, Fs
+    fails StoreError
+{
+    let info = Fs.link_info(path) catch {
+        NotFound => return None
+        e => fail Io(e)
+    }
+    if !(info.kind is Regular) || info.links != 1 { fail Unsafe }
+    if info.size > MOST_BYTES as u64 { fail TooLarge }
+    if info.mode & 0o777 != 0o600 { Fs.set_mode(path, 0o600) else { fail NotPrivate } }
+    let bytes = Fs.load(path)?
+    let text = String.from_utf8(move bytes) else { fail NotJson }
+    Some(move text)
+}
+
+fn milliseconds() -> i64
+    needs Clock
+{
+    let now = Clock.time()
+    now.seconds * 1000 + (now.nanos / 1000000) as i64
+}
+
+fn random_name() -> String
+    needs Alloc, Rand
+{
+    "{Rand.next():016x}{Rand.next():016x}"
+}
+
+fn replace_private(folder: str, name: str, text: str)
+    needs Alloc, Fs, Rand
+    fails StoreError
+{
+    let target = join(folder, name)
+    if try Fs.link_info(target) is Ok(info) { if !(info.kind is Regular) || info.links != 1 { fail Unsafe } }
+    let waiting = join(folder, ".{name}.tmp.{random_name()}")
+    let file = Fs.open_with(waiting, CreateNew, 0o600) else { fail CommitFailed }
+    var failed = (try Fs.set_mode_of(file, 0o600)) is Err(_)
+    if !failed { failed = (try Fs.write_all(file, text.bytes())) is Err(_) }
+    if !failed { failed = (try Fs.sync(file)) is Err(_) }
+    Fs.close(move file)
+    if !failed { failed = (try Fs.rename(waiting, target)) is Err(_) }
+    if failed {
+        let _ = try Fs.remove(waiting)
+        fail CommitFailed
+    }
+    Fs.sync_folder(folder) else { fail CommitUnclear }
+}
+
+fn private_folder(path: str)
+    needs Fs
+    fails StoreError
+{
+    if try Fs.link_info(path) is Ok(info) {
+        if !(info.kind is Directory) { fail Unsafe }
+    } else {
+        Fs.create_dir(path) catch {
+            AlreadyExists => {}
+            e => fail Io(e)
+        }
+    }
+    Fs.set_mode(path, 0o700) else { fail NotPrivate }
+}
+
+pub fn copy_sequence(name: str) -> Option<u64> {
+    if !name.starts_with("settings.json.backup.") && !name.starts_with("settings.json.corrupt.") { return None }
+    let dash = name.find("-") else { return None }
+    let rest = name[dash + 1..]
+    if rest.len <= 16 || rest.bytes()[16] != b'-' || !rest.is_boundary(16) { return None }
+    rest[..16].to_int<u64>(16)
+}
+
+fn copy_time(name: str) -> i64 {
+    let rest = name.strip_prefix("settings.json.backup.").or_try(name.strip_prefix("settings.json.corrupt.")) else { return -1 }
+    let end = rest.find("-") else { rest.len }
+    rest[..end].to_i64() else { -1 }
+}
+
+fn copies(folder: str, kind: str) -> Vec<String>
+    needs Alloc, Fs
+    fails StoreError
+{
+    var names: Vec<String> = []
+    for name in Fs.list(folder)?.iter() {
+        if name.starts_with("settings.json.{kind}.") && copy_time(name) >= 0 { names.push(name.clone()) }
+    }
+    names.sort_by(|a, b| {
+        let left = copy_sequence(a) else { 0 }
+        let right = copy_sequence(b) else { 0 }
+        if left != right { return right.cmp(left) }
+        if copy_time(a) != copy_time(b) { return copy_time(b).cmp(copy_time(a)) }
+        b.cmp(a)
+    })
+    names
+}
+
+fn save_copy(root: str, kind: str, text: str, kept: usize)
+    needs Alloc, Fs, Rand, Clock
+    fails StoreError
+{
+    let folder = join(root, "backups")
+    private_folder(folder)?
+    let before = copies(folder, kind)?
+    if kind == "corrupt" {
+        for name in before.iter() { if try Fs.read_text(join(folder, name)) is Ok(old) { if old == text { return } } }
+    }
+    var last = 0u64
+    for name in Fs.list(folder)?.iter() { if copy_sequence(name) is Some(n) && n > last { last = n } }
+    let sequence = last +| 1
+    replace_private(folder, "settings.json.{kind}.{milliseconds()}-{sequence:016x}-{random_name()}", text)?
+    let all = copies(folder, kind)?
+    if all.len > kept { for name in all[kept..] { let _ = try Fs.remove(join(folder, name)) } }
+}
+
+pub fn newest_backup(home: Home) -> Option<String>
+    needs Alloc, Fs
+{
+    let folder = home.path("backups")
+    let names = copies(folder, "backup") else { return None }
+    for name in names.iter() {
+        let path = join(folder, name)
+        let text = Fs.read_text(path) else { continue }
+        if try read_tree(text) is Ok(node) { if node.is_group() { return Some(move path) } }
+    }
+    None
+}
+
+fn commit(home: Home, changes: [Change], by_command: bool) -> bool
+    needs Alloc, Fs, Rand, Clock
+    fails StoreError
+{
+    let path = home.path("settings.json")
+    for _ in 0..3 {
+        let existing = read_primary(path)?
+        var root = if existing is Some(text) {
+            read_tree(text) else {
+                let _ = try save_copy(home.root, "corrupt", text, KEPT_CORRUPT)
+                fail NotJson
+            }
+        } else {
+            empty_group()
+        }
+        if !root.is_group() {
+            if existing is Some(text) { let _ = try save_copy(home.root, "corrupt", text, KEPT_CORRUPT) }
+            fail NotJson
+        }
+        let outcome = apply(mut root, changes, by_command)?
+        if !outcome.changed { return false }
+        let text: String = "{write_tree(root)}\n"
+        if text.len > MOST_BYTES { fail WouldBeTooLarge }
+        if !valid_settings(root) { fail BadChange }
+        if existing is Some(old) {
+            for field in outcome.snapshots.iter() {
+                let folder = home.path("backups")
+                private_folder(folder) else { fail SnapshotFailed }
+                replace_private(folder, "settings.json.preference-migration.{field}.json", old) else { fail SnapshotFailed }
+            }
+        }
+        if !same_bytes(existing, read_primary(path)?) { continue }
+        if existing is Some(old) { let _ = try save_copy(home.root, "backup", old, KEPT_BACKUPS) }
+        if !same_bytes(existing, read_primary(path)?) { continue }
+        replace_private(home.root, "settings.json", text)?
+        return true
+    }
+    fail ChangedMeanwhile
+}
+
+fn open_lock(home: Home) -> File
+    needs Alloc, Fs, Clock
+    fails StoreError
+{
+    let path = home.path("settings.lock")
+    if try Fs.link_info(path) is Ok(info) { if !(info.kind is Regular) { fail Unsafe } }
+    let file = Fs.open_with(path, ReadWrite, 0o600)?
+    let end = Clock.now() + millis(2000)
+    loop {
+        match try Fs.try_lock(file) {
+            Ok(true) => return file
+            Ok(false) => {}
+            Err(e) => {
+                Fs.close(move file)
+                fail Io(e)
+            }
+        }
+        if Clock.now() >= end {
+            Fs.close(move file)
+            fail LockBusy
+        }
+        Clock.pause(millis(10))
+    }
+}
+
+pub fn change_settings(home: Home, changes: [Change], by_command: bool = false) -> bool
+    needs Alloc, Fs, Rand, Clock
+    fails StoreError
+{
+    if changes.is_empty() { return false }
+    if try Fs.link_info(home.root) is Err(NotFound) && home.moved { Fs.create_dirs(home.root)? }
+    private_folder(home.root)?
+    let lock = open_lock(home)?
+    let result = try commit(home, changes, by_command)
+    let _ = try Fs.unlock(lock)
+    Fs.close(move lock)
+    result?
+}
+
+fn after(before: str, changes: [Change], by_command: bool = false) -> String
+    needs Alloc
+{
+    var root = read_tree(before) else { return "not JSON" }
+    match try apply(mut root, changes, by_command) {
+        Ok(outcome) => if outcome.changed { write_tree(root) } else { "unchanged" }
+        Err(e) => "{e:?}"
+    }
+}
+
+fn put(path: str, move value: Node) -> Change
+    needs Alloc
+{
+    Put { path: path.to_string(), value: move value }
+}
+
+fn model(provider: str, id: str) -> Change
+    needs Alloc
+{
+    Model { provider: provider.to_string(), model: id.to_string() }
+}
+
+test "a model and the fast mode together are bound" {
+    let both = [model("gateway", "a/b"), put("fast_mode", Flag(true))]
+    let bound = after(r#"{"model":"old"}"#, both)
+    expect bound == r#"{"models":{"gateway":"a/b"},"fast_mode":true,"fast_mode_model_bound":true}"#
+    expect after(bound, [model("gateway", "a/c")]) == r#"{"models":{"gateway":"a/c"},"fast_mode":true}"#
+    expect after(bound, both) == "unchanged"
+}
+
+test "unknown fields stay and older names are renamed" {
+    let before = r#"{"mine":{"x":1},"statusLine":{"context":true,"session":"bad","extra":2},"status_line":{"context":false}}"#
+    expect after(before, [put("effort", text_node("high"))]) == r#"{"mine":{"x":1},"status_line":{"context":false,"extra":2},"effort":"high"}"#
+    expect after(r#"{"effort":"high","notifications":{"max":true}}"#, [put("effort", text_node("high"))]) == "unchanged"
+    expect after(r#"{"maxxing_mode":1,"effort":"high"}"#, [put("effort", text_node("high"))]) == r#"{"effort":"high"}"#
+}
+
+test "removing a setting also takes its older spelling and an empty group" {
+    let drop = [Drop { path: "status_line.context" }]
+    expect after(r#"{"statusLine":{"context":1},"a":2}"#, drop) == r#"{"a":2}"#
+    expect after(r#"{"status_line":{"context":true,"session":true}}"#, drop) == r#"{"status_line":{"session":true}}"#
+    expect after(r#"{"fast_mode":true,"fast_mode_model_bound":true}"#, [Drop { path: "fast_mode" }]) == "\{\}"
+    expect after("\{\}", drop) == "unchanged"
+}
+
+test "a workspace copy goes when the preference is saved" {
+    let before = r#"{"effort":"low","workspaces":{"/a":{"effort":"max"},"/b":{"effort":"max","sound":{"max":true}}}}"#
+    expect after(before, [put("effort", text_node("high"))]) == r#"{"effort":"high","workspaces":{"/b":{"sound":{"max":true}}}}"#
+    let loud = [put("sound.max", Flag(true))]
+    expect after(r#"{"workspaces":{"/b":{"sound":{"max":true}}}}"#, loud) == r#"{"workspaces":{"/b":{"sound":{"max":true}}},"sound":{"max":true}}"#
+    expect after(r#"{"workspaces":{"/b":{"sound":{"max":true}}}}"#, loud, by_command: true) == r#"{"workspaces":{},"sound":{"max":true}}"#
+}
+
+test "permission rules are added, removed and reset" {
+    let add = [AddRule { workspace: None, category: "bash", pattern: "git *", action: "allow" }]
+    let added = after(r#"{"permission":{"bash":"ask"}}"#, add)
+    expect added == r#"{"permission":{"bash":{"*":"ask","git *":"allow"}}}"#
+    expect after(added, add) == "unchanged"
+    expect after(added, [ResetRules { workspace: None, scope: AllRules }]) == r#"{"permission":{"bash":{"*":"ask"}}}"#
+    expect after(added, [ResetRules { workspace: None, scope: Urls }]) == "unchanged"
+    let local = [AddRule { workspace: Some("/w"), category: "bash", pattern: "ls", action: "allow" }]
+    let here = after("\{\}", local)
+    expect here == r#"{"workspaces":{"/w":{"permission":{"bash":{"ls":"allow"}}}}}"#
+    expect after(here, [ResetRules { workspace: Some("/w"), scope: Commands }]) == "\{\}"
+}
+
+test "folders and project servers live in the workspace entry" {
+    let add = [AddFolder { workspace: "/w", folder: "/x" }]
+    let added = after("\{\}", add)
+    expect added == r#"{"workspaces":{"/w":{"additional_directories":["/x"]}}}"#
+    expect after(added, add) == "unchanged"
+    expect after(added, [DropFolder { workspace: "/w", folder: "/x" }]) == "\{\}"
+    let servers = [Servers { workspace: "/w", approved: ["a"], rejected: [], all: true }]
+    expect after("\{\}", servers) == r#"{"workspaces":{"/w":{"enabledMcpjsonServers":["a"],"enableAllProjectMcpServers":true}}}"#
+}
+
+test "one server at a time is approved or rejected" {
+    let approve = [ServerChoice { workspace: "/w", step: Approve("a") }]
+    let one = after("\{\}", approve)
+    expect one == r#"{"workspaces":{"/w":{"enabledMcpjsonServers":["a"]}}}"#
+    expect after(one, approve) == "unchanged"
+    let all = after(one, [ServerChoice { workspace: "/w", step: ApproveAll }])
+    expect all == r#"{"workspaces":{"/w":{"enabledMcpjsonServers":["a"],"enableAllProjectMcpServers":true}}}"#
+    expect after(all, [ServerChoice { workspace: "/w", step: Reject("a") }]) == r#"{"workspaces":{"/w":{"enableAllProjectMcpServers":true,"disabledMcpjsonServers":["a"]}}}"#
+    expect after(all, [ServerChoice { workspace: "/w", step: RevokeAll }]) == one
+    expect after(all, [ServerChoice { workspace: "/w", step: Reset }]) == "\{\}"
+}
+
+test "a save on disk is private, keeps backups and refuses unsafe files" {
+    Fs.with_temporary_dir(|folder| {
+        let home = home_from(folder, "") else { return }
+        expect change_settings(home, [put("effort", text_node("low"))])?
+        expect Fs.read_text(home.path("settings.json"))? == "\{\"effort\":\"low\"\}\n"
+        expect Fs.info(home.path("settings.json"))?.mode & 0o777 == 0o600
+        expect Fs.info(home.root)?.mode & 0o777 == 0o700
+        expect !Fs.exists(home.path("backups"))
+        expect !change_settings(home, [put("effort", text_node("low"))])?
+        for level in ["a", "b", "c", "d", "e", "f", "g"] { expect change_settings(home, [put("effort", text_node(level))])? }
+        expect Fs.list(home.path("backups"))?.len == 5
+        expect Fs.read_text(newest_backup(home).unwrap())? == "\{\"effort\":\"f\"\}\n"
+        Fs.write_text(home.path("settings.json"), "\{broken")?
+        for _ in 0..2 { expect (try change_settings(home, [put("effort", text_node("low"))])) is Err(NotJson) }
+        expect Fs.read_text(home.path("settings.json"))? == "\{broken"
+        expect Fs.list(home.path("backups"))?.len == 6
+        Fs.remove(home.path("settings.json"))?
+        Fs.create_link(home.path("settings.json"), "/etc/passwd")?
+        expect (try change_settings(home, [put("effort", text_node("low"))])) is Err(Unsafe)
+    })?
+}

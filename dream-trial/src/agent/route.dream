@@ -1,0 +1,336 @@
+use acp.cell.Cell
+use acp.client.Client
+use agent.model.{Hear, Model, ModelEnd}
+use config.access.{Access, AccessError, open_access, refuse_token}
+use config.connections.{Auth, Connection, ModelFacts, Protocol, request_fields}
+use config.keep.{Shelf, new_shelf}
+use config.settings.Settings
+use core.conversation.{FinishReason, ModelRequest, StreamEvent, ToolCall}
+use json.tree.quoted
+use permissions.reviewer.{REVIEW_RETRY_SECONDS, REVIEW_SECONDS, ReviewReply}
+use provider.codec_parts.{CodecOptions, SettingField}
+use provider.failure.Failure
+use provider.catalog.{ModelInfo, list_models}
+use provider.http.Endpoint
+use provider.retry.{RetryNote, RetryState, stream_with_retries}
+use provider.wire.{WireFormat, add_format_headers, open_codec}
+use std.task.Cancelled
+use std.time.seconds
+
+const AGENT: str = "vouy/0.0.20"
+
+@derive(Clone)
+pub struct Route {
+    pub connection: Connection
+    pub home: String
+    pub trust_problem: Option<String>
+    pub options: CodecOptions
+    pub completion_limit: bool
+    pub max_output: Option<u64>
+    pub window: Option<u64>
+    pub pictures: bool
+    pub asks_served: bool
+}
+
+pub enum NoRoute { Because(String) }
+
+impl Display for NoRoute {
+    fn fmt(self, mut out: Fmt) { match self { Because(text) => out.write(text) } }
+}
+
+fn format_of(protocol: Protocol) -> WireFormat {
+    match protocol {
+        ChatCompletions => WireFormat.ChatCompletions
+        Responses => WireFormat.Responses
+        Messages => WireFormat.Messages
+    }
+}
+
+fn request_limit(most: Option<u32>, window: Option<u32>) -> Option<u64> {
+    let limit = most? as u64
+    let size = window else { return Some(limit) }
+    if limit < size as u64 { Some(limit) } else { Some(min(65536, size as u64 / 8)) }
+}
+
+pub fn open_route(settings: Settings, home: str, provider: str, model: str, effort: str, trust_problem: Option<String>) -> Route
+    needs Alloc
+    fails NoRoute
+{
+    let connection = settings.connection(provider) else { fail Because("The connection {provider} is not in this build yet. Use a connection from settings.json.") }
+    let facts = connection.model(model) else { ModelFacts { id: model.to_string() } }
+    var fields: Vec<SettingField> = []
+    let wanted: Option<str> = if effort == "auto" || effort.is_empty() { None } else { Some(effort) }
+    for field in request_fields(facts, wanted) { fields.push(SettingField { name: field.key.clone(), value: field.json.clone() }) }
+    Route {
+        connection: connection.clone(),
+        home: home.to_string(),
+        trust_problem: trust_problem.clone(),
+        options: CodecOptions { send_tool_choice: connection.send_tool_choice, request_fields: move fields },
+        completion_limit: facts.output_limit is Some(MaxCompletionTokens),
+        max_output: request_limit(facts.max_output_tokens, facts.context_window),
+        window: facts.context_window.map(|n| n as u64),
+        pictures: facts.supports_vision.or(false),
+        asks_served: true
+    }
+}
+
+enum Sent {
+    Done
+    Failed(Failure)
+    NoAccess(String)
+}
+
+fn send(route: Route, request: ModelRequest, budget_ms: Option<i64>, each: fn(StreamEvent), tell: fn(RetryNote)) -> Sent
+    needs Alloc, Keys, Net, Io, Env
+    fails Cancelled
+{
+    let connection = route.connection
+    var again = false
+    loop {
+        Keys.open(connection, route.home)?
+        let trouble = Keys.trouble()
+        if !trouble.is_empty() { return NoAccess(move trouble) }
+        let access = Keys.access()
+        var endpoint = Endpoint {
+            url: connection.request_url(),
+            connection: connection.id.clone(),
+            user_agent: AGENT.to_string(),
+            trust_problem: route.trust_problem.clone(),
+            authorization: access.authorization.clone(),
+            headers: access.headers.clone()
+        }
+        let format = format_of(connection.protocol)
+        add_format_headers(format, mut endpoint.headers)
+        if connection.timeouts.connect_ms is Some(ms) { endpoint.connect_ms = ms as i64 }
+        if connection.timeouts.first_response_ms is Some(ms) { endpoint.first_response_ms = ms as i64 }
+        if connection.timeouts.stall_ms is Some(ms) { endpoint.stall_ms = ms as i64 }
+        var options = route.options.clone()
+        if !access.token.is_empty() { options.secrets.push(access.token.clone()) }
+        for (_, value) in access.headers { options.secrets.push(value.clone()) }
+        var codec = open_codec(format, request, options, route.completion_limit)
+        match try stream_with_retries(endpoint, mut codec, each, tell, budget_ms) {
+            Ok(_) => return Done
+            Err(Cancelled.Cancelled) => fail Cancelled {}
+            Err(failure @ Failure) => {
+                if failure.status == Some(401) && access.from_helper && !again {
+                    again = true
+                    Keys.refuse(connection)
+                    continue
+                }
+                return Failed(failure.clone())
+            }
+        }
+    }
+}
+
+pub struct Held {
+    pub access: Access = Access {}
+    pub trouble: String = ""
+}
+
+pub service Keys {
+    fn open(connection: Connection, home: str)
+        fails Cancelled
+    fn access() -> Access
+        needs Alloc
+    fn trouble() -> String
+        needs Alloc
+    fn refuse(connection: Connection)
+    fn list(connection: Connection, home: str)
+        fails Cancelled
+    fn listed() -> Option<Vec<ModelInfo>>
+        needs Alloc
+}
+
+pub struct KeyRing {
+    shelf: Shelf
+    held: Cell<Held>
+    listing: Cell<Option<Vec<ModelInfo>>>
+}
+
+pub fn new_key_ring() -> KeyRing
+    needs Alloc, Io
+{
+    KeyRing { shelf: new_shelf(), held: Cell.of(Held {}), listing: Cell.of(None) }
+}
+
+impl Keys for KeyRing {
+    fn open(self, connection: Connection, home: str)
+        needs Alloc, Io, Proc, Fs, Clock, Env
+        fails Cancelled
+    {
+        let held = match try open_access(connection, self.shelf, home) {
+            Ok(access) => Held { access: move access }
+            Err(AccessError.Cancelled) => fail Cancelled {}
+            Err(e) => Held { trouble: "{e}" }
+        }
+        self.held.with(|mut h| h = move held)
+    }
+    fn access(self) -> Access
+        needs Alloc, Io
+    {
+        self.held.look(|h| Access { authorization: h.access.authorization.clone(), headers: h.access.headers.clone(), token: h.access.token.clone(), from_helper: h.access.from_helper })
+    }
+    fn trouble(self) -> String
+        needs Alloc, Io
+    {
+        self.held.look(|h| h.trouble.clone())
+    }
+    fn refuse(self, connection: Connection)
+        needs Alloc, Io
+    {
+        let access = self.access()
+        refuse_token(connection, access, self.shelf)
+    }
+    fn list(self, connection: Connection, home: str)
+        needs Alloc, Io, Proc, Fs, Clock, Env, Net
+        fails Cancelled
+    {
+        let found = list_models(connection, self.shelf, home)?
+        self.listing.with(|mut l| l = Some(found.models.clone()))
+    }
+    fn listed(self) -> Option<Vec<ModelInfo>>
+        needs Alloc, Io
+    {
+        self.listing.look(|l| l.clone())
+    }
+}
+
+pub struct OnRoute {
+    pub route: view Route
+    pub session: str
+}
+
+fn recovery(note: RetryNote) -> String
+    needs Alloc
+{
+    let state = match note.state {
+        Waiting => "waiting"
+        Retrying => "retrying"
+        Recovered => "recovered"
+        Failed => "failed"
+    }
+    let message: String = if note.message is Some(text) { ",\"message\":{quoted(text)}" } else { "" }
+    "\{\"sessionUpdate\":\"session_info_update\",\"_meta\":\{\"vouy\":\{\"modelResponseRecovery\":\{\"state\":\"{state}\",\"attempt\":{note.attempt},\"cause\":{quoted(note.cause)}{message}\}\}\}\}"
+}
+
+fn failure_name(note: RetryNote) -> str {
+    if note.message is Some(text) {
+        if text.starts_with("stream stalled") || text.starts_with("Stream stalled") { return "StreamStalled" }
+        if text.contains("timed out") { return "Timeout" }
+    }
+    match note.cause.as_str() {
+        "server" => "server_error"
+        "dropped" => "ReadFailed"
+        "offline" => "ConnectionRefused"
+        other => other
+    }
+}
+
+impl Model for OnRoute {
+    fn stream(self, request: ModelRequest) -> ModelEnd
+        needs Alloc, Keys, Hear, Client, Net, Io, Env
+        fails Cancelled
+    {
+        let each = |event: StreamEvent| Hear.event(event)
+        let tell = |note: RetryNote| {
+            Client.update(self.session, recovery(note))
+            if note.state is Waiting { Hear.failed(failure_name(note)) }
+            if note.state is Retrying { Hear.again() }
+        }
+        match send(self.route, request, None, each, tell)? {
+            Done => Whole
+            NoAccess(text) => Broken { name: text.clone(), text: text.clone() }
+            Failed(failure) => {
+                Hear.failed(failure.name)
+                if failure.is_refusal() { return Refused { too_long: failure.context_overflow(), text: failure.turn_text(request.model, self.route.window, self.route.max_output) } }
+                Broken { name: failure.name.clone(), text: failure.detail.clone() }
+            }
+        }
+    }
+}
+
+pub struct Told {
+    pub text: Option<String> = None
+    pub overflow: bool = false
+    pub cut: bool = false
+    pub failed: bool = false
+}
+
+struct Asked {
+    text: String = ""
+    cut: bool = false
+    calls: Vec<ToolCall> = []
+    open: Vec<u64> = []
+    tries: usize = 1
+}
+
+service Gather {
+    fn event(event: StreamEvent)
+    fn again()
+}
+
+struct IntoAsked { asked: mut Asked }
+
+impl Gather for IntoAsked {
+    fn event(mut self, event: StreamEvent)
+        needs Alloc
+    {
+        match event {
+            Text(text) => self.asked.text.push_str(text)
+            Finished(reason) => if reason is Length { self.asked.cut = true }
+            CallStarted { index, id, name } => {
+                self.asked.open.push(index)
+                self.asked.calls.push(ToolCall { id: id.clone(), name: name.clone(), arguments: "" })
+            }
+            CallArguments { index, text } => if self.asked.open.iter().position(|i| i == index) is Some(at) { self.asked.calls[at].arguments.push_str(text) }
+            _ => {}
+        }
+    }
+    fn again(mut self) {
+        self.asked.tries += 1
+        self.asked.text = ""
+        self.asked.cut = false
+        self.asked.calls.clear()
+        self.asked.open.clear()
+    }
+}
+
+pub fn ask_text(route: Route, request: ModelRequest, limit_seconds: i64) -> Told
+    needs Alloc, Keys, Net, Io, Env
+    fails Cancelled
+{
+    var asked = Asked {}
+    let sent = {
+        provide Gather = IntoAsked { asked: mut asked }
+        let each = |event: StreamEvent| Gather.event(event)
+        let tell = |note: RetryNote| if note.state is Retrying { Gather.again() }
+        Io.within(seconds(limit_seconds), || send(route, request, Some(limit_seconds * 1000), each, tell)?)?
+    }
+    match sent {
+        Some(Done) => Told { cut: asked.cut, text: Some(asked.text.clone()) }
+        Some(Failed(failure)) => Told { overflow: failure.context_overflow() }
+        _ => Told { failed: true }
+    }
+}
+
+pub fn ask_model(route: Route, request: ModelRequest) -> ReviewReply
+    needs Alloc, Keys, Net, Io, Env
+    fails Cancelled
+{
+    var asked = Asked {}
+    let sent = {
+        provide Gather = IntoAsked { asked: mut asked }
+        let each = |event: StreamEvent| Gather.event(event)
+        let tell = |note: RetryNote| if note.state is Retrying { Gather.again() }
+        Io.within(seconds(REVIEW_SECONDS as i64), || send(route, request, Some(REVIEW_RETRY_SECONDS as i64 * 1000), each, tell)?)?
+    }
+    let tries = asked.tries
+    match sent {
+        None => ReviewReply.Failed { temporary: true, cause: "no answer in time", tries }
+        Some(Done) => Answered { calls: move asked.calls }
+        Some(NoAccess(text)) => ReviewReply.Failed { temporary: false, cause: text.clone(), tries }
+        Some(Failed(failure)) if failure.name == "RequiredToolMissing" => Answered { calls: [] }
+        Some(Failed(failure)) => ReviewReply.Failed { temporary: failure.retry_cause() is Some(_), cause: failure.name.clone(), tries }
+    }
+}

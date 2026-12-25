@@ -1,0 +1,246 @@
+use hooks.answer.{Answer, Decision, Failure, HandlerResult, HookResult, Notice, NoticeKind, OnFailure, Outcome}
+use hooks.event.{Capabilities, EventName}
+use hooks.limits.{TEXT_CHARS, cut_chars}
+
+const NOTICE_DETAIL_CHARS: usize = 1000
+
+fn accepts(can: Capabilities, decision: Decision) -> bool {
+    match decision {
+        Proceed => true
+        Allow => can.allow
+        Ask => can.ask
+        Deny => can.deny
+    }
+}
+
+fn with_detail(start: String, detail: str) -> String
+    needs Alloc
+{
+    if detail.is_empty() { start.clone() } else { "{start}: {detail}" }
+}
+
+fn short(detail: str) -> str {
+    let (text, _) = cut_chars(detail, NOTICE_DETAIL_CHARS)
+    text
+}
+
+pub fn failure_text(failure: Failure) -> String
+    needs Alloc
+{
+    match failure {
+        SpawnFailed(detail) => "could not start: {short(detail)}"
+        TimedOut => "timed out"
+        Cancelled => "was cancelled"
+        ExitCode { code, detail } => with_detail("exited with code {code}".to_string(), short(detail))
+        Signaled { signal, detail } => with_detail("was stopped by signal {signal}".to_string(), short(detail))
+        InvalidOutput(detail) => "returned output vouy could not read: {short(detail)}"
+        OutputTooLarge => "wrote more output than vouy reads"
+    }
+}
+
+fn note(mut notices: Vec<Notice>, kind: NoticeKind, hook_id: str, text: str)
+    needs Alloc
+{
+    notices.push(Notice { kind, hook_id: hook_id.to_string(), text: text.to_string() })
+}
+
+fn drop_note(mut notices: Vec<Notice>, hook_id: str, what: str, event: EventName)
+    needs Alloc
+{
+    note(mut notices, Dropped, hook_id, "{hook_id} returned {what}, which {event.file_name()} does not accept")
+}
+
+fn cut(mut notices: Vec<Notice>, hook_id: str, what: str, text: str) -> String
+    needs Alloc
+{
+    let (kept, was_cut) = cut_chars(text, TEXT_CHARS)
+    if was_cut { note(mut notices, Cut, hook_id, "{hook_id}: the {what} was cut to {TEXT_CHARS} characters") }
+    kept.to_string()
+}
+
+fn accepted(event: EventName, can: Capabilities, id: str, given: Answer, mut notices: Vec<Notice>) -> Answer
+    needs Alloc
+{
+    var kept = given.clone()
+    if given.decision != Proceed && !accepts(can, given.decision) {
+        drop_note(mut notices, id, given.decision.name(), event)
+        kept.decision = Proceed
+        kept.reason = None
+    }
+    if given.updated_input is Some(_) && !can.rewrite {
+        drop_note(mut notices, id, "updated input", event)
+        kept.updated_input = None
+    }
+    if given.additional_context is Some(_) && !can.context {
+        drop_note(mut notices, id, "added context", event)
+        kept.additional_context = None
+    }
+    if given.continue_reason is Some(_) && !can.continue_turn {
+        drop_note(mut notices, id, "a continue request", event)
+        kept.continue_reason = None
+    }
+    if given.stop_reason is Some(_) && !can.stop_turn {
+        drop_note(mut notices, id, "a stop request", event)
+        kept.stop_reason = None
+    }
+    if given.updated_output is Some(_) && !can.replace_output {
+        drop_note(mut notices, id, "replacement output", event)
+        kept.updated_output = None
+    }
+    if given.retry && !can.retry {
+        drop_note(mut notices, id, "a retry request", event)
+        kept.retry = false
+    }
+    if given.system_message is Some(message) {
+        let (text, was_cut) = cut_chars(message, TEXT_CHARS)
+        note(mut notices, Message, id, text)
+        if was_cut { note(mut notices, Cut, id, "{id}: the message was cut to {TEXT_CHARS} characters") }
+    }
+    kept
+}
+
+fn effective(event: EventName, result: HandlerResult, mut notices: Vec<Notice>) -> Answer
+    needs Alloc
+{
+    let can = event.capabilities()
+    let id = result.hook_id.as_str()
+    match result.result {
+        Failed(failure) => {
+            let blocks = result.on_failure == Block && can.deny
+            let what = failure_text(failure)
+            if failure != Cancelled { note(mut notices, Failed, id, "{id} failed: {what}") }
+            if blocks { return Answer { decision: Deny, reason: Some("{id} failed and is set to block on failure: {what}") } }
+            Answer {}
+        }
+        Answered(given) => accepted(event, can, id, given, mut notices)
+        Changed => {
+            note(mut notices, Changed, id, "{id}: its hook file changed since you trusted this folder. Run /trust or vouy hook trust to review it.")
+            if can.deny {
+                return Answer { decision: Deny, reason: Some("hook {id} changed since you trusted this folder. Run /trust or vouy hook trust to review it.") }
+            }
+            Answer {}
+        }
+    }
+}
+
+pub fn merge(event: EventName, results: [HandlerResult]) -> Outcome
+    needs Alloc
+{
+    var notices: Vec<Notice> = []
+    var answers: Vec<Answer> = []
+    for r in results { answers.push(effective(event, r, mut notices)) }
+    var out = Outcome {}
+    var strongest: Decision = Proceed
+    for a in answers { if a.decision.strictness() > strongest.strictness() { strongest = a.decision } }
+    if strongest != Proceed {
+        for (i, a) in answers.iter().enumerate() {
+            if a.decision != strongest { continue }
+            let id = results[i].hook_id.as_str()
+            out.decision = strongest
+            out.decided_by = Some(id.to_string())
+            if a.reason is Some(reason) { out.reason = Some(cut(mut notices, id, "reason", reason)) }
+            break
+        }
+    }
+    if out.decision != Deny {
+        for a in answers {
+            if a.updated_input is Some(text) {
+                out.updated_input = Some(text.clone())
+                break
+            }
+        }
+    }
+    var context: Vec<String> = []
+    for (i, a) in answers.iter().enumerate() {
+        if a.additional_context is Some(text) { context.push(cut(mut notices, results[i].hook_id, "added context", text)) }
+    }
+    if !context.is_empty() { out.additional_context = Some(context.join("\n\n")) }
+    for (i, a) in answers.iter().enumerate() {
+        if a.continue_reason is Some(text) {
+            out.continue_reason = Some(cut(mut notices, results[i].hook_id, "continue text", text))
+            break
+        }
+    }
+    for (i, a) in answers.iter().enumerate() {
+        if a.stop_reason is Some(text) {
+            out.stop_reason = Some(cut(mut notices, results[i].hook_id, "stop reason", text))
+            break
+        }
+    }
+    for a in answers {
+        if a.updated_output is Some(text) {
+            out.updated_output = Some(text.clone())
+            break
+        }
+    }
+    for a in answers { if a.retry { out.retry = true } }
+    for r in results {
+        match r.result {
+            Changed => out.changed += 1
+            Answered(_) => out.ran += 1
+            Failed(f) => {
+                out.ran += 1
+                if f == Cancelled { out.cancelled = true }
+            }
+        }
+    }
+    out.notices = move notices
+    out
+}
+
+fn gave(id: str, answer: Answer) -> HandlerResult
+    needs Alloc
+{
+    HandlerResult { hook_id: id.to_string(), result: Answered(answer.clone()) }
+}
+
+test "the strictest decision wins and the first of them names the reason" {
+    let out = merge(PreToolUse, [
+        gave("a", Answer { decision: Allow, reason: Some("fine") }),
+        gave("b", Answer { decision: Deny, reason: Some("no") }),
+        gave("c", Answer { decision: Deny, reason: Some("never"), updated_input: Some("\{\}") })
+    ])
+    expect out.decision == Deny && out.reason == Some("no".to_string()) && out.decided_by == Some("b".to_string())
+    expect out.updated_input is None && out.ran == 3
+}
+
+test "contexts are joined and the first input counts" {
+    let out = merge(PreToolUse, [
+        gave("a", Answer { additional_context: Some("one"), updated_input: Some("1") }),
+        gave("b", Answer { additional_context: Some("two"), updated_input: Some("2") })
+    ])
+    expect out.additional_context == Some("one\n\ntwo".to_string()) && out.updated_input == Some("1".to_string())
+}
+
+test "what an event does not accept is dropped with a notice" {
+    let out = merge(PostToolUse, [gave("a", Answer { decision: Deny, reason: Some("x"), retry: true })])
+    expect out.decision == Proceed && out.reason is None && !out.retry
+    expect out.notices[0].text == "a returned deny, which PostToolUse does not accept"
+    expect out.notices[1].text == "a returned a retry request, which PostToolUse does not accept"
+}
+
+test "a failure is told, and blocks when it is set to" {
+    let slow = HandlerResult { hook_id: "s", on_failure: Block, result: Failed(TimedOut) }
+    let out = merge(PreToolUse, [slow.clone()])
+    expect out.decision == Deny && out.reason == Some("s failed and is set to block on failure: timed out".to_string())
+    expect out.notices[0].text == "s failed: timed out"
+    expect merge(PostToolUse, [move slow]).decision == Proceed
+    let ended = merge(Stop, [HandlerResult { hook_id: "x", result: Failed(ExitCode { code: 3, detail: "boom" }) }])
+    expect ended.notices[0].text == "x failed: exited with code 3: boom"
+    let halted = merge(Stop, [HandlerResult { hook_id: "x", result: Failed(Cancelled) }])
+    expect halted.cancelled && halted.notices.is_empty()
+}
+
+test "a changed hook denies where it can and does not count as run" {
+    let r = HandlerResult { hook_id: "g", result: Changed }
+    let out = merge(PreToolUse, [r.clone()])
+    expect out.decision == Deny && out.ran == 0 && out.changed == 1
+    expect out.reason == Some("hook g changed since you trusted this folder. Run /trust or vouy hook trust to review it.".to_string())
+    expect merge(PostToolUse, [move r]).decision == Proceed
+}
+
+test "long texts are cut with a notice" {
+    let out = merge(PreToolUse, [gave("a", Answer { decision: Deny, reason: Some("x".repeat(10_001)) })])
+    let reason = out.reason else { "".to_string() }
+    expect reason.len == 10_000 && out.notices[0].text == "a: the reason was cut to 10000 characters"
+}

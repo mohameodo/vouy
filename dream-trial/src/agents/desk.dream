@@ -1,0 +1,1073 @@
+use agents.models.{ambiguous_text, match_model, unknown_text}
+use agents.profiles.{Profile, main_profile, saved_profile, started_with}
+use agents.reports.{By, Cause, Outcome, Report, finish_data, log_name, message_text, outcome_name, outcome_of, output_of, purpose_of, read_finish, read_spawn, report_text, reportable, spawn_data}
+use agents.request.{Message, Rule, rule_name}
+use agents.words.{Answer, MOST_CHILDREN, MOST_IDLE_NAMED, MOST_TEAM_LISTED, QUEUE_CAP, Refusal, bad, good, refuse, roster_text}
+use json.tree.quoted
+use std.checksum.Sha256
+use std.time.Instant
+
+pub const CLOSED_WORK: str = "fxclose:"
+const NO_PRINT: str = "0000000000000000000000000000000000000000000000000000000000000000"
+const TEAM_HEAD: str = "Runtime context: your subagents. Each keeps its own conversation until you close it."
+const TEAM_GUIDANCE: str = "Manage them with judgment, as a lead manages a team: give related work to an idle one that already has the context, keep one while related work is likely to follow, and close one whose work is done when nothing ahead needs its context. When you cannot tell which ones the user still needs, ask the user at a natural point, such as when your list grows or the task ends, with your suggestion for each. Do not close one only to shorten this list."
+pub const UNCHECKED: str = "vouy could not check this request against your parent's permissions, so it was refused."
+pub const STOPPED_FIRST: str = "Your parent stopped you before answering this request. Do not retry it."
+pub const CLOSED_FIRST: str = "Your parent closed you before answering this request. Do not retry it."
+pub const PROMPT_CANCELLED: str = "The prompt was cancelled before this request was answered."
+pub const USER_REFUSED: str = "The user refused this request."
+
+@derive(Clone, Debug)
+pub struct ChildRecord {
+    pub spawned: bool
+    pub child: String
+    pub work: String
+    pub outcome: String = ""
+    pub data: Option<String> = None
+}
+
+@derive(Clone, Debug)
+pub struct RootFacts {
+    pub session: String
+    pub workspace: String
+    pub home: Option<String>
+    pub models: Vec<String> = []
+    pub records: Vec<ChildRecord> = []
+    pub delivered: Vec<String> = []
+}
+
+@derive(Clone, Debug)
+pub struct ParentAsk {
+    pub label: String
+    pub tool: String
+    pub arguments: String
+    pub call: String
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Verdict {
+    Allowed
+    Denied { reason: Option<String> }
+}
+
+@derive(Clone, Debug)
+pub struct Mail {
+    pub text: String
+    pub child: String
+    pub work: String = ""
+    pub call: Option<String> = None
+}
+
+@derive(Clone, Debug)
+pub struct Joined {
+    pub text: String
+    pub by_user: bool
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Told { Sent, NoParent, Unreachable, Full, Invalid }
+
+pub fn refusal_of(told: Told) -> Option<Refusal> {
+    match told { Sent => None, NoParent => Some(Refusal.NoParent), Unreachable => Some(ParentUnreachable), Full => Some(ParentQueueFull), Invalid => Some(InvalidMessage) }
+}
+
+@derive(Clone, Debug)
+pub struct ChildTurn {
+    pub session: String
+    pub root: String
+    pub workspace: String
+    pub agent: String
+    pub work: String
+    pub first: bool
+    pub by_user: bool
+    pub text: String
+    pub instructions: String
+    pub profile: Profile
+    pub model: Option<String> = None
+    pub effort: Option<String> = None
+}
+
+@derive(Clone, Debug)
+pub struct ChildEnd {
+    pub outcome: Outcome
+    pub text: String
+    pub cause: Option<String> = None
+    pub files: Vec<String> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Change { Plain, Started, Ended }
+
+@derive(Clone, Debug)
+pub enum Effect {
+    Record { root: String, record: ChildRecord }
+    Changed { root: String, params: String }
+    Ring(usize)
+    Begin(ChildTurn)
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Stopper { Parent, User, Quit }
+
+@derive(Clone, Debug)
+struct Waiting { text: String, work: String, call: Option<String>, by: By }
+
+@derive(Clone, Debug)
+struct Work { id: String, call: Option<String>, by: By, stopped: Option<Stopper> = None, dropped: usize = 0 }
+
+@derive(Clone, Debug)
+struct Asked { ask: ParentAsk, number: u64, verdict: Option<Verdict> = None, checking: bool = false }
+
+@derive(Clone, Debug)
+struct Doing { label: String, since: Instant }
+
+@derive(Clone, Debug)
+struct Kid {
+    id: String
+    root: String
+    agent: String
+    purpose: Option<String>
+    profile: Profile
+    lost_profile: bool = false
+    model: Option<String> = None
+    effort: Option<String> = None
+    instructions: String = ""
+    rule: Rule
+    fresh: bool = true
+    work: Option<Work> = None
+    pending: Vec<Waiting> = []
+    unread: Vec<Waiting> = []
+    last: Option<Outcome> = None
+    asked: Option<Asked> = None
+    question: bool = false
+    doing: Option<Doing> = None
+    closing: bool = false
+    stop_door: usize
+    ask_door: usize
+}
+
+@derive(Clone, Debug)
+struct Root {
+    id: String
+    workspace: String
+    home: Option<String>
+    models: Vec<String>
+    mail: Vec<Mail> = []
+    posted: usize = 0
+    shown: bool = false
+    nudged: bool = false
+    leaving: bool = false
+    door: usize
+}
+
+@derive(Clone, Debug)
+pub struct State {
+    roots: Vec<Root> = []
+    kids: Vec<Kid> = []
+    free: Vec<usize> = []
+    effects: Vec<Effect> = []
+    asks: u64 = 0
+}
+
+fn hex_of(bytes: [u8]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for byte in bytes { out.push_str("{byte:02x}") }
+    move out
+}
+
+pub fn work_id(call: str) -> String
+    needs Alloc
+{
+    var first = Sha256.new()
+    first.add(b"model\0")
+    first.add(call.bytes())
+    let head = first.finish()
+    var epoch: u64 = 0
+    for i in 0..8usize { epoch |= (head[i] as u64) << ((i * 8) as u32) }
+    epoch |= 1
+    var second = Sha256.new()
+    second.add(call.bytes())
+    "fxop:2:m:{epoch}:{hex_of(second.finish())}"
+}
+
+fn add_optional(mut hash: Sha256, text: Option<str>) {
+    if text is Some(given) {
+        hash.add([1u8])
+        hash.add(given.bytes())
+    } else { hash.add([0u8]) }
+}
+
+pub fn fingerprint(message: Message) -> String
+    needs Alloc
+{
+    var hash = Sha256.new()
+    hash.add(b"vouy.subagent.request.v1\0message\0")
+    hash.add(message.agent.bytes())
+    hash.add([0u8])
+    let instructions: Option<str> = if message.instructions is Some(t) { Some(t.as_str()) } else { None }
+    add_optional(mut hash, instructions)
+    hash.add([0u8])
+    hash.add(message.text.bytes())
+    if message.model is Some(_) || message.effort is Some(_) || message.profile is Some(_) {
+        let model: Option<str> = if message.model is Some(t) { Some(t.as_str()) } else { None }
+        let effort: Option<str> = if message.effort is Some(t) { Some(t.as_str()) } else { None }
+        hash.add(b"\0\x01")
+        add_optional(mut hash, model)
+        hash.add([0u8])
+        add_optional(mut hash, effort)
+        if message.profile is Some(name) {
+            hash.add(b"\0\x02")
+            hash.add(name.bytes())
+        }
+    }
+    if message.report is Some(rule) {
+        hash.add(b"\0\x03")
+        hash.add(rule_name(rule).bytes())
+    }
+    hex_of(hash.finish())
+}
+
+fn elapsed_text(seconds: i64) -> String
+    needs Alloc
+{
+    let all = seconds.max(0)
+    let hours = all / 3600
+    let minutes = (all / 60) % 60
+    let rest = all % 60
+    if hours > 0 { "{hours}h{minutes}m{rest}s" } else if minutes > 0 { "{minutes}m{rest}s" } else { "{rest}s" }
+}
+
+fn dropped_text(count: usize) -> String
+    needs Alloc
+{
+    match count {
+        0 => ""
+        1 => "the message waiting for it was dropped"
+        _ => "the {count} messages waiting for it were dropped"
+    }
+}
+
+fn closed_text(agent: str, was_running: bool, dropped: usize) -> String
+    needs Alloc
+{
+    let ending = if was_running { ", ending its turn" } else { "" }
+    let lost: String = match dropped {
+        0 => ""
+        1 => " The message waiting for it was dropped."
+        _ => " The {dropped} messages waiting for it were dropped."
+    }
+    "Closed {agent}{ending}.{lost}"
+}
+
+impl Kid {
+    fn busy(self) -> bool { self.work is Some(_) }
+
+    fn stopping(self) -> bool { self.work is Some(work) && work.stopped is Some(_) }
+
+    fn tag(self) -> str {
+        if self.asked is Some(asked) && asked.verdict is None { return "awaiting_approval" }
+        if self.question { return "awaiting_answer" }
+        if self.busy() { return "working" }
+        if self.lost_profile { return "refusing" }
+        if self.last == Some(Interrupted) { "interrupted" } else { "idle" }
+    }
+
+    fn label(self) -> str {
+        match self.tag() {
+            "awaiting_approval" => "waiting for an approval"
+            "awaiting_answer" => "waiting for the user's answer"
+            "working" => "working"
+            "interrupted" => "interrupted"
+            "refusing" => "refuses messages until vouy restarts"
+            _ => "idle"
+        }
+    }
+
+    fn status_line(self, now: Instant) -> String
+        needs Alloc
+    {
+        var out: String = "{self.agent}: {self.label()}"
+        if self.tag() == "working" && self.doing is Some(doing) {
+            out.push_str(", in {doing.label} for {elapsed_text(now.since(doing.since).as_secs())}")
+        }
+        let waiting = self.pending.len
+        if waiting == 1 { out.push_str(", 1 waiting message") }
+        if waiting > 1 { out.push_str(", {waiting} waiting messages") }
+        if self.last is Some(outcome) { out.push_str(", last work {outcome_name(outcome)}") }
+        out.push_str(", reports {rule_name(self.rule)}")
+        if self.purpose is Some(line) { out.push_str(". For: {line}") }
+        move out
+    }
+
+    fn app_json(self) -> String
+        needs Alloc
+    {
+        let purpose = if self.purpose is Some(line) { line.as_str() } else { "" }
+        let activity = if self.doing is Some(doing) { doing.label.as_str() } else { "" }
+        let approval = if self.asked is Some(asked) && asked.verdict is None { asked.ask.label.as_str() } else { "" }
+        let last: String = if self.last is Some(outcome) { ",\"lastOutcome\":\"{outcome_name(outcome)}\"" } else { "" }
+        "\{\"id\":{quoted(self.id)},\"name\":{quoted(self.agent)},\"purpose\":{quoted(purpose)},\"activity\":{quoted(activity)},\"approval\":{quoted(approval)},\"state\":\"{self.tag()}\"{last}\}"
+    }
+
+    fn drop_waiting(mut self, from_parent: bool) -> usize {
+        var count = 0usize
+        for one in self.pending { if !from_parent || one.by != User { count += 1 } }
+        for one in self.unread { if !from_parent || one.by != User { count += 1 } }
+        self.pending.clear()
+        self.unread.clear()
+        count
+    }
+}
+
+pub struct Sending {
+    pub root: String
+    pub call: String
+    pub by: By
+    pub new_id: String
+    pub message: Message
+    pub profile: Option<Profile>
+}
+
+impl State {
+    pub fn new(doors: usize) -> State
+        needs Alloc
+    {
+        var free: Vec<usize> = []
+        for i in 0..doors -| 1 { free.push(doors - 1 - i) }
+        State { move free }
+    }
+
+    fn root_at(self, session: str) -> Option<usize> { self.roots.iter().position(|root| root.id == session) }
+
+    fn kid_at(self, id: str) -> Option<usize> { self.kids.iter().position(|kid| kid.id == id) }
+
+    fn named(self, root: str, agent: str) -> Option<usize> {
+        self.kids.iter().position(|kid| kid.root == root && kid.agent == agent && !kid.closing)
+    }
+
+    fn open_names(self, root: str, busy_only: bool) -> Vec<String>
+        needs Alloc
+    {
+        var names: Vec<String> = []
+        for kid in self.kids {
+            if kid.root == root && !kid.closing && (!busy_only || kid.busy()) { names.push(kid.agent.clone()) }
+        }
+        move names
+    }
+
+    fn not_open(self, root: str, agent: str) -> Answer
+        needs Alloc
+    {
+        refuse(NotOpen { agent: agent.to_string(), open: self.open_names(root, false) })
+    }
+
+    pub fn take_effect(mut self) -> Option<Effect> {
+        if self.effects.is_empty() { None } else { Some(self.effects.remove(0)) }
+    }
+
+    fn changed(mut self, root: str, child: str, change: Change)
+        needs Alloc
+    {
+        let at = self.root_at(root) else { return }
+        if !self.roots[at].shown { return }
+        let turn = match change { Plain => "", Started => ",\"turn\":\"started\"", Ended => ",\"turn\":\"ended\"" }
+        self.effects.push(Changed { root: root.to_string(), params: "\{\"childId\":{quoted(child)}{turn}\}" })
+    }
+
+    fn record(mut self, root: str, move record: ChildRecord)
+        needs Alloc
+    {
+        self.effects.push(Record { root: root.to_string(), move record })
+    }
+
+    fn post(mut self, root: str, move mail: Mail)
+        needs Alloc
+    {
+        let at = self.root_at(root) else { return }
+        self.roots[at].mail.push(move mail)
+        self.roots[at].posted += 1
+        self.effects.push(Ring(self.roots[at].door))
+    }
+
+    fn door(mut self) -> usize { self.free.pop() else { 0 } }
+
+    pub fn open_root(mut self, facts: RootFacts, last_text: Vec<(String, String)>)
+        needs Alloc
+    {
+        if self.root_at(facts.session) is Some(_) { return }
+        let door = self.door()
+        self.roots.push(Root {
+            id: facts.session.clone(), workspace: facts.workspace.clone(), home: facts.home.clone(), models: facts.models.clone(), door
+        })
+        for record in facts.records {
+            if record.spawned { self.reload_spawn(facts.session, record) } else { self.reload_finish(facts, record, last_text) }
+        }
+        var lost: Vec<String> = []
+        for kid in self.kids { if kid.root == facts.session && kid.busy() { lost.push(kid.id.clone()) } }
+        for id in lost {
+            let text = text_of(last_text, id)
+            self.finish(id, ChildEnd { outcome: Interrupted, move text })
+        }
+    }
+
+    fn reload_spawn(mut self, root: str, record: ChildRecord)
+        needs Alloc
+    {
+        let facts = read_spawn(record.data)
+        if facts.agent.is_empty() || record.work.starts_with(CLOSED_WORK) { return }
+        let work = Work { id: record.work.clone(), call: None, by: facts.by }
+        if self.kid_at(record.child) is Some(at) {
+            self.kids[at].work = Some(move work)
+            self.kids[at].purpose = facts.purpose.clone()
+            if facts.rule is Some(rule) { self.kids[at].rule = rule }
+            return
+        }
+        var profile = main_profile()
+        var lost_profile = false
+        if facts.profile != "main" {
+            let saved: Option<Profile> = if facts.started_with is Some(block) { saved_profile(facts.profile, block) } else { None }
+            if saved is Some(found) { profile = found.clone() } else { lost_profile = true }
+            profile.name = facts.profile.clone()
+        }
+        let stop_door = self.door()
+        let ask_door = self.door()
+        self.kids.push(Kid {
+            id: record.child.clone(), root: root.to_string(), agent: facts.agent.clone(), purpose: facts.purpose.clone(), move profile, lost_profile,
+            rule: if facts.rule is Some(rule) { rule } else { Final }, fresh: false, work: Some(move work), stop_door, ask_door
+        })
+    }
+
+    fn reload_finish(mut self, root: RootFacts, record: ChildRecord, last_text: Vec<(String, String)>)
+        needs Alloc
+    {
+        let facts = read_finish(record.data)
+        let at = self.kid_at(record.child) else { return }
+        if facts.closed {
+            self.forget(at)
+            return
+        }
+        let outcome = outcome_of(record.outcome)
+        let was: Option<Work> = self.kids[at].work.clone()
+        self.kids[at].work = None
+        self.kids[at].last = Some(outcome)
+        if facts.owes != Some(true) { return }
+        for work in root.delivered { if work == record.work { return } }
+        let failure: Option<str> = if facts.failure is Some(why) { Some(why.as_str()) } else { None }
+        let text = text_of(last_text, record.child)
+        let by = if facts.by is Some(by) { by } else if was is Some(work) { work.by } else { Parent }
+        let report = Report {
+            agent: self.kids[at].agent.clone(), child: record.child.clone(), work: record.work.clone(), outcome,
+            output: output_of(outcome, text, failure, facts.cause, []), by, cause: facts.cause, idle: true
+        }
+        self.post(root.session, Mail { text: report_text(report), child: record.child.clone(), work: record.work.clone() })
+    }
+
+    fn forget(mut self, at: usize)
+        needs Alloc
+    {
+        let kid = self.kids.remove(at)
+        if kid.stop_door != 0 { self.free.push(kid.stop_door) }
+        if kid.ask_door != 0 { self.free.push(kid.ask_door) }
+    }
+
+    pub fn leave_root(mut self, session: str)
+        needs Alloc
+    {
+        let at = self.root_at(session) else { return }
+        self.roots[at].leaving = true
+        self.roots[at].mail.clear()
+        self.effects.push(Ring(self.roots[at].door))
+        for i in 0..self.kids.len {
+            if self.kids[i].root != session { continue }
+            _ = self.kids[i].drop_waiting(false)
+            self.halt(i, Quit)
+        }
+    }
+
+    pub fn remove_root(mut self, session: str)
+        needs Alloc
+    {
+        let at = self.root_at(session) else { return }
+        let root = self.roots.remove(at)
+        if root.door != 0 { self.free.push(root.door) }
+        var i = 0usize
+        while i < self.kids.len { if self.kids[i].root == session { self.forget(i) } else { i += 1 } }
+    }
+
+    fn halt(mut self, at: usize, by: Stopper) -> bool
+        needs Alloc
+    {
+        if self.kids[at].work is None || self.kids[at].stopping() { return false }
+        if self.kids[at].work is Some(mut work) { work.stopped = Some(by) }
+        self.effects.push(Ring(self.kids[at].stop_door))
+        true
+    }
+
+    pub fn is_child(self, session: str) -> bool { self.kid_at(session) is Some(_) }
+
+    pub fn has_root(self, session: str) -> bool { self.root_at(session) is Some(at) && !self.roots[at].leaving }
+
+    pub fn root_facts(self, session: str) -> Option<(Option<String>, String)>
+        needs Alloc
+    {
+        if self.root_at(session) is Some(at) { Some((self.roots[at].home.clone(), self.roots[at].workspace.clone())) } else { None }
+    }
+
+    pub fn same_profile(self, root: str, agent: str, name: str) -> bool {
+        self.named(root, agent) is Some(at) && self.kids[at].profile.name == name
+    }
+
+    pub fn is_open(self, root: str, agent: str) -> bool { self.named(root, agent) is Some(_) }
+
+    pub fn send(mut self, sending: Sending) -> Answer
+        needs Alloc
+    {
+        let message: view Message = sending.message
+        let root = self.root_at(sending.root) else { return refuse(HostUnavailable) }
+        if self.roots[root].leaving { return refuse(HostUnavailable) }
+        var model: Option<String> = message.model.clone()
+        if message.model is Some(asked) {
+            match match_model(self.roots[root].models, asked) {
+                NoCatalog => {}
+                Found(id) => { model = Some(id.to_string()) }
+                Ambiguous(close) => return bad("ambiguous_model", ambiguous_text(asked, close))
+                Unknown(close) => return bad("unknown_model", unknown_text(asked, close))
+            }
+        }
+        if self.kids.iter().any(|kid| kid.root == sending.root && kid.agent == message.agent && kid.closing) { return refuse(ChildClosing) }
+        if self.named(sending.root, message.agent) is Some(at) { return self.send_known(at, sending, model) }
+        var open = 0usize
+        for kid in self.kids { if kid.root == sending.root { open += 1 } }
+        if open >= MOST_CHILDREN { return refuse(SubagentLimit) }
+        if self.free.len < 2 { return refuse(SubagentLimit) }
+        let profile = if sending.profile is Some(given) { given.clone() } else { main_profile() }
+        if model is None { model = profile.model.clone() }
+        let effort = if message.effort is Some(level) { Some(level.clone()) } else { profile.effort.clone() }
+        let stop_door = self.door()
+        let ask_door = self.door()
+        let instructions = if message.instructions is Some(text) { text.clone() } else { "" }
+        let purpose = purpose_of(instructions, message.text)
+        self.kids.push(Kid {
+            id: sending.new_id.clone(), root: sending.root.clone(), agent: message.agent.clone(), move purpose, move profile, move model, move effort,
+            move instructions, rule: if message.report is Some(rule) { rule } else { Final }, stop_door, ask_door
+        })
+        let work = self.fresh_work(sending.call)
+        let at = self.kids.len - 1
+        self.begin(at, [Waiting { text: message.text.clone(), move work, call: call_of(sending), by: sending.by }], fingerprint(message))
+        self.sent(sending.root, message.agent, sending.new_id, true)
+    }
+
+    fn fresh_work(self, call: str) -> String
+        needs Alloc
+    {
+        let first = work_id(call)
+        var number = 1usize
+        var found = first.clone()
+        while self.kids.iter().any(|kid| kid.work is Some(work) && work.id == found || kid.pending.iter().any(|one| one.work == found) || kid.unread.iter().any(|one| one.work == found)) {
+            number += 1
+            found = work_id("{call}#{number}")
+        }
+        move found
+    }
+
+    fn send_known(mut self, at: usize, sending: Sending, model: Option<String>) -> Answer
+        needs Alloc
+    {
+        let message: view Message = sending.message
+        if self.kids[at].lost_profile { return refuse(ChildFinished) }
+        if message.profile is Some(name) && self.kids[at].profile.name != name { return refuse(OverrideAfterCreate) }
+        if model is Some(asked) && self.kids[at].model != Some(asked.clone()) { return refuse(OverrideAfterCreate) }
+        if message.effort is Some(asked) && self.kids[at].effort != Some(asked.clone()) { return refuse(OverrideAfterCreate) }
+        if message.instructions is Some(_) && self.kids[at].busy() { return refuse(ChildBusy) }
+        let agent = self.kids[at].agent.clone()
+        let one = Waiting { text: message.text.clone(), work: self.fresh_work(sending.call), call: call_of(sending), by: sending.by }
+        if self.kids[at].busy() {
+            let waits = self.kids[at].stopping() || !self.kids[at].pending.is_empty()
+            if waits && self.kids[at].pending.len >= QUEUE_CAP { return refuse(QueueFull) }
+            if !waits && self.kids[at].unread.len >= QUEUE_CAP {
+                return bad("feedback_capacity", "{agent} already has {QUEUE_CAP} unread messages from you. Its next step reads them; send this one again after that, or wait for its report.")
+            }
+            if message.report is Some(rule) { self.kids[at].rule = rule }
+            if waits {
+                self.kids[at].pending.push(move one)
+                return queued("{agent} is busy, so the message waits and starts its next turn. Its report arrives on its own.")
+            }
+            self.kids[at].unread.push(move one)
+            return queued("Sent into the subagent's running turn. Its report arrives on its own when its work ends.")
+        }
+        if message.report is Some(rule) { self.kids[at].rule = rule }
+        if message.instructions is Some(text) {
+            self.kids[at].instructions = text.clone()
+            self.kids[at].purpose = purpose_of(text, message.text)
+        }
+        let child = self.kids[at].id.clone()
+        self.begin(at, [move one], fingerprint(message))
+        self.sent(sending.root, agent, child, false)
+    }
+
+    fn sent(self, root: str, agent: str, child: str, created: bool) -> Answer
+        needs Alloc
+    {
+        let sent: String = "Sent to {agent}, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends."
+        if !created { return good(move sent) }
+        var lines: Vec<String> = []
+        var more = 0usize
+        for kid in self.kids {
+            if kid.root != root || kid.id == child || kid.closing || kid.tag() != "idle" || !kid.pending.is_empty() { continue }
+            if lines.len == MOST_IDLE_NAMED {
+                more += 1
+                continue
+            }
+            let line: String = if kid.purpose is Some(purpose) { "\n- {kid.agent}: {purpose}" } else { "\n- {kid.agent}" }
+            lines.push(move line)
+        }
+        if lines.is_empty() { return good(move sent) }
+        if more > 0 { lines.push("\n- and {more} more") }
+        good("{sent} {agent} is new and starts with no history. Idle subagents, each with its own context:{lines.join("")}\nGive related work to the one whose context fits instead of a new name. Keep or close each as its work requires, and ask the user when you cannot tell.")
+    }
+
+    fn begin(mut self, at: usize, items: [Waiting], print: str)
+        needs Alloc
+    {
+        let first = items.first() else { return }
+        var text: String = ""
+        var by = first.by
+        for (i, one) in items.iter().enumerate() {
+            if i > 0 { text.push_str("\n\n") }
+            text.push_str(one.text)
+            if by == User { by = one.by }
+        }
+        let root = self.kids[at].root.clone()
+        let root_at = self.root_at(root) else { return }
+        let work = first.work.clone()
+        let kid: view Kid = self.kids[at]
+        let turn = ChildTurn {
+            session: kid.id.clone(), root: root.clone(), workspace: self.roots[root_at].workspace.clone(), agent: kid.agent.clone(), work: work.clone(),
+            first: kid.fresh, by_user: by == User, move text, instructions: kid.instructions.clone(), profile: kid.profile.clone(),
+            model: kid.model.clone(), effort: kid.effort.clone()
+        }
+        let data = spawn_data(kid.agent, print, kid.profile.name, Some(kid.rule), by, kid.purpose, started_with(kid.profile))
+        let record = ChildRecord { spawned: true, child: kid.id.clone(), work: work.clone(), data: Some(move data) }
+        self.kids[at].fresh = false
+        self.kids[at].work = Some(Work { id: move work, call: first.call.clone(), by })
+        self.record(root, move record)
+        self.effects.push(Begin(move turn))
+    }
+
+    pub fn started(mut self, child: str)
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return }
+        let root = self.kids[at].root.clone()
+        self.changed(root, child, Started)
+    }
+
+    pub fn is_stopping(self, child: str) -> bool {
+        if self.kid_at(child) is Some(at) { self.kids[at].stopping() } else { true }
+    }
+
+    pub fn finish(mut self, child: str, move given: ChildEnd)
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return }
+        let work = self.kids[at].work.clone() else { return }
+        let root = self.kids[at].root.clone()
+        let agent = self.kids[at].agent.clone()
+        let outcome = if work.stopped is Some(_) && given.outcome != Completed { Outcome.Cancelled } else { given.outcome }
+        let cause: Option<Cause> = if outcome != Outcome.Cancelled { None } else { match work.stopped { Some(User) => Some(UserStop), Some(Quit) => Some(VouyQuit), _ => None } }
+        var next: Vec<Waiting> = []
+        if work.stopped is None && !self.kids[at].closing {
+            next = self.kids[at].unread.clone()
+            for one in self.kids[at].pending { next.push(one.clone()) }
+            self.kids[at].unread.clear()
+            self.kids[at].pending.clear()
+        } else {
+            next = self.kids[at].pending.clone()
+            self.kids[at].pending.clear()
+            self.kids[at].unread.clear()
+        }
+        let owed = reportable(self.kids[at].rule, work.by, outcome, work.stopped == Some(Parent))
+        self.kids[at].work = None
+        self.kids[at].asked = None
+        self.kids[at].question = false
+        self.kids[at].doing = None
+        self.kids[at].last = Some(outcome)
+        self.record(root, ChildRecord {
+            spawned: false, child: child.to_string(), work: work.id.clone(), outcome: log_name(outcome).to_string(),
+            data: finish_data(outcome, given.cause, owed, work.by, cause)
+        })
+        let leaving = self.root_at(root) is Some(r) && self.roots[r].leaving
+        let dropped = if work.stopped == Some(User) { work.dropped } else { 0 }
+        if owed && !leaving {
+            let failure: Option<str> = if given.cause is Some(why) { Some(why.as_str()) } else { None }
+            let report = Report {
+                agent: agent.clone(), child: child.to_string(), work: work.id.clone(), outcome, output: output_of(outcome, given.text, failure, cause, given.files),
+                dropped, by: work.by, cause, idle: !self.kids[at].closing && next.is_empty()
+            }
+            self.post(root, Mail { text: report_text(report), child: child.to_string(), work: work.id.clone(), call: work.call.clone() })
+        } else if dropped > 0 && !leaving {
+            let words: String = if dropped == 1 { "1 of your messages waiting for it was dropped" } else { "{dropped} of your messages waiting for it were dropped" }
+            let report = Report { agent: agent.clone(), child: child.to_string(), work: "", outcome: Cancelled, output: "The user stopped it, and {words}.", dropped }
+            self.post(root, Mail { text: report_text(report), child: child.to_string() })
+        } else if self.root_at(root) is Some(r) {
+            self.roots[r].nudged = true
+            self.effects.push(Ring(self.roots[r].door))
+        }
+        self.changed(root, child, Ended)
+        if self.kids[at].closing {
+            self.settle_close(at)
+            return
+        }
+        if !next.is_empty() && !leaving {
+            let print = print_of(agent, next)
+            self.begin(at, next, print)
+        }
+    }
+
+    fn settle_close(mut self, at: usize)
+        needs Alloc
+    {
+        let kid: view Kid = self.kids[at]
+        let root = kid.root.clone()
+        let child = kid.id.clone()
+        let data = spawn_data(kid.agent, NO_PRINT, kid.profile.name, None, Parent, None, None)
+        self.record(root, ChildRecord { spawned: true, child: child.clone(), work: "{CLOSED_WORK}{child}", data: Some(move data) })
+        self.record(root, ChildRecord { spawned: false, child: child.clone(), work: "{CLOSED_WORK}{child}", outcome: "ok", data: Some("\{\"closed\":true\}") })
+        self.forget(at)
+        self.changed(root, child, Plain)
+    }
+
+    fn refuse_ask(mut self, at: usize, why: str)
+        needs Alloc
+    {
+        let door = self.kids[at].ask_door
+        if self.kids[at].asked is Some(mut asked) && asked.verdict is None {
+            asked.verdict = Some(Denied { reason: Some(why.to_string()) })
+            self.effects.push(Ring(door))
+        }
+    }
+
+    pub fn stop(mut self, root: str, agent: str) -> Answer
+        needs Alloc
+    {
+        let at = self.named(root, agent) else { return self.not_open(root, agent) }
+        let dropped = self.kids[at].drop_waiting(false)
+        let was_running = self.halt(at, Parent)
+        self.refuse_ask(at, STOPPED_FIRST)
+        let lost = dropped_text(dropped)
+        if was_running { good("Stopped {agent}: its turn ended{if dropped > 0 { ", and " } else { "" }}{lost}.") }
+        else { good("{agent} was not working{if dropped > 0 { "; " } else { "" }}{lost}.") }
+    }
+
+    fn close(mut self, at: usize) -> String
+        needs Alloc
+    {
+        let agent = self.kids[at].agent.clone()
+        let dropped = self.kids[at].drop_waiting(false)
+        let was_running = self.halt(at, Parent)
+        self.refuse_ask(at, CLOSED_FIRST)
+        self.kids[at].closing = true
+        if !self.kids[at].busy() { self.settle_close(at) }
+        closed_text(agent, was_running, dropped)
+    }
+
+    pub fn close_one(mut self, root: str, agent: str) -> Answer
+        needs Alloc
+    {
+        let at = self.named(root, agent) else { return self.not_open(root, agent) }
+        good("{self.close(at)} A later message to {agent} starts a new one.")
+    }
+
+    pub fn close_many(mut self, root: str, agents: [String]) -> Answer
+        needs Alloc
+    {
+        var lines: Vec<String> = []
+        var closed = 0usize
+        for agent in agents {
+            if self.named(root, agent) is Some(at) {
+                closed += 1
+                lines.push(self.close(at))
+            } else { lines.push("No open subagent is named \"{agent}\".") }
+        }
+        if closed < agents.len { lines.push(roster_text(self.open_names(root, false))) }
+        if closed == 0 { return bad("child_unavailable", lines.join("\n")) }
+        lines.push("A later message to a closed name starts a new one.")
+        good(lines.join("\n"))
+    }
+
+    pub fn status(self, root: str, agent: Option<String>, now: Instant) -> Answer
+        needs Alloc
+    {
+        if agent is Some(name) {
+            let at = self.named(root, name) else { return self.not_open(root, name) }
+            return good(self.kids[at].status_line(now))
+        }
+        var lines: Vec<String> = []
+        for kid in self.kids { if kid.root == root && !kid.closing { lines.push(kid.status_line(now)) } }
+        if lines.is_empty() { return good("No subagents yet.") }
+        var answer = good(lines.join("\n"))
+        answer.subagents = self.open_names(root, false)
+        move answer
+    }
+
+    pub fn note(self, root: str) -> Option<String>
+        needs Alloc
+    {
+        var out: String = TEAM_HEAD.to_string()
+        var shown = 0usize
+        var more = 0usize
+        for kid in self.kids {
+            if kid.root != root || kid.closing { continue }
+            if shown == MOST_TEAM_LISTED {
+                more += 1
+                continue
+            }
+            shown += 1
+            let waits = kid.tag() == "awaiting_approval" || kid.tag() == "awaiting_answer"
+            out.push_str("\n- {kid.agent}: {kid.label()}{if waits { " when this turn started" } else { "" }}")
+            if kid.last is Some(outcome) { out.push_str(", last work {outcome_name(outcome)}") }
+            out.push_str(".")
+            if kid.purpose is Some(line) { out.push_str(" For: {line}") }
+        }
+        if shown == 0 { return None }
+        if more > 0 { out.push_str("\n- and {more} more; status lists every one.") }
+        Some("{out}\n{TEAM_GUIDANCE}")
+    }
+
+    pub fn tell_parent(mut self, child: str, text: str, typed: [String]) -> Told
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return Told.NoParent }
+        let root = self.kids[at].root.clone()
+        let root_at = self.root_at(root) else { return Unreachable }
+        if self.roots[root_at].leaving { return Unreachable }
+        var waiting = 0usize
+        for mail in self.roots[root_at].mail { if mail.work.is_empty() { waiting += 1 } }
+        if waiting >= QUEUE_CAP { return Full }
+        let agent = self.kids[at].agent.clone()
+        self.post(root, Mail { text: message_text(agent, child, text, typed), child: child.to_string() })
+        Sent
+    }
+
+    pub fn ask(mut self, child: str, move ask: ParentAsk) -> Option<u64>
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return None }
+        if !self.kids[at].busy() || self.kids[at].stopping() { return None }
+        let agent = self.kids[at].agent.clone()
+        let root = self.kids[at].root.clone()
+        self.asks += 1
+        let number = self.asks
+        let note: String = "vouy: I wait for your approval to run: {ask.label}. Answer with the subagent tool, action \"approve\" or \"deny\" and agent \"{agent}\"; deny's message tells me why. Ask the user first only when the action is risky or you cannot judge it."
+        self.kids[at].asked = Some(Asked { move ask, number })
+        self.post(root, Mail { text: message_text(agent, child, note, []), child: child.to_string() })
+        self.changed(root, child, Plain)
+        Some(number)
+    }
+
+    pub fn is_answered(self, child: str) -> bool {
+        let at = self.kid_at(child) else { return true }
+        if self.kids[at].asked is Some(asked) { asked.verdict is Some(_) } else { true }
+    }
+
+    pub fn verdict(self, child: str) -> Verdict
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return Denied { reason: Some(CLOSED_FIRST.to_string()) } }
+        if self.kids[at].asked is Some(asked) && asked.verdict is Some(found) { found.clone() } else { Denied { reason: Some(STOPPED_FIRST.to_string()) } }
+    }
+
+    pub fn ask_over(mut self, child: str) { if self.kid_at(child) is Some(at) { self.kids[at].asked = None } }
+
+    pub fn ask_of(mut self, root: str, agent: str) -> Result<(u64, ParentAsk), Answer>
+        needs Alloc
+    {
+        let at = self.named(root, agent) else { return Err(self.not_open(root, agent)) }
+        if self.kids[at].asked is Some(mut asked) && asked.verdict is None {
+            asked.checking = true
+            return Ok((asked.number, asked.ask.clone()))
+        }
+        Err(good("{agent} has no approval request waiting."))
+    }
+
+    pub fn unanswered(mut self, root: str) -> Option<(String, u64, ParentAsk)>
+        needs Alloc
+    {
+        for kid in mut self.kids {
+            if kid.root != root { continue }
+            if kid.asked is Some(mut asked) && asked.verdict is None && !asked.checking {
+                asked.checking = true
+                return Some((kid.agent.clone(), asked.number, asked.ask.clone()))
+            }
+        }
+        None
+    }
+
+    pub fn resolve(mut self, number: u64, move verdict: Verdict) -> bool
+        needs Alloc
+    {
+        for kid in mut self.kids {
+            let door = kid.ask_door
+            if kid.asked is Some(mut asked) && asked.number == number && asked.verdict is None {
+                asked.verdict = Some(move verdict)
+                self.effects.push(Ring(door))
+                return true
+            }
+        }
+        false
+    }
+
+    pub fn prompt_cancelled(mut self, root: str)
+        needs Alloc
+    {
+        for i in 0..self.kids.len { if self.kids[i].root == root { self.refuse_ask(i, PROMPT_CANCELLED) } }
+    }
+
+    pub fn first_mail(self, root: str) -> Option<Mail>
+        needs Alloc
+    {
+        let at = self.root_at(root)?
+        if self.roots[at].mail.first() is Some(mail) { Some(mail.clone()) } else { None }
+    }
+
+    pub fn mail_taken(mut self, root: str) {
+        if self.root_at(root) is Some(at) && !self.roots[at].mail.is_empty() { _ = self.roots[at].mail.remove(0) }
+    }
+
+    pub fn has_mail(self, root: str) -> bool { self.root_at(root) is Some(at) && !self.roots[at].mail.is_empty() }
+
+    pub fn any_busy(self, root: str) -> bool { self.kids.iter().any(|kid| kid.root == root && kid.busy()) }
+
+    pub fn only_asks(self, root: str) -> bool {
+        self.kids.iter().all(|kid| kid.root != root || !kid.busy() || (kid.asked is Some(asked) && asked.verdict is None))
+    }
+
+    pub fn busy_names(self, root: str) -> Vec<String>
+        needs Alloc
+    { self.open_names(root, true) }
+
+    pub fn clear_nudge(mut self, root: str) { if self.root_at(root) is Some(at) { self.roots[at].nudged = false } }
+
+    pub fn nudged(self, root: str) -> bool { self.root_at(root) is Some(at) && self.roots[at].nudged }
+
+    pub fn door_of(self, root: str) -> Option<usize> { if self.root_at(root) is Some(at) { Some(self.roots[at].door) } else { None } }
+
+    pub fn stop_door(self, child: str) -> Option<usize> { if self.kid_at(child) is Some(at) { Some(self.kids[at].stop_door) } else { None } }
+
+    pub fn ask_door(self, child: str) -> Option<usize> { if self.kid_at(child) is Some(at) { Some(self.kids[at].ask_door) } else { None } }
+
+    pub fn joined(self, child: str) -> Vec<Joined>
+        needs Alloc
+    {
+        var out: Vec<Joined> = []
+        let at = self.kid_at(child) else { return move out }
+        for one in self.kids[at].unread { out.push(Joined { text: one.text.clone(), by_user: one.by == User }) }
+        move out
+    }
+
+    pub fn joined_taken(mut self, child: str, count: usize) {
+        let at = self.kid_at(child) else { return }
+        for _ in 0..count.min(self.kids[at].unread.len) {
+            let one = self.kids[at].unread.remove(0)
+            if one.by != User && self.kids[at].work is Some(mut work) && work.by == User { work.by = one.by }
+        }
+    }
+
+    pub fn doing(mut self, child: str, label: Option<str>, now: Instant)
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return }
+        self.kids[at].doing = if label is Some(text) { Some(Doing { label: text.to_string(), since: now }) } else { None }
+        let root = self.kids[at].root.clone()
+        self.changed(root, child, Plain)
+    }
+
+    pub fn show(mut self, root: str) { if self.root_at(root) is Some(at) { self.roots[at].shown = true } }
+
+    pub fn app_list(self, root: str) -> String
+        needs Alloc
+    {
+        var rows: Vec<String> = []
+        for kid in self.kids { if kid.root == root && !kid.closing { rows.push(kid.app_json()) } }
+        "\{\"agents\":[{rows.join(",")}]\}"
+    }
+
+    pub fn app_child(self, root: str, child: str) -> Option<(String, String)>
+        needs Alloc
+    {
+        let at = self.kid_at(child)?
+        let kid: view Kid = self.kids[at]
+        if kid.root != root || kid.closing { None } else { Some((kid.agent.clone(), kid.app_json())) }
+    }
+
+    pub fn app_stop(mut self, child: str) -> bool
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return false }
+        if !self.kids[at].busy() || self.kids[at].stopping() { return false }
+        let dropped = self.kids[at].drop_waiting(true)
+        if self.kids[at].work is Some(mut work) { work.dropped = dropped }
+        let stopped = self.halt(at, User)
+        self.refuse_ask(at, STOPPED_FIRST)
+        stopped
+    }
+
+    pub fn app_answer(mut self, child: str, allow: bool) -> bool
+        needs Alloc
+    {
+        let at = self.kid_at(child) else { return false }
+        if self.kids[at].asked is Some(asked) && asked.verdict is None {
+            let number = asked.number
+            let root = self.kids[at].root.clone()
+            let taken = self.resolve(number, if allow { Allowed } else { Denied { reason: Some(USER_REFUSED.to_string()) } })
+            self.changed(root, child, Plain)
+            return taken
+        }
+        false
+    }
+}
+
+fn queued(move text: String) -> Answer
+    needs Alloc
+{
+    var answer = good(move text)
+    answer.delivery = Some("queued")
+    move answer
+}
+
+fn call_of(sending: Sending) -> Option<String>
+    needs Alloc
+{
+    if sending.by == Parent { Some(sending.call.clone()) } else { None }
+}
+
+fn text_of(texts: [(String, String)], child: str) -> String
+    needs Alloc
+{
+    for pair in texts { if pair.0 == child { return pair.1.clone() } }
+    ""
+}
+
+fn print_of(agent: str, items: [Waiting]) -> String
+    needs Alloc
+{
+    let first = items.first() else { return NO_PRINT.to_string() }
+    fingerprint(Message { agent: agent.to_string(), text: first.text.clone() })
+}
+
+test "work ids and prints are those of the real engine" {
+    expect work_id("call_1") == "fxop:2:m:1392256538003777347:74196fe72e4cdc135c1033e05a2e020ca36c0f3697c0853d6d53567b51d9f58f"
+    var message = Message { agent: "tester", text: "CHILD-TASK review a.txt.\nSecond line." }
+    expect fingerprint(message) == "38b5178855818ad0cc40d5a57d2b0fc88b8718793f067d52ba5d69b04d8e02c0"
+    message.instructions = Some("You are CHILD tester.".to_string())
+    expect fingerprint(message) == "6cc05d97315f7024c0dd4a6894d43b56a2913ec9ae0f6284a637e464bec4edd7"
+    expect fingerprint(Message { agent: "tester", text: "CHILD-TASK from user" }) == "863f103c8056a65204f1b57f256b81a3459750a8fcd9602247c49dd84b3f7135"
+}
+
+test "elapsed time reads as hours, minutes and seconds" {
+    expect elapsed_text(3) == "3s"
+    expect elapsed_text(123) == "2m3s"
+    expect elapsed_text(3723) == "1h2m3s"
+}

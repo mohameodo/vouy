@@ -1,0 +1,177 @@
+@derive(Clone, Debug, Eq)
+pub enum EventName {
+    SessionStart
+    SessionEnd
+    UserPromptSubmit
+    InstructionsLoaded
+    PreModelRequest
+    PostModelRequest
+    PreToolUse
+    PermissionRequest
+    PermissionDenied
+    PostToolUse
+    PostToolUseFailure
+    PostToolBatch
+    Stop
+    StopFailure
+    Interrupt
+    SubagentStart
+    SubagentStop
+    PreCompact
+    PostCompact
+    Notification
+    ConfigChange
+    PreModelSwitch
+    PostModelSwitch
+    TurnEnd
+}
+
+pub const USER_EVENTS: [EventName; 23] = [
+    SessionStart, SessionEnd, UserPromptSubmit, InstructionsLoaded, PreModelRequest, PostModelRequest, PreToolUse,
+    PermissionRequest, PermissionDenied, PostToolUse, PostToolUseFailure, PostToolBatch, Stop, StopFailure, Interrupt,
+    SubagentStart, SubagentStop, PreCompact, PostCompact, Notification, ConfigChange, PreModelSwitch, PostModelSwitch
+]
+
+@derive(Clone, Debug, Eq)
+pub enum MatchKind { Never, ToolName, Source, Reason, LoadReason, Trigger, NotificationType }
+
+@derive(Clone, Debug)
+pub struct Capabilities {
+    pub allow: bool = false
+    pub ask: bool = false
+    pub deny: bool = false
+    pub rewrite: bool = false
+    pub context: bool = false
+    pub continue_turn: bool = false
+    pub stop_turn: bool = false
+    pub replace_output: bool = false
+    pub retry: bool = false
+    pub matched: MatchKind = Never
+}
+
+impl EventName {
+    pub fn file_name(self) -> str {
+        match self {
+            SessionStart => "SessionStart"
+            SessionEnd => "SessionEnd"
+            UserPromptSubmit => "UserPromptSubmit"
+            InstructionsLoaded => "InstructionsLoaded"
+            PreModelRequest => "PreModelRequest"
+            PostModelRequest => "PostModelRequest"
+            PreToolUse => "PreToolUse"
+            PermissionRequest => "PermissionRequest"
+            PermissionDenied => "PermissionDenied"
+            PostToolUse => "PostToolUse"
+            PostToolUseFailure => "PostToolUseFailure"
+            PostToolBatch => "PostToolBatch"
+            Stop => "Stop"
+            StopFailure => "StopFailure"
+            Interrupt => "Interrupt"
+            SubagentStart => "SubagentStart"
+            SubagentStop => "SubagentStop"
+            PreCompact => "PreCompact"
+            PostCompact => "PostCompact"
+            Notification => "Notification"
+            ConfigChange => "ConfigChange"
+            PreModelSwitch => "PreModelSwitch"
+            PostModelSwitch => "PostModelSwitch"
+            TurnEnd => "TurnEnd"
+        }
+    }
+    pub fn of(name: str) -> Option<EventName> {
+        for e in USER_EVENTS { if e.file_name() == name { return Some(e) } }
+        None
+    }
+    pub fn capabilities(self) -> Capabilities {
+        match self {
+            SessionStart => Capabilities { context: true, matched: Source }
+            SessionEnd => Capabilities { matched: Reason }
+            UserPromptSubmit => Capabilities { deny: true, rewrite: true, context: true, stop_turn: true }
+            InstructionsLoaded => Capabilities { deny: true, matched: LoadReason }
+            PreToolUse => Capabilities { allow: true, ask: true, deny: true, rewrite: true, context: true, stop_turn: true, matched: ToolName }
+            PermissionRequest => Capabilities { allow: true, deny: true, matched: ToolName }
+            PermissionDenied => Capabilities { retry: true, matched: ToolName }
+            PostToolUse => Capabilities { context: true, stop_turn: true, replace_output: true, matched: ToolName }
+            PostToolUseFailure => Capabilities { context: true, stop_turn: true, matched: ToolName }
+            PostToolBatch => Capabilities { context: true, stop_turn: true }
+            Stop => Capabilities { continue_turn: true }
+            SubagentStart => Capabilities { context: true }
+            SubagentStop => Capabilities { continue_turn: true }
+            PreCompact => Capabilities { deny: true, context: true, matched: Trigger }
+            PostCompact => Capabilities { matched: Trigger }
+            Notification => Capabilities { matched: NotificationType }
+            ConfigChange => Capabilities { deny: true, matched: Source }
+            PreModelSwitch => Capabilities { deny: true }
+            PostModelSwitch => Capabilities { context: true }
+            _ => Capabilities {}
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Surface { Interactive, Ask, Acp, Subagent }
+
+impl Surface {
+    pub fn name(self) -> str {
+        match self {
+            Interactive => "interactive"
+            Ask => "ask"
+            Acp => "acp"
+            Subagent => "subagent"
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Scope {
+    pub surface: Surface
+    pub session_id: Option<String> = None
+    pub chat_session_id: Option<String> = None
+    pub agent: Option<String> = None
+    pub turn_id: Option<u64> = None
+    pub subagent_id: Option<u64> = None
+    pub folder: String
+    pub project: String
+    pub permission_mode: String
+    pub transcript: Option<String> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Value {
+    Text(String)
+    Raw(String)
+    Flag(bool)
+    Whole(i64)
+    Nothing
+}
+
+@derive(Clone, Debug)
+pub struct Field {
+    pub key: String
+    pub value: Value
+}
+
+@derive(Clone, Debug)
+pub struct Event {
+    pub name: EventName
+    pub scope: Scope
+    pub match_value: Option<String> = None
+    pub other_match_value: Option<String> = None
+    pub fields: Vec<Field> = []
+    pub updated_input_depth: usize = 256
+    pub is_mcp: bool = false
+    pub aliases_of_others: Vec<String> = []
+}
+
+test "each user event is found by its name and TurnEnd is not" {
+    for e in USER_EVENTS { expect EventName.of(e.file_name()) == Some(e) }
+    expect EventName.of("TurnEnd") is None
+    expect EventName.of("pretooluse") is None
+}
+
+test "only events with a matcher name one" {
+    expect EventName.PreToolUse.capabilities().matched == ToolName
+    expect EventName.Stop.capabilities().matched == Never
+    expect EventName.Stop.capabilities().continue_turn
+    expect !EventName.PostToolUse.capabilities().deny
+}

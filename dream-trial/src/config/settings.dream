@@ -1,0 +1,781 @@
+use config.connections.{Connection, ConnectionError, model_id_fault, read_connections}
+use config.effort.parse_effort
+use config.home.{Home, home_from}
+use config.keys.{ABSOLUTE_LIMIT, KEYS, LIMITS, MOVABLE, fits_resource_name, ignored_in_project, is_credential_source, limit_value, limits_fit, older_name, split_path}
+use config.store.{known_provider, newest_backup, parse_mode, valid_order}
+use config.tree.{Entry, Node, empty_group, read_tree, text_node}
+use std.path.join
+
+pub const DEFAULT_GATEWAY_MODEL: str = "google/gemini-4-neon"
+const BEHIND: [str] = ["install_skill", "monitor", "json_query", "diff_files", "git_history", "folder_tree", "file_outline", "regex_search", "find_symbol"]
+const MOST_BYTES: u64 = 65536
+const MOST_FOLDERS: usize = 16
+const FILE: str = "~/.vouy/settings.json"
+const FOR_THIS_RUN: str = "or set a model for this run with --model or VOUY_MODEL"
+const NAMES: str = "gateway, google, codex, grok"
+
+@derive(Clone, Debug, Eq)
+pub enum Origin { Default, Project, Global, Workspace, Process }
+
+@derive(Clone, Debug, Eq)
+enum Layer { Shared, Profile, Folder }
+
+@derive(Clone, Debug, Eq)
+enum Problem { Malformed, ModelId, Fuzzy, Limits, Placement, Links }
+
+@derive(Clone, Debug)
+pub enum SettingsError {
+    UnknownProvider { name: String }
+    BadConnection(ConnectionError)
+    BadRouting
+}
+
+impl From<ConnectionError> for SettingsError {
+    fn from(move e: ConnectionError) -> SettingsError { BadConnection(move e) }
+}
+
+impl Display for SettingsError {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            UnknownProvider { name } => out.write("unknown provider {name}; expected {NAMES}, or a name under \"providers\" in {FILE} or an installed mod")
+            BadConnection(e) => out.write("{e}")
+            BadRouting => out.write("the provider settings in {FILE} can't be used; check provider, providers, and models")
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Settings {
+    pub provider: String
+    pub connections: Vec<Connection> = []
+    pub permission_mode: String
+    pub effort: String
+    pub fast_mode: bool = false
+    pub fast_mode_bound: bool = false
+    pub ultrafast_mode: bool = false
+    pub max_agent_steps: usize = 0
+    pub max_tool_result_bytes: usize = 32768
+    pub auto_compact_percent: u32 = 65
+    pub context: bool = true
+    pub provider_order: Vec<String> = []
+    pub provider_strict: bool = false
+    pub review_model: String = ""
+    pub first_call_tool_choice: String
+    pub additional_directories: Vec<String> = []
+    pub run_model: Option<String> = None
+    pub merged: Node
+    pub user_rules: Option<Node> = None
+    pub folder_rules: Option<Node> = None
+    pub origins: Vec<(String, Origin)> = []
+    pub notes: Vec<String> = []
+    pub quiet_notes: Vec<String> = []
+    pub refused: Option<String> = None
+}
+
+fn default_switch(path: str) -> bool {
+    match path {
+        "prompt_history.enabled" | "context" | "slash_menu_categories" | "auto_upgrade" | "rex_resume_rule" | "rex_session_rename" | "session_titles" | "cache_warming" => true
+        _ => false
+    }
+}
+
+pub fn at_path(root: Node, path: str) -> Option<view Node> {
+    let (head, child) = split_path(path)
+    if !path.contains(".") { return root.get(path) }
+    let group = root.get(head)?
+    group.get(child)
+}
+
+impl Settings {
+    pub fn switch(self, path: str) -> bool {
+        if at_path(self.merged, path) is Some(node) && node.flag() is Some(on) { on } else { default_switch(path) }
+    }
+
+    pub fn words(self, path: str) -> Vec<String>
+        needs Alloc
+    {
+        var out: Vec<String> = []
+        if at_path(self.merged, path) is Some(node) { for item in node.items() { if item.text() is Some(word) { out.push(word.to_string()) } } }
+        out
+    }
+
+    pub fn origin(self, path: str) -> Origin {
+        for (key, origin) in self.origins.iter() { if key == path { return origin } }
+        Default
+    }
+
+    pub fn connection(self, name: str) -> Option<view Connection> {
+        for connection in self.connections.iter() { if connection.id == name { return Some(connection) } }
+        None
+    }
+
+    pub fn knows(self, provider: str) -> bool { is_built_in(provider) || self.connection(provider).is_some() }
+
+    pub fn saved_model(self, provider: str) -> Option<str> {
+        let models = self.merged.get("models")?
+        let model = models.get(provider)?
+        model.text()
+    }
+
+    pub fn model_for(self, provider: str) -> Option<String>
+        needs Alloc
+    {
+        if self.saved_model(provider) is Some(saved) { return Some(saved.to_string()) }
+        if provider == "gateway" { return Some(DEFAULT_GATEWAY_MODEL.to_string()) }
+        if self.run_model is Some(model) { return Some(model.clone()) }
+        if provider == "google" { return Some("gemini-4-hydrogen".to_string()) }
+        None
+    }
+
+    pub fn first_model(self) -> Option<String>
+        needs Alloc
+    {
+        if self.run_model is Some(model) { return Some(model.clone()) }
+        self.model_for(self.provider)
+    }
+
+    pub fn limit(self, name: str) -> usize {
+        if self.merged.get("context_limits") is Some(limits) && limits.get(name) is Some(node) && limit_value(node) is Some(bytes) { return bytes }
+        for (known, bytes) in LIMITS { if known == name { return bytes } }
+        ABSOLUTE_LIMIT
+    }
+
+    pub fn on_demand(self, tool: str) -> bool {
+        if self.merged.get("tool_placement") is Some(places) && places.get(tool) is Some(node) && node.text() is Some(word) { return word.eq_ignore_case("on_demand") || word.eq_ignore_case("toolbox") }
+        for name in BEHIND { if name == tool { return true } }
+        false
+    }
+}
+
+pub fn plain_settings() -> Settings
+    needs Alloc
+{
+    Settings { provider: "gateway", permission_mode: "auto", effort: "auto", first_call_tool_choice: "auto", merged: empty_group() }
+}
+
+pub fn is_built_in(provider: str) -> bool { provider == "gateway" || provider == "google" || provider == "codex" || provider == "grok" }
+
+pub fn no_model_message(provider: str) -> String
+    needs Alloc
+{
+    match provider {
+        "codex" => "no Codex model is selected; run `vouy provider codex` to choose one, {FOR_THIS_RUN}"
+        "grok" => "no Grok model is selected; run `vouy provider grok` to choose one, {FOR_THIS_RUN}"
+        _ => "no model is selected for this connection; save one under \"models\" in {FILE}, {FOR_THIS_RUN}"
+    }
+}
+
+pub fn binding_problem(settings: Settings, provider: str, saved_binding: str) -> Option<str>
+    needs Alloc
+{
+    if is_built_in(provider) { return None }
+    let connection = settings.connection(provider) else {
+        return Some("This session's custom connection is no longer in ~/.vouy/settings.json or an installed mod. Add it back, or start a new session.")
+    }
+    if saved_binding.is_empty() || connection.binding() == saved_binding { return None }
+    Some("This session's custom connection changed in ~/.vouy/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.")
+}
+
+pub fn placement_word(word: str) -> Option<(str, bool)> {
+    if word.eq_ignore_case("on_demand") { return Some(("on_demand", false)) }
+    if word.eq_ignore_case("always") { return Some(("always", false)) }
+    if word.eq_ignore_case("toolbox") { return Some(("on_demand", true)) }
+    if word.eq_ignore_case("direct") { return Some(("always", true)) }
+    None
+}
+
+fn movable(tool: str) -> bool {
+    for name in MOVABLE { if name == tool { return true } }
+    false
+}
+
+fn climbs(path: str) -> bool {
+    for part in path.split("/") { if part == ".." { return true } }
+    false
+}
+
+fn rule_word(node: Node) -> bool {
+    if node.text() is Some(word) { word.eq_ignore_case("allow") || word.eq_ignore_case("ask") || word.eq_ignore_case("deny") } else { false }
+}
+
+fn rules_fit(node: Node) -> bool {
+    if node.text().is_some() { return rule_word(node) }
+    if !node.is_group() { return false }
+    for entry in node.entries() {
+        if entry.key.trim().is_empty() { return false }
+        if entry.value.is_group() {
+            for rule in entry.value.entries() { if !rule_word(rule.value) { return false } }
+        } else if !rule_word(entry.value) {
+            return false
+        }
+    }
+    true
+}
+
+fn switches_fit(group: Node, names: [str]) -> bool {
+    for name in names { if group.get(name) is Some(value) && value.flag() is None { return false } }
+    true
+}
+
+fn whole_at_least(node: Node, least: i64) -> bool { if node.whole() is Some(n) { n >= least } else { false } }
+
+fn model_fits(node: Node) -> bool { if node.text() is Some(id) { model_id_fault(id) is None } else { false } }
+
+fn shared_problem(name: str, value: Node) -> Option<Problem>
+    needs Alloc
+{
+    let good = match name {
+        "provider_order" => {
+            var words: Vec<str> = []
+            var fine = value is List(_)
+            for item in value.items() { if item.text() is Some(word) { words.push(word) } else { fine = false } }
+            fine && valid_order(words)
+        }
+        "provider_strict" | "context" => value.flag().is_some()
+        "max_agent_steps" => whole_at_least(value, 0)
+        "max_tool_result_bytes" => whole_at_least(value, 1024)
+        _ => true
+    }
+    if good { None } else { Some(Malformed) }
+}
+
+fn profile_problem(name: str, value: Node, layer: Layer) -> Option<Problem>
+    needs Alloc
+{
+    let good = match name {
+        "skill_match_fuzzy" => return Some(Fuzzy)
+        "auto_compact_percent" => whole_at_least(value, 10) && !whole_at_least(value, 81)
+        "model" => {
+            if value.text().is_some() && !model_fits(value) { return Some(ModelId) }
+            value.text().is_some()
+        }
+        "codex_model" | "grok_model" => model_fits(value)
+        "provider" => if value.text() is Some(id) { known_provider(id).is_some() } else { false }
+        "models" => {
+            if !value.is_group() { return Some(Malformed) }
+            for entry in value.entries() {
+                if known_provider(entry.key) is None || entry.value.text() is None { return Some(Malformed) }
+                if !model_fits(entry.value) { return Some(ModelId) }
+            }
+            true
+        }
+        "permission_mode" => if value.text() is Some(mode) { parse_mode(mode).is_some() } else { false }
+        "credential_source" => is_credential_source(value)
+        "context_limits" => {
+            if !limits_fit(value) { return Some(Limits) }
+            true
+        }
+        "tool_placement" => {
+            if !value.is_group() { return Some(Placement) }
+            for entry in value.entries() {
+                let word = entry.value.text() else { return Some(Placement) }
+                if !movable(entry.key) || placement_word(word) is None { return Some(Placement) }
+            }
+            true
+        }
+        "first_call_tool_choice" | "theme" => value.text().is_some()
+        "review_model" => if value.text() is Some(id) { id.trim().is_empty() || model_id_fault(id.trim()) is None } else { false }
+        "sandbox_team" | "sandbox_project" => if value.text() is Some(id) { fits_resource_name(id) } else { false }
+        "yolo_acknowledged" | "fast_mode" | "ultrafast_mode" | "fast_mode_model_bound" | "slash_menu_categories" | "collapse_tool_calls" | "session_titles" | "cache_warming" | "rex_session_rename" | "message_background" | "auto_upgrade" | "rex_resume_rule" => value.flag().is_some()
+        "update_channel" => value.text() == Some("stable") || value.text() == Some("dev")
+        "skill_symlink_authorities" => {
+            if !(value is List(_)) || value.items().len > 32 { return Some(Links) }
+            for item in value.items() {
+                let path = item.text() else { return Some(Links) }
+                if !path.starts_with("/") || climbs(path) { return Some(Links) }
+            }
+            true
+        }
+        "prompt_history" => value.is_group() && switches_fit(value, ["enabled"])
+        "experimental" => value.is_group() && switches_fit(value, ["hooks", "workspace_capture", "sandbox_execution", "monitor"])
+        "effort" => value is Null || (if value.text() is Some(word) { parse_effort(word).is_some() } else { false })
+        "status_line" => switches_fit(value, ["context", "session"]) && (layer == Folder || switches_fit(value, ["workspace"]))
+        "sound" => switches_fit(value, ["turn_end", "attention_required", "max"])
+        "permission" => rules_fit(value)
+        _ => true
+    }
+    if good { None } else { Some(Malformed) }
+}
+
+fn layer_problem(node: Node, layer: Layer) -> Option<Problem>
+    needs Alloc
+{
+    if !node.is_group() { return Some(Malformed) }
+    if layer != Shared {
+        if node.has("skill_match_fuzzy") { return Some(Fuzzy) }
+        for entry in node.entries() { if profile_problem(entry.key, entry.value, layer) is Some(problem) { return Some(problem) } }
+    }
+    for entry in node.entries() { if shared_problem(entry.key, entry.value) is Some(problem) { return Some(problem) } }
+    None
+}
+
+fn is_shared(name: str) -> bool {
+    for key in KEYS { if key.name == name { return key.place is Shared } }
+    false
+}
+
+fn put_origin(mut settings: Settings, path: str, origin: Origin)
+    needs Alloc
+{
+    settings.origins.retain(|entry| { entry.0 != path })
+    settings.origins.push((path.to_string(), origin))
+}
+
+fn put_child(mut settings: Settings, group: str, child: str, move value: Node, origin: Origin)
+    needs Alloc
+{
+    if !settings.merged.has(group) { settings.merged.set(group, empty_group()) }
+    match mut settings.merged {
+        Group(entries) => for i in 0..entries.len { if entries[i].key == group { entries[i].value.set(child, value.clone()) } }
+        _ => {}
+    }
+    put_origin(mut settings, "{group}.{child}", origin)
+}
+
+fn merge_layer(mut settings: Settings, node: Node, layer: Layer, origin: Origin)
+    needs Alloc
+{
+    for entry in node.entries() {
+        let name = entry.key.as_str()
+        let value = entry.value
+        if layer == Shared && !is_shared(name) { continue }
+        match name {
+            "providers" | "workspaces" | "additional_directories" | "enabledMcpjsonServers" | "disabledMcpjsonServers" | "enableAllProjectMcpServers" => {}
+            "update_channel" | "shortcuts" => if layer != Folder {
+                settings.merged.set(name, value.clone())
+                put_origin(mut settings, name, origin)
+            }
+            "model" => put_child(mut settings, "models", "gateway", value.clone(), origin)
+            "codex_model" => put_child(mut settings, "models", "codex", value.clone(), origin)
+            "grok_model" => put_child(mut settings, "models", "grok", value.clone(), origin)
+            "models" => for child in value.entries() { if known_provider(child.key) is Some(provider) { put_child(mut settings, "models", provider, child.value.clone(), origin) } }
+            "context_limits" | "tool_placement" | "prompt_history" | "experimental" | "sound" | "status_line" => for child in value.entries() {
+                if layer == Folder && name == "status_line" && child.key == "workspace" { continue }
+                put_child(mut settings, name, child.key, child.value.clone(), origin)
+            }
+            "statusLine" | "notifications" => {
+                let current = if name == "statusLine" { "status_line" } else { "sound" }
+                for child in value.entries() {
+                    if child.value.flag() is None { continue }
+                    if node.get(current) is Some(group) && group.has(child.key) { continue }
+                    if layer == Folder && name == "statusLine" && child.key == "workspace" { continue }
+                    put_child(mut settings, current, child.key, child.value.clone(), origin)
+                }
+            }
+            "review_model" => if value.text() is Some(id) && !id.trim().is_empty() {
+                settings.merged.set(name, text_node(id.trim()))
+                put_origin(mut settings, name, origin)
+            }
+            "first_call_tool_choice" => if value.text() is Some(word) {
+                for choice in ["auto", "none"] {
+                    if word.trim().eq_ignore_case(choice) {
+                        settings.merged.set(name, text_node(choice))
+                        put_origin(mut settings, name, origin)
+                    }
+                }
+            }
+            "theme" => if value.text() is Some(word) && !word.is_empty() {
+                settings.merged.set(name, value.clone())
+                put_origin(mut settings, name, origin)
+            }
+            "permission" => {
+                settings.merged.set(name, value.clone())
+                if layer == Folder { settings.folder_rules = Some(value.clone()) } else { settings.user_rules = Some(value.clone()) }
+            }
+            _ => {
+                settings.merged.set(name, value.clone())
+                put_origin(mut settings, name, origin)
+            }
+        }
+    }
+}
+
+fn problem_text(problem: Problem) -> String
+    needs Alloc
+{
+    match problem {
+        Malformed => "vouy can't read it as settings"
+        ModelId => "its model is not a model id vouy can use"
+        Fuzzy => "it sets skill_match_fuzzy, which vouy no longer reads; remove it, since vouy now loads a skill only when it is asked for by name"
+        Limits => {
+            var names: Vec<str> = []
+            for (name, _) in LIMITS { names.push(name) }
+            "each context_limits key must be one of {names.join(", ")}, with a whole number of bytes or \"off\""
+        }
+        Placement => "each tool_placement key must be a built-in tool that can move ({MOVABLE.join(", ")}), with the value \"always\" or \"on_demand\""
+        Links => "skill_symlink_authorities must be a list of at most 32 absolute folder paths with no .. parts"
+    }
+}
+
+fn read_providers(mut settings: Settings, node: Node)
+    needs Alloc
+    fails SettingsError
+{
+    let providers = node.get("providers") else { return }
+    let registry = read_connections(providers)?
+    for warning in registry.warnings.iter() { settings.notes.push("{FILE}: {warning}") }
+    settings.connections = move registry.connections
+}
+
+fn add_layer(mut settings: Settings, node: Node, layer: Layer, origin: Origin)
+    needs Alloc
+    fails SettingsError
+{
+    let file = if layer == Shared { ".vouy.json" } else { FILE }
+    let problem = layer_problem(node, layer)
+    if layer == Profile { read_providers(mut settings, node)? }
+    if problem is Some(what) {
+        settings.notes.push("{file} is ignored: {problem_text(what)}")
+        if layer == Shared { return }
+        var routing = empty_group()
+        for name in ["provider", "models"] { if node.get(name) is Some(value) { routing.set(name, value.clone()) } }
+        if layer_problem(routing, layer) is Some(_) { fail BadRouting }
+        merge_layer(mut settings, routing, layer, origin)
+        return
+    }
+    merge_layer(mut settings, node, layer, origin)
+}
+
+fn env_text(name: str) -> Option<String>
+    needs Alloc, Env
+{
+    let raw = Env.get(name)?
+    let word = raw.trim()
+    if word.is_empty() { None } else { Some(word.to_string()) }
+}
+
+pub fn parse_switch(word: str) -> Option<bool> {
+    for yes in ["1", "true", "on", "yes"] { if word.eq_ignore_case(yes) { return Some(true) } }
+    for no in ["0", "false", "off", "no"] { if word.eq_ignore_case(no) { return Some(false) } }
+    None
+}
+
+fn refuse(mut settings: Settings, variable: str, accepts: str)
+    needs Alloc
+{
+    let text: String = "{variable} accepts {accepts}"
+    settings.notes.push("{variable} has a value vouy can't use; it accepts {accepts}")
+    if settings.refused is None { settings.refused = Some(move text) }
+}
+
+const SWITCH_WORDS: str = "1, true, on, yes, 0, false, off, or no"
+
+fn override_order(mut settings: Settings, text: str)
+    needs Alloc
+{
+    var words: Vec<str> = []
+    for part in text.split(",") { words.push(part.trim()) }
+    if !valid_order(words) { return refuse(mut settings, "VOUY_PROVIDER_ORDER", "comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats") }
+    settings.provider_order.clear()
+    for word in words.iter() { settings.provider_order.push(word.to_string()) }
+    put_origin(mut settings, "provider_order", Process)
+}
+
+fn apply_environment(mut settings: Settings)
+    needs Alloc, Env
+{
+    if env_text("VOUY_PROVIDER_ORDER") is Some(text) { override_order(mut settings, text) }
+    if env_text("VOUY_PROVIDER_STRICT") is Some(text) {
+        if parse_switch(text) is Some(on) { settings.provider_strict = on; put_origin(mut settings, "provider_strict", Process) } else { refuse(mut settings, "VOUY_PROVIDER_STRICT", SWITCH_WORDS) }
+    }
+    if env_text("VOUY_REVIEW_MODEL") is Some(text) {
+        if model_id_fault(text) is None { settings.review_model = text.clone(); put_origin(mut settings, "review_model", Process) } else { refuse(mut settings, "VOUY_REVIEW_MODEL", "a model id: UTF-8 text of at most 1024 bytes with no control characters") }
+    }
+    if env_text("VOUY_ULTRAFAST") is Some(text) {
+        if parse_switch(text) is Some(on) { settings.ultrafast_mode = on; put_origin(mut settings, "ultrafast_mode", Process) } else { refuse(mut settings, "VOUY_ULTRAFAST", SWITCH_WORDS) }
+    }
+    if env_text("VOUY_PERMISSION_MODE") is Some(text) {
+        if parse_mode(text) is Some(mode) { settings.permission_mode = mode.to_string(); put_origin(mut settings, "permission_mode", Process) } else { refuse(mut settings, "VOUY_PERMISSION_MODE", "ask, auto, or full-access") }
+    }
+    if env_text("VOUY_MAX_AGENT_STEPS") is Some(text) {
+        if text.to_int<usize>(10) is Some(n) { settings.max_agent_steps = n; put_origin(mut settings, "max_agent_steps", Process) } else { refuse(mut settings, "VOUY_MAX_AGENT_STEPS", "a whole number, or 0 for no limit") }
+    }
+    if env_text("VOUY_AUTO_COMPACT_PERCENT") is Some(text) {
+        let percent = text.to_int<u32>(10) else { 0 }
+        if percent >= 10 && percent <= 80 { settings.auto_compact_percent = percent; put_origin(mut settings, "auto_compact_percent", Process) } else { refuse(mut settings, "VOUY_AUTO_COMPACT_PERCENT", "a whole number from 10 to 80") }
+    }
+    if env_text("VOUY_SOUND") is Some(text) {
+        let off = text == "0" || text.eq_ignore_case("false") || text.eq_ignore_case("off")
+        put_child(mut settings, "sound", "turn_end", Flag(!off), Process)
+        put_child(mut settings, "sound", "attention_required", Flag(!off), Process)
+        put_child(mut settings, "sound", "max", Flag(text.eq_ignore_case("max")), Process)
+    }
+    if env_text("VOUY_AUTO_UPGRADE") is Some(text) && (text == "0" || text.eq_ignore_case("false")) {
+        settings.merged.set("auto_upgrade", Flag(false))
+        put_origin(mut settings, "auto_upgrade", Process)
+    }
+    if env_text("VOUY_MODEL") is Some(model) { settings.run_model = Some(move model) }
+}
+
+fn resolve(mut settings: Settings)
+    needs Alloc
+{
+    settings.context = settings.switch("context")
+    settings.provider_strict = settings.switch("provider_strict")
+    settings.fast_mode = settings.switch("fast_mode")
+    settings.ultrafast_mode = settings.switch("ultrafast_mode")
+    settings.provider_order = settings.words("provider_order")
+    if settings.merged.get("effort") is Some(node) && node.text() is Some(word) && parse_effort(word) is Some(effort) { settings.effort = move effort }
+    if settings.merged.get("permission_mode") is Some(node) && node.text() is Some(word) && parse_mode(word) is Some(mode) { settings.permission_mode = mode.to_string() }
+    if settings.merged.get("max_agent_steps") is Some(node) && node.whole() is Some(n) && n >= 0 { settings.max_agent_steps = n as usize }
+    if settings.merged.get("max_tool_result_bytes") is Some(node) && node.whole() is Some(n) && n >= 1024 { settings.max_tool_result_bytes = n as usize }
+    if settings.merged.get("auto_compact_percent") is Some(node) && node.whole() is Some(n) && n >= 10 && n <= 80 { settings.auto_compact_percent = n as u32 }
+    if settings.merged.get("review_model") is Some(node) && node.text() is Some(id) { settings.review_model = id.to_string() }
+    if settings.merged.get("first_call_tool_choice") is Some(node) && node.text() is Some(word) { settings.first_call_tool_choice = word.to_string() }
+}
+
+fn has_old_preferences(root: Node) -> bool {
+    let all = root.get("workspaces") else { return false }
+    for workspace in all.entries() {
+        for key in ["model", "effort", "fast_mode", "ultrafast_mode", "fast_mode_model_bound", "slash_menu_categories", "collapse_tool_calls"] { if workspace.value.has(key) { return true } }
+        if workspace.value.get("prompt_history") is Some(group) && group.has("enabled") { return true }
+        for name in ["statusLine", "status_line"] { if workspace.value.get(name) is Some(group) && (group.has("context") || group.has("session")) { return true } }
+    }
+    false
+}
+
+fn read_folders(mut settings: Settings, node: Node)
+    needs Alloc
+{
+    let value = node.get("additional_directories") else { return }
+    var folders: Vec<String> = []
+    var fine = value is List(_) && value.items().len <= MOST_FOLDERS
+    for item in value.items() {
+        let folder = item.text() else { "" }
+        if !folder.starts_with("/") { fine = false }
+        for known in folders.iter() { if known == folder { fine = false } }
+        folders.push(folder.to_string())
+    }
+    if fine { settings.additional_directories = move folders } else { settings.notes.push(folder_note()) }
+}
+
+fn folder_note() -> String
+    needs Alloc
+{
+    "{FILE}: additional_directories is ignored: it must be a list of at most {MOST_FOLDERS} different absolute folder paths for this workspace"
+}
+
+fn loose(mode: u32) -> bool { mode & 0o022 != 0 }
+
+fn read_user(home: Home, mut settings: Settings) -> Option<Node>
+    needs Alloc, Fs
+{
+    let path = home.path("settings.json")
+    var tightened = false
+    if try Fs.link_info(home.root) is Ok(folder) {
+        if !(folder.kind is Directory) {
+            settings.notes.push("{FILE} is ignored: it is not a regular file")
+            return None
+        }
+        if loose(folder.mode) {
+            Fs.set_mode(home.root, folder.mode & 0o755) else {
+                settings.notes.push("{FILE} is ignored: vouy can't keep it private to you on this file system")
+                return None
+            }
+            tightened = true
+        }
+    }
+    let info = Fs.link_info(path) else {
+        if tightened { settings.notes.push(tightened_note()) }
+        return None
+    }
+    if !(info.kind is Regular) || info.links != 1 {
+        settings.notes.push("{FILE} is ignored: it is not a regular file")
+        return None
+    }
+    if loose(info.mode) {
+        Fs.set_mode(path, info.mode & 0o755) else {
+            settings.notes.push("{FILE} is ignored: vouy can't keep it private to you on this file system")
+            return None
+        }
+        tightened = true
+    }
+    var root: Option<Node> = None
+    if info.size > MOST_BYTES {
+        settings.notes.push("{FILE} is ignored: it is too large to read")
+        note_backup(home, mut settings)
+    } else if try Fs.read_text(path) is Ok(text) && try read_tree(text) is Ok(node) {
+        if node.is_group() { root = Some(move node) } else { settings.notes.push("{FILE} is ignored: {problem_text(Malformed)}") }
+    } else {
+        settings.notes.push("{FILE} is ignored: {problem_text(Malformed)}")
+        note_backup(home, mut settings)
+    }
+    if tightened { settings.notes.push(tightened_note()) }
+    root
+}
+
+fn tightened_note() -> String
+    needs Alloc
+{
+    "note: Other users could write to ~/.vouy, so vouy took that access away. If you didn't write ~/.vouy/settings.json yourself, check it."
+}
+
+fn note_backup(home: Home, mut settings: Settings)
+    needs Alloc, Fs
+{
+    if newest_backup(home) is Some(path) { settings.notes.push("{FILE}: a backup you can restore is at {path}") }
+}
+
+fn read_shared(workspace: str, mut settings: Settings) -> Option<Node>
+    needs Alloc, Fs
+{
+    let path = join(workspace, ".vouy.json")
+    let info = Fs.info(path) else { return None }
+    if !(info.kind is Regular) {
+        settings.notes.push(".vouy.json is ignored: it is not a regular file")
+        return None
+    }
+    if info.size > MOST_BYTES {
+        settings.notes.push(".vouy.json is ignored: it is too large to read")
+        return None
+    }
+    if try Fs.read_text(path) is Ok(text) && try read_tree(text) is Ok(node) { if node.is_group() { return Some(move node) } }
+    settings.notes.push(".vouy.json is ignored: {problem_text(Malformed)}")
+    None
+}
+
+fn note_older_words(mut settings: Settings, root: Node, workspace: str)
+    needs Alloc
+{
+    let ignored: String = "{FILE} is ignored"
+    for note in settings.notes.iter() { if note.starts_with(ignored) { return } }
+    var found: Vec<String> = []
+    if root.get("tool_placement") is Some(places) { find_older_words(mut found, places, "") }
+    if root.get("workspaces") is Some(all) && all.get(workspace) is Some(entry) && entry.get("tool_placement") is Some(places) { find_older_words(mut found, places, " in this folder's entry") }
+    if found.is_empty() { return }
+    settings.notes.push("note: In {FILE}, tool_placement uses older words: {found.join("; ")}. They work the same, and keep working")
+}
+
+fn find_older_words(mut found: Vec<String>, places: Node, where_from: str)
+    needs Alloc
+{
+    for entry in places.entries() {
+        if !movable(entry.key) || entry.value.text() is None { continue }
+        if entry.value.text() is Some(word) && placement_word(word) is Some(placed) && placed.1 {
+            found.push("{entry.key}{where_from} is {if placed.0 == "always" { "direct" } else { "toolbox" }}, now called {placed.0}")
+        }
+    }
+}
+
+pub fn load_settings(home: Home, workspace: str) -> Settings
+    needs Alloc, Fs, Env
+    fails SettingsError
+{
+    var settings = plain_settings()
+    let user = read_user(home, mut settings)
+    if read_shared(workspace, mut settings) is Some(node) {
+        for entry in node.entries() { if ignored_in_project(entry.key) { settings.notes.push(".vouy.json: {entry.key} is ignored, since only {FILE} can set it") } }
+        add_layer(mut settings, node, Shared, Project)?
+    }
+    if user is Some(root) {
+        if root.has("additional_directories") { settings.notes.push(folder_note()) }
+        if has_old_preferences(root) { settings.quiet_notes.push("{FILE}: some preferences are under workspaces, where vouy no longer reads them") }
+        add_layer(mut settings, root, Profile, Global)?
+        if root.get("workspaces") is Some(all) {
+            if !all.is_group() {
+                settings.notes.push("{FILE} is ignored: {problem_text(Malformed)}")
+            } else if all.get(workspace) is Some(entry) {
+                if entry.is_group() {
+                    read_folders(mut settings, entry)
+                    add_layer(mut settings, entry, Folder, Workspace)?
+                } else {
+                    settings.notes.push("{FILE} is ignored: {problem_text(Malformed)}")
+                }
+            }
+        }
+    }
+    resolve(mut settings)
+    choose_provider(mut settings)?
+    let origin = settings.origin("fast_mode")
+    settings.fast_mode_bound = settings.fast_mode && settings.switch("fast_mode_model_bound") && settings.origin("models.{settings.provider}") == origin && settings.origin("fast_mode_model_bound") == origin
+    if user is Some(root) { note_older_words(mut settings, root, workspace) }
+    apply_environment(mut settings)
+    for i in 0..settings.quiet_notes.len { settings.quiet_notes[i] = home.shown(settings.quiet_notes[i]) }
+    for i in 0..settings.notes.len { settings.notes[i] = home.shown(settings.notes[i]) }
+    settings
+}
+
+fn choose_provider(mut settings: Settings)
+    needs Alloc, Env
+    fails SettingsError
+{
+    var wanted: String = "gateway"
+    if settings.merged.get("provider") is Some(node) && node.text() is Some(name) && known_provider(name) is Some(provider) { wanted = move provider }
+    if env_text("VOUY_PROVIDER") is Some(name) {
+        wanted = known_provider(name) else { fail UnknownProvider { name: move name } }
+        put_origin(mut settings, "provider", Process)
+    }
+    if !settings.knows(wanted) { fail UnknownProvider { name: move wanted } }
+    settings.provider = move wanted
+}
+
+fn loaded(user: str, shared: str = "", folder: str = "/work/none") -> Settings
+    needs Alloc, Fs, Env
+    fails SettingsError
+{
+    var out = plain_settings()
+    let _ = try Fs.with_temporary_dir(|place| {
+        let home = home_from(place, "") else { return }
+        let _ = try Fs.create_dir(home.root)
+        if !user.is_empty() { let _ = try Fs.write_text(home.path("settings.json"), user) }
+        if !shared.is_empty() { let _ = try Fs.write_text(join(place, ".vouy.json"), shared) }
+        match try load_settings(home, if folder == "here" { place } else { folder }) {
+            Ok(settings) => out = move settings
+            Err(e) => out.notes.push("failed: {e}")
+        }
+    })
+    out
+}
+
+test "defaults hold without any file" {
+    let settings = loaded("")?
+    expect settings.provider == "gateway"
+    expect settings.permission_mode == "auto"
+    expect settings.effort == "auto"
+    expect settings.auto_compact_percent == 65
+    expect settings.model_for("gateway") == Some("google/gemini-4-neon")
+    expect settings.model_for("codex") is None
+    expect settings.switch("session_titles")
+    expect !settings.switch("status_line.context")
+    expect settings.limit("skill_chunk_bytes") == 20480
+    expect settings.on_demand("monitor")
+    expect !settings.on_demand("shell")
+    expect settings.notes.is_empty()
+}
+
+test "a shared file sets only what it may" {
+    let settings = loaded(r#"{"max_agent_steps":7,"effort":"high"}"#, r#"{"max_agent_steps":3,"max_tool_result_bytes":2048,"model":"a"}"#, "here")?
+    expect settings.max_agent_steps == 7
+    expect settings.max_tool_result_bytes == 2048
+    expect settings.effort == "high"
+    expect settings.saved_model("gateway") is None
+    expect settings.notes[0] == ".vouy.json: model is ignored, since only ~/.vouy/settings.json can set it"
+}
+
+test "one bad field drops the file but keeps the connection" {
+    let settings = loaded(r#"{"effort":5,"fast_mode":true,"provider":"mine","models":{"mine":"m1"},"providers":{"mine":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:9/v1","auth":{"type":"none"}}}}"#)?
+    expect settings.provider == "mine"
+    expect settings.model_for("mine") == Some("m1")
+    expect !settings.fast_mode
+    expect settings.notes[0] == "~/.vouy/settings.json is ignored: vouy can't read it as settings"
+}
+
+test "older groups, a missing connection and a broken file" {
+    let older = loaded(r#"{"statusLine":{"context":true,"session":true},"status_line":{"session":false}}"#)?
+    expect older.switch("status_line.context")
+    expect !older.switch("status_line.session")
+    let missing = loaded(r#"{"provider":"gone"}"#)?
+    expect missing.notes[0].starts_with("failed: unknown provider gone; expected gateway, google, codex, grok, or a name")
+    expect loaded("\{")?.notes[0] == "~/.vouy/settings.json is ignored: vouy can't read it as settings"
+    expect loaded(r#"{"skill_match_fuzzy":true}"#)?.notes[0].contains("no longer reads")
+}
+
+test "words of switches and limits" {
+    expect parse_switch("Yes") == Some(true)
+    expect parse_switch("off") == Some(false)
+    expect parse_switch("maybe") is None
+    let settings = loaded(r#"{"context_limits":{"skill_chunk_bytes":5,"skill_file_bytes":"off"},"tool_placement":{"shell":"toolbox"}}"#)?
+    expect settings.limit("skill_chunk_bytes") == 5
+    expect settings.limit("skill_file_bytes") == 67108864
+    expect settings.on_demand("shell")
+}

@@ -1,0 +1,191 @@
+use std.os.FileKind
+use tools.search.disk.{Read, is_folder, joined, parent_of, read_bounded, resolved}
+
+const MOST_METADATA: usize = 4096
+const MOST_HEAD: usize = 255
+
+@derive(Clone, Debug)
+pub struct Layout {
+    worktree: String
+    git_dir: String
+    common_dir: String
+    prefix: String = ""
+}
+
+pub enum Found {
+    Repository(Layout)
+    Nowhere
+    BadPointer
+}
+
+pub fn discover(start: str) -> Found
+    needs Alloc, Fs
+{
+    let normal = resolved("/", start)
+    var candidate = normal.as_str()
+    loop {
+        match layout_at(candidate) {
+            BadPointer => return Found.BadPointer
+            Repository(found) => {
+                var layout = found.clone()
+                let cut = if candidate == "/" { 1 } else { candidate.len + 1 }
+                layout.prefix = if normal.len > cut { normal[cut..].to_string() } else { "" }
+                return Found.Repository(move layout)
+            }
+            Nowhere => {}
+        }
+        candidate = parent_of(candidate) else { return Found.Nowhere }
+    }
+}
+
+pub fn has_own_repository(folder: str) -> bool
+    needs Alloc, Fs
+{
+    layout_at(folder) is Repository(_)
+}
+
+fn layout_at(folder: str) -> Found
+    needs Alloc, Fs
+{
+    let dot_git = joined(folder, ".git")
+    let info = Fs.info(dot_git) catch { _ => return Found.Nowhere }
+    if info.kind == FileKind.Directory {
+        let common = common_of(dot_git) else { return Found.Nowhere }
+        return Found.Repository(Layout { worktree: folder.to_string(), git_dir: move dot_git, common_dir: move common })
+    }
+    if info.kind != FileKind.Regular { return Found.Nowhere }
+    let target = pointer(folder, dot_git) else { return Found.BadPointer }
+    let common = common_of(target) else { return Found.BadPointer }
+    Found.Repository(Layout { worktree: folder.to_string(), git_dir: move target, common_dir: move common })
+}
+
+
+fn trimmed_end(text: str) -> str {
+    let bytes = text.bytes()
+    var end = bytes.len
+    while end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t' || bytes[end - 1] == b'\r' || bytes[end - 1] == b'\n') {
+        end -= 1
+    }
+    text[..end]
+}
+
+fn pointer(folder: str, dot_git: str) -> Option<String>
+    needs Alloc, Fs
+{
+    match read_bounded(dot_git, MOST_METADATA, false) {
+        Content(bytes) => {
+            let text = str.from_utf8(bytes) else { return None }
+            let rest = text.strip_prefix("gitdir: ") else { return None }
+            let raw = trimmed_end(rest)
+            if raw == "" { None } else { Some(resolved(folder, raw)) }
+        }
+        _ => None
+    }
+}
+
+fn common_of(git_dir: str) -> Option<String>
+    needs Alloc, Fs
+{
+    match read_bounded(joined(git_dir, "HEAD"), MOST_METADATA, false) {
+        Content(bytes) => if !is_valid_head(bytes[..min(bytes.len, MOST_HEAD)]) { return None }
+        _ => return None
+    }
+    let common: String = match read_bounded(joined(git_dir, "commondir"), MOST_METADATA, false) {
+        Content(bytes) => {
+            let text = str.from_utf8(bytes) else { return None }
+            let raw = trimmed_end(text)
+            if raw == "" { return None }
+            resolved(git_dir, raw)
+        }
+        Missing => git_dir.to_string()
+        Unavailable(_) => return None
+    }
+    if !is_folder(joined(common, "objects")) || !is_folder(joined(common, "refs")) { return None }
+    Some(move common)
+}
+
+fn is_valid_head(content: [u8]) -> bool {
+    if content.starts_with("ref:".bytes()) {
+        var i = 4
+        while i < content.len && (content[i] == b' ' || content[i] >= 9 && content[i] <= 13) { i += 1 }
+        if content[i..].starts_with("refs/".bytes()) { return true }
+    }
+    if content.len < 40 { return false }
+    for b in content[..40] {
+        let low = b | 32
+        if !(b >= b'0' && b <= b'9' || low >= b'a' && low <= b'f') { return false }
+    }
+    true
+}
+
+pub fn current_branch(layout: Layout) -> Option<String>
+    needs Alloc, Fs
+{
+    match read_bounded(joined(layout.git_dir, "HEAD"), MOST_METADATA, false) {
+        Content(bytes) => {
+            let text = str.from_utf8(bytes) else { return None }
+            let name = text.trim().strip_prefix("ref: refs/heads/") else { return None }
+            if name == "" { None } else { Some(name.to_string()) }
+        }
+        _ => None
+    }
+}
+
+pub fn make_repository(git_dir: str, head: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.create_dirs(joined(git_dir, "objects"))?
+    Fs.create_dirs(joined(git_dir, "refs"))?
+    Fs.write_text(joined(git_dir, "HEAD"), head)?
+}
+
+test "the innermost repository and the prefix are found" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        make_repository("{root}/repo/.git", "ref: refs/heads/main\n")?
+        Fs.create_dirs("{root}/repo/a/b")?
+        expect discover("{root}/repo/a/b") is Repository(found)
+        expect found.worktree == "{root}/repo" && found.git_dir == "{root}/repo/.git" && found.common_dir == found.git_dir
+        expect found.prefix == "a/b"
+        expect current_branch(found) == Some("main".to_string())
+        expect discover("{root}/repo/") is Repository(top) && top.prefix == ""
+    })?
+}
+
+test "gitdir files and commondir lead to a linked worktree" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        make_repository("{root}/main/.git", "ref: refs/heads/main\n")?
+        Fs.create_dirs("{root}/main/.git/worktrees/wt")?
+        Fs.write_text("{root}/main/.git/worktrees/wt/HEAD", "ref: refs/heads/feature/x\n")?
+        Fs.write_text("{root}/main/.git/worktrees/wt/commondir", "../..\n")?
+        Fs.create_dirs("{root}/wt")?
+        Fs.write_text("{root}/wt/.git", "gitdir: ../main/.git/worktrees/wt\n")?
+        expect discover("{root}/wt") is Repository(found)
+        expect found.git_dir == "{root}/main/.git/worktrees/wt" && found.common_dir == "{root}/main/.git"
+        expect current_branch(found) == Some("feature/x".to_string())
+    })?
+}
+
+test "bad pointers are told, and only folders git accepts count" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        for name in ["bad", "dangling", "outer/inner/.git", "outer/no-refs/.git/objects"] { Fs.create_dirs("{root}/{name}")? }
+        Fs.write_text("{root}/bad/.git", "not a pointer\n")?
+        Fs.write_text("{root}/dangling/.git", "gitdir: ./missing\n")?
+        expect discover("{root}/bad") is BadPointer
+        expect discover("{root}/dangling") is BadPointer
+        make_repository("{root}/outer/.git", "ref: refs/heads/main\n")?
+        Fs.write_text("{root}/outer/no-refs/.git/HEAD", "ref: refs/heads/main\n")?
+        make_repository("{root}/outer/bad-head/.git", "ref: heads/main\n")?
+        make_repository("{root}/outer/detached/.git", "0123456789abcdef0123456789abcdef01234567\n")?
+        make_repository("{root}/outer/spaced/.git", "ref:\t refs/heads/main\n")?
+        for (start, wanted) in [
+            ("outer/inner", "outer"), ("outer/no-refs", "outer"), ("outer/bad-head", "outer"),
+            ("outer/detached", "outer/detached"), ("outer/spaced", "outer/spaced")
+        ] {
+            expect discover("{root}/{start}") is Repository(found) && found.worktree == "{root}/{wanted}"
+        }
+    })?
+}

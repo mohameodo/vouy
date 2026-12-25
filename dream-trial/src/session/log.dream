@@ -1,0 +1,308 @@
+use session.fold.{decode, Event, FoldTrouble, State}
+use session.lines.{Fields, fields_of, Line, LineTrouble, members_of, read_line, write_line}
+
+@derive(Clone, Debug, Eq)
+pub enum LogTrouble {
+    Damaged { at: u64, why: String }
+    NewerVersion
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Identity {
+    pub id: String
+    pub workspace: String
+    pub is_child: bool = false
+    pub host: String
+    pub parent: Option<String> = None
+    pub forked_from: Option<(String, u64)> = None
+}
+
+impl Identity {
+    pub fn fork_seq(self) -> u64 {
+        match self.forked_from {
+            Some((_, seq)) => seq
+            None => 0
+        }
+    }
+}
+
+pub struct Entry {
+    pub offset: u64
+    pub end: u64
+    pub line: Line
+}
+
+pub struct Loaded {
+    pub identity: Identity
+    pub state: State
+    pub snapshot_end: u64
+    pub created: u64
+    pub updated: u64
+    pub version: u64
+    pub good_end: u64
+}
+
+pub fn is_message(kind: str) -> bool { kind == "user" || kind == "assistant" || kind == "steering" }
+
+fn damaged(at: usize, why: str) -> LogTrouble
+    needs Alloc
+{
+    Damaged { at: at as u64, why: why.to_string() }
+}
+
+fn trouble_at(at: usize, trouble: LineTrouble) -> LogTrouble
+    needs Alloc
+{
+    match trouble {
+        Newer => NewerVersion
+        _ => damaged(at, "a line does not match its checksum")
+    }
+}
+
+fn line_start(bytes: [u8], end: usize) -> usize {
+    if end == 0 { return 0 }
+    match bytes[..end - 1].rfind(b'\n') {
+        Some(at) => at + 1
+        None => 0
+    }
+}
+
+pub fn good_end(bytes: [u8]) -> usize
+    needs Alloc
+    fails LogTrouble
+{
+    let complete = match bytes.rfind(b'\n') {
+        Some(at) => at + 1
+        None => return 0
+    }
+    let start = line_start(bytes, complete)
+    match try read_line(bytes[start..complete - 1]) {
+        Ok(_) => complete
+        Err(Newer) => fail NewerVersion
+        Err(_) => {
+            if complete < bytes.len { fail damaged(start, "a damaged line is not the last one") }
+            start
+        }
+    }
+}
+
+pub fn entry_at(bytes: [u8], offset: usize) -> Option<Entry>
+    needs Alloc
+    fails LogTrouble
+{
+    if offset >= bytes.len { return None }
+    let length = bytes[offset..].find(b'\n') else { fail damaged(offset, "a line has no end") }
+    let end = offset + length
+    let line = read_line(bytes[offset..end]) catch { e => fail trouble_at(offset, e) }
+    Some(Entry { offset: offset as u64, end: (end + 1) as u64, line })
+}
+
+pub fn entry_before(bytes: [u8], end: usize) -> Option<Entry>
+    needs Alloc
+    fails LogTrouble
+{
+    if end == 0 { return None }
+    entry_at(bytes[..end], line_start(bytes, end))?
+}
+
+fn identity_of(body: str) -> Option<Identity>
+    needs Alloc
+{
+    let fields = fields_of(body)?
+    let role = fields.text("role")?
+    if role != "root" && role != "child" { return None }
+    let forked_from: Option<(String, u64)> = match fields.raw("forked_from") {
+        Some(raw) => {
+            let inner = members_of(raw)?
+            Some((inner.text("id")?, inner.number("seq")?))
+        }
+        None => None
+    }
+    Some(Identity {
+        id: fields.text("id")?,
+        workspace: fields.text("workspace")?,
+        is_child: role == "child",
+        host: fields.text("host")?,
+        parent: fields.text("parent"),
+        forked_from: move forked_from,
+    })
+}
+
+pub fn item_type(fields: Fields) -> str { fields.raw("type").or("").trim_matches(|c| c == '"') }
+
+pub fn first_entry(bytes: [u8]) -> (Entry, Identity)
+    needs Alloc
+    fails LogTrouble
+{
+    let first = entry_at(bytes, 0)? else { fail damaged(0, "the log is empty") }
+    if first.line.kind != "session_created" || first.line.seq != 1 { fail damaged(0, "the log does not start with its session") }
+    let identity = identity_of(first.line.body) else { fail damaged(0, "the first line can not be read") }
+    (first, move identity)
+}
+
+fn fold_from(bytes: [u8], from: usize, move state: State, fork_seq: u64) -> State
+    needs Alloc
+    fails LogTrouble
+{
+    var folded = move state
+    var at = from
+    while entry_at(bytes, at)? is Some(entry) {
+        if entry.line.seq != folded.last_seq + 1 { fail damaged(at, "a line is missing") }
+        let event = Event { seq: entry.line.seq, offset: entry.offset, kind: entry.line.kind, body: entry.line.body }
+        folded.apply(event, fork_seq) catch { e => fail damaged(at, e.why) }
+        at = entry.end as usize
+    }
+    folded
+}
+
+struct Found {
+    end: usize
+    seq: u64
+    state: State
+}
+
+fn snapshot_of(entry: Entry, fork_seq: u64) -> Option<Found>
+    needs Alloc
+{
+    let fields = fields_of(entry.line.body)?
+    let decoded = match try decode(fields.raw("state")?) {
+        Ok(one) => one
+        Err(_) => return None
+    }
+    if !decoded.complete { return None }
+    var state = decoded.state.clone()
+    let seq = entry.line.seq
+    if seq <= fork_seq {
+        state.children.clear()
+        state.forget_inputs()
+    }
+    if state.reports_from is Some((from_seq, from_offset)) {
+        if seq <= fork_seq || from_seq <= fork_seq || from_seq >= seq || from_offset >= entry.end { state.reports_from = None }
+    }
+    state.last_seq = seq
+    Some(Found { end: entry.end as usize, seq, state: move state })
+}
+
+pub fn load(whole: [u8]) -> Loaded
+    needs Alloc
+    fails LogTrouble
+{
+    let end = good_end(whole)?
+    let bytes = whole[..end]
+    let (first, identity) = first_entry(bytes)?
+    let fork_seq = identity.fork_seq()
+    let created = first.line.time
+    var found: Option<Found> = None
+    var message: Option<u64> = None
+    var version = 1u64
+    var at = end
+    while at > first.end as usize {
+        let entry = match try entry_before(bytes, at) {
+            Ok(Some(one)) => one
+            Ok(None) => break
+            Err(e) => {
+                if found is Some(_) { break }
+                fail e.clone()
+            }
+        }
+        if at == end { version = entry.line.version }
+        if message is None && entry.line.kind == "item" && fields_of(entry.line.body) is Some(fields) && is_message(item_type(fields)) {
+            message = Some(entry.line.time)
+        }
+        if found is None && entry.line.kind == "snapshot" { found = snapshot_of(entry, fork_seq) }
+        if found is Some(_) && message is Some(_) { break }
+        at = entry.offset as usize
+    }
+    let (from, start, snapshot_end) = match move found {
+        Some(one) => (one.end, one.state.clone(), one.end as u64)
+        None => (first.end as usize, State { last_seq: 1 }, 0u64)
+    }
+    let state = fold_from(bytes, from, move start, fork_seq)?
+    if state.compaction_offset is Some(offset) && offset < end as u64 && try entry_at(bytes, offset as usize) is Ok(Some(entry)) {
+        if entry.line.version > version { version = entry.line.version }
+    }
+    let last = message.or(created)
+    Loaded { identity: move identity, state: move state, snapshot_end, created, updated: if last > created { last } else { created }, version, good_end: end as u64 }
+}
+
+fn sample(count: u64) -> String
+    needs Alloc
+{
+    var out: String = ""
+    let _ = try write_line(mut out, 1, 1, 100, "session_created", ",\"id\":\"s\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"acp\"")
+    for i in 0..count {
+        let turn = i + 1
+        let _ = try write_line(mut out, 1, i * 3 + 2, 200 + i, "turn_started", ",\"turn\":{turn}")
+        let _ = try write_line(mut out, 1, i * 3 + 3, 200 + i, "item", ",\"turn\":{turn},\"type\":\"user\",\"data\":\{\"text\":\"x\"\}")
+        let _ = try write_line(mut out, 1, i * 3 + 4, 300 + i, "turn_committed", ",\"turn\":{turn}")
+    }
+    out
+}
+
+test "a whole log is read" {
+    let text = sample(3)
+    let loaded = load(text.bytes())?
+    expect loaded.state.committed == 3 && loaded.state.last_seq == 10
+    expect loaded.updated == 202 && loaded.created == 100
+    expect loaded.identity.workspace == "/w" && loaded.good_end == text.len as u64
+}
+
+test "every cut of a log opens at its last whole line" {
+    let text = sample(2)
+    let first = text.find('\n').or(0) + 1
+    for cut in first..text.len {
+        let part = text.bytes()[..cut]
+        let end = part.rfind(b'\n').or(0) + 1
+        expect load(part)?.good_end == end as u64
+    }
+}
+
+test "damage before the end is refused and damage at the end is cut" {
+    let text = sample(2)
+    var middle = text.bytes().to_vec()
+    let at = text.find("turn_started").or(0)
+    middle[at] = b'x'
+    expect try load(middle) is Err(Damaged { .. })
+    var last = text.bytes().to_vec()
+    last[text.len - 4] = b'x'
+    let loaded = load(last)?
+    expect loaded.state.open_turn == Some(2) && loaded.good_end < text.len as u64
+    last.extend("half".bytes())
+    expect try load(last) is Err(Damaged { .. })
+}
+
+test "a missing line is found" {
+    let text = sample(2)
+    var out: String = ""
+    for (i, line) in text.lines().enumerate() {
+        if i == 3 { continue }
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    expect try load(out.bytes()) is Err(Damaged { .. })
+}
+
+test "damage behind a snapshot does not stop a session" {
+    var text = sample(1)
+    let state = load(text.bytes())?.state
+    let _ = try write_line(mut text, 1, 5, 400, "snapshot", ",\"covers_seq\":4,\"state\":{state.encode()}")
+    let _ = try write_line(mut text, 1, 6, 500, "turn_started", ",\"turn\":2")
+    var bytes = text.bytes().to_vec()
+    let at = text.find("turn_started").or(0)
+    bytes[at] = b'x'
+    let loaded = load(bytes)?
+    expect loaded.state.committed == 1 && loaded.state.open_turn == Some(2) && loaded.state.last_seq == 6
+}
+
+test "a log from a newer engine is named as such" {
+    var text = sample(1)
+    let _ = try write_line(mut text, 3, 5, 400, "future", "")
+    expect try load(text.bytes()) is Err(NewerVersion)
+}
+
+test "unknown kinds are skipped" {
+    var text = sample(1)
+    let _ = try write_line(mut text, 1, 5, 400, "future", ",\"x\":1")
+    let loaded = load(text.bytes())?
+    expect loaded.state.last_seq == 5 && loaded.state.committed == 1
+}

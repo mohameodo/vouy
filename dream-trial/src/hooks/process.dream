@@ -1,0 +1,187 @@
+@trusted
+use std.os.File
+use std.os.IoError
+use std.process.{Child, Ending, Environment}
+use std.sys
+use std.time.{millis, seconds}
+
+const READ_BYTES: usize = 16384
+
+pub struct Program {
+    pub words: Vec<String>
+    pub input: String = ""
+    pub folder: String
+    pub environment: Vec<(String, String)>
+    pub timeout_ms: u32
+    pub out_limit: usize
+    pub err_limit: usize
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Ended {
+    Exited { code: i32, out: Vec<u8>, err: Vec<u8> }
+    Signaled { signal: i32, err: Vec<u8> }
+    TooMuchOutput
+    TimedOut
+    NotStarted(String)
+}
+
+struct Flow {
+    out: Vec<u8> = []
+    err: Vec<u8> = []
+}
+
+@derive(Clone, Debug, Eq)
+enum Halt { Overflow, Stopped }
+
+fn start_error_name(cause: IoError) -> String
+    needs Alloc
+{
+    match cause {
+        NotFound => "FileNotFound"
+        PermissionDenied => "AccessDenied"
+        NotADirectory => "NotDir"
+        IsADirectory => "IsDir"
+        other => "{other}"
+    }
+}
+
+fn kill_group(id: u32) {
+    let _ = sys.tell_process(id as usize, true, 9)
+}
+
+pub fn survive_closed_pipes() {
+    let _ = sys.write_quietly(0, 0, 0)
+}
+
+fn read_until(file: view File, most: usize, mut into: Vec<u8>)
+    needs Alloc, Fs
+    fails Halt
+{
+    var block = [0u8; READ_BYTES]
+    loop {
+        let count = Fs.read(file, mut block) catch {
+            Cancelled => fail Stopped
+            _ => return
+        }
+        if count == 0 { return }
+        into.extend(block[..count])
+        if into.len > most { fail Overflow }
+    }
+}
+
+fn feed(move file: File, text: str)
+    needs Fs
+    fails Halt
+{
+    defer Fs.close(move file)
+    Fs.write_all(file, text.bytes()) catch {
+        Cancelled => fail Stopped
+        _ => {}
+    }
+}
+
+fn talk(mut child: Child, program: Program, mut flow: Flow) -> Ending
+    needs Alloc, Io, Proc, Fs
+    fails Halt
+{
+    let from_out = child.take_out()
+    defer Fs.close(move from_out)
+    let from_err = child.take_err()
+    defer Fs.close(move from_err)
+    let _ = Io.both(
+        || feed(child.take_input(), program.input)?,
+        || {
+            let _ = Io.both(|| read_until(from_out, program.out_limit, mut flow.out)?, || read_until(from_err, program.err_limit, mut flow.err)?) catch {
+                Overflow => fail Overflow
+                _ => fail Stopped
+            }
+        }
+    ) catch {
+        Overflow => fail Overflow
+        _ => fail Stopped
+    }
+    loop {
+        let ended = Proc.wait_within(mut child, seconds(3600)) catch {
+            _ => fail Stopped
+        }
+        if ended is Some(ending) { return ending }
+    }
+}
+
+pub fn run_program(program: Program) -> Ended
+    needs Alloc, Io, Proc, Fs
+    fails Cancelled
+{
+    var words: Vec<str> = []
+    for w in program.words { words.push(w) }
+    var pairs: Vec<(str, str)> = []
+    for (name, value) in program.environment { pairs.push((name.as_str(), value.as_str())) }
+    var child = Proc.start(words, input: Piped, out: Piped, err: Piped, folder: program.folder, environment: Only(pairs), group: Own) catch {
+        Cancelled => fail Cancelled
+        cause => return NotStarted("{words.at(0) else { "" }}: {start_error_name(cause)}")
+    }
+    survive_closed_pipes()
+    let id = child.id()
+    var flow = Flow {}
+    let result = try Io.within(millis(program.timeout_ms as i64), || talk(mut child, program, mut flow)?)
+    if !(result is Ok(Some(_))) { kill_group(id) }
+    let _ = Proc.stop(move child, grace: millis(0))
+    match result {
+        Ok(Some(Code(code))) => Exited { code, out: move flow.out, err: move flow.err }
+        Ok(Some(Signal(signal))) => Signaled { signal, err: move flow.err }
+        Ok(None) => TimedOut
+        Err(Overflow) => TooMuchOutput
+        Err(_) => fail Cancelled
+    }
+}
+
+fn shell(text: str, timeout_ms: u32) -> Program
+    needs Alloc
+{
+    Program {
+        words: ["/bin/sh".to_string(), "-c".to_string(), text.to_string()],
+        input: "given",
+        folder: "/tmp",
+        environment: [("PATH".to_string(), "/usr/bin:/bin".to_string()), ("MARK".to_string(), "m".to_string())],
+        timeout_ms,
+        out_limit: 1000,
+        err_limit: 1000
+    }
+}
+
+test "input, output, folder and environment" {
+    expect run_program(shell("cat; printf \" $MARK \"; pwd; echo bad >&2; exit 3", 5000))? == Exited { code: 3, out: b"given m /tmp\n".to_vec(), err: b"bad\n".to_vec() }
+}
+
+test "long input reaches a program that answers at the same time" {
+    var echo = shell("cat", 5000)
+    echo.input = "x".repeat(700_000)
+    echo.out_limit = 1_000_000
+    match run_program(echo)? {
+        Exited { code, out, .. } => expect code == 0 && out.len == 700_000
+        _ => expect false
+    }
+}
+
+test "a signal, a missing program and too much output" {
+    expect run_program(shell("echo e >&2; kill -TERM $$", 5000))? == Signaled { signal: 15, err: b"e\n".to_vec() }
+    var gone = shell("", 1000)
+    gone.words = ["/no/such/program".to_string()]
+    expect run_program(gone)? == NotStarted("/no/such/program: FileNotFound")
+    expect run_program(shell("head -c 5000 /dev/zero; sleep 30", 20000))? == TooMuchOutput
+}
+
+test "a program that is too slow is stopped with its children" {
+    let begun = Io.now()
+    expect run_program(shell("sleep 41.7731 & sleep 41.7731", 200))? == TimedOut
+    expect Io.now() - begun < seconds(5)
+    let left = Proc.run(["pgrep", "-f", "sleep 41.773[1]"])?
+    expect left.out.trim() == ""
+}
+
+test "input that nobody reads does not stop the program" {
+    var deaf = shell("exec 0<&-; echo ok", 5000)
+    deaf.input = "x".repeat(300_000)
+    expect run_program(deaf)? == Exited { code: 0, out: b"ok\n".to_vec(), err: [] }
+}

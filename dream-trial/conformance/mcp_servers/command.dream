@@ -1,0 +1,23 @@
+use config.home.find_home
+use hooks.process.survive_closed_pipes
+use mcp.verbs.{McpSetup, run_mcp}
+use std.alloc.Heap
+use std.os.IoError
+use tls.Tls
+use tls.certificates.{CertificateError, Roots}
+
+fn main(arguments: [str])
+    needs Alloc, Io, Proc, Fs, Net, Clock, Env, Rand, Out, Err
+    fails IoError, CertificateError
+{
+    provide Alloc = Heap {}
+    survive_closed_pipes()
+    let roots = Roots.of_system()?
+    provide Net = Tls { move roots }
+    let home = find_home() else { Proc.exit(1) }
+    let workspace = Proc.folder()?
+    let agent_is_vouy = Env.get("AI_AGENT") == Some("vouy")
+    let status = run_mcp(arguments[1..], McpSetup { move home, move workspace, version: "0.1.41", agent_is_vouy })
+    let _ = Out.flush()
+    Proc.exit(status)
+}

@@ -1,0 +1,248 @@
+use core.conversation.{FinishReason, StreamEvent}
+use http.HttpError
+use provider.failure.{Codec, Failure, RetryCause, codec_failure, http_failure, network_failure, trouble}
+use provider.http.{Endpoint, stream}
+use std.net.Net
+use std.task.Cancelled
+use std.time.millis
+
+const WAITS: [i64; 6] = [1000, 2000, 4000, 8000, 16000, 30000]
+const OFFLINE_WAITS: [i64; 3] = [1000, 2000, 5000]
+const LONGEST_WAIT: i64 = 30000
+const LEAST_PERCENT: u32 = 80
+const MOST_UNREADABLE: u32 = 3
+const MOST_CAUSE_BYTES: usize = 160
+pub const ASK_BUDGET_MS: i64 = 300000
+
+@derive(Clone, Debug, Eq)
+pub enum RetryState {
+    Waiting
+    Retrying
+    Recovered
+    Failed
+}
+
+@derive(Clone, Debug)
+pub struct RetryNote {
+    pub state: RetryState
+    pub attempt: u32
+    pub cause: String
+    pub message: Option<String> = None
+}
+
+pub struct RetryPolicy {
+    seed: u32
+    step: usize = 0
+    offline_step: usize = 0
+    unreadable: u32 = 0
+    first_failure_ms: Option<i64> = None
+    budget_ms: Option<i64> = None
+}
+
+impl RetryPolicy {
+    pub fn new(now_ms: i64, budget_ms: Option<i64> = None) -> RetryPolicy {
+        let now = now_ms as u64
+        let mixed = ((now ^ (now >> 32)) & 0xffff_ffff) as u32
+        RetryPolicy { seed: (mixed *% 0x9e3779b9) | 1, budget_ms }
+    }
+
+    fn jittered(mut self, base: i64) -> i64 {
+        var x = self.seed
+        x ^= x << 13
+        x ^= x >> 17
+        x ^= x << 5
+        self.seed = x
+        base * (LEAST_PERCENT + x % (101 - LEAST_PERCENT)) as i64 / 100
+    }
+
+    pub fn wait_after(mut self, cause: RetryCause, retry_after_s: Option<u64>, now_ms: i64) -> Option<i64> {
+        if cause == Unreadable {
+            self.unreadable += 1
+            if self.unreadable >= MOST_UNREADABLE { return None }
+        }
+        let first = self.first_failure_ms.or(now_ms)
+        self.first_failure_ms = Some(first)
+        var wait = 0i64
+        var wanted = 0i64
+        if cause == Offline {
+            wait = OFFLINE_WAITS[min(self.offline_step, OFFLINE_WAITS.len - 1)]
+            wanted = wait
+            self.offline_step +|= 1
+        } else {
+            self.offline_step = 0
+            let hint = if cause == Server || cause == RateLimited { retry_after_s.or(0) } else { 0 }
+            if hint > 0 {
+                wanted = min(hint, 1000000000) as i64 * 1000
+                wait = min(wanted, LONGEST_WAIT)
+            } else {
+                let base = WAITS[min(self.step, WAITS.len - 1)]
+                self.step +|= 1
+                wait = self.jittered(base)
+                wanted = wait
+            }
+        }
+        if self.budget_ms is Some(budget) && (now_ms -| first) +| wanted > budget { return None }
+        Some(wait)
+    }
+}
+
+pub fn cause_word(cause: RetryCause) -> str {
+    match cause {
+        Offline => "offline"
+        Dropped => "dropped"
+        Server => "server"
+        RateLimited => "rate_limited"
+        Unreadable => "unreadable"
+    }
+}
+
+fn cause_name(cause: RetryCause) -> str {
+    match cause {
+        Offline => "Offline"
+        Dropped => "Connection lost"
+        Server => "Gateway error"
+        RateLimited => "Rate limited"
+        Unreadable => "Unreadable reply"
+    }
+}
+
+fn last_name(cause: RetryCause) -> str {
+    match cause {
+        Offline => "Connection lost"
+        Dropped | Unreadable => "Network interrupted"
+        Server => "Provider unavailable"
+        RateLimited => "Rate limited"
+    }
+}
+
+fn two(number: i64) -> String
+    needs Alloc
+{
+    if number < 10 { "0{number}" } else { "{number}" }
+}
+
+pub fn clock(ms: i64) -> String
+    needs Alloc
+{
+    let seconds = max(1, (ms +| 999) / 1000)
+    if seconds < 60 { return "{seconds}s" }
+    if seconds < 3600 { return "{seconds / 60}m {two(seconds % 60)}s" }
+    "{seconds / 3600}h {two(seconds % 3600 / 60)}m"
+}
+
+fn shown_cause(cause: RetryCause, failure: Failure) -> String
+    needs Alloc
+{
+    if failure.status_cause is Some(text) && text.len <= MOST_CAUSE_BYTES { return text.clone() }
+    cause_name(cause).to_string()
+}
+
+fn ended_text(cause: RetryCause, failure: Failure, attempt: u32) -> Option<String>
+    needs Alloc
+{
+    if failure.is_refusal() { return None }
+    let plural = if attempt == 1 { "" } else { "s" }
+    Some("⚠ {last_name(cause)} · {failure.short()} · stopped after {attempt} attempt{plural}")
+}
+
+fn now_ms() -> i64
+    needs Io
+{
+    (Io.now().nanos / 1000000) as i64
+}
+
+pub fn stream_with_retries<C: Codec>(
+    endpoint: Endpoint,
+    mut codec: C,
+    each: fn(StreamEvent),
+    tell: fn(RetryNote),
+    budget_ms: Option<i64> = None
+) -> FinishReason
+    needs Net, Io, Env, Alloc
+    fails Cancelled, Failure
+{
+    var policy = RetryPolicy.new(now_ms(), budget_ms)
+    var attempt = 1u32
+    var last: Option<RetryCause> = None
+    loop {
+        let result = try stream(endpoint, mut codec, each)
+        match move result {
+            Ok(reason) => {
+                if last is Some(cause) { tell(RetryNote { state: Recovered, attempt, cause: cause_word(cause).to_string() }) }
+                return move reason
+            }
+            Err(Cancelled.Cancelled) => fail Cancelled.Cancelled
+            Err(failure @ Failure) => {
+                let cause = failure.retry_cause()
+                var wait: Option<i64> = None
+                if cause is Some(kind) { wait = policy.wait_after(kind, failure.retry_after_s, now_ms()) }
+                if cause is Some(kind) && wait is Some(ms) {
+                    let word = cause_word(kind)
+                    let shown = shown_cause(kind, failure)
+                    tell(RetryNote { state: Waiting, attempt, cause: word.to_string(), message: Some("{shown} · retrying in {clock(ms)} (try {attempt +| 1})") })
+                    Io.sleep(millis(ms))?
+                    attempt +|= 1
+                    last = Some(kind)
+                    tell(RetryNote { state: Retrying, attempt, cause: word.to_string(), message: Some("{shown} · retrying (try {attempt})") })
+                    continue
+                }
+                if last is Some(earlier) {
+                    let kind = cause.or(earlier)
+                    tell(RetryNote { state: Failed, attempt, cause: cause_word(kind).to_string(), message: ended_text(kind, failure, attempt) })
+                }
+                fail failure
+            }
+        }
+    }
+}
+
+test "waits grow to thirty seconds and keep most of their length" {
+    var policy = RetryPolicy.new(123456)
+    for base in [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000] {
+        let wait = policy.wait_after(Server, None, 0)?
+        expect wait >= base * 80 / 100 && wait <= base
+    }
+}
+
+test "the server's wait counts, up to thirty seconds, and keeps the step" {
+    var policy = RetryPolicy.new(1)
+    expect policy.wait_after(RateLimited, Some(2), 0) == Some(2000)
+    expect policy.wait_after(Server, Some(900), 0) == Some(30000)
+    expect policy.wait_after(Server, Some(u64.MAX), 0) == Some(30000)
+    expect policy.wait_after(Server, Some(0), 0)? <= 1000
+    expect policy.wait_after(Dropped, Some(9), 0)? <= 2000
+}
+
+test "offline waits are short and exact" {
+    var policy = RetryPolicy.new(1)
+    for wait in [1000, 2000, 5000, 5000] { expect policy.wait_after(Offline, None, 0) == Some(wait as i64) }
+    expect policy.wait_after(Server, None, 0)? <= 1000
+    expect policy.wait_after(Offline, None, 0) == Some(1000)
+}
+
+test "the third unreadable reply ends the request" {
+    var policy = RetryPolicy.new(1)
+    expect policy.wait_after(Unreadable, None, 0) is Some(_)
+    expect policy.wait_after(Server, None, 0) is Some(_)
+    expect policy.wait_after(Unreadable, None, 0) is Some(_)
+    expect policy.wait_after(Unreadable, None, 0) is None
+}
+
+test "a budget counts from the first failure" {
+    var policy = RetryPolicy.new(1, Some(ASK_BUDGET_MS))
+    expect policy.wait_after(Offline, None, 5000) == Some(1000)
+    expect policy.wait_after(Offline, None, 303000) == Some(2000)
+    expect policy.wait_after(Offline, None, 303000) is None
+    expect policy.wait_after(RateLimited, Some(301), 5000) is None
+}
+
+test "a wait reads as a clock" {
+    for (ms, text) in [(0, "1s"), (900, "1s"), (1001, "2s"), (59999, "1m 00s"), (72000, "1m 12s"), (3720000, "1h 02m")] { expect clock(ms as i64) == text }
+}
+
+test "the last note names what stopped the request" {
+    let cut = codec_failure(trouble("IncompleteStream"))
+    expect ended_text(Server, cut, 2) == Some("⚠ Provider unavailable · incomplete stream · stopped after 2 attempts")
+    expect ended_text(Server, http_failure(400, "no", None), 2) is None
+    expect ended_text(Offline, network_failure("ConnectionRefused"), 1) == Some("⚠ Connection lost · connection refused · stopped after 1 attempt")
+}

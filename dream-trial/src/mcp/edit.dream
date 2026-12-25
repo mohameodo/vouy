@@ -1,0 +1,340 @@
+use auth.storage.{open_folder, take_hold, write_secret}
+use json.tree.{Member, Tree, quoted, read_tree}
+use mcp.config.{Choices, EntryProblem, Pair, misspelled_key, read_entry, repeats_a_key}
+use std.os.IoError
+
+pub const MOST_FILE: u64 = 1048576
+const MOST_LEVELS: usize = 128
+const LOCK_MS: i64 = 2000
+
+@derive(Clone, Debug, Eq)
+pub enum Entry {
+    Command { command: String, arguments: Vec<String>, environment: Vec<Pair> }
+    Address { url: String, headers: Vec<Pair> }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum EditFault {
+    Exists
+    BothKeys
+    Unreadable
+    NotAnObject
+    TooDeep
+    Why(String)
+}
+
+impl Display for EditFault {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            Exists => out.write("that name is already in the file; remove it first")
+            BothKeys => out.write("the file has both \"mcp\" and \"mcpServers\"; merge them into one")
+            Unreadable => out.write("the file isn't valid JSON, or repeats a key; fix it by hand first")
+            NotAnObject => out.write("the file's servers aren't a JSON object; fix it by hand first")
+            TooDeep => out.write("the file is nested more than {MOST_LEVELS} levels deep; flatten it by hand first")
+            Why(text) => out.write(text)
+        }
+    }
+}
+
+fn put_pretty(mut out: String, tree: Tree, level: usize)
+    needs Alloc
+{
+    fn line(mut out: String, level: usize)
+        needs Alloc
+    {
+        out.push('\n')
+        for _ in 0..level { out.push_str("  ") }
+    }
+    match tree {
+        Members(all) => {
+            if all.is_empty() { out.push_str("\{\}"); return }
+            out.push('\{')
+            for (i, m) in all.iter().enumerate() {
+                if i > 0 { out.push(',') }
+                line(mut out, level + 1)
+                out.push_str(quoted(m.name))
+                out.push_str(": ")
+                put_pretty(mut out, m.value, level + 1)
+            }
+            line(mut out, level)
+            out.push('\}')
+        }
+        Items(all) => {
+            if all.is_empty() { out.push_str("[]"); return }
+            out.push('[')
+            for (i, one) in all.iter().enumerate() {
+                if i > 0 { out.push(',') }
+                line(mut out, level + 1)
+                put_pretty(mut out, one, level + 1)
+            }
+            line(mut out, level)
+            out.push(']')
+        }
+        _ => out.push_str(tree.compact())
+    }
+}
+
+pub fn pretty(tree: Tree) -> String
+    needs Alloc
+{
+    var out: String = ""
+    put_pretty(mut out, tree, 0)
+    out.push('\n')
+    out
+}
+
+fn levels(tree: Tree) -> usize {
+    match tree {
+        Members(all) => {
+            var most = 0usize
+            for m in all { most = max(most, levels(m.value)) }
+            most + 1
+        }
+        Items(all) => {
+            var most = 0usize
+            for one in all { most = max(most, levels(one)) }
+            most + 1
+        }
+        _ => 0
+    }
+}
+
+fn parse_file(text: Option<String>) -> Tree
+    needs Alloc
+    fails EditFault
+{
+    let given = if text is Some(t) { t.as_str() } else { "" }
+    if given.trim().is_empty() { return Members([]) }
+    let tree = read_tree(given) catch {
+        TooDeep => fail TooDeep
+        _ => fail Unreadable
+    }
+    if levels(tree) > MOST_LEVELS { fail TooDeep }
+    if repeats_a_key(tree) { fail Unreadable }
+    if !tree.is_object() { fail NotAnObject }
+    tree
+}
+
+fn servers_key(tree: Tree, project: bool) -> Option<str>
+    fails EditFault
+{
+    let new = tree.get("mcpServers") is Some(_)
+    let old = !project && tree.get("mcp") is Some(_)
+    if new && old { fail BothKeys }
+    let key = if new { "mcpServers" } else if old { "mcp" } else { return None }
+    if tree.get(key) is Some(v) { if !v.is_object() { fail NotAnObject } }
+    Some(key)
+}
+
+fn text_member(name: str, value: str) -> Member
+    needs Alloc
+{
+    Member { name: name.to_string(), value: Text(value.to_string()) }
+}
+
+fn pairs_tree(pairs: [Pair]) -> Tree
+    needs Alloc
+{
+    var all: Vec<Member> = []
+    for p in pairs {
+        if all.iter().position(|m| m.name == p.name) is Some(at) { all[at].value = Text(p.value.clone()) } else { all.push(text_member(p.name, p.value)) }
+    }
+    Members(move all)
+}
+
+fn entry_tree(entry: Entry) -> Tree
+    needs Alloc
+{
+    var all: Vec<Member> = []
+    match entry {
+        Command { command, arguments, environment } => {
+            all.push(text_member("command", command))
+            if !arguments.is_empty() {
+                var words: Vec<Tree> = []
+                for a in arguments { words.push(Text(a.clone())) }
+                all.push(Member { name: "args", value: Items(move words) })
+            }
+            if !environment.is_empty() { all.push(Member { name: "env", value: pairs_tree(environment) }) }
+        }
+        Address { url, headers } => {
+            all.push(text_member("type", "http"))
+            all.push(text_member("url", url))
+            if !headers.is_empty() { all.push(Member { name: "headers", value: pairs_tree(headers) }) }
+        }
+    }
+    Members(move all)
+}
+
+pub fn misspelled_words(key: str, root: Tree) -> String
+    needs Alloc
+{
+    let real = if root.get("mcp") is Some(_) { "mcp" } else { "mcpServers" }
+    "the key \"{key}\" looks like a misspelling of \"{real}\", so vouy doesn't read it. Move its servers into \"{real}\", then delete \"{key}\", and run the command again"
+}
+
+pub fn misspelled_holding(text: Option<String>, name: str) -> Option<String>
+    needs Alloc
+{
+    let tree = (try parse_file(text)).ok()?
+    let key = misspelled_key(tree)?
+    tree.get(key)?.get(name)?
+    Some(misspelled_words(key, tree))
+}
+
+pub fn with_server(text: Option<String>, project: bool, name: str, entry: Entry) -> String
+    needs Alloc
+    fails EditFault
+{
+    let tree = parse_file(text)?
+    let key = servers_key(tree, project)?.or("mcpServers").to_string()
+    if tree.get(key) is Some(servers) { if servers.get(name) is Some(_) { fail Exists } }
+    let fresh = entry_tree(entry)
+    if !project { if misspelled_key(tree) is Some(wrong) { fail Why(misspelled_words(wrong, tree)) } }
+    let _ = read_entry(name, fresh, project) catch { problem => fail Why("{problem}") }
+    var root = if tree is Members(all) { all.clone() } else { [] }
+    if !root.iter().any(|m| m.name == key) { root.push(Member { name: key.clone(), value: Members([]) }) }
+    for mut m in root.iter_mut() {
+        if m.name != key { continue }
+        var inside: Vec<Member> = []
+        for one in m.value.members() { inside.push(one.clone()) }
+        inside.push(Member { name: name.to_string(), value: fresh.clone() })
+        m.value = Members(move inside)
+    }
+    pretty(Members(move root))
+}
+
+pub struct Without {
+    pub text: String
+    pub url: Option<String>
+}
+
+pub fn without_server(text: Option<String>, project: bool, name: str) -> Option<Without>
+    needs Alloc
+    fails EditFault
+{
+    let tree = parse_file(text)?
+    let key = servers_key(tree, project)?.or("").to_string()
+    let servers = tree.get(key) else { return None }
+    let old = servers.get(name) else { return None }
+    if !project { if misspelled_key(tree) is Some(wrong) { fail Why(misspelled_words(wrong, tree)) } }
+    let url = old.text_at("url").map(|u| u.to_string())
+    var root = if tree is Members(all) { all.clone() } else { [] }
+    for mut m in root.iter_mut() {
+        if m.name != key { continue }
+        var inside: Vec<Member> = []
+        for one in m.value.members() { inside.push(one.clone()) }
+        inside.retain(|s| s.name != name)
+        m.value = Members(move inside)
+    }
+    Some(Without { text: pretty(Members(move root)), move url })
+}
+
+fn io_why(e: IoError) -> String
+    needs Alloc
+{
+    match e {
+        PermissionDenied => "permission denied"
+        NoSpace => "the disk is full"
+        _ => "something went wrong"
+    }
+}
+
+pub fn read_file(path: str) -> Option<String>
+    needs Alloc, Fs
+    fails EditFault
+{
+    let info = Fs.info(path) catch {
+        NotFound => return None
+        TooManyLinks => fail Why("it is a link that loops or passes through too many links; replace it with a plain file")
+        e => fail Why(io_why(e))
+    }
+    if !(info.kind is Regular) { fail Why("it isn't a plain file; replace it with one") }
+    if info.size > MOST_FILE { fail Why("it is over 1 MB, the most vouy reads; make it smaller") }
+    let bytes = Fs.load(path) catch { e => fail Why(io_why(e)) }
+    Some(String.from_utf8(move bytes) else { fail Unreadable })
+}
+
+pub fn defines(path: str, project: bool, name: str) -> bool
+    needs Alloc, Fs
+    fails EditFault
+{
+    let text = read_file(path)?
+    let tree = parse_file(text) else { return false }
+    let key = servers_key(tree, project) else { return false }
+    let real = key else { return false }
+    let servers = tree.get(real) else { return false }
+    servers.get(name) is Some(_)
+}
+
+fn check_place(path: str)
+    needs Alloc, Fs
+    fails EditFault
+{
+    let info = Fs.link_info(path) else { return }
+    if info.kind is Link {
+        let target = Fs.read_link(path) else { "another place" }
+        fail Why("it's a link to {target}, and vouy edits only a plain file; edit {target} by hand")
+    }
+    if !(info.kind is Regular) { fail Why("it isn't a plain file; replace it with one") }
+    if info.links > 1 { fail Why("it has another hard link, and vouy edits only a plain file; edit it by hand") }
+}
+
+fn write_file(root: str, path: str, project: bool, text: str)
+    needs Alloc, Fs
+    fails EditFault
+{
+    check_place(path)?
+    if project { Fs.replace(path, text.bytes()) catch { e => fail Why(io_why(e)) } } else {
+        write_secret(root, "mcp.json", text) catch { _ => fail Why("something went wrong") }
+    }
+}
+
+pub fn add_server(root: str, path: str, project: bool, name: str, entry: Entry)
+    needs Alloc, Fs, Io, Clock
+    fails EditFault
+{
+    let _ = open_folder(root, true) catch { _ => fail Why("vouy can't use its folder {root}") }
+    let hold = take_hold(root, "mcp.lock", LOCK_MS) catch { _ => fail Why("another vouy is changing the MCP config; try again") }
+    defer hold.release()
+    let before = read_file(path)?
+    let after = with_server(before, project, name, entry)?
+    write_file(root, path, project, after)?
+}
+
+pub fn remove_server(root: str, path: str, project: bool, name: str) -> Option<String>
+    needs Alloc, Fs, Io, Clock
+    fails EditFault
+{
+    let hold = take_hold(root, "mcp.lock", LOCK_MS) catch { _ => fail Why("another vouy is changing the MCP config; try again") }
+    defer hold.release()
+    let before = read_file(path)?
+    let after = without_server(before, project, name)? else { return None }
+    write_file(root, path, project, after.text)?
+    after.url
+}
+
+test "a server goes in and out, and the rest stays as written" {
+    let old = "\{\"notes\":[1.50,\{\}],\"mcp\":\{\"a\":\{\"command\":\"x\"\}\}\}"
+    let added = with_server(Some(old.to_string()), false, "b", Address { url: "https://b.example/mcp", headers: [Pair { name: "x-a", value: "1" }] })?
+    expect added == "\{\n  \"notes\": [\n    1.50,\n    \{\}\n  ],\n  \"mcp\": \{\n    \"a\": \{\n      \"command\": \"x\"\n    \},\n    \"b\": \{\n      \"type\": \"http\",\n      \"url\": \"https://b.example/mcp\",\n      \"headers\": \{\n        \"x-a\": \"1\"\n      \}\n    \}\n  \}\n\}\n"
+    let gone = without_server(Some(added.clone()), false, "b")??
+    expect gone.url == Some("https://b.example/mcp") && !gone.text.contains("b.example")
+    expect without_server(Some(old.to_string()), false, "zz")? is None
+    expect with_server(None, true, "c", Command { command: "run", arguments: ["-x"], environment: [] })? == "\{\n  \"mcpServers\": \{\n    \"c\": \{\n      \"command\": \"run\",\n      \"args\": [\n        \"-x\"\n      ]\n    \}\n  \}\n\}\n"
+}
+
+test "edits that vouy refuses" {
+    let one: Entry = Command { command: "x", arguments: [], environment: [] }
+    fn why(text: str, entry: Entry) -> String
+        needs Alloc
+    {
+        match try with_server(Some(text.to_string()), false, "a", entry) { Ok(_) => "ok".to_string(), Err(e) => "{e}" }
+    }
+    expect why("\{\"mcp\":\{\"a\":\{\}\}\}", one).starts_with("that name is already")
+    expect why("\{\"mcp\":\{\},\"mcpServers\":\{\}\}", one).starts_with("the file has both")
+    expect why("\{\"mcp\":[]\}", one).starts_with("the file's servers aren't")
+    expect why("\{", one).starts_with("the file isn't valid JSON")
+    expect why("\{\"mcp\":\{\},\"mcp\":\{\}\}", one).starts_with("the file isn't valid JSON")
+    expect why("", Address { url: "http://example.com/mcp", headers: [] }).starts_with("vouy uses plain http only")
+    expect why("\{\"mcp_servers\":\{\"q\":\{\"command\":\"x\"\}\}\}", one).starts_with("the key \"mcp_servers\" looks like a misspelling of \"mcpServers\"")
+}

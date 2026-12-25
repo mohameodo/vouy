@@ -1,0 +1,375 @@
+const MOST_PREVIEW_LINES: usize = 6
+const MOST_INDEXED_LINES: usize = 16384
+const MOST_MATRIX_CELLS: usize = 1000000
+const MOST_LINE_BYTES: usize = 4096
+const MOST_PREVIEW_BYTES: usize = 24576
+
+@derive(Clone, Debug, Eq)
+pub enum LineChange {
+    Same
+    Added
+    Removed
+}
+
+@derive(Clone, Debug, Eq)
+pub struct DiffLine {
+    pub change: LineChange
+    pub old_line: Option<usize>
+    pub new_line: Option<usize>
+    pub text: str
+}
+
+@derive(Clone, Debug, Eq)
+pub enum RowKind {
+    Context
+    Addition
+    Deletion
+    Elision
+    Notice
+}
+
+impl RowKind {
+    pub fn name(self) -> str {
+        match self {
+            Context => "context"
+            Addition => "addition"
+            Deletion => "deletion"
+            Elision => "elision"
+            Notice => "notice"
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct PreviewRow {
+    pub kind: RowKind
+    pub old_line: Option<usize> = None
+    pub new_line: Option<usize> = None
+    pub text: String
+}
+
+@derive(Clone, Debug)
+pub struct Preview {
+    pub rows: Vec<PreviewRow>
+    pub additions: usize
+    pub deletions: usize
+    pub truncated: bool
+}
+
+pub fn lines_of(text: str) -> Vec<str> from text
+    needs Alloc
+{
+    var lines: Vec<str> = text.split('\n').collect()
+    if text.is_empty() || text.ends_with("\n") { lines.pop() }
+    lines
+}
+
+fn with_end_marks(old: str, new: str) -> (Vec<str>, Vec<str>) from (old, new)
+    needs Alloc
+{
+    var before = lines_of(old)
+    var after = lines_of(new)
+    if !old.is_empty() && !new.is_empty() {
+        let (old_ended, new_ended) = (old.ends_with("\n"), new.ends_with("\n"))
+        if old_ended && !new_ended { before.push("(trailing newline removed)") }
+        if new_ended && !old_ended { after.push("(trailing newline added)") }
+    }
+    (move before, move after)
+}
+
+fn small_enough(old: usize, new: usize) -> bool {
+    if old > MOST_INDEXED_LINES || new > MOST_INDEXED_LINES || old + new > MOST_INDEXED_LINES { return false }
+    (old + 1) * (new + 1) <= MOST_MATRIX_CELLS
+}
+
+fn shared_table(before: [str], after: [str]) -> Vec<u32>
+    needs Alloc
+{
+    let stride = after.len + 1
+    var table: Vec<u32> = [0u32; (before.len + 1) * stride]
+    for i in 1..before.len + 1 {
+        for j in 1..after.len + 1 {
+            table[i * stride + j] = if before[i - 1] == after[j - 1] {
+                table[(i - 1) * stride + j - 1] + 1
+            } else {
+                let (left, up) = (table[i * stride + j - 1], table[(i - 1) * stride + j])
+                if left > up { left } else { up }
+            }
+        }
+    }
+    table
+}
+
+fn aligned(before: [str], after: [str]) -> Vec<DiffLine> from (before, after)
+    needs Alloc
+{
+    let stride = after.len + 1
+    let table = shared_table(before, after)
+    var lines: Vec<DiffLine> = []
+    var (i, j) = (before.len, after.len)
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && before[i - 1] == after[j - 1] {
+            lines.push(DiffLine { change: Same, old_line: Some(i), new_line: Some(j), text: before[i - 1] })
+            i -= 1
+            j -= 1
+        } else if j > 0 && (i == 0 || table[i * stride + j - 1] >= table[(i - 1) * stride + j]) {
+            lines.push(DiffLine { change: Added, old_line: None, new_line: Some(j), text: after[j - 1] })
+            j -= 1
+        } else {
+            lines.push(DiffLine { change: Removed, old_line: Some(i), new_line: None, text: before[i - 1] })
+            i -= 1
+        }
+    }
+    lines.reverse()
+    lines
+}
+
+fn block_replaced(before: [str], after: [str]) -> Vec<DiffLine> from (before, after)
+    needs Alloc
+{
+    let most = if before.len < after.len { before.len } else { after.len }
+    var head = 0usize
+    while head < most && before[head] == after[head] { head += 1 }
+    var tail = 0usize
+    while head + tail < most && before[before.len - 1 - tail] == after[after.len - 1 - tail] { tail += 1 }
+    var lines: Vec<DiffLine> = []
+    for i in 0..head { lines.push(DiffLine { change: Same, old_line: Some(i + 1), new_line: Some(i + 1), text: before[i] }) }
+    for i in head..before.len - tail { lines.push(DiffLine { change: Removed, old_line: Some(i + 1), new_line: None, text: before[i] }) }
+    for j in head..after.len - tail { lines.push(DiffLine { change: Added, old_line: None, new_line: Some(j + 1), text: after[j] }) }
+    for k in 0..tail {
+        let (i, j) = (before.len - tail + k, after.len - tail + k)
+        lines.push(DiffLine { change: Same, old_line: Some(i + 1), new_line: Some(j + 1), text: before[i] })
+    }
+    lines
+}
+
+pub fn compare(old: str, new: str) -> Vec<DiffLine> from (old, new)
+    needs Alloc
+{
+    let (before, after) = with_end_marks(old, new)
+    if small_enough(before.len, after.len) { aligned(before, after) } else { block_replaced(before, after) }
+}
+
+fn is_hidden(code: u32) -> bool {
+    code >= 0x80 && code <= 0x9f || code == 0x61c || code >= 0x200b && code <= 0x200f || code >= 0x2028 && code <= 0x202e
+        || code >= 0x2060 && code <= 0x206f || code == 0xfeff || code >= 0xe0000 && code <= 0xe007f || code >= 0xe0100 && code <= 0xe01ef
+}
+
+pub fn visible(text: str, most: usize = usize.MAX) -> (String, bool)
+    needs Alloc
+{
+    let room = most -| 3
+    var out: String = ""
+    var boundary = 0usize
+    for c in text.chars() {
+        let code = c as u32
+        let start = out.len
+        if code < 0x20 || code == 0x7f {
+            out.push_str("\\x{code:02x}")
+        } else if is_hidden(code) {
+            out.push_str("\\u\{{code:04x}\}")
+        } else {
+            out.push(c)
+        }
+        if out.len > most {
+            out.truncate(boundary)
+            out.push_str("..."[..if most < 3 { most } else { 3 }])
+            return (move out, true)
+        }
+        if out.len <= room { boundary = out.len } else if start <= room { boundary = start }
+    }
+    (move out, false)
+}
+
+fn row_of(line: DiffLine) -> PreviewRow
+    needs Alloc
+{
+    let kind: RowKind = match line.change {
+        Same => Context
+        Added => Addition
+        Removed => Deletion
+    }
+    PreviewRow { kind, old_line: line.old_line, new_line: line.new_line, text: line.text.to_string() }
+}
+
+fn omitted_text(additions: usize, deletions: usize) -> String
+    needs Alloc
+{
+    if additions > 0 && deletions > 0 { return "⋯ +{additions} -{deletions} omitted" }
+    if additions > 0 { return "⋯ +{additions} omitted" }
+    "⋯ -{deletions} omitted"
+}
+
+fn long_rows(lines: [DiffLine], additions: usize, deletions: usize) -> Vec<PreviewRow>
+    needs Alloc
+{
+    let changed = additions + deletions
+    let kept = MOST_PREVIEW_LINES - 1
+    let head = (kept + 1) / 2
+    let tail_start = changed - (kept - head)
+    var rows: Vec<PreviewRow> = []
+    var (shown_added, shown_removed) = (0usize, 0usize)
+    var place = 0usize
+    for line in lines {
+        if line.change == Same { continue }
+        if place < head || place >= tail_start {
+            if line.change == Added { shown_added += 1 } else { shown_removed += 1 }
+            rows.push(row_of(line))
+        }
+        place += 1
+    }
+    let hidden = omitted_text(additions - shown_added, deletions - shown_removed)
+    rows.insert(head, PreviewRow { kind: Elision, text: move hidden })
+    rows
+}
+
+fn short_rows(lines: [DiffLine], changed: usize) -> Vec<PreviewRow>
+    needs Alloc
+{
+    var (hunks, first, last) = (0usize, 0usize, 0usize)
+    var inside = false
+    for (i, line) in lines.iter().enumerate() {
+        if line.change == Same { inside = false; continue }
+        if hunks == 0 { first = i }
+        if !inside { hunks += 1 }
+        inside = true
+        last = i
+    }
+    let slots = MOST_PREVIEW_LINES - changed
+    let (above, below) = (first > 0, last + 1 < lines.len)
+    let around = hunks == 1 && slots >= if above && below { 2 } else { 1 }
+    var rows: Vec<PreviewRow> = []
+    if around && above { rows.push(row_of(lines[first - 1])) }
+    for line in lines { if line.change != Same { rows.push(row_of(line)) } }
+    if around && below { rows.push(row_of(lines[last + 1])) }
+    rows
+}
+
+pub fn preview(old: Option<str>, new: str) -> Preview
+    needs Alloc
+{
+    let lines = compare(old.or(""), new)
+    let additions = lines.iter().filter(|l| l.change == Added).count()
+    let deletions = lines.iter().filter(|l| l.change == Removed).count()
+    let changed = additions + deletions
+    if changed == 0 {
+        let notice = if old is None && new.is_empty() { "empty file" } else { "no content changes" }
+        return Preview { rows: [PreviewRow { kind: Notice, text: notice.to_string() }], additions, deletions, truncated: false }
+    }
+    var truncated = changed > MOST_PREVIEW_LINES
+    var rows = if truncated { long_rows(lines, additions, deletions) } else { short_rows(lines, changed) }
+    var used = 0usize
+    for mut row in mut rows {
+        let left = MOST_PREVIEW_BYTES - used
+        let (text, cut) = visible(row.text, if left < MOST_LINE_BYTES { left } else { MOST_LINE_BYTES })
+        used += text.len
+        row.text = move text
+        truncated = truncated || cut
+    }
+    Preview { rows: move rows, additions, deletions, truncated }
+}
+
+pub fn unified(old: str, new: str, context: usize = 2) -> String
+    needs Alloc
+{
+    let lines = compare(old, new)
+    var near: Vec<bool> = [false; lines.len]
+    for (i, line) in lines.iter().enumerate() {
+        if line.change == Same { continue }
+        let end = if i + context + 1 < lines.len { i + context + 1 } else { lines.len }
+        for k in i -| context..end { near[k] = true }
+    }
+    var out: String = ""
+    var skipped = false
+    for (i, line) in lines.iter().enumerate() {
+        if !near[i] { skipped = true; continue }
+        if skipped && !out.is_empty() { out.push_str("⋯\n") }
+        skipped = false
+        let sign = match line.change {
+            Same => ' '
+            Added => '+'
+            Removed => '-'
+        }
+        let number = line.new_line.or(line.old_line.or(0))
+        let (text, _) = visible(line.text)
+        out.push_str("{number} {sign}{text}\n")
+    }
+    out
+}
+
+test "the same text has only same lines" {
+    let lines = compare("a\nb\n", "a\nb\n")
+    expect lines.len == 2 && lines.iter().all(|l| l.change == Same)
+    expect compare("", "").is_empty()
+}
+
+test "an insert, a delete and a replacement" {
+    let added = compare("a\nc\n", "a\nb\nc\n")
+    expect added.len == 3 && added[1].change == Added && added[1].new_line == Some(2) && added[1].text == "b"
+    let gone = compare("a\nb\nc\n", "a\nc\n")
+    expect gone.len == 3 && gone[1].change == Removed && gone[1].old_line == Some(2)
+    let changed = compare("a\nb\nc\n", "a\nx\nc\n")
+    expect changed.len == 4 && changed[1].change == Removed && changed[2].change == Added
+}
+
+test "a change of only the last line end is seen" {
+    let lines = compare("a\n", "a")
+    expect lines.len == 2 && lines[1].change == Removed && lines[1].text == "(trailing newline removed)"
+    let back = compare("a", "a\n")
+    expect back[1].change == Added && back[1].text == "(trailing newline added)"
+}
+
+test "a small change is shown between its neighbours" {
+    let p = preview(Some("a\nb\nc\nd\n"), "a\nB\nc\nd\n")
+    expect p.rows.len == 4 && p.additions == 1 && p.deletions == 1 && !p.truncated
+    expect p.rows[0].kind == Context && p.rows[0].text == "a" && p.rows[3].text == "c"
+}
+
+test "a new file and files without a change" {
+    let p = preview(None, "hello\n")
+    expect p.rows.len == 1 && p.rows[0].kind == Addition && p.rows[0].new_line == Some(1) && p.rows[0].text == "hello"
+    expect preview(None, "").rows[0].text == "empty file"
+    expect preview(Some("a"), "a").rows[0].text == "no content changes"
+}
+
+test "many changed lines leave out the middle" {
+    let p = preview(Some("1\n2\n3\n4\n5\n"), "a\nb\nc\nd\ne\n")
+    expect p.rows.len == 6 && p.truncated && p.rows[3].kind == Elision
+    expect p.rows[3].text == "⋯ +3 -2 omitted"
+    expect preview(None, "1\n2\n3\n4\n5\n6\n7\n8\n").rows[3].text == "⋯ +3 omitted"
+}
+
+test "two changed places get no context" {
+    let p = preview(Some("a\nb\nc\nd\ne\n"), "a\nB\nc\nD\ne\n")
+    expect p.rows.len == 4 && p.rows.iter().all(|r| r.kind != Context)
+}
+
+test "a big file is compared as one changed block" {
+    let long = "x\n".repeat(20000)
+    let p = preview(Some(long), "{long}y\n")
+    expect p.additions == 1 && p.deletions == 0 && p.rows.len == 2 && p.rows[1].new_line == Some(20001)
+}
+
+test "control characters are shown as text" {
+    let (text, cut) = visible("a\x1b[31m\tb\u{202e}é")
+    expect text == "a\\x1b[31m\\x09b\\u\{202e\}é" && !cut
+    let (short, was_cut) = visible("abcdefgh", 6)
+    expect short == "abc..." && was_cut
+    expect visible("abcdef", 6).0 == "abcdef"
+}
+
+test "far changes are split in the unified form" {
+    expect unified("1\n2\n3\n4\n5\n6\n7\n8\n9\n", "X\n2\n3\n4\n5\n6\n7\n8\nY\n") == "1 -1\n1 +X\n2  2\n3  3\n⋯\n7  7\n8  8\n9 -9\n9 +Y\n"
+}
+
+test "every comparison gives back both texts"(old: [u8], new: [u8]) requires old.len < 40 && new.len < 40 {
+    var a: String = ""
+    var b: String = ""
+    for x in old { a.push(if x % 3 == 0 { '\n' } else { 'k' }) }
+    for x in new { b.push(if x % 3 == 0 { '\n' } else { 'k' }) }
+    let (before, after) = with_end_marks(a, b)
+    let lines = compare(a, b)
+    let first: Vec<str> = lines.iter().filter(|l| l.change != Added).map(|l| l.text).collect()
+    let second: Vec<str> = lines.iter().filter(|l| l.change != Removed).map(|l| l.text).collect()
+    expect first == before && second == after
+}

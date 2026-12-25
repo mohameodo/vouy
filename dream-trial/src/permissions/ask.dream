@@ -1,0 +1,254 @@
+use core.toolkit.Need
+use json.tree.{Tree, read_tree}
+use permissions.risk.risk_suffix
+use permissions.safe.safe_text
+use permissions.strict.strict_tree
+use std.json.Writer
+
+const MOST_LABEL_BYTES: usize = 120
+const ASK_YOURSELF: str = "Allow or reject this action yourself."
+
+@derive(Clone, Debug)
+pub struct Question {
+    pub session_id: String
+    pub call_id: String
+    pub tool: String
+    pub title: String
+    pub kind: String
+    pub arguments: String
+    pub explanation: Option<String> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Answer {
+    Once
+    Session
+    Reject
+    Cancelled
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Reason {
+    User
+    Policy
+    NobodyToAsk
+    UnsafeGit
+    Guarded
+    Unreadable
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Held {
+    Caution { advice: String }
+    Incomplete
+    Malformed
+    NoAnswer { tries: usize, cause: String }
+    Refused { cause: String }
+    BudgetUsed
+    NoReviewer
+    AnswersUnread
+}
+
+impl Held {
+    pub fn is_unavailable(self) -> bool { !(self is Caution { advice: _ }) && !(self is Incomplete) }
+}
+
+pub fn ask_params(question: Question) -> String
+    needs Alloc
+{
+    var out = Writer.new()
+    out.begin_object()
+    out.field("sessionId", question.session_id)
+    out.key("toolCall")
+    out.begin_object()
+    out.field("toolCallId", question.call_id)
+    out.field("name", question.tool)
+    out.field("title", question.title)
+    out.field("kind", question.kind)
+    out.field("status", "pending")
+    out.key("rawInput")
+    let input = read_tree(question.arguments) catch { _ => Tree.Members([]) }
+    if input.is_object() { input.put(mut out) } else {
+        out.begin_object()
+        out.end_object()
+    }
+    if question.explanation is Some(why) {
+        out.key("content")
+        out.begin_list()
+        out.item()
+        out.begin_object()
+        out.field("type", "content")
+        out.key("content")
+        out.begin_object()
+        out.field("type", "text")
+        out.field("text", why)
+        out.end_object()
+        out.end_object()
+        out.end_list()
+    }
+    out.end_object()
+    out.key("options")
+    out.begin_list()
+    for (id, name) in [("allow_once", "Allow once"), ("allow_always", "Allow for this session"), ("reject_once", "Reject")] {
+        out.item()
+        out.begin_object()
+        out.field("optionId", id)
+        out.field("name", name)
+        out.field("kind", id)
+        out.end_object()
+    }
+    out.end_list()
+    out.end_object()
+    out.finish()
+}
+
+pub fn label(tool: str, need: Need) -> String
+    needs Alloc
+{
+    match need {
+        RunCommand { command, folder: _ } => "shell.run {safe_text(command, MOST_LABEL_BYTES).text}{risk_suffix(command)}"
+        ReadFile { path } | WriteFile { path } => "{tool} {safe_text(path, MOST_LABEL_BYTES).text}"
+        Fetch { url } => "{tool} {safe_text(url, MOST_LABEL_BYTES).text}"
+        Named { tool: named, detail } => {
+            let text = safe_text(detail, MOST_LABEL_BYTES).text
+            if text == "" { named.to_string() } else { "{named} {text}" }
+        }
+        Nothing => tool.to_string()
+    }
+}
+
+pub fn read_answer(result: str) -> Answer
+    needs Alloc
+{
+    let tree = strict_tree(result) else { return Reject }
+    let outcome = tree.get("outcome") else { return Reject }
+    match outcome.text_at("outcome") else { "" } {
+        "cancelled" => Cancelled
+        "selected" => match outcome.text_at("optionId") else { "" } {
+            "allow_once" => Once
+            "allow_always" => Session
+            _ => Reject
+        }
+        _ => Reject
+    }
+}
+
+fn reason_words(tool: str, reason: Reason) -> (str, str, str) {
+    match reason {
+        User => ("user_denied", "Permission denied by user", "The tool did not run. Do not retry unchanged; explain the denial or use a safer allowed alternative.")
+        Policy => ("policy_denied", if tool == "web_search" { "Network or browser access was denied by configured policy" } else { "Tool access was denied by configured policy" },
+            "The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.")
+        NobodyToAsk => ("permission_required", match tool {
+            "shell" | "run_command" | "monitor" => "Shell command approval is required before this tool can run"
+            "web_search" => "Network or browser approval is required before this tool can run"
+            _ => "Tool approval is required before this tool can run"
+        }, "The tool did not run. Noninteractive mode cannot show an approval prompt. Rerun interactively to approve, or configure a narrow permission rule before retrying.")
+        UnsafeGit => ("policy_denied", "vouy did not run this git command. It could not run git here with every program this repository's config names turned off, and plain git could start them.",
+            "Inspect files with read_file, glob_files or grep_files, or ask the user to run git themselves.")
+        Guarded => ("policy_denied", "vouy keeps this file for itself. The hooks trust file changes only through vouy hook trust, and no file tool writes the control folder.",
+            "The tool did not run. Do not retry unchanged; explain the blocker to the user.")
+        Unreadable => ("invalid_arguments", "The tool arguments are not valid for this call.", "The tool did not run. Correct the arguments, then call the tool again.")
+    }
+}
+
+pub fn denied_text(tool: str, reason: Reason) -> String
+    needs Alloc
+{
+    let (name, message, suggestion) = reason_words(tool, reason)
+    var out = Writer.new()
+    out.begin_object()
+    out.key("error")
+    out.begin_object()
+    out.field("type", "tool_permission_denied")
+    out.field("tool_name", tool)
+    out.field("message", message)
+    out.field("reason", name)
+    out.field("denied", true)
+    out.field("suggestion", suggestion)
+    out.end_object()
+    out.end_object()
+    out.finish()
+}
+
+fn held_words(held: Held) -> (str, str, str, str) {
+    let gone = "Safety reviewer unavailable; action held"
+    let wait = "The action did not run because safety review was unavailable. Wait, then try the same action again."
+    match held {
+        Caution { advice: _ } => ("review_caution", "", "Action held after safety review", "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.")
+        Incomplete => ("review_evidence_incomplete", "", "Safety review evidence incomplete; action held", "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.")
+        Malformed => ("review_unavailable", "malformed_response", "Safety reviewer returned an invalid response; action held", "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.")
+        BudgetUsed => ("review_unavailable", "turn_review_budget_exhausted", gone, "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.")
+        NoReviewer => ("review_unavailable", "reviewer_unconfigured", gone, wait)
+        AnswersUnread => ("review_unavailable", "stored_answers_unread", "Held: the review could not read the user's full answers to the earlier question.", wait)
+        NoAnswer { tries: _, cause: _ } => ("review_unavailable", "transport_transient", gone, wait)
+        Refused { cause: _ } => ("review_unavailable", "transport_permanent", gone, wait)
+    }
+}
+
+pub fn held_text(tool: str, held: Held) -> String
+    needs Alloc
+{
+    let (reason, cause, message, suggestion) = held_words(held)
+    var out = Writer.new()
+    out.begin_object()
+    out.key("error")
+    out.begin_object()
+    out.field("type", "tool_review_held")
+    out.field("tool_name", tool)
+    out.field("message", message)
+    out.field("reason", reason)
+    if cause != "" { out.field("review_cause", cause) }
+    out.field("held", true)
+    if held is Caution { advice } { out.field("advice", advice) }
+    out.field("suggestion", suggestion)
+    out.end_object()
+    out.end_object()
+    out.finish()
+}
+
+pub fn explain(held: Held) -> String
+    needs Alloc
+{
+    match held {
+        NoAnswer { tries, cause } => "Safety review unavailable: no answer after {tries} tries ({safe_text(cause, 48).text}). {ASK_YOURSELF}"
+        Refused { cause } => "Safety review unavailable: the reviewer refused the request ({safe_text(cause, 48).text}). {ASK_YOURSELF}"
+        BudgetUsed => "Safety review unavailable: this turn used all of its reviews. {ASK_YOURSELF}"
+        NoReviewer => "Safety review unavailable: no reviewer is set up. {ASK_YOURSELF}"
+        AnswersUnread => "Safety review unavailable: the reviewer could not read all of your earlier answers. {ASK_YOURSELF}"
+        Malformed => "Safety review unavailable: the reviewer did not return a valid decision. {ASK_YOURSELF}"
+        Incomplete => "Safety review could not read the whole action. {ASK_YOURSELF}"
+        Caution { advice } => "Safety review held this action: {safe_text(advice, 240).text}. {ASK_YOURSELF}"
+    }
+}
+
+test "the question for the app" {
+    let question = Question { session_id: "s1", call_id: "c1", tool: "shell", title: "shell.run ls", kind: "execute", arguments: r#"{"command":"ls"}"# }
+    expect ask_params(question) == r#"{"sessionId":"s1","toolCall":{"toolCallId":"c1","name":"shell","title":"shell.run ls","kind":"execute","status":"pending","rawInput":{"command":"ls"}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Allow for this session","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}"#
+    let why = Question { session_id: "s", call_id: "c", tool: "t", title: "t", kind: "other", arguments: "broken \{", explanation: Some("a \"why\"".to_string()) }
+    let text = ask_params(why)
+    expect text.contains(r#""rawInput":{},"content":[{"type":"content","content":{"type":"text","text":"a \"why\""}}]},"options""#)
+}
+
+test "answers" {
+    expect read_answer(r#"{"outcome":{"outcome":"selected","optionId":"allow_once"}}"#) == Once
+    expect read_answer(r#"{"outcome":{"outcome":"selected","optionId":"allow_always"}}"#) == Session
+    expect read_answer(r#"{"outcome":{"outcome":"cancelled"}}"#) == Cancelled
+    for text in [r#"{"outcome":{"outcome":"selected","optionId":"reject_once"}}"#, r#"{"outcome":{"outcome":"selected","optionId":"yes"}}"#, r#"{"outcome":{"outcome":"selected"}}"#, r#"{"outcome":"allow_once"}"#, r#"{"optionId":"allow_once"}"#, "null", "", "x"] {
+        expect read_answer(text) == Reject
+    }
+}
+
+test "labels" {
+    expect label("shell", Need.RunCommand { command: "rm -rf x\n", folder: "/w" }) == "shell.run rm -rf x\\x0a (risk: command may remove files forcefully; safer: inspect targets first)"
+    expect label("write_file", Need.WriteFile { path: "/w/a" }) == "write_file /w/a"
+    expect label("tides", Need.Named { tool: "tides", detail: "" }) == "tides"
+    expect label("shell", Need.RunCommand { command: "x".repeat(500), folder: "/w" }).len == 130
+}
+
+test "texts for the model" {
+    expect denied_text("shell", Policy) == r#"{"error":{"type":"tool_permission_denied","tool_name":"shell","message":"Tool access was denied by configured policy","reason":"policy_denied","denied":true,"suggestion":"The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative."}}"#
+    expect held_text("shell", Held.Caution { advice: "no".to_string() }).contains(r#""reason":"review_caution","held":true,"advice":"no","suggestion""#)
+    expect held_text("shell", BudgetUsed).contains(r#""reason":"review_unavailable","review_cause":"turn_review_budget_exhausted","held":true"#)
+    expect explain(NoAnswer { tries: 3, cause: "HTTP 503".to_string() }) == "Safety review unavailable: no answer after 3 tries (HTTP 503). Allow or reject this action yourself."
+    expect Held.NoReviewer.is_unavailable() && !Held.Incomplete.is_unavailable() && !Held.Caution { advice: "".to_string() }.is_unavailable()
+}

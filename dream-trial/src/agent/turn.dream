@@ -1,0 +1,671 @@
+use acp.client.Client
+use acp.updates
+use acp.updates.TextEnd
+use agent.compaction.failure_text
+use agent.model.{Admission, Bench, Book, CallNote, DoneCall, DoneStep, Gate, Hear, Model, ModelEnd, Outline, Room}
+use core.conversation.{FinishReason, Item, ModelRequest, StreamEvent, TokenUsage, ToolCall}
+use core.toolkit.{Progress, ToolContext, ToolFace, ToolOutput, refused}
+use agent.hooking.{Hooks, retry_note, show}
+use hooks.moments.{Shown, ToolMoment}
+use hooks.shown.safe
+use json.tree.{Member, Tree, TreeError, read_tree}
+use permissions.decide.HookWish
+use std.task.Cancelled
+use std.time.Instant
+use tools.web.words.failure_json
+
+const NUDGE: str = "Your last reply had no text and no tool call. Continue the task: call the next tool you need, or give your final answer."
+const SMALLER_STEPS: str = "Continue the task in smaller steps: at most one or two edits per reply, and split a large file or change across several calls."
+const CONTINUE_TEXT: str = "Its text is above. Continue exactly where it stopped, without repeating it. If you planned to use tools, call them now, one small step at a time."
+const ACT_NOW: str = "Think less and take one small step now: one or two tool calls, or a short answer."
+const FOLLOW_UP: str = "Continue with a follow-up prompt if needed."
+const MOST_CUTS: usize = 2
+const PREVIEW_BYTES: usize = 4000
+
+@derive(Clone, Debug, Eq)
+pub enum Stop {
+    EndTurn
+    MaxTokens
+    MaxRequests
+    Refusal
+}
+
+pub struct TurnJob {
+    pub session: String
+    pub greeting: bool
+    pub most_steps: usize
+    pub asks_served: bool
+    pub window: Option<u64> = None
+    pub context: ToolContext
+}
+
+pub enum TurnEnd {
+    Stopped { stop: Stop, usage: TokenUsage, dropped: bool }
+    Failed
+}
+
+pub fn stop_name(stop: Stop) -> str {
+    match stop {
+        EndTurn => "end_turn"
+        MaxTokens => "max_tokens"
+        MaxRequests => "max_turn_requests"
+        Refusal => "refusal"
+    }
+}
+
+fn message_id() -> String
+    needs Alloc, Rand
+{
+    var out: String = ""
+    for _ in 0..2 { out.push_str("{Rand.next():016x}") }
+    move out
+}
+
+struct Building {
+    index: u64
+    id: String
+    name: String
+    arguments: String
+    ended: bool = false
+}
+
+struct Heard {
+    text: String = ""
+    reasoning: String = ""
+    replay: Option<String> = None
+    calls: Vec<Building> = []
+    usage: TokenUsage = TokenUsage {}
+    finish: Option<FinishReason> = None
+    model: Option<String> = None
+    generation: Option<String> = None
+    message: String = ""
+    shown: usize = 0
+}
+
+struct Watch {
+    began: Instant
+    started_ms: i64
+}
+
+impl Watch {
+    fn start() -> Watch
+        needs Clock
+    {
+        let now = Clock.time()
+        Watch { began: Clock.now(), started_ms: now.seconds * 1000 + (now.nanos / 1000000) as i64 }
+    }
+    fn millis(self) -> (i64, i64)
+        needs Clock
+    {
+        (self.started_ms, Clock.now().since(self.began).as_millis())
+    }
+}
+
+impl Heard {
+    fn note(self, times: (i64, i64), failure: Option<str>) -> CallNote
+        needs Alloc
+    {
+        CallNote {
+            started_ms: times.0,
+            elapsed_ms: times.1,
+            outcome: (if failure is None { "completed" } else { "failed" }).to_string(),
+            failure: match failure { Some(name) => Some(name.to_string()), None => None },
+            shown: !self.text.is_empty(),
+            served_model: self.model.clone(),
+            generation: self.generation.clone(),
+            finish: finish_name(self.finish.clone()),
+            usage: self.usage.clone()
+        }
+    }
+}
+
+struct Listener {
+    heard: mut Heard
+    clock: mut Watch
+    session: str
+    end: mut TextEnd
+}
+
+impl Hear for Listener {
+    fn event(mut self, event: StreamEvent)
+        needs Alloc, Client, Rand, Book
+    {
+        match event {
+            Text(text) => {
+                if text.is_empty() { return }
+                if self.heard.message.is_empty() { self.heard.message = message_id() }
+                self.heard.text.push_str(text)
+                Book.partial(text)
+                Client.update(self.session, updates.agent_text(self.heard.message, text))
+                self.end = self.end.after(text)
+            }
+            Reasoning(text) => {
+                self.heard.reasoning.push_str(text)
+                if !text.is_empty() { Client.update(self.session, updates.agent_thought(text)) }
+            }
+            Replay(text) => self.heard.replay = Some(text.clone())
+            Served { model, generation } => {
+                if model is Some(name) { self.heard.model = Some(name.clone()) }
+                if generation is Some(name) { self.heard.generation = Some(name.clone()) }
+            }
+            CallStarted { index, id, name } => {
+                if self.heard.calls.iter().position(|c| c.index == index) is Some(at) { self.heard.calls.remove(at) }
+                self.heard.calls.push(Building { index, id: id.clone(), name: name.clone(), arguments: "" })
+            }
+            CallArguments { index, text } => {
+                if self.heard.calls.iter().position(|c| c.index == index) is Some(at) { self.heard.calls[at].arguments.push_str(text) }
+            }
+            CallEnded { index } => {
+                if self.heard.calls.iter().position(|c| c.index == index) is Some(at) { self.heard.calls[at].ended = true }
+            }
+            Usage(usage) => self.heard.usage = usage.clone()
+            Finished(reason) => self.heard.finish = Some(reason.clone())
+            Failed { .. } => {}
+        }
+    }
+    fn failed(mut self, name: str)
+        needs Alloc, Clock, Book
+    {
+        Book.called(self.heard.note(self.clock.millis(), Some(name)))
+        self.heard.usage = TokenUsage {}
+        self.clock = Watch.start()
+    }
+    fn again(mut self)
+        needs Alloc, Client, Book
+    {
+        let shown = !self.heard.text.is_empty()
+        self.heard.text = ""
+        self.heard.reasoning = ""
+        self.heard.replay = None
+        self.heard.calls = []
+        self.heard.usage = TokenUsage {}
+        self.heard.finish = None
+        self.heard.message = ""
+        if shown {
+            Book.partial("")
+            say(self.session, "info", "↻ Restarted the answer", mut self.end)
+        }
+    }
+}
+
+pub fn say(session: str, severity: str, text: str, mut end: TextEnd)
+    needs Alloc, Client
+{
+    let plain = text.trim()
+    if plain.is_empty() { return }
+    if Client.wants_notices() {
+        Client.update(session, updates.notice(severity, plain))
+        return
+    }
+    let whole: String = "{end.gap()}{plain}\n\n"
+    Client.update(session, updates.agent_text("notice", whole))
+    end = end.after(whole)
+}
+
+pub fn differs(requested: str, served: str) -> bool {
+    if served.is_empty() || requested.eq_ignore_case(served) { return false }
+    let extra = requested.len + 1
+    if served.len > extra && served.is_boundary(requested.len) && served.bytes()[requested.len] == b'-' && served[..requested.len].eq_ignore_case(requested) {
+        let rest = served.bytes()[extra..]
+        if rest.iter().all(|c| c >= b'0' && c <= b'9' || c == b'-') && rest.iter().any(|c| c != b'-') { return false }
+    }
+    true
+}
+
+fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let x = a else { return b }
+    let y = b else { return a }
+    Some(x +| y)
+}
+
+fn total(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input: sum(a.input, b.input),
+        cached_input: sum(a.cached_input, b.cached_input),
+        cache_write: sum(a.cache_write, b.cache_write),
+        output: sum(a.output, b.output),
+        reasoning: sum(a.reasoning, b.reasoning)
+    }
+}
+
+fn used_ids(items: [Item]) -> Vec<String>
+    needs Alloc
+{
+    var ids: Vec<String> = []
+    for item in items { if item is Call(call) { ids.push(call.id.clone()) } }
+    move ids
+}
+
+fn own_ids(items: [Item], heard: [Building]) -> Vec<ToolCall>
+    needs Alloc, Bench
+{
+    var used = used_ids(items)
+    var number = 0usize
+    var calls: Vec<ToolCall> = []
+    for part in heard {
+        var id = part.id.clone()
+        while id.is_empty() || used.iter().any(|u| u == id) {
+            number += 1
+            id = "vouy_call_{number}"
+        }
+        used.push(id.clone())
+        calls.push(ToolCall { move id, name: part.name.clone(), arguments: Bench.tidy(part.name, part.arguments) })
+    }
+    move calls
+}
+
+struct ToCard { session: str, id: str }
+
+impl Progress for ToCard {
+    fn output(self, text: str)
+        needs Alloc, Client
+    {
+        if !text.is_empty() { Client.update(self.session, updates.tool_output(self.id, text)) }
+    }
+}
+
+pub fn shown_text(output: ToolOutput) -> str {
+    if output.text.contains("\0") { return "binary or non-utf8 tool output omitted" }
+    if output.text.len <= PREVIEW_BYTES { return output.text }
+    str.from_utf8_prefix(output.text.bytes()[..PREVIEW_BYTES])
+}
+
+fn end_card(session: str, id: str, name: str, output: ToolOutput)
+    needs Alloc, Client
+{
+    if name == "shell" && try read_tree(output.text) is Ok(result) && result.text_at("output_delta") is Some(delta) {
+        let note: String = if result.text_at("notice") is Some(text) { "{text}\n" } else { "" }
+        let short = if delta.len <= PREVIEW_BYTES { delta } else { str.from_utf8_prefix(delta.bytes()[..PREVIEW_BYTES]) }
+        let cut = short.len < delta.len || result.truth_at("output_truncated").or(false)
+        let gap = if cut && !short.is_empty() && !short.ends_with("\n") { "\n" } else { "" }
+        let mark = if cut { "... output truncated ..." } else { "" }
+        let extra: String = if output.command_result is Some(json) { ",\"command_result\":{json}" } else { "" }
+        Client.update(session, updates.tool_ended(id, output.failed, "{note}{short}{gap}{mark}", extra))
+        return
+    }
+    Client.update(session, updates.tool_ended(id, output.failed, shown_text(output)))
+}
+
+fn argument_trouble(tool: str, arguments: str) -> Option<String>
+    needs Alloc
+{
+    let why = match try read_tree(arguments) {
+        Ok(tree) => {
+            if tree.is_object() { return None }
+            return Some(failure_json(tool, "Tool arguments must be a JSON object. The call was not executed.", [], "Reissue the tool call with a JSON object matching the tool schema."))
+        }
+        Err(why) => why
+    }
+    let size: String = "{arguments.len}"
+    if why is Bad { at } && at < arguments.trim_end().len {
+        return Some(failure_json(tool, "Tool arguments were not valid JSON, so vouy did not run the call. The conversation shows its arguments as \{\}.", [("failure", "\"syntax_error\""), ("received_bytes", size), ("error_offset", "{at}")], "Reissue the call with valid JSON. Parsing failed at error_offset; escape quotes, backslashes, and newlines inside strings."))
+    }
+    Some(failure_json(tool, "Tool arguments ended before the JSON was complete, so vouy did not run the call. The conversation shows its arguments as \{\}.", [("failure", "\"truncated\""), ("received_bytes", size)], "Reissue the complete call. Your arguments stopped after received_bytes; keep long arguments concise or split the work into smaller calls."))
+}
+
+struct Aside {
+    feedback: Vec<String> = []
+    notes: Vec<String> = []
+    stop: Option<String> = None
+}
+
+struct Plan {
+    call: ToolCall
+    given: ToolCall
+    carried: bool
+    trouble: Option<String> = None
+    moment: ToolMoment
+    wish: HookWish = Silent
+}
+
+fn plan_call(job: TurnJob, given: ToolCall, mut aside: Aside) -> Plan
+    needs Alloc, Bench, Hooks
+    fails Cancelled
+{
+    var call = given.clone()
+    var carried = false
+    if Bench.carried(given.name, given.arguments) is Some(inner) {
+        carried = true
+        call.name = inner.name.clone()
+        call.arguments = Bench.tidy(inner.name, inner.arguments)
+    }
+    var moment = ToolMoment { name: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), inside_toolbox: carried }
+    var plan = Plan { move call, given: given.clone(), carried, move moment }
+    if Bench.face(plan.call.name) is None || argument_trouble(plan.call.name, plan.call.arguments) is Some(_) { return move plan }
+    let card = Bench.card(plan.call.id, plan.call.name, plan.call.arguments)
+    if !card.server.is_empty() {
+        plan.moment.is_mcp = true
+        if Bench.need(job.context, plan.call.name, plan.call.arguments) is Named { tool, .. } { plan.moment.permission_name = Some(tool.clone()) }
+    }
+    let told = Hooks.before(plan.moment)?
+    if told.stop is Some(why) && aside.stop is None { aside.stop = Some(why.clone()) }
+    if told.blocked is Some(why) {
+        plan.trouble = Some(failure_json(plan.call.name, why, [], "Do not retry the same tool call unchanged. Adjust the request or use an allowed alternative."))
+        return move plan
+    }
+    if told.context is Some(text) { aside.notes.push(text.clone()) }
+    if told.arguments is Some(changed) {
+        plan.call.arguments = Bench.tidy(plan.call.name, changed)
+        plan.moment.arguments = plan.call.arguments.clone()
+        plan.given.arguments = if carried { carried_again(given.arguments, plan.call.arguments) } else { plan.call.arguments.clone() }
+    }
+    plan.wish = match told.hint {
+        Allow => HookWish.Allow
+        Ask => HookWish.Ask
+        Unset => HookWish.Silent
+    }
+    move plan
+}
+
+fn carried_again(outer: str, inner: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(outer) else { return outer.to_string() }
+    let value = read_tree(inner) else { return outer.to_string() }
+    var members: Vec<Member> = []
+    for m in tree.members() { if m.name != "arguments" { members.push(m.clone()) } }
+    members.push(Member { name: "arguments", value: value.clone() })
+    Tree.Members(move members).compact()
+}
+
+fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
+    needs Alloc, Io, Client, Bench, Book, Gate, Hooks
+    fails Cancelled
+{
+    let call = plan.call
+    Client.update(job.session, updates.tool_started(Bench.card(call.id, call.name, call.arguments)))
+    if plan.trouble is Some(text) {
+        let output = refused(text)
+        end_card(job.session, call.id, call.name, output)
+        return move output
+    }
+    let trouble = argument_trouble(call.name, call.arguments)
+    let known = Bench.face(call.name) is Some(_)
+    if !known || trouble is Some(_) {
+        let output = if trouble is Some(text) && known {
+            refused(text)
+        } else if plan.carried {
+            provide Progress = Silent {}
+            Bench.run(job.context, "toolbox", plan.given.arguments)?
+        } else {
+            refused("Unsupported tool: {call.name}")
+        }
+        end_card(job.session, call.id, call.name, output)
+        return move output
+    }
+    var context = job.context.clone()
+    context.call_id = call.id.clone()
+    if Bench.check(context, call.name, call.arguments) is Some(output) {
+        end_card(job.session, call.id, call.name, output)
+        return move output
+    }
+    let need = Bench.need(context, call.name, call.arguments)
+    context.approved_stamp = Bench.stamp(context, call.name, call.arguments)
+    let admission = try Gate.admit(call, need, plan.wish, plan.moment) else {
+        Client.update(job.session, updates.tool_ended(call.id, true, "Cancelled"))
+        fail Cancelled
+    }
+    let arguments = match move admission {
+        Run { arguments } => move arguments
+        Refuse { text, feedback, retry } => {
+            let output = refused(text)
+            end_card(job.session, call.id, call.name, output)
+            if feedback is Some(words) { aside.feedback.push(words.clone()) }
+            if retry { aside.notes.push(retry_note(call.name)) }
+            return move output
+        }
+    }
+    if need is ReadFile { path } { context.approved_path = Some(path.clone()) }
+    if need is WriteFile { path } { context.approved_path = Some(path.clone()) }
+    Client.update(job.session, updates.tool_running(call.id))
+    provide Progress = ToCard { session: job.session, id: call.id }
+    var output = Bench.run(context, call.name, arguments) else {
+        Client.update(job.session, updates.tool_ended(call.id, true, "Cancelled"))
+        fail Cancelled
+    }
+    end_card(job.session, call.id, call.name, output)
+    if Client.wants_notices() { for text in output.notices { Client.update(job.session, updates.notice("info", text)) } }
+    if output.failed {
+        let times = Book.failed(call.name, call.arguments)
+        if times > 1 { output.text = "{output.text}\n\nThis exact call has already failed {times} times this turn with the same arguments. Do not retry it unchanged." }
+    }
+    let told = Hooks.after(plan.moment, output.text, output.failed)?
+    if told.output is Some(text) {
+        output.text = Bench.capped(context, call.name, text)
+        output.pictures = []
+        if output.text != text { show(job.session, [Shown { warning: false, text: "Hook output for {call.name} was cut to {output.text.len} bytes, the tool result limit" }]) }
+    }
+    if told.context is Some(text) { aside.notes.push(text.clone()) }
+    if told.stop is Some(why) && aside.stop is None { aside.stop = Some(why.clone()) }
+    move output
+}
+
+struct Silent {}
+
+impl Progress for Silent {
+    fn output(self, text: str) {}
+}
+
+enum Next {
+    Again
+    Over(Stop)
+    Dropped
+    Broke
+}
+
+struct Progressing {
+    usage: TokenUsage = TokenUsage {}
+    cuts: usize = 0
+    overflow: bool = false
+    overflow_used: bool = false
+    raised: Option<u64> = None
+    nudged: bool = false
+    served_told: bool = false
+    stops: u32 = 0
+    stop_done: bool = false
+    end: TextEnd = TextEnd.Empty
+}
+
+fn limit_name(limit: Option<u64>) -> String
+    needs Alloc
+{
+    if limit is Some(tokens) { "the output limit of {tokens} tokens" } else { "its output limit" }
+}
+
+fn raise(mut state: Progressing, request: ModelRequest, window: Option<u64>) -> String
+    needs Alloc
+{
+    if state.raised is Some(_) || request.max_output_tokens is Some(_) { return "" }
+    let limit = min(65536, window.or(524288) / 8)
+    state.raised = Some(limit)
+    " The next requests allow {limit} output tokens."
+}
+
+fn finish_name(move reason: Option<FinishReason>) -> Option<String>
+    needs Alloc
+{
+    match move reason? {
+        Stop => Some("stop")
+        ToolCalls => Some("tool_calls")
+        Length => Some("length")
+        ContentFilter => Some("content_filter")
+        Other(name) => Some(move name)
+    }
+}
+
+fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
+    needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, Outline, Room, Net, Env
+    fails Cancelled
+{
+    var items = Book.items()
+    let faces: Vec<ToolFace> = if job.greeting { [] } else { Bench.faces() }
+    var request = Outline.request(job.greeting, items, faces)
+    if state.raised is Some(limit) { request.max_output_tokens = Some(limit) }
+    if !job.greeting {
+        match Room.fit(request, state.overflow)? {
+            Fine => {}
+            Rebuilt => {
+                state.overflow = false
+                items = Book.items()
+                let limit = request.max_output_tokens
+                request = Outline.request(job.greeting, items, faces)
+                request.max_output_tokens = limit
+            }
+            Stuck(trouble) => {
+                Book.fault(failure_text(trouble))
+                return Dropped
+            }
+        }
+    }
+    var heard = Heard {}
+    var clock = Watch.start()
+    let end = {
+        provide Hear = Listener { heard: mut heard, clock: mut clock, session: job.session, end: mut state.end }
+        Model.stream(request)?
+    }
+    if end is Whole { Book.called(heard.note(clock.millis(), None)) }
+    if heard.usage.input is Some(input) && job.window is Some(size) { Client.update(job.session, updates.usage_window(input +| heard.usage.output.or(0), size)) }
+    match end {
+        Refused { text, too_long } => {
+            if too_long && !job.greeting && !state.overflow_used {
+                state.overflow = true
+                state.overflow_used = true
+                return Again
+            }
+            Book.fault(text)
+            return Dropped
+        }
+        Broken { name, .. } => {
+            Book.fault(name)
+            return Broke
+        }
+        Whole => {}
+    }
+    state.overflow_used = false
+    if heard.usage.input is Some(input) { Room.counted(input) }
+    state.usage = total(state.usage, heard.usage)
+    if heard.model is Some(served) && job.asks_served && !state.served_told && differs(request.model, served) {
+        state.served_told = true
+        say(job.session, "info", "requested model \"{request.model}\", but the server answered with \"{served}\"", mut state.end)
+    }
+    let step_left = job.most_steps == 0 || step + 1 < job.most_steps
+    let was_cut = heard.finish is Some(Length)
+    let calls = own_ids(items, heard.calls)
+    let replay: Option<str> = match heard.replay { Some(text) => Some(text.as_str()), None => None }
+    if calls.is_empty() {
+        let blank = heard.text.trim().is_empty()
+        if !blank || heard.replay is Some(_) {
+            Book.step(DoneStep { text: heard.text.clone(), reasoning: heard.reasoning.clone(), replay: heard.replay.clone(), calls: [] })
+        }
+        if was_cut {
+            state.cuts += 1
+            let reached = limit_name(request.max_output_tokens)
+            if state.cuts > MOST_CUTS || !step_left {
+                let times: String = if state.cuts > 1 { " {state.cuts} times in a row" } else { "" }
+                say(job.session, "warning", "The reply reached {reached}{times} before it was complete, so vouy stopped the turn. {FOLLOW_UP}", mut state.end)
+                return Over(MaxTokens)
+            }
+            let again = if state.cuts > 1 { " again" } else { "" }
+            let more = raise(mut state, request, job.window)
+            if blank {
+                say(job.session, "warning", "The reply reached {reached} before any text or tool call. Asking the model to take a smaller step.{more}", mut state.end)
+                Book.remark("Your last reply reached {reached}{again} before any text or tool call, likely while thinking. {ACT_NOW}")
+            } else {
+                say(job.session, "warning", "The reply reached {reached} and was cut off. Asking the model to continue from where it stopped.{more}", mut state.end)
+                Book.remark("Your last reply reached {reached}{again} and was cut off. {CONTINUE_TEXT}")
+            }
+            return Again
+        }
+        state.cuts = 0
+        let stalled = blank && heard.finish is Some(Other(_))
+        var more: Option<String> = None
+        if !state.stop_done {
+            if step_left && !stalled { more = Hooks.stop(if blank { "Done." } else { heard.text.as_str() }, state.stops)? }
+            state.stop_done = more is None
+        }
+        if Book.steer() { return if step_left { Next.Again } else { Next.Over(MaxRequests) } }
+        if more is Some(text) {
+            state.stops += 1
+            Book.remark(text)
+            return Again
+        }
+        if heard.finish is Some(ContentFilter) {
+            Book.fault("Blocked by the content filter. Change your request and send it again.")
+            return Dropped
+        }
+        if blank && heard.finish is Some(Other(reason)) {
+            let cause: String = if reason.is_empty() || reason == "other" { "finish reason: other" } else { "provider reason: {reason}" }
+            if state.nudged || !step_left {
+                say(job.session, "warning", "The model stopped without a reply ({cause}). {FOLLOW_UP}", mut state.end)
+                return Over(EndTurn)
+            }
+            state.nudged = true
+            say(job.session, "warning", "The model stopped without a reply ({cause}). Asking it to continue.", mut state.end)
+            Book.remark(NUDGE)
+            return Again
+        }
+        return Over(EndTurn)
+    }
+    state.nudged = false
+    if was_cut { state.cuts += 1 } else { state.cuts = 0 }
+    var aside = Aside {}
+    var plans: Vec<Plan> = []
+    var kept: Vec<ToolCall> = []
+    for call in calls {
+        let plan = plan_call(job, call, mut aside)?
+        kept.push(plan.given.clone())
+        plans.push(move plan)
+    }
+    for i in 0..kept.len { if argument_trouble(kept[i].name, kept[i].arguments) is Some(_) { kept[i].arguments = "\{\}" } }
+    Book.running(heard.text, replay, kept)
+    var done: Vec<DoneCall> = []
+    for i in 0..calls.len {
+        let output = run_call(job, plans[i], mut aside)?
+        done.push(DoneCall { call: kept[i].clone(), move output })
+    }
+    let ran = done.len
+    Book.step(DoneStep { text: heard.text.clone(), reasoning: heard.reasoning.clone(), replay: heard.replay.clone(), calls: move done })
+    var moments: Vec<ToolMoment> = []
+    for plan in plans { moments.push(plan.moment.clone()) }
+    let told = Hooks.batch(moments)?
+    if told.context is Some(text) { aside.notes.push(text.clone()) }
+    if told.stop is Some(why) && aside.stop is None { aside.stop = Some(why.clone()) }
+    for text in aside.feedback { Book.remark(text) }
+    for text in aside.notes { Book.remark(text) }
+    if aside.stop is Some(why) {
+        show(job.session, [Shown { warning: true, text: "A hook ended the turn: {safe(why)}" }])
+        return Over(EndTurn)
+    }
+    if was_cut {
+        let more = raise(mut state, request, job.window)
+        let reached = limit_name(request.max_output_tokens)
+        let word = if ran == 1 { "call" } else { "calls" }
+        let again = if state.cuts > 1 { " again" } else { "" }
+        say(job.session, "warning", "The reply reached {reached} and was cut off. vouy ran its {ran} complete tool {word} and asked the model to continue in smaller steps.{more}", mut state.end)
+        Book.remark("Your last reply reached {reached}{again} and was cut off. vouy ran its {ran} complete tool {word}, and the results are above. Anything the reply had after them is lost. {SMALLER_STEPS}")
+    }
+    while Book.steer() {}
+    if step_left { Again } else { Over(MaxRequests) }
+}
+
+pub fn run_turn(job: TurnJob) -> TurnEnd
+    needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, Outline, Room, Net, Env
+    fails Cancelled
+{
+    var state = Progressing {}
+    var step = 0usize
+    loop {
+        Io.yield()?
+        let next = {
+            provide Alloc = Arena.new(65536)
+            one_step(job, step, mut state)?
+        }
+        step += 1
+        match next {
+            Again => {}
+            Over(stop) => return Stopped { stop, usage: state.usage, dropped: false }
+            Dropped => return Stopped { stop: Refusal, usage: state.usage, dropped: true }
+            Broke => return TurnEnd.Failed
+        }
+    }
+}

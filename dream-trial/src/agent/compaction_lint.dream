@@ -1,0 +1,511 @@
+use agent.compaction_checkpoint.{CHECK_MARK, Entry, KINDS, find_fold, is_digit, replaced_ids, starts_fold, was_used}
+use agent.compaction_ledger.{Note, Written}
+
+@derive(Clone, Debug)
+pub struct Record {
+    pub number: usize
+    pub text: String
+    pub failed: bool = false
+}
+
+pub struct Sources {
+    pub turn_count: usize
+    pub tool_count: usize
+    pub turns: Vec<Record>
+    pub tools: Vec<Record>
+    pub users: Vec<String>
+    pub kept: Vec<String>
+    pub highest: [usize; 5]
+}
+
+const MOST_VALUES: usize = 16
+const CLOSING: str = " ,.;:!?"
+
+struct Problems {
+    text: String
+}
+
+impl Problems {
+    fn add(mut self, problem: str)
+        needs Alloc
+    {
+        if !self.text.is_empty() { self.text.push_str("; ") }
+        self.text.push_str(problem)
+    }
+    fn mark(self, text: str) -> String
+        needs Alloc
+    {
+        if self.text.is_empty() { text.to_string() } else { "{text}{CHECK_MARK}{self.text}]" }
+    }
+}
+
+pub fn check_notes(move written: Written, earlier: [Entry], sources: Sources) -> Written
+    needs Alloc
+{
+    var all: Vec<String> = []
+    for record in sources.turns { all.push(record.text.to_lower()) }
+    for record in sources.tools { all.push(record.text.to_lower()) }
+    for text in sources.users { all.push(text.to_lower()) }
+    for text in sources.kept { all.push(text.to_lower()) }
+    var users: Vec<String> = []
+    for text in sources.users { users.push(normalized(text)) }
+
+    var works: Vec<Note> = []
+    for note in written.works {
+        var problems = Problems { text: "" }
+        check_citations(mut problems, note.text, sources)
+        check_values(mut problems, note.text, all)
+        works.push(Note { number: note.number, text: problems.mark(note.text) })
+    }
+    var tools: Vec<Note> = []
+    for note in written.tools {
+        var problems = Problems { text: "" }
+        check_citations(mut problems, note.text, sources)
+        check_values(mut problems, note.text, all)
+        let cited = citations(note.text)
+        let shared = cited.len > 0 && cited[0].first == note.number && cited[0].last > note.number
+        if !shared { check_failed(mut problems, note.text, note.number, sources.tools) }
+        tools.push(Note { number: note.number, text: problems.mark(note.text) })
+    }
+    var entries: Vec<Entry> = []
+    for (i, entry) in written.entries.iter().enumerate() {
+        var problems = Problems { text: "" }
+        let cited = citations(entry.text)
+        if cited.is_empty() && find_fold(entry.text, "turn in progress", 0) is None { problems.add("no source") }
+        check_citations(mut problems, entry.text, sources)
+        let rule = entry.id.starts_with("R")
+        if !rule && only_tool(cited) is Some(number) { check_failed(mut problems, entry.text, number, sources.tools) }
+        if rule {
+            check_quote(mut problems, entry.text, users)
+        } else if names_new(cited, sources) {
+            check_values(mut problems, entry.text, all)
+        }
+        for id in replaced_ids(entry.text) {
+            let there = earlier.iter().any(|e| e.id == id) || written.entries[..i].iter().any(|e| e.id == id) || was_used(id, sources.highest)
+            if !there { problems.add("replaces {id}, which does not exist") }
+        }
+        entries.push(Entry { id: entry.id.clone(), text: problems.mark(entry.text) })
+    }
+    var out = move written
+    out.works = move works
+    out.tools = move tools
+    out.entries = move entries
+    out
+}
+
+@derive(Clone, Debug, Eq)
+struct Citation {
+    turn: bool
+    first: usize
+    last: usize
+}
+
+fn is_word_byte(byte: u8) -> bool { is_digit(byte) || byte == b'_' || (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') }
+
+fn read_number(text: str, from: usize) -> Option<(usize, usize)> {
+    var end = from
+    while end < text.len && is_digit(text.bytes()[end]) { end += 1 }
+    if end == from { return None }
+    Some((text[from..end].to_usize()?, end))
+}
+
+fn citations(text: str) -> Vec<Citation>
+    needs Alloc
+{
+    var out: Vec<Citation> = []
+    let bytes = text.bytes()
+    var at = 0usize
+    while at < bytes.len {
+        let fresh = at == 0 || !is_word_byte(bytes[at - 1])
+        if !fresh || !text.is_boundary(at) {
+            at += 1
+            continue
+        }
+        if starts_fold(text[at..], "turn ") && read_number(text, at + 5) is Some((number, end)) && (end >= bytes.len || !is_word_byte(bytes[end])) {
+            out.push(Citation { turn: true, first: number, last: number })
+            at = end
+            continue
+        }
+        let kind = bytes[at]
+        if kind != b'M' && kind != b'T' {
+            at += 1
+            continue
+        }
+        let (first, after) = read_number(text, at + 1) else {
+            at += 1
+            continue
+        }
+        if after < bytes.len && is_word_byte(bytes[after]) {
+            at += 1
+            continue
+        }
+        var last = first
+        var end = after
+        for dash in ["\u{2013}", "-", " to "] {
+            if !text[end..].starts_with(dash) { continue }
+            var from = end + dash.len
+            if from < bytes.len && bytes[from] == kind { from += 1 }
+            if read_number(text, from) is Some((upper, stop)) && upper > first && (stop >= bytes.len || !is_word_byte(bytes[stop])) {
+                last = upper
+                end = stop
+            }
+            break
+        }
+        out.push(Citation { turn: kind == b'M', first, last })
+        at = end
+    }
+    out
+}
+
+fn check_citations(mut problems: Problems, text: str, sources: Sources)
+    needs Alloc
+{
+    for cited in citations(text) {
+        let count = if cited.turn { sources.turn_count } else { sources.tool_count }
+        if cited.first != 0 && cited.last <= count { continue }
+        let letter = if cited.turn { "M" } else { "T" }
+        let number = if cited.first == 0 { 0 } else { cited.last }
+        problems.add("{letter}{number} does not exist")
+    }
+}
+
+fn names_new(cited: [Citation], sources: Sources) -> bool {
+    for c in cited {
+        for record in (if c.turn { sources.turns.as_slice() } else { sources.tools.as_slice() }) {
+            if record.number == c.first || record.number == c.last { return true }
+        }
+    }
+    false
+}
+
+fn only_tool(cited: [Citation]) -> Option<usize> {
+    var found: Option<usize> = None
+    for c in cited {
+        if c.turn { continue }
+        if found is Some(_) || c.last != c.first { return None }
+        found = Some(c.first)
+    }
+    found
+}
+
+fn check_values(mut problems: Problems, text: str, all: [String])
+    needs Alloc
+{
+    var missing: String = ""
+    for value in values(text) {
+        if found_in(value, all) { continue }
+        if text.contains("`{value}`") && names_found(value, all) { continue }
+        if !missing.is_empty() { missing.push_str(", ") }
+        missing.push_str(value)
+    }
+    if !missing.is_empty() { problems.add("not in the saved turns or tool calls: {missing}") }
+}
+
+fn values(text: str) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    spans(mut out, text, "`", "`", " ")
+    spans(mut out, text, "\"", "\"", CLOSING)
+    spans(mut out, text, "\u{201c}", "\u{201d}", CLOSING)
+    var word: String = ""
+    for c in text.chars() {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            keep_word(mut out, word)
+            word = ""
+        } else {
+            word.push(c)
+        }
+    }
+    keep_word(mut out, word)
+    out
+}
+
+fn keep_word(mut out: Vec<String>, raw: str)
+    needs Alloc
+{
+    if out.len >= MOST_VALUES { return }
+    let word = raw.trim_matches(|c| ".,;:!?()[]\{\}<>\"'`*\u{201c}\u{201d}\u{2018}\u{2019}\u{2026}".contains(c))
+    if word.len < 3 || !exact_looking(word) || out.iter().any(|v| v == word) { return }
+    out.push(word.to_string())
+}
+
+fn trim_tail(text: str, set: str) -> str {
+    var end = text.len
+    while end > 0 && set.bytes().contains(text.bytes()[end - 1]) { end -= 1 }
+    text[..end]
+}
+
+fn spans(mut out: Vec<String>, text: str, open: str, close: str, tail: str)
+    needs Alloc
+{
+    var rest = text
+    while out.len < MOST_VALUES {
+        let at = rest.find(open) else { return }
+        let body = rest[at + open.len..]
+        let stop = body.find(close) else { return }
+        rest = body[stop + close.len..]
+        var inner = body[..stop]
+        while inner.starts_with(" ") { inner = inner[1..] }
+        inner = trim_tail(inner, tail)
+        if inner.len >= 2 && inner.len <= 200 && !out.iter().any(|v| v == inner) { out.push(inner.to_string()) }
+    }
+}
+
+fn exact_looking(word: str) -> bool {
+    if is_id_list(word) { return false }
+    let bytes = word.bytes()
+    var run = 0usize
+    for (i, byte) in bytes.iter().enumerate() {
+        if is_digit(byte) {
+            run += 1
+            if run >= 3 { return true }
+        } else {
+            run = 0
+        }
+        if byte == b'.' && i > 0 && i + 1 < bytes.len && is_digit(bytes[i - 1]) && is_digit(bytes[i + 1]) { return true }
+    }
+    if word.starts_with("/") || word.starts_with("~") || word.starts_with("./") || word.contains("://") { return true }
+    let name = file_name(word)
+    let (stem, extension) = name.rsplit_once('.') else { return false }
+    if stem.is_empty() || extension.len < 2 || extension.len > 6 { return false }
+    for byte in extension.bytes() { if !is_word_byte(byte) || byte == b'_' { return false } }
+    is_word_byte(name.bytes()[0])
+}
+
+fn file_name(path: str) -> str {
+    let name = if path.rsplit_once('/') is Some((_, tail)) { tail } else { path }
+    if name.split_once(':') is Some((head, _)) { head } else { name }
+}
+
+fn is_id_list(word: str) -> bool {
+    var count = 0usize
+    for group in word.split(',') {
+        for part in group.split('/') {
+            if part.is_empty() { continue }
+            if !is_id(part) { return false }
+            count += 1
+        }
+    }
+    count > 0
+}
+
+fn is_id(word: str) -> bool {
+    let bytes = word.bytes()
+    if bytes.len < 2 { return false }
+    let kind = bytes[0]
+    if kind != b'M' && kind != b'T' && !KINDS.bytes().contains(kind) { return false }
+    var at = 1usize
+    while at < bytes.len && is_digit(bytes[at]) { at += 1 }
+    if at == 1 { return false }
+    if at == bytes.len { return true }
+    let rest = word[at..]
+    let upper = rest.strip_prefix("\u{2013}").or_else(|| rest.strip_prefix("-").or(""))
+    let digits = if upper.at(0) == Some(kind) { upper[1..] } else { upper }
+    !digits.is_empty() && digits.bytes().iter().all(is_digit)
+}
+
+fn any_has(texts: [String], lowered: str) -> bool { texts.iter().any(|t| t.contains(lowered)) }
+
+fn found_in(value: str, all: [String]) -> bool
+    needs Alloc
+{
+    if any_has(all, value.to_lower()) { return true }
+    if !value.contains(' ') && (value.contains('/') || file_name(value).contains('.')) {
+        let tail = path_tail(value)
+        if tail.len >= 4 && tail.len < value.len && any_has(all, tail.to_lower()) { return true }
+    }
+    let number = numeric_part(value)
+    number.len >= 3 && number != value && any_has(all, number)
+}
+
+fn path_tail(path: str) -> str {
+    let start = if path.rfind('/') is Some(slash) { slash + 1 } else { 0 }
+    let end = if path[start..].find(':') is Some(colon) { start + colon } else { path.len }
+    let whole = path[..end]
+    let last = whole.rfind('/') else { return whole }
+    let before = whole[..last].rfind('/') else { return whole }
+    whole[before + 1..]
+}
+
+fn names_found(code: str, all: [String]) -> bool
+    needs Alloc
+{
+    var names = 0usize
+    var name: String = ""
+    for c in "{code} ".chars() {
+        let word = (c as u32) < 128 && is_word_byte(c as u32 as u8)
+        if word {
+            name.push(c)
+            continue
+        }
+        if name.len >= 3 {
+            if !any_has(all, name.to_lower()) { return false }
+            names += 1
+        }
+        name = ""
+    }
+    names > 0
+}
+
+fn numeric_part(value: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var started = false
+    for byte in value.bytes() {
+        if is_digit(byte) || (started && byte == b'.') {
+            started = true
+            out.push_byte(byte)
+        } else if started && byte != b',' {
+            break
+        }
+    }
+    trim_tail(out, ".").to_string()
+}
+
+const SUCCESS: [str; 11] = ["pass", "passed", "passes", "passing", "succeeded", "success", "successful", "successfully", "works", "worked", "green"]
+const FAILURE: [str; 19] = ["fail", "failed", "fails", "failing", "failure", "error", "errors", "broke", "broken", "crash", "crashed", "not", "no", "timeout", "rejected", "denied", "missing", "exit", "nonzero"]
+
+fn check_failed(mut problems: Problems, text: str, number: usize, tools: [Record])
+    needs Alloc
+{
+    for record in tools {
+        if record.number == number && record.failed && calls_success(text) {
+            problems.add("T{number} failed")
+            return
+        }
+    }
+}
+
+fn calls_success(note: str) -> bool
+    needs Alloc
+{
+    var good = false
+    var word: String = ""
+    for c in "{note} ".chars() {
+        if !" \t\r\n.,;:!?()[]\"'`-".contains(c) {
+            word.push(c)
+            continue
+        }
+        if !word.is_empty() {
+            for bad in FAILURE { if word.eq_ignore_case(bad) { return false } }
+            for fine in SUCCESS { if word.eq_ignore_case(fine) { good = true } }
+        }
+        word = ""
+    }
+    good
+}
+
+fn check_quote(mut problems: Problems, rule: str, users: [String])
+    needs Alloc
+{
+    var rest = rule
+    var quotes = 0usize
+    while next_quote(rest) is Some((inner, after)) {
+        rest = after
+        let phrase = normalized(trim_tail(inner, CLOSING))
+        if phrase.is_empty() { continue }
+        quotes += 1
+        if !any_has(users, phrase) {
+            problems.add("not the user's exact words")
+            return
+        }
+    }
+    if quotes == 0 { problems.add("no quote of the user's words") }
+}
+
+fn next_quote(text: str) -> Option<(str, str)> {
+    var best: Option<(str, str)> = None
+    var best_start = text.len
+    for (open, close) in [("\"", "\""), ("\u{201c}", "\u{201d}")] {
+        let start = text.find(open) else { continue }
+        if start >= best_start { continue }
+        let body = text[start + open.len..]
+        let stop = body.find(close) else { continue }
+        best_start = start
+        best = Some((body[..stop], body[stop + close.len..]))
+    }
+    best
+}
+
+fn normalized(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var gap = false
+    for c in text.chars() {
+        if c == ' ' || (c >= '\t' && c <= '\r') {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push(' ') }
+        gap = false
+        out.push(c)
+    }
+    out.to_lower()
+}
+
+fn sample() -> Sources
+    needs Alloc
+{
+    Sources {
+        turn_count: 4, tool_count: 9
+        turns: [Record { number: 4, text: "M4 turn: fix the tests\nUser 4:\nNever push to main. Keep the fix small.\n" }]
+        tools: [
+            Record { number: 7, text: "T7 shell: zig build test\nResult:\n\{\"exit_code\":1,\"output\":\"2 of 141 tests failed in src/core/app.zig\"\}", failed: true },
+            Record { number: 8, text: "T8 read_file: src/core/app.zig\nResult:\nconst max_bytes = 16_384;\nfn resumeForWrite() void \{\}" },
+            Record { number: 9, text: "T9 shell: git log\nResult:\ncommit 707afac508e1 bumped libvouy to 0.0.10" },
+        ]
+        users: ["Never push to main. Keep the fix small."]
+        kept: []
+        highest: [0; 5]
+    }
+}
+
+fn entry_after(id: str, text: str) -> String
+    needs Alloc
+{
+    let written = Written { earlier: "", entries: [Entry { id: id.to_string(), text: text.to_string() }] }
+    check_notes(move written, [], sample()).entries[0].text.clone()
+}
+
+fn tool_after(number: usize, text: str) -> String
+    needs Alloc
+{
+    let written = Written { earlier: "", tools: [Note { number, text: text.to_string() }] }
+    check_notes(move written, [], sample()).tools[0].text.clone()
+}
+
+test "true notes stay as they are" {
+    expect tool_after(7, "ran the tests; 2 of 141 failed") == "ran the tests; 2 of 141 failed"
+    expect entry_after("F1", "F1 (T9): commit 707afac508e1 has version 0.0.10") == "F1 (T9): commit 707afac508e1 has version 0.0.10"
+    expect entry_after("R1", "R1 [M4]: \"never  push to main\"") == "R1 [M4]: \"never  push to main\""
+    expect entry_after("F2", "F2 (T8): `resumeForWrite()` is in /home/me/src/core/app.zig:3") == "F2 (T8): `resumeForWrite()` is in /home/me/src/core/app.zig:3"
+}
+
+test "what code cannot confirm is marked" {
+    expect entry_after("F1", "F1: something") == "F1: something [check: no source]"
+    expect entry_after("F1", "F1 (T12): x") == "F1 (T12): x [check: T12 does not exist]"
+    expect entry_after("F1", "F1 (T9): commit 123456") == "F1 (T9): commit 123456 [check: not in the saved turns or tool calls: 123456]"
+    expect entry_after("R1", "R1 [M4]: \"always push\"") == "R1 [M4]: \"always push\" [check: not the user's exact words]"
+    expect entry_after("R1", "R1 [M4]: be careful") == "R1 [M4]: be careful [check: no quote of the user's words]"
+    expect entry_after("S1", "S1 (T9): done, replaces S9") == "S1 (T9): done, replaces S9 [check: replaces S9, which does not exist]"
+    expect tool_after(7, "ran the tests; all passed") == "ran the tests; all passed [check: T7 failed]"
+}
+
+test "ranges and words that only look like citations" {
+    expect citations("T1–T3, M2-4, turn 5, HTML5, T9a, T4 to T6") == [
+        Citation { turn: false, first: 1, last: 3 },
+        Citation { turn: true, first: 2, last: 4 },
+        Citation { turn: true, first: 5, last: 5 },
+        Citation { turn: false, first: 4, last: 6 },
+    ]
+    expect is_id_list("T1/T2,F3") && !is_id_list("src/a")
+}
+
+test "any note is checked without a crash"(text: str) {
+    let _ = entry_after("F1", "F1 {text}")
+    let _ = entry_after("R1", text)
+    let _ = tool_after(7, text)
+}

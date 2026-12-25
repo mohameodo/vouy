@@ -1,0 +1,18 @@
+vouy logout
+
+Sign out of Woozlit or a selected provider session
+
+Usage:
+  vouy logout [woozlit|google|codex|grok] [--disconnect]
+
+Commands:
+  woozlit  Woozlit AI Gateway (the default)
+  google   Google AI Ultra plan or Gemini API key
+  codex    ChatGPT subscription
+  grok     Grok subscription
+
+Options:
+  --disconnect  Also disconnect your Google Account from vouy
+
+With google, vouy logout google signs out on this device only; pass --disconnect to also disconnect your Google Account from vouy.
+Disconnecting a Google Account and deleting local vouy data are separate.

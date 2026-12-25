@@ -1,0 +1,415 @@
+use json.tree.{Tree, quoted, read_tree}
+use skills.catalog.{Catalog, Skill}
+use skills.escape.prefix_at
+
+const MOST_OUTPUT_BYTES: usize = 98304
+const MOST_CHOICES: usize = 60
+const MOST_SKILL_LINE: usize = 110
+pub const MOST_TITLE_BYTES: usize = 240
+pub const NOTHING_TO_COMPACT: str = "No context to compact."
+
+@derive(Clone, Debug)
+pub struct Ran {
+    pub code: i32
+    pub text: String
+}
+
+pub service CommandHost {
+    fn run_words(words: [String]) -> Ran needs Alloc
+    fn options() -> String needs Alloc
+    fn mods_are_on() -> bool
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Command {
+    Compact
+    Rename { title: String }
+    Slash { name: String, rest: String }
+}
+
+enum Work {
+    Help
+    Skills
+    Words([str], [str])
+    Choice(str, [str])
+}
+
+struct Entry {
+    name: str
+    description: str
+    work: Work
+    hint: str = ""
+    mods: bool = false
+}
+
+const FIRST: [(str, str); 2] = [
+    ("compact", "Summarize context into a fresh window"),
+    ("rename", "Rename the session, or name it again from recent messages"),
+]
+
+const ENTRIES: [Entry; 21] = [
+    Entry { name: "help", description: "List the slash commands", work: Help },
+    Entry { name: "status", description: "Show runtime configuration and the session ID", work: Words(["status"], []) },
+    Entry { name: "usage", description: "Show your provider's usage and spend", work: Words(["usage"], []) },
+    Entry { name: "cost", description: "Show your provider's usage and spend", work: Words(["usage"], []) },
+    Entry { name: "credits", description: "Show gateway credits balance", work: Words(["credits"], []) },
+    Entry { name: "doctor", description: "Check the install, config, sessions and skills", work: Words(["doctor"], ["install", "config", "sessions", "skills"]), hint: "[install|config|auth|mcp|sessions|git|skills|themes|--all]" },
+    Entry { name: "version", description: "Show the vouy version", work: Words(["--version"], []) },
+    Entry { name: "model", description: "Show the current model and the models you can choose", work: Choice("model", []) },
+    Entry { name: "effort", description: "Show the reasoning effort for the current model", work: Choice("effort", []) },
+    Entry { name: "fast", description: "Show whether Fast mode is on", work: Choice("fast", []) },
+    Entry { name: "ultrafast", description: "Show whether Ultrafast mode is on", work: Choice("ultrafast", []) },
+    Entry { name: "provider", description: "Show the model provider and the providers you can choose", work: Choice("provider", []) },
+    Entry { name: "permissions", description: "Show what vouy is allowed to do", work: Choice("mode", ["permissions"]) },
+    Entry { name: "mcp", description: "Manage MCP servers and their logins", work: Words(["mcp"], ["list"]), hint: "[list|show|add|remove|login|logout|approve|reject]" },
+    Entry { name: "hook", description: "List, trust, and test hooks", work: Words(["hook"], ["list"]), hint: "[list|show|trust|untrust|enable|disable|test|log]" },
+    Entry { name: "mods", description: "Install and manage mods", work: Words(["mod"], ["list"]), hint: "[list|show|add|update|enable|disable|remove]", mods: true },
+    Entry { name: "skills", description: "List the skills this session can use", work: Skills },
+    Entry { name: "workspace", description: "Manage additional workspace directories", work: Words(["workspace"], []), hint: "[list|add PATH|remove PATH|clear]" },
+    Entry { name: "sessions", description: "List saved sessions in this workspace", work: Words(["sessions"], []) },
+    Entry { name: "models", description: "List the models of every connected provider", work: Words(["models"], []) },
+    Entry { name: "settings", description: "Show settings, or change one with set KEY VALUE", work: Words(["config"], []), hint: "[set KEY VALUE]" },
+]
+
+fn is_blank(c: char) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+pub fn advertised(mods: bool = false) -> String
+    needs Alloc
+{
+    var out: String = "["
+    for (name, description) in FIRST {
+        if out.len > 1 { out.push(',') }
+        out.push_str("\{\"name\":{quoted(name)},\"description\":{quoted(description)}\}")
+    }
+    for entry in ENTRIES {
+        if entry.mods && !mods { continue }
+        out.push_str(",\{\"name\":{quoted(entry.name)},\"description\":{quoted(entry.description)}")
+        if !entry.hint.is_empty() { out.push_str(",\"input\":\{\"hint\":{quoted(entry.hint)}\}") }
+        out.push('}')
+    }
+    out.push(']')
+    out
+}
+
+pub fn command_of(text: str) -> Option<Command>
+    needs Alloc
+{
+    let trimmed = text.trim_matches(is_blank)
+    if trimmed == "/compact" { return Some(Compact) }
+    if trimmed.strip_prefix("/rename") is Some(after) {
+        if after.is_empty() || after.starts_with(" ") || after.starts_with("\t") { return Some(Rename { title: after.trim_matches(is_blank).to_string() }) }
+    }
+    let rest = trimmed.strip_prefix("/")?
+    var end = 0usize
+    while end < rest.len && !is_blank(rest.bytes()[end] as char) { end += 1 }
+    let name = rest[..end]
+    if !ENTRIES.iter().any(|entry| entry.name == name) { return None }
+    Some(Slash { name: name.to_string(), rest: rest[end..].trim_matches(is_blank).to_string() })
+}
+
+@derive(Clone, Debug, Eq)
+pub enum TitleFault {
+    EmptyTitle
+    TooLong
+    ManyLines
+    NotPrintable
+}
+
+impl TitleFault {
+    pub fn message(self) -> str {
+        match self {
+            EmptyTitle => "usage: /rename [title]"
+            TooLong => "Title is too long (at most 240 bytes)"
+            ManyLines => "Title must be one line"
+            NotPrintable => "Title must be printable text"
+        }
+    }
+}
+
+pub fn checked_title(raw: str) -> str from raw
+    fails TitleFault
+{
+    let title = without_quotes(raw.trim_matches(is_blank)).trim_matches(|c| c == ' ' || c == '\t')
+    if title.is_empty() { fail EmptyTitle }
+    if title.len > MOST_TITLE_BYTES { fail TooLong }
+    if title.contains("\n") || title.contains("\r") { fail ManyLines }
+    for b in title.bytes() { if b < 0x20 || b == 0x7f { fail NotPrintable } }
+    title
+}
+
+fn without_quotes(text: str) -> str {
+    for mark in ["\"", "'"] {
+        if text.len < 2 || !text.starts_with(mark) || !text.ends_with(mark) { continue }
+        let inner = text[1..text.len - 1]
+        return if inner.contains(mark) { text } else { inner }
+    }
+    text
+}
+
+pub fn renamed_note(title: str) -> String
+    needs Alloc
+{
+    "Renamed to \"{title}\"."
+}
+
+pub fn kept_note(title: str, why: str = "nothing to name yet: send a message first") -> String
+    needs Alloc
+{
+    "Kept \"{title}\": {why}."
+}
+
+pub fn fenced(body: str) -> String
+    needs Alloc
+{
+    var longest = 0usize
+    var row = 0usize
+    for b in body.bytes() {
+        row = if b == b'`' { row + 1 } else { 0 }
+        longest = longest.max(row)
+    }
+    let fence = "`".repeat(3usize.max(longest + 1))
+    "{fence}\n{body}\n{fence}"
+}
+
+pub fn answer(name: str, rest: str, skills: [Skill]) -> String
+    needs Alloc, CommandHost
+{
+    fenced(body_of(name, rest, skills).trim_end())
+}
+
+fn body_of(name: str, rest: str, skills: [Skill]) -> String
+    needs Alloc, CommandHost
+{
+    for entry in ENTRIES {
+        if entry.name != name { continue }
+        if entry.mods && !CommandHost.mods_are_on() { return "Mods are off. Turn on experimental.mods in settings to use them.\n" }
+        return match entry.work {
+            Help => help_text()
+            Skills => skills_text(skills)
+            Words(words, usual) => run_words(words, usual, rest)
+            Choice(id, words) => {
+                let shown = choice_text(id, rest)
+                if words.is_empty() { move shown } else { "{shown}\n{run_words(words, [], "")}" }
+            }
+        }
+    }
+    "This command is not available here.\n"
+}
+
+fn help_text() -> String
+    needs Alloc, CommandHost
+{
+    var out: String = ""
+    for (name, description) in FIRST { out.push_str("{name}  {description}\n") }
+    for entry in ENTRIES { if !entry.mods || CommandHost.mods_are_on() { out.push_str("{entry.name}  {entry.description}\n") } }
+    out
+}
+
+fn skills_text(skills: [Skill]) -> String
+    needs Alloc
+{
+    if skills.is_empty() { return "No skills are installed.\n" }
+    var out: String = ""
+    var seen: Vec<str> = []
+    for skill in skills {
+        if seen.contains(skill.name.as_str()) { continue }
+        seen.push(skill.name.as_str())
+        let line = skill.description.split("\n").next().or("")
+        out.push_str("${skill.name}  {line[..prefix_at(line, MOST_SKILL_LINE)]}{if line.len > MOST_SKILL_LINE { "..." } else { "" }}\n")
+    }
+    out.push_str("\n{seen.len} skills\n")
+    out
+}
+
+fn split_words(text: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    var word: String = ""
+    var open: Option<char> = None
+    var started = false
+    for c in text.chars() {
+        if open is Some(mark) {
+            if c == mark { open = None } else { word.push(c) }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            open = Some(c)
+            started = true
+        } else if is_blank(c) {
+            if started || !word.is_empty() { out.push(word.clone()) }
+            word = ""
+            started = false
+        } else {
+            word.push(c)
+        }
+    }
+    if open is Some(_) { return None }
+    if started || !word.is_empty() { out.push(move word) }
+    Some(move out)
+}
+
+fn run_words(first: [str], usual: [str], rest: str) -> String
+    needs Alloc, CommandHost
+{
+    var words: Vec<String> = []
+    for word in first { words.push(word.to_string()) }
+    if rest.trim_matches(is_blank).is_empty() {
+        for word in usual { words.push(word.to_string()) }
+    } else {
+        var more = split_words(rest) else { return "A quote in the command is not closed.\n" }
+        words.append(mut more)
+    }
+    let ran = CommandHost.run_words(words)
+    let text = ran.text.trim_end()
+    if text.is_empty() { return if ran.code == 0 { "Done.\n" } else { "The command failed and printed nothing.\n" } }
+    "{text[..prefix_at(text, MOST_OUTPUT_BYTES)]}{if text.len > MOST_OUTPUT_BYTES { "\n[output cut]" } else { "" }}\n"
+}
+
+fn choice_text(id: str, rest: str) -> String
+    needs Alloc, CommandHost
+{
+    let tree = read_tree(CommandHost.options()) else { return "The option could not be read.\n" }
+    for option in tree.items() {
+        if option.text_at("id") == Some(id) { return option_rows(option, rest) }
+    }
+    "{id} is not available for the current model.\n"
+}
+
+fn all_choices(option: Tree) -> Vec<view Tree> from option
+    needs Alloc
+{
+    var out: Vec<view Tree> = []
+    let list = option.get("options") else { return out }
+    for item in list.items() {
+        match item.get("options") {
+            Some(nested) => { for choice in nested.items() { out.push(choice) } }
+            None => out.push(item)
+        }
+    }
+    out
+}
+
+fn option_rows(option: Tree, rest: str) -> String
+    needs Alloc
+{
+    let current = option.text_at("currentValue").or("")
+    let choices = all_choices(option)
+    var shown_name = current
+    for choice in choices {
+        if choice.text_at("value") == Some(current) && choice.text_at("name") is Some(name) {
+            shown_name = name
+            break
+        }
+    }
+    var out: String = "{option.text_at("name").or("Option")}: {shown_name}\n"
+    if !rest.is_empty() { out.push_str("Change it from the picker under the message box.\n") }
+    let list = option.get("options") else { return out }
+    if !list.is_list() { return out }
+    out.push_str("\nChoices\n")
+    var shown = 0usize
+    for item in list.items() {
+        match item.get("options") {
+            Some(nested) => {
+                if !nested.is_list() { continue }
+                if item.text_at("name") is Some(group) { out.push_str("{group}\n") }
+                for choice in nested.items() { add_choice(mut out, choice, current, mut shown) }
+            }
+            None => add_choice(mut out, item, current, mut shown)
+        }
+    }
+    if choices.len > shown { out.push_str("and {choices.len - shown} more\n") }
+    out
+}
+
+fn add_choice(mut out: String, choice: Tree, current: str, mut shown: usize)
+    needs Alloc
+{
+    if shown >= MOST_CHOICES { return }
+    let value = choice.text_at("value") else { return }
+    let name = choice.text_at("name").or(value)
+    shown += 1
+    out.push_str("{if value == current { "*" } else { " " }} {value}")
+    if name != value { out.push_str("  {name}") }
+    out.push('\n')
+}
+
+struct Told {
+    code: i32 = 0
+    text: String = ""
+    mods: bool = false
+    choices: String = ""
+}
+
+impl CommandHost for Told {
+    fn run_words(self, words: [String]) -> Ran
+        needs Alloc
+    {
+        Ran { code: self.code, text: if self.text == "echo" { words.join("|") } else { self.text.clone() } }
+    }
+    fn options(self) -> String
+        needs Alloc
+    {
+        self.choices.clone()
+    }
+    fn mods_are_on(self) -> bool { self.mods }
+}
+
+test "a prompt that is one known command is a command" {
+    expect command_of(" /compact ") == Some(Compact)
+    expect command_of("/compact now") is None
+    expect command_of("/rename") == Some(Rename { title: "" })
+    expect command_of("/rename  New title ") == Some(Rename { title: "New title" })
+    expect command_of("/renamed") is None
+    expect command_of("/doctor  git\n") == Some(Slash { name: "doctor", rest: "git" })
+    for text in ["", "/", "hi /help", "/unknown", "/helpme", "help"] { expect command_of(text) is None }
+}
+
+test "the list names every command, and mods only when they are on" {
+    let all = read_tree(advertised())?
+    expect all.items().len == 22 && all.items()[0].text_at("name") == Some("compact")
+    expect all.items()[7].compact() == "\{\"name\":\"doctor\",\"description\":\"Check the install, config, sessions and skills\",\"input\":\{\"hint\":\"[install|config|auth|mcp|sessions|git|skills|themes|--all]\"\}\}"
+    expect read_tree(advertised(true))?.items().len == 23
+}
+
+test "words are split with quotes, and the output is fenced" {
+    provide CommandHost = Told { text: "echo" }
+    expect answer("doctor", "", []) == "```\ndoctor|install|config|sessions|skills\n```"
+    expect answer("doctor", "git", []) == "```\ndoctor|git\n```"
+    expect answer("settings", "set a \"b c\" ''", []) == "```\nconfig|set|a|b c|\n```"
+    expect answer("status", "\"x", []) == "```\nA quote in the command is not closed.\n```"
+    expect answer("mods", "", []) == "```\nMods are off. Turn on experimental.mods in settings to use them.\n```"
+    expect fenced("a```b") == "````\na```b\n````"
+}
+
+test "an empty answer says how it went, and a long one is cut" {
+    { provide CommandHost = Told {}; expect answer("status", "", []) == "```\nDone.\n```" }
+    { provide CommandHost = Told { code: 1 }; expect answer("status", "", []) == "```\nThe command failed and printed nothing.\n```" }
+    { provide CommandHost = Told { text: "é".repeat(60000) }; expect answer("status", "", []).ends_with("é\n[output cut]\n```") }
+}
+
+test "a choice shows its name, its mark and its groups" {
+    let choices: String = "[\{\"id\":\"model\",\"name\":\"Model\",\"currentValue\":\"fake/fake-model\",\"options\":[\{\"group\":\"fake\",\"name\":\"fake\",\"options\":[\{\"value\":\"fake/fake-model\",\"name\":\"fake-model\"\}]\}]\},\{\"id\":\"mode\",\"name\":\"Session Mode\",\"currentValue\":\"auto\",\"options\":[\{\"value\":\"auto\",\"name\":\"Auto\"\},\{\"value\":\"ask\",\"name\":\"ask\"\}]\}]"
+    provide CommandHost = Told { choices: move choices, text: "echo" }
+    expect answer("model", "", []) == "```\nModel: fake-model\n\nChoices\nfake\n* fake/fake-model  fake-model\n```"
+    expect answer("model", "x", []).starts_with("```\nModel: fake-model\nChange it from the picker under the message box.\n\nChoices\n")
+    expect answer("permissions", "", []) == "```\nSession Mode: Auto\n\nChoices\n* auto  Auto\n  ask\n\npermissions\n```"
+    expect answer("effort", "", []) == "```\neffort is not available for the current model.\n```"
+}
+
+test "skills are listed once by name" {
+    provide CommandHost = Told {}
+    let one = Skill { name: "a", description: "First\nSecond", path: "/a", source: Managed }
+    let long = Skill { name: "b", description: "é".repeat(80), path: "/b", source: Managed }
+    expect answer("skills", "", [one.clone(), one.clone(), long.clone()]) == "```\n$a  First\n$b  {"é".repeat(55)}...\n\n2 skills\n```"
+    expect answer("skills", "", []) == "```\nNo skills are installed.\n```"
+}
+
+test "titles are checked" {
+    expect checked_title("  New title ")? == "New title" && checked_title("\" deploy fix \"")? == "deploy fix"
+    expect checked_title("'a' or 'b'")? == "'a' or 'b'" && checked_title("\"open")? == "\"open"
+    expect (try checked_title(" ")) is Err(EmptyTitle)
+    expect (try checked_title("a\nb")) is Err(ManyLines)
+    expect (try checked_title("a\u{1b}b")) is Err(NotPrintable)
+    expect (try checked_title("x".repeat(241))) is Err(TooLong)
+}

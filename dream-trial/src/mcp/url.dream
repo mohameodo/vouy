@@ -1,0 +1,252 @@
+@derive(Clone, Debug)
+pub struct Parts {
+    pub scheme: String
+    pub host: String
+    pub port: u16
+    pub origin: String
+    pub path: String
+    pub rest: String
+}
+
+@derive(Clone, Debug, Eq)
+pub enum UrlProblem { SpaceOrControl, Credentials, Fragment, NoHost, Scheme, Insecure, Other }
+
+pub fn has_space_or_control(text: str) -> bool {
+    text.bytes().iter().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+fn port_of(text: str) -> u16? {
+    if text.is_empty() || text.bytes().iter().any(|b| b < b'0' || b > b'9') { return None }
+    text.to_u16()
+}
+
+pub fn parts_of(url: str) -> Option<Parts>
+    needs Alloc
+{
+    if has_space_or_control(url) { return None }
+    let (scheme, after) = url.split_once("://")?
+    let secure = scheme.eq_ignore_case("https")
+    if !secure && !scheme.eq_ignore_case("http") { return None }
+    let end = after.bytes().iter().position(|b| b == b'/' || b == b'?' || b == b'#').or(after.len)
+    let (authority, tail) = after.split_at(end)
+    if authority.is_empty() || authority.contains('@') { return None }
+    var host = authority
+    var port: u16 = if secure { 443 } else { 80 }
+    if authority.starts_with('[') {
+        let (inside, behind) = authority[1..].split_once(']')?
+        host = inside
+        if !behind.is_empty() { port = port_of(behind.strip_prefix(':')?)? }
+    } else if authority.rsplit_once(':') is Some((name, digits)) {
+        host = name
+        port = port_of(digits)?
+    }
+    if host.is_empty() { return None }
+    let rest = if tail.split_once('#') is Some((before, _)) { before } else { tail }
+    let path = if rest.split_once('?') is Some((before, _)) { before } else { rest }
+    Some(Parts {
+        scheme: scheme.to_lower(), host: host.to_string(), port,
+        origin: "{scheme}://{authority}", path: path.to_string(), rest: rest.to_string()
+    })
+}
+
+pub fn same_origin(a: Parts, b: Parts) -> bool {
+    a.scheme.eq_ignore_case(b.scheme) && a.host.eq_ignore_case(b.host) && a.port == b.port
+}
+
+fn number_address(host: str) -> Option<[u8; 4]> {
+    var out = [0u8; 4]
+    var count = 0usize
+    for part in host.split('.') {
+        if count == 4 || part.is_empty() || part.len > 3 { return None }
+        if part.bytes().iter().any(|b| b < b'0' || b > b'9') { return None }
+        out[count] = part.to_u8()?
+        count += 1
+    }
+    if count == 4 { Some(out) } else { None }
+}
+
+pub fn is_loopback(host: str) -> bool {
+    if host.eq_ignore_case("localhost") || host == "::1" { return true }
+    if host.len > 10 && host.is_boundary(host.len - 10) && host[host.len - 10..].eq_ignore_case(".localhost") { return true }
+    if number_address(host) is Some(a) { a[0] == 127 } else { false }
+}
+
+pub fn is_internal(host: str) -> bool
+    needs Alloc
+{
+    if is_loopback(host) { return true }
+    let low = host.to_lower()
+    let plain = low.as_str().trim_matches(|c| c == '.')
+    if plain == "metadata" || plain == "metadata.google.internal" || plain == "metadata.azure.internal" { return true }
+    let number = if low.strip_prefix("::ffff:") is Some(tail) { number_address(tail) } else { number_address(low) }
+    if number is Some(a) {
+        return a[0] == 0 || a[0] == 10 || a[0] == 127 || (a[0] == 100 && a[1] >= 64 && a[1] <= 127) ||
+            (a[0] == 169 && a[1] == 254) || (a[0] == 172 && a[1] >= 16 && a[1] <= 31) || (a[0] == 192 && a[1] == 168) ||
+            (a[0] == 198 && (a[1] == 18 || a[1] == 19)) || a[0] >= 224
+    }
+    if !low.contains(':') { return false }
+    if low == "::" || low.starts_with("fc") || low.starts_with("fd") { return true }
+    low.starts_with("fe8") || low.starts_with("fe9") || low.starts_with("fea") || low.starts_with("feb")
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Refused { Insecure, Internal }
+
+pub fn secure_or_loopback(url: str) -> bool
+    needs Alloc
+{
+    let parts = parts_of(url) else { return false }
+    parts.scheme == "https" || is_loopback(parts.host)
+}
+
+pub fn refusal(url: str, server_url: str) -> Option<Refused>
+    needs Alloc
+{
+    let parts = parts_of(url) else { return Some(Insecure) }
+    if parts.scheme != "https" && !is_loopback(parts.host) { return Some(Insecure) }
+    if !is_internal(parts.host) { return None }
+    let server = parts_of(server_url) else { return Some(Internal) }
+    if is_loopback(server.host) && is_loopback(parts.host) { None } else { Some(Internal) }
+}
+
+pub fn check_endpoint(url: str) -> Option<UrlProblem>
+    needs Alloc
+{
+    if has_space_or_control(url) { return Some(SpaceOrControl) }
+    let split = url.split_once("://") else { return Some(Other) }
+    let (scheme, after) = split
+    let end = after.bytes().iter().position(|b| b == b'/' || b == b'?' || b == b'#').or(after.len)
+    if after[..end].contains('@') { return Some(Credentials) }
+    if after.contains('#') { return Some(Fragment) }
+    if end == 0 || after.starts_with(':') { return Some(NoHost) }
+    let secure = scheme.eq_ignore_case("https")
+    if !secure && !scheme.eq_ignore_case("http") { return Some(Scheme) }
+    let parts = parts_of(url) else { return Some(Other) }
+    if after.starts_with('[') && !parts.host.contains(':') { return Some(Other) }
+    if !secure && parts.host != "127.0.0.1" && !parts.host.eq_ignore_case("localhost") && parts.host != "::1" { return Some(Insecure) }
+    None
+}
+
+pub fn canonical_resource(url: str) -> Option<String>
+    needs Alloc
+{
+    let parts = parts_of(url)?
+    let query = parts.rest[parts.path.len..]
+    let path = parts.path.strip_suffix('/').or(parts.path)
+    Some("{parts.origin.to_lower()}{path}{query}")
+}
+
+pub fn without_end_slashes(path: str) -> str from path {
+    var end = path.len
+    while end > 0 && path.at(end - 1) is Some(b'/') { end -= 1 }
+    path[..end]
+}
+
+pub fn resource_allowed(server_url: str, resource: str) -> bool
+    needs Alloc
+{
+    let (s, r) = (parts_of(server_url) else { return false }, parts_of(resource) else { return false })
+    if !same_origin(s, r) { return false }
+    let (sp, rp) = (without_end_slashes(s.path), without_end_slashes(r.path))
+    sp.starts_with(rp) && (sp.len == rp.len || sp.at(rp.len) is Some(b'/'))
+}
+
+pub fn put_escaped(mut out: String, value: str)
+    needs Alloc
+{
+    let digits = "0123456789ABCDEF".bytes()
+    for b in value.bytes() {
+        let plain = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'-' || b == b'.' || b == b'_' || b == b'~'
+        if plain { out.push_byte(b) } else {
+            out.push('%')
+            out.push_byte(digits[(b >> 4) as usize])
+            out.push_byte(digits[(b & 15) as usize])
+        }
+    }
+}
+
+pub fn put_field(mut out: String, name: str, value: str)
+    needs Alloc
+{
+    if !out.is_empty() && !out.ends_with('?') && !out.ends_with('&') { out.push('&') }
+    put_escaped(mut out, name)
+    out.push('=')
+    put_escaped(mut out, value)
+}
+
+fn hex_digit(b: u8) -> u8? {
+    if b >= b'0' && b <= b'9' { return Some(b - b'0') }
+    let low = b | 32
+    if low >= b'a' && low <= b'f' { Some(low - b'a' + 10) } else { None }
+}
+
+pub fn unescaped(value: str) -> Option<String>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    let bytes = value.bytes()
+    var i = 0usize
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == b'+' { out.push(b' ') } else if b == b'%' {
+            if bytes.len - i < 3 { return None }
+            out.push(hex_digit(bytes[i + 1])? * 16 + hex_digit(bytes[i + 2])?)
+            i += 2
+        } else { out.push(b) }
+        i += 1
+    }
+    String.from_utf8(move out)
+}
+
+pub fn query_field(query: str, name: str) -> Option<str> from query {
+    for pair in query.split('&') {
+        if pair.split_once('=') is Some((key, value)) {
+            if key == name { return Some(value) }
+        } else if pair == name { return Some("") }
+    }
+    None
+}
+
+test "endpoints that vouy takes and refuses" {
+    expect check_endpoint("https://example.com/mcp") is None
+    expect check_endpoint("http://localhost:3000/mcp") is None
+    expect check_endpoint("http://[::1]:3000/mcp") is None
+    expect check_endpoint("http://127.0.0.1/x") is None
+    expect check_endpoint("http://example.com/mcp") is Some(Insecure)
+    expect check_endpoint("http://127.0.0.2/mcp") is Some(Insecure)
+    expect check_endpoint("https://a:b@example.com/mcp") is Some(Credentials)
+    expect check_endpoint("https://example.com/mcp#x") is Some(Fragment)
+    expect check_endpoint("https://exa mple.com/") is Some(SpaceOrControl)
+    expect check_endpoint("https:///mcp") is Some(NoHost)
+    expect check_endpoint("ftp://example.com/") is Some(Scheme)
+    expect check_endpoint("https://example.com:99999/") is Some(Other)
+    expect check_endpoint("https://[abc]/") is Some(Other)
+}
+
+test "resources belong to their server" {
+    expect resource_allowed("https://a.example/mcp/v1", "https://A.example/mcp")
+    expect resource_allowed("https://a.example/mcp", "https://a.example/")
+    expect !resource_allowed("https://a.example/mcpx", "https://a.example/mcp")
+    expect !resource_allowed("https://a.example/mcp", "https://b.example/mcp")
+    expect canonical_resource("HTTPS://A.example/Mcp/")? == "https://a.example/Mcp"
+}
+
+test "internal addresses are refused for a public server" {
+    for host in ["10.0.0.1", "169.254.169.254", "192.168.1.1", "172.16.0.1", "metadata.google.internal.", "::ffff:10.0.0.1", "fd00::1", "fe80::1", "127.0.0.1", "100.64.0.1"] {
+        expect is_internal(host)
+    }
+    for host in ["8.8.8.8", "example.com", "172.32.0.1", "fdc.example"] { expect !is_internal(host) }
+    expect refusal("https://10.0.0.1/token", "https://a.example/mcp") is Some(Internal)
+    expect refusal("http://a.example/token", "https://a.example/mcp") is Some(Insecure)
+    expect refusal("http://127.0.0.1:9/token", "http://localhost:8/mcp") is None
+}
+
+test "form fields go out and come back" {
+    var out: String = "https://a.example/x?"
+    put_field(mut out, "a b", "é&=")
+    put_field(mut out, "c", "~._-")
+    expect out == "https://a.example/x?a%20b=%C3%A9%26%3D&c=~._-"
+    expect unescaped("%C3%A9%26+x")? == "é& x"
+    expect unescaped("%4") is None && unescaped("%zz") is None
+    expect query_field("code=1&state=ab", "state")? == "ab"
+}

@@ -1,0 +1,621 @@
+use auth.browser.{port_of, read_line_from, show_page}
+use auth.callback.{Landing, open_listener, serve_callback}
+use auth.encoding.{Pair, new_proofkey, pair, random_text}
+use auth.fault.AuthError
+use auth.web.{RealWeb, Web, WebAnswer, WebFault, WebRequest}
+use json.tree.{Tree, quoted, read_tree}
+use mcp.config.{CLIENT_METADATA_URL, ServerSpec}
+use mcp.credentials.{Client, Credential, CredentialFault, Key, Refusal, Tokens, ask_for_tokens, find, forget, key_of, now_ms, one_line, put_tokens, revoke, save, token_request}
+use mcp.dropped.{LoginWhy, refusal_words}
+use mcp.post.{Hub, Parcel, new_hub}
+use mcp.rpc.{MODERN, request}
+use mcp.url.{Refused, parts_of, put_field, query_field, refusal, resource_allowed, same_origin, secure_or_loopback, unescaped, without_end_slashes}
+use std.net.Listener
+use std.refs.Ref
+use std.task.Cancelled
+use std.time.seconds
+
+pub const SLACK_URL: str = "https://mcp.slack.com/mcp"
+const SLACK_CLIENT: str = "12364000946.12017137861236"
+const SLACK_PORT: u16 = 3118
+const SLACK_SCOPES: str = "channels:history channels:read channels:write chat:write emoji:read files:write groups:history groups:read im:history im:read mpim:history mpim:read search:read.im search:read.mpim search:read.private search:read.public search:read.users users:read"
+const PROBE: str = "\{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"server/discover\",\"params\":\{\}\}"
+const LOGIN_SECONDS: i64 = 300
+const CHECK_SECONDS: i64 = 45
+const MOST_SAID: usize = 300
+const MOST_PASTED: usize = 65536
+
+@derive(Clone, Debug, Eq)
+pub enum LoginFault {
+    Unreadable
+    PortInUse(u16)
+    Failed(String)
+    NotSaved(String)
+    Stopped
+}
+
+@derive(Clone, Debug, Eq)
+pub struct SignedIn {
+    pub unchecked: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Challenge {
+    pub resource_metadata: Option<String> = None
+    pub scope: Option<String> = None
+    pub code: Option<String> = None
+    pub description: Option<String> = None
+}
+
+@derive(Clone, Debug)
+struct Resource {
+    resource: String
+    issuer: String
+    scopes: Vec<String>
+}
+
+@derive(Clone, Debug)
+struct Issuer {
+    issuer: String
+    authorize: String
+    token: String
+    register: Option<String>
+    revoke: Option<String>
+    names_itself: bool
+    takes_documents: bool
+    methods: Option<Vec<String>>
+    scopes: Vec<String>
+}
+
+struct Offer {
+    fixed_id: Option<String>
+    secret: Option<String>
+    document: String
+    scopes: Option<String>
+    resource: Option<String>
+    port: Option<u16>
+    is_slack: bool
+}
+
+enum Trouble { Insecure, Internal, NotJson(String), Nothing }
+
+fn is_space(b: u8) -> bool { b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' }
+
+fn cut(text: str, most: usize) -> String
+    needs Alloc
+{
+    var end = min(text.len, most)
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text[..end].to_string()
+}
+
+pub fn read_challenge(value: str) -> Option<Challenge>
+    needs Alloc
+{
+    let bytes = value.bytes()
+    var out = Challenge {}
+    var found = false
+    var bearer = false
+    var i = 0usize
+    loop {
+        while i < bytes.len && (is_space(bytes[i]) || bytes[i] == b',') { i += 1 }
+        if i >= bytes.len { break }
+        let start = i
+        while i < bytes.len && !is_space(bytes[i]) && bytes[i] != b',' && bytes[i] != b'=' && bytes[i] != b'"' { i += 1 }
+        let name = str.from_utf8_lossy(bytes[start..i]).to_string()
+        var j = i
+        while j < bytes.len && is_space(bytes[j]) { j += 1 }
+        if j < bytes.len && bytes[j] == b'=' && !name.is_empty() {
+            j += 1
+            if j >= bytes.len || bytes[j] == b'=' || bytes[j] == b',' {
+                while j < bytes.len && bytes[j] == b'=' { j += 1 }
+                i = j
+                continue
+            }
+            while j < bytes.len && is_space(bytes[j]) { j += 1 }
+            var held: Vec<u8> = []
+            if j < bytes.len && bytes[j] == b'"' {
+                j += 1
+                while j < bytes.len && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len { j += 1 }
+                    held.push(bytes[j])
+                    j += 1
+                }
+                if j < bytes.len { j += 1 }
+            } else {
+                while j < bytes.len && bytes[j] != b',' && !is_space(bytes[j]) { held.push(bytes[j]); j += 1 }
+            }
+            i = j
+            if !bearer { continue }
+            let text = String.from_utf8_lossy(move held)
+            if name.eq_ignore_case("resource_metadata") { out.resource_metadata = Some(move text) }
+            else if name.eq_ignore_case("scope") { out.scope = Some(move text) }
+            else if name.eq_ignore_case("error") { out.code = Some(cut(text, 64)) }
+            else if name.eq_ignore_case("error_description") { out.description = Some(cut(text, 240)) }
+        } else {
+            bearer = !found && name.eq_ignore_case("Bearer")
+            found = found || bearer
+            if name.is_empty() { i += 1 }
+        }
+    }
+    if found { Some(move out) } else { None }
+}
+
+pub fn resource_places(server_url: str, given: Option<String>) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    let server = parts_of(server_url) else { return out }
+    if given is Some(text) {
+        let full: String = if text.starts_with("/") { "{server.origin}{text}" } else { text.clone() }
+        if parts_of(full) is Some(p) { if same_origin(server, p) { out.push(move full) } }
+    }
+    let path = without_end_slashes(server.path)
+    let root: String = "{server.origin}/.well-known/oauth-protected-resource"
+    if !path.is_empty() { out.push("{root}{path}") }
+    out.push(move root)
+    out
+}
+
+pub fn issuer_places(issuer: str) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    let parts = parts_of(issuer) else { return out }
+    let path = without_end_slashes(parts.path)
+    out.push("{parts.origin}/.well-known/oauth-authorization-server{path}")
+    out.push("{parts.origin}/.well-known/openid-configuration{path}")
+    if !path.is_empty() { out.push("{parts.origin}{path}/.well-known/openid-configuration") }
+    out
+}
+
+fn texts(tree: Option<view Tree>) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = []
+    if tree is Some(list) { for one in list.items() { if one.text() is Some(t) { out.push(t.to_string()) } } }
+    out
+}
+
+fn read_resource(text: str, server_url: str) -> Option<Resource>
+    needs Alloc
+{
+    let tree = (try read_tree(text)).ok()?
+    let resource = tree.text_at("resource")?
+    if !resource_allowed(server_url, resource) { return None }
+    let listed = tree.get("authorization_servers")?
+    let first = listed.items().first()?
+    let issuer = first.text()?
+    parts_of(issuer)?
+    Some(Resource { resource: resource.to_string(), issuer: issuer.to_string(), scopes: texts(tree.get("scopes_supported")) })
+}
+
+fn contacted(url: str, server_url: str, mut trouble: Trouble) -> bool
+    needs Alloc
+{
+    match refusal(url, server_url) {
+        None => true
+        Some(Insecure) => { trouble = Trouble.Insecure; false }
+        Some(Internal) => { trouble = Trouble.Internal; false }
+    }
+}
+
+fn is_yes(tree: Tree, name: str) -> bool
+    needs Alloc
+{
+    let value = tree.get(name) else { return false }
+    value.compact() == "true"
+}
+
+fn read_issuer(text: str, issuer: str, server_url: str, mut trouble: Trouble) -> Option<Issuer>
+    needs Alloc
+{
+    let tree = (try read_tree(text)).ok()?
+    if tree.text_at("issuer")? != issuer { return None }
+    if !texts(tree.get("code_challenge_methods_supported")).iter().any(|m| m == "S256") { return None }
+    let authorize = tree.text_at("authorization_endpoint")?
+    if !secure_or_loopback(authorize) { trouble = Insecure; return None }
+    let token = tree.text_at("token_endpoint")?
+    if !contacted(token, server_url, mut trouble) { return None }
+    var register: Option<String> = None
+    var revoke: Option<String> = None
+    if tree.get("registration_endpoint") is Some(v) {
+        let url = v.text()?
+        if !contacted(url, server_url, mut trouble) { return None }
+        register = Some(url.to_string())
+    }
+    if tree.get("revocation_endpoint") is Some(v) {
+        let url = v.text()?
+        if !contacted(url, server_url, mut trouble) { return None }
+        revoke = Some(url.to_string())
+    }
+    let methods = tree.get("token_endpoint_auth_methods_supported")
+    Some(Issuer {
+        issuer: issuer.to_string(), authorize: authorize.to_string(), token: token.to_string(), move register, move revoke,
+        names_itself: is_yes(tree, "authorization_response_iss_parameter_supported"), takes_documents: is_yes(tree, "client_id_metadata_document_supported"),
+        methods: if methods is Some(_) { Some(texts(methods)) } else { None }, scopes: texts(tree.get("scopes_supported"))
+    })
+}
+
+fn is_json(answer: WebAnswer) -> bool
+    needs Alloc
+{
+    let kind = header_of(answer, "content-type").to_lower()
+    let plain = kind.split(";").next().or("").trim()
+    plain == "application/json" || plain.ends_with("+json")
+}
+
+fn header_of(answer: WebAnswer, name: str) -> String
+    needs Alloc
+{
+    for h in answer.headers { if h.name.eq_ignore_case(name) { return h.value.clone() } }
+    ""
+}
+
+fn look(url: str) -> Option<WebAnswer>
+    needs Alloc, Web
+    fails LoginFault
+{
+    let got = Web.send(WebRequest { method: "GET", url: url.to_string(), headers: [pair("accept", "application/json")] }) catch {
+        Stopped => fail Stopped
+        _ => return None
+    }
+    if got.status == 200 { Some(move got) } else { None }
+}
+
+fn no_discovery(trouble: Trouble) -> LoginFault
+    needs Alloc
+{
+    match trouble {
+        Insecure => Failed("its sign-in server uses plain HTTP, not HTTPS")
+        Internal => Failed("its sign-in server points at an internal address vouy won't contact")
+        NotJson(kind) => Failed(with_words("its sign-in metadata isn't JSON", kind))
+        Nothing => Failed("vouy couldn't find how to sign in to it")
+    }
+}
+
+pub fn with_words(what: str, said: str) -> String
+    needs Alloc
+{
+    fn is_end(b: u8) -> bool { is_space(b) || b == b'.' || b == 11 || b == 12 }
+    var text = said.trim()
+    while !text.is_empty() && is_end(text.bytes()[text.len - 1]) { text = text[..text.len - 1] }
+    var end = min(text.len, MOST_SAID)
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text = text[..end]
+    while !text.is_empty() && is_end(text.bytes()[text.len - 1]) { text = text[..text.len - 1] }
+    if text.is_empty() { what.to_string() } else { "{what} ({one_line(text, MOST_SAID)})" }
+}
+
+fn discover(server_url: str, challenge: Challenge) -> (Resource, Issuer)
+    needs Alloc, Web
+    fails LoginFault
+{
+    var trouble: Trouble = Nothing
+    for place in resource_places(server_url, challenge.resource_metadata) {
+        let answer = look(place)? else { continue }
+        if !is_json(answer) { trouble = NotJson(header_of(answer, "content-type")); continue }
+        let resource = read_resource(answer.body, server_url) else { continue }
+        for at in issuer_places(resource.issuer) {
+            if !contacted(at, server_url, mut trouble) { continue }
+            let said = look(at)? else { continue }
+            if !is_json(said) { trouble = NotJson(header_of(said, "content-type")); continue }
+            if read_issuer(said.body, resource.issuer, server_url, mut trouble) is Some(issuer) { return (move resource, move issuer) }
+        }
+        break
+    }
+    fail no_discovery(trouble)
+}
+
+fn offer_of(spec: ServerSpec, test_origin: str) -> Offer
+    needs Alloc
+{
+    let own = spec.sign_in
+    let is_slack_url = spec.url == "https://mcp.slack.com" || spec.url.starts_with("https://mcp.slack.com/")
+    let fixed_id = if own.client_id is None && is_slack_url { Some(SLACK_CLIENT.to_string()) } else { own.client_id.clone() }
+    let is_test = test_origin.starts_with("http://127.0.0.1:") && spec.url == "{test_origin}/mcp"
+    let is_slack = fixed_id is Some(id) && id == SLACK_CLIENT && (is_slack_url || is_test)
+    let origin = if parts_of(spec.url) is Some(p) { p.origin.to_string() } else { "" }
+    Offer {
+        fixed_id: fixed_id.clone(), secret: own.client_secret.clone(), document: own.client_metadata_url.clone().or(CLIENT_METADATA_URL.to_string()),
+        scopes: if own.scopes is None && is_slack { Some(SLACK_SCOPES.to_string()) } else { own.scopes.clone() },
+        resource: if own.resource is None && is_slack { Some("{origin}/") } else { own.resource.clone() },
+        port: if own.callback_port is None && is_slack { Some(SLACK_PORT) } else { own.callback_port }, is_slack
+    }
+}
+
+fn choose_method(named: Option<str>, has_secret: bool, methods: Option<Vec<String>>) -> String
+    needs Alloc
+{
+    if named is Some(m) { return m.to_string() }
+    if !has_secret { return "none" }
+    let all = methods.clone() else { return "client_secret_basic" }
+    for m in ["client_secret_basic", "client_secret_post"] { if all.iter().any(|a| a == m) { return m.to_string() } }
+    "client_secret_basic"
+}
+
+fn register(offer: Offer, issuer: Issuer, redirect: str) -> Client
+    needs Alloc, Web
+    fails LoginFault
+{
+    let why: LoginFault = Failed("it didn't register vouy as a client; set oauth.client_id for it in mcp.json")
+    if offer.fixed_id is Some(id) { return Client { id: id.clone(), secret: offer.secret.clone(), method: choose_method(None, offer.secret is Some(_), issuer.methods) } }
+    if issuer.takes_documents { return Client { id: offer.document.clone(), method: "none" } }
+    let place = issuer.register.clone() else { fail why }
+    let body: String = "\{\"client_name\":\"vouy\",\"redirect_uris\":[{quoted(redirect)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\",\"application_type\":\"native\"\}"
+    let answer = Web.send(WebRequest { method: "POST", url: place.clone(), headers: [pair("content-type", "application/json"), pair("accept", "application/json")], move body }) catch {
+        Stopped => fail Stopped
+        _ => fail why
+    }
+    if answer.status != 200 && answer.status != 201 { fail why }
+    let tree = read_tree(answer.body) else { fail why }
+    let id = tree.text_at("client_id") else { fail why }
+    let secret = tree.text_at("client_secret").map(|s| s.to_string())
+    let named = tree.text_at("token_endpoint_auth_method")
+    if named is Some(m) { if !["none", "client_secret_basic", "client_secret_post"].contains(m) { fail why } }
+    let method = choose_method(named, secret is Some(_), issuer.methods)
+    Client { id: id.to_string(), move secret, move method }
+}
+
+fn add_scopes(mut all: Vec<String>, list: str)
+    needs Alloc
+{
+    for one in list.split(" ") { if !one.is_empty() && !all.iter().any(|a| a == one) { all.push(one.to_string()) } }
+}
+
+fn returned(target: str, state: str) -> Landing
+    needs Alloc
+{
+    let (path, query) = target.split_once("?") else { return Unrelated }
+    if path != "/callback" { return Unrelated }
+    let given = query_field(query, "state") else { return Unrelated }
+    let text = unescaped(given) else { return Unrelated }
+    if text != state { return Unrelated }
+    Code(query.to_string())
+}
+
+fn only_field(query: str, name: str) -> Option<Option<String>>
+    needs Alloc
+{
+    var out: Option<String> = None
+    for part in query.split("&") {
+        let (key, value) = part.split_once("=") else { continue }
+        if unescaped(key)? != name { continue }
+        if out is Some(_) { return None }
+        out = Some(unescaped(value)?)
+    }
+    Some(move out)
+}
+
+pub fn read_return(query: str, state: str, issuer: str, names_itself: bool) -> String
+    needs Alloc
+    fails LoginFault
+{
+    let mismatch: LoginFault = Failed("the answer that came back wasn't for this sign-in")
+    let code = only_field(query, "code") else { fail mismatch }
+    let given = only_field(query, "state") else { fail mismatch }
+    let iss = only_field(query, "iss") else { fail mismatch }
+    let error = only_field(query, "error") else { fail mismatch }
+    let said = only_field(query, "error_description") else { fail mismatch }
+    if given is None || !given.iter().any(|g| g == state) { fail mismatch }
+    match iss {
+        Some(text) => { if text != issuer { fail mismatch } }
+        None => { if names_itself { fail mismatch } }
+    }
+    if error is None { if code is Some(c) { return c.clone() } }
+    let words = said.clone().or("")
+    let shown = if words.trim().trim_matches(|c| c == '.').is_empty() { error.clone().or("") } else { move words }
+    fail Failed(with_words("the sign-in page returned an error", shown))
+}
+
+fn wait_for_return(hub: Hub, listener: Listener, state: str) -> String
+    needs Alloc, Net, Io
+    fails LoginFault
+{
+    let slot = Ref.new(Parcel {})
+    let done = try serve_callback(
+        listener, "", |target| returned(target, state),
+        |query| {
+            slot.set(hub.pack(query))
+            if query_field(query, "error") is Some(_) { fail AuthError.Denied }
+        }
+    )
+    let text = slot.get().open()
+    if done is Err(why) { if why == Stopped { fail Stopped } }
+    if text.is_empty() { fail Failed("the browser couldn't come back to vouy") }
+    text
+}
+
+fn wait_for_paste(state: str) -> String
+    needs Alloc, Fs, Io
+    fails LoginFault
+{
+    if try Fs.standard(Input) is Ok(input) {
+        defer Fs.close(move input)
+        while (try read_line_from(input, MOST_PASTED)) is Ok(Some(line)) {
+            let (_, query) = line.trim().split_once("?") else { continue }
+            let plain = query.split("#").next().or("")
+            return plain.to_string()
+        }
+    }
+    loop { Io.sleep(seconds(3600)) catch { _ => fail Stopped } }
+}
+
+fn check(spec: ServerSpec, access: str, version: str) -> SignedIn
+    needs Alloc, Web
+    fails LoginFault
+{
+    let body = request(1, "server/discover", [], true, version, false)
+    let headers: Vec<Pair> = [
+        pair("content-type", "application/json"), pair("accept", "application/json, text/event-stream"), pair("mcp-protocol-version", MODERN),
+        pair("mcp-method", "server/discover"), pair("authorization", "Bearer {access}")
+    ]
+    let answer = Web.send(WebRequest { method: "POST", url: spec.url.clone(), move headers, move body }) catch {
+        Stopped => fail Stopped
+        _ => return SignedIn { unchecked: true }
+    }
+    if answer.status == 401 {
+        let challenge = read_challenge(header_of(answer, "www-authenticate")).or(Challenge {})
+        fail Failed(refusal_words(spec.name, "new", LoginWhy { code: challenge.code.clone().or(""), said: challenge.description.clone().or("") }))
+    }
+    SignedIn { unchecked: answer.status >= 500 || answer.status == 429 }
+}
+
+pub fn page_address(issuer: str, client: str, redirect: str, scope: str, state: str, challenge: str, resource: str) -> String
+    needs Alloc
+{
+    var out: String = "{issuer}{if issuer.contains("?") { "&" } else { "?" }}"
+    put_field(mut out, "response_type", "code")
+    put_field(mut out, "client_id", client)
+    put_field(mut out, "redirect_uri", redirect)
+    if !scope.is_empty() { put_field(mut out, "scope", scope) }
+    put_field(mut out, "state", state)
+    put_field(mut out, "code_challenge", challenge)
+    put_field(mut out, "code_challenge_method", "S256")
+    put_field(mut out, "resource", resource)
+    out
+}
+
+fn token_trouble(why: Refusal) -> LoginFault
+    needs Alloc
+{
+    let what = "it didn't accept the sign-in"
+    match why {
+        Stopped => Stopped
+        Failed(text) => Failed(with_words(what, text))
+        Refused { status, code, why } => {
+            let said: String = if code.is_empty() { "its token endpoint answered HTTP {status}" } else if why.is_empty() { code.clone() } else { "{code}: {why}" }
+            Failed(with_words(what, said))
+        }
+    }
+}
+
+pub fn sign_in(spec: ServerSpec, home: str, version: str, opens: bool, show: fn(str)) -> SignedIn
+    needs Alloc, Fs, Env, Io, Net, Proc, Clock, Rand, Out
+    fails LoginFault
+{
+    let key = key_of(spec.name, spec.url, spec.source, spec.workspace)
+    let before = find(home, key) catch { _ => fail Unreadable }
+    let offer = offer_of(spec, Env.get("VOUY_TEST_SLACK_ORIGIN").or(""))
+    let listener = open_listener([offer.port.or(0)]) catch { _ => fail (if offer.port is Some(p) { PortInUse(p) } else { Failed("vouy couldn't listen for the browser") }) }
+    defer Net.unlisten(move listener)
+    let port = port_of(listener) catch { _ => fail Failed("vouy couldn't listen for the browser") }
+    let redirect: String = "http://{if offer.is_slack { "localhost" } else { "127.0.0.1" }}:{port}/callback"
+    provide Web = RealWeb {}
+    var challenge = Challenge {}
+    let probe = try Web.send(WebRequest { method: "POST", url: spec.url.clone(), headers: [pair("content-type", "application/json"), pair("accept", "application/json, text/event-stream")], body: PROBE.to_string() })
+    match probe {
+        Ok(answer) => if answer.status == 401 || answer.status == 403 { challenge = read_challenge(header_of(answer, "www-authenticate")).or(Challenge {}) }
+        Err(Stopped) => fail Stopped
+        _ => {}
+    }
+    let (resource, issuer) = discover(spec.url, challenge)?
+    var wanted: Vec<String> = []
+    if before is Some(old) {
+        for s in old.scope { add_scopes(mut wanted, s) }
+        for s in old.step_up { add_scopes(mut wanted, s) }
+    }
+    if challenge.scope is Some(list) {
+        if offer.scopes is Some(own) { add_scopes(mut wanted, own) }
+        add_scopes(mut wanted, list)
+    }
+    if wanted.is_empty() {
+        if offer.scopes is Some(own) { add_scopes(mut wanted, own) } else { for s in resource.scopes { add_scopes(mut wanted, s) } }
+    }
+    let granted = wanted.clone()
+    if issuer.scopes.iter().any(|s| s == "offline_access") { add_scopes(mut wanted, "offline_access") }
+    let client = register(offer, issuer, redirect)?
+    let proof = new_proofkey()
+    let state = random_text(32)
+    let own = resource.resource.clone()
+    let target = if offer.resource is Some(r) && without_end_slashes(r) == without_end_slashes(own) { r.clone() } else { own }
+    let page = page_address(issuer.authorize, client.id, redirect, wanted.join(" "), state, proof.challenge, target)
+    show(page)
+    if opens { show_page(page) }
+    let hub = new_hub()
+    let came = Io.within(seconds(LOGIN_SECONDS)) || {
+        if opens { wait_for_return(hub, listener, state)? } else { Io.race(|| wait_for_return(hub, listener, state)?, || wait_for_paste(state)?)? }
+    } catch {
+        Cancelled.Cancelled => fail Stopped
+        LoginFault.Failed(text) => fail Failed(move text)
+        _ => fail Stopped
+    }
+    let query = came else { fail Failed("the browser didn't come back within 5 minutes") }
+    let code = read_return(query, state, issuer.issuer, issuer.names_itself)?
+    let tokens = ask_for_tokens(token_request(issuer.token, client, [
+        pair("grant_type", "authorization_code"), pair("code", code), pair("redirect_uri", redirect), pair("code_verifier", proof.verifier), pair("resource", target)
+    ])) catch { e => fail token_trouble(e) }
+    provide Web = RealWeb { seconds: CHECK_SECONDS }
+    let checked = check(spec, tokens.access, version)?
+    var fresh = Credential { token_endpoint: issuer.token.clone(), revocation_endpoint: issuer.revoke.clone(), resource: move target, client: client.clone() }
+    put_tokens(mut fresh, tokens, now_ms())
+    fresh.scope = move granted
+    save(home, key, fresh) catch {
+        Stopped => fail Stopped
+        NotSaved(why) => fail NotSaved(move why)
+        Unreadable => fail Unreadable
+    }
+    checked
+}
+
+pub enum SignedOut { WasNot, Confirmed, NotRevoked, Unconfirmed }
+
+pub fn sign_out(spec: ServerSpec, home: str) -> SignedOut
+    needs Alloc, Fs, Io, Net, Clock
+    fails CredentialFault
+{
+    let key = key_of(spec.name, spec.url, spec.source, spec.workspace)
+    let old = find(home, key)?
+    let was = forget(home, key)?
+    let login = old else { return if was { NotRevoked } else { WasNot } }
+    if login.revocation_endpoint is None { return NotRevoked }
+    provide Web = RealWeb { seconds: 2 }
+    if revoke(login) { Confirmed } else { Unconfirmed }
+}
+
+test "a challenge says where the metadata is" {
+    let c = read_challenge("Basic realm=\"x\", Bearer resource_metadata=\"https://a.example/m\", scope=\"a b\", error=\"invalid_token\", error_description=\"say \\\"no\\\"\"")?
+    expect c.resource_metadata == Some("https://a.example/m") && c.scope == Some("a b") && c.code == Some("invalid_token") && c.description == Some("say \"no\"")
+    expect read_challenge("Basic abc==") is None
+    expect read_challenge("Bearer")? == Challenge {}
+}
+
+test "metadata places come in order" {
+    let all = resource_places("https://a.example/mcp/", Some("/m"))
+    expect all.join(" ") == "https://a.example/m https://a.example/.well-known/oauth-protected-resource/mcp https://a.example/.well-known/oauth-protected-resource"
+    expect resource_places("https://a.example/", Some("https://b.example/m")).len == 1
+    expect issuer_places("https://a.example/t1").join(" ") == "https://a.example/.well-known/oauth-authorization-server/t1 https://a.example/.well-known/openid-configuration/t1 https://a.example/t1/.well-known/openid-configuration"
+    expect issuer_places("https://a.example").len == 2
+}
+
+test "server metadata is checked" {
+    fn doc(token: str, method: str) -> String
+        needs Alloc
+    {
+        "\{\"issuer\":\"https://a.example\",\"authorization_endpoint\":\"https://a.example/o\",\"token_endpoint\":{quoted(token)},\"code_challenge_methods_supported\":[{quoted(method)}]\}"
+    }
+    var trouble: Trouble = Nothing
+    expect read_issuer(doc("https://a.example/t", "S256"), "https://a.example", "https://m.example/mcp", mut trouble) is Some(_)
+    expect read_issuer(doc("https://a.example/t", "plain"), "https://a.example", "https://m.example/mcp", mut trouble) is None
+    expect read_issuer(doc("https://a.example/t", "S256"), "https://a.example/", "https://m.example/mcp", mut trouble) is None
+    expect trouble is Nothing
+    expect read_issuer(doc("http://a.example/t", "S256"), "https://a.example", "https://m.example/mcp", mut trouble) is None
+    expect trouble is Insecure
+    expect read_issuer(doc("https://10.0.0.1/t", "S256"), "https://a.example", "https://m.example/mcp", mut trouble) is None
+    expect trouble is Internal
+}
+
+test "only this sign-in's answer counts" {
+    let iss = "https://a.example"
+    expect read_return("code=c&state=s&iss=https%3A%2F%2Fa.example", "s", iss, true)? == "c"
+    expect (try read_return("code=c&state=s", "s", iss, true)) is Err(_)
+    expect read_return("code=c&state=s", "s", iss, false)? == "c"
+    let wrong: Result<String, LoginFault> = Err(Failed("the answer that came back wasn't for this sign-in"))
+    expect (try read_return("code=c&state=x", "s", iss, false)) == wrong
+    expect (try read_return("code=c&code=d&state=s", "s", iss, false)) == wrong
+    expect (try read_return("error=access_denied&state=s&iss=https://b.example", "s", iss, false)) == wrong
+    expect (try read_return("error=access_denied&error_description=No+thanks.&state=s", "s", iss, false)) == Err(Failed("the sign-in page returned an error (No thanks)"))
+    expect returned("/callback?code=a&state=s", "s") is Code(_)
+    expect returned("/callback?code=a&state=t", "s") is Unrelated
+    expect returned("/favicon.ico", "s") is Unrelated
+}

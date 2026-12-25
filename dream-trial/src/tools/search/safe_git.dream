@@ -1,0 +1,246 @@
+use std.time.Duration
+use std.os.{FileKind, IoError}
+use std.process.{Ending, Environment, Group, Stream}
+use std.time.seconds
+use tools.search.git_config.{filter_drivers, load_repository_every_include, places_from_environment}
+use tools.search.repository.{Layout, discover}
+
+const PLACES: [str] = ["/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git", "/opt/local/bin/git", "/run/current-system/sw/bin/git"]
+const INHERITED: [str] = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"]
+const MOST_PROBE: usize = 4096
+const MOST_CONFIG: usize = 1024 * 1024
+const LEAST_MAJOR: u32 = 2
+const LEAST_MINOR: u32 = 25
+
+pub struct ReadyGit {
+    pub program: String
+    pub folder: String
+    pub git_dir: Option<String>
+    options: Vec<String>
+}
+
+pub enum GitRefusal {
+    Missing
+    TooOld
+    Late
+    Stopped
+    Unsafe
+}
+
+pub enum GitFailure {
+    Late
+    Stopped
+    TooLarge
+    BadExit
+    NotStarted(str)
+}
+
+fn set_environment() -> Vec<(String, String)>
+    needs Alloc, Env
+{
+    var all: Vec<(String, String)> = []
+    for (name, value) in [
+        ("PATH", "/usr/bin:/bin"), ("LC_ALL", "C"), ("LANG", "C"), ("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_PAGER", "cat"), ("PAGER", "cat"), ("GIT_LITERAL_PATHSPECS", "1"), ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_ALLOW_PROTOCOL", "none")
+    ] { all.push((name.to_string(), value.to_string())) }
+    for name in INHERITED {
+        if Env.get(name) is Some(value) { all.push((name.to_string(), value.to_string())) }
+    }
+    all
+}
+
+fn read_all(command: [str], folder: str, most: usize) -> Vec<u8>
+    needs Alloc, Fs, Io, Proc, Env
+    fails GitFailure
+{
+    let owned = set_environment()
+    var variables: Vec<(str, str)> = []
+    for (name, value) in owned { variables.push((name.as_str(), value.as_str())) }
+    let child = Proc.start(command, input: Nothing, out: Piped, err: Nothing, folder: folder, environment: Only(variables), group: Own) catch {
+        _ => fail NotStarted("spawn_failed")
+    }
+    var out: Vec<u8> = []
+    var failure: Option<GitFailure> = None
+    loop {
+        let count = Fs.read_more(child.out(), mut out, 65536) catch {
+            _ => {
+                failure = Some(NotStarted("read_failed"))
+                break
+            }
+        }
+        if count == 0 { break }
+        if out.len > most {
+            failure = Some(TooLarge)
+            break
+        }
+    }
+    if failure is Some(_) {
+        Proc.stop(move child, seconds(1))
+        fail failure.or(BadExit)
+    }
+    let ending = Proc.wait(move child) catch { _ => fail NotStarted("read_failed") }
+    match ending {
+        Code(code) => if code != 0 { fail BadExit }
+        Signal(_) => fail NotStarted("terminated")
+    }
+    out
+}
+
+pub fn run_git(command: [str], folder: str, limit: Duration, most: usize) -> Vec<u8>
+    needs Alloc, Fs, Io, Proc, Env
+    fails GitFailure, Cancelled
+{
+    let done = Io.within(limit, || read_all(command, folder, most)?) catch {
+        Cancelled => fail Stopped
+        e => fail e
+    }
+    done else { fail Late }
+}
+
+fn program() -> Option<str>
+    needs Fs, Alloc
+{
+    for place in PLACES {
+        if try Fs.info(place) is Ok(info) && info.kind == FileKind.Regular { return Some(place) }
+    }
+    None
+}
+
+fn number_at_start(text: str) -> Option<u32> {
+    var end = 0
+    while end < text.len && text.bytes()[end] >= b'0' && text.bytes()[end] <= b'9' { end += 1 }
+    text[..end].to_u32()
+}
+
+fn is_new_enough(version: str) -> Option<bool>
+    needs Alloc
+{
+    let rest = version.strip_prefix("git version ")?
+    let parts: Vec<str> = rest.split(".").collect()
+    let major = number_at_start(parts.at(0)?)?
+    let minor = number_at_start(parts.at(1)?)?
+    Some(major > LEAST_MAJOR || major == LEAST_MAJOR && minor >= LEAST_MINOR)
+}
+
+pub fn hook_names(listing: [u8]) -> Option<Vec<String>>
+    needs Alloc
+{
+    var names: Vec<String> = []
+    for key in listing.split(0) {
+        if !key.starts_with(b"hook.") || !key.ends_with(b".command") { continue }
+        let name = if key.len < 13 { "" } else { str.from_utf8(key[5..key.len - 8])? }
+        if name.contains("=") { return None }
+        if !names.iter().any(|n| n == name) { names.push(name.to_string()) }
+    }
+    Some(move names)
+}
+
+fn refusal_of(failure: GitFailure, other: GitRefusal) -> GitRefusal {
+    match failure {
+        Late => Late
+        Stopped => Stopped
+        _ => other
+    }
+}
+
+pub fn prepare(folder: str, home: str, limit: Duration) -> ReadyGit
+    needs Alloc, Fs, Io, Proc, Env
+    fails GitRefusal
+{
+    var layout: Option<Layout> = None
+    match discover(folder) {
+        Repository(found) => layout = Some(found.clone())
+        Nowhere => layout = None
+        BadPointer => fail Unsafe
+    }
+    let git_dir = match layout {
+        Some(found) => Some(found.git_dir.clone())
+        None => None
+    }
+    let loaded = load_repository_every_include(places_from_environment(home, layout))
+    if loaded.unavailable.len > 0 { fail Unsafe }
+    let program = program() else { fail Missing }
+    var options: Vec<String> = []
+    for word in ["--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"] {
+        options.push(word.to_string())
+    }
+    for name in filter_drivers(loaded) {
+        if name == "" || name.contains("=") || name.contains("\0") { fail Unsafe }
+        for action in ["clean", "smudge", "process"] {
+            options.push("-c")
+            options.push("filter.{name}.{action}=")
+        }
+    }
+    let version = run_git([program, "--version"], "/", limit, MOST_PROBE) catch {
+        Cancelled => fail Stopped
+        e => fail refusal_of(e, Unsafe)
+    }
+    let new_enough = is_new_enough(str.from_utf8(version).or("")) else { fail Unsafe }
+    if !new_enough { fail TooOld }
+    var ready = ReadyGit { program: program.to_string(), folder: folder.to_string(), git_dir: move git_dir, move options }
+    ready.check_repository(limit)?
+    let listing = run_git([program, "--no-pager", "config", "-z", "--name-only", "--list"], folder, limit, MOST_CONFIG) catch {
+        Cancelled => fail Stopped
+        e => fail refusal_of(e, Unsafe)
+    }
+    let hooks = hook_names(listing) else { fail Unsafe }
+    for name in hooks {
+        ready.options.push("-c")
+        ready.options.push("hook.{name}.enabled=false")
+    }
+    ready
+}
+
+impl ReadyGit {
+    fn check_repository(self, limit: Duration)
+        needs Alloc, Fs, Io, Proc, Env
+        fails GitRefusal
+    {
+        let answer = self.read(["rev-parse", "--absolute-git-dir"], limit, MOST_PROBE) catch {
+            Late => fail GitRefusal.Late
+            Stopped => fail GitRefusal.Stopped
+            _ => {
+                if self.git_dir is None { return }
+                fail Unsafe
+            }
+        }
+        let expected = self.git_dir.clone() else { fail Unsafe }
+        let reported = str.from_utf8(answer).or("").trim_matches(|c| c == '\r' || c == '\n')
+        let wanted = Fs.real_path(expected) catch { _ => fail Unsafe }
+        let real = Fs.real_path(reported) catch { _ => fail Unsafe }
+        if wanted != real { fail Unsafe }
+    }
+
+    pub fn read(self, words: [str], limit: Duration, most: usize) -> Vec<u8>
+        needs Alloc, Fs, Io, Proc, Env
+        fails GitFailure, Cancelled
+    {
+        var command: Vec<str> = [self.program.as_str()]
+        for word in self.options { command.push(word.as_str()) }
+        for word in words { command.push(word) }
+        run_git(command, self.folder, limit, most)?
+    }
+}
+
+test "versions are checked" {
+    expect is_new_enough("git version 2.43.0\n") == Some(true)
+    expect is_new_enough("git version 2.25.windows") == Some(true)
+    expect is_new_enough("git version 2.24.9") == Some(false)
+    expect is_new_enough("git version 3.0") == Some(true)
+    expect is_new_enough("git version 1.99") == Some(false)
+    expect is_new_enough("something") is None
+}
+
+test "hooks set in the config are named" {
+    expect hook_names(b"core.bare\0hook.lint.command\0hook.lint.event\0hook.a.b.command\0hook.lint.command\0") is Some(names) && names == ["lint", "a.b"]
+    expect hook_names(b"hook.a=b.command\0") is None
+    expect hook_names(b"") is Some(none) && none.len == 0
+}
+
+test "a slow or loud program is stopped" {
+    expect try run_git(["/bin/sleep", "30"], "/", seconds(0), 10) is Err(Late)
+    expect try run_git(["/bin/sh", "-c", "yes"], "/", seconds(20), 100) is Err(TooLarge)
+    expect try run_git(["/bin/sh", "-c", "exit 3"], "/", seconds(20), 100) is Err(BadExit)
+    expect try run_git(["/nowhere/git"], "/", seconds(20), 100) is Err(NotStarted(_))
+}

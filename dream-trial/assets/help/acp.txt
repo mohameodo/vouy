@@ -1,0 +1,21 @@
+vouy acp
+
+Start an ACP server over stdio
+
+Usage:
+  vouy acp [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--log-file <path>]
+
+Options:
+  --permission-mode <mode>  Set the permission mode for sessions this server starts: ask, auto, or full-access
+  --ask                     Ask before each action that needs permission
+  --auto                    Automatically review unresolved permission requests
+  --full-access             Disable vouy permission checks
+  --yolo                    Alias for --full-access
+  --provider <name>         Override the model provider for sessions this server starts (gateway, google, codex, grok, or a configured name)
+  --model <id>              Override the model for sessions this server starts
+  --effort <level>          Override the reasoning effort for sessions this server starts
+  --fast                    Enable Fast mode for sessions this server starts when the model supports it
+  --no-fast                 Disable Fast mode for sessions this server starts
+  --ultrafast               Request Ultrafast mode for sessions this server starts when the model supports it
+  --no-ultrafast            Disable Ultrafast mode for sessions this server starts
+  --log-file <path>         Write ACP logs to a file

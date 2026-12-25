@@ -1,0 +1,111 @@
+use std.os.{FileKind, Info, IoError}
+
+pub enum Read {
+    Content(Vec<u8>)
+    Missing
+    Unavailable(str)
+}
+
+pub enum Refusal {
+    Failed(IoError)
+    TooLarge
+    NotRegular
+}
+
+pub fn read_bounded(path: str, most: usize, follow: bool) -> Read
+    needs Alloc, Fs
+{
+    if !path.starts_with("/") { return Read.Unavailable("relative_path") }
+    let bytes = read_regular(path, most, follow) catch {
+        Failed(IoError.NotFound) | Failed(IoError.NotADirectory) => return Read.Missing
+        TooLarge => return Read.Unavailable("too_large")
+        _ => return Read.Unavailable("unreadable")
+    }
+    Read.Content(move bytes)
+}
+
+pub fn read_regular(path: str, most: usize, follow: bool) -> Vec<u8>
+    needs Alloc, Fs
+    fails Refusal
+{
+    let before = look(path, follow) catch { e => fail Failed(e) }
+    if before.kind != FileKind.Regular { fail NotRegular }
+    if before.size > most as u64 { fail TooLarge }
+    let file = Fs.open(path) catch { e => fail Failed(e) }
+    defer Fs.close(move file)
+    let opened = Fs.info_of(file) catch { e => fail Failed(e) }
+    if opened.kind != FileKind.Regular || !opened.is_same_file(before) { fail NotRegular }
+    var bytes: Vec<u8> = Vec.with_capacity(before.size as usize + 1)
+    loop {
+        let count = Fs.read_more(file, mut bytes, 65536) catch { e => fail Failed(e) }
+        if count == 0 { break }
+        if bytes.len > most { fail TooLarge }
+    }
+    bytes
+}
+
+fn look(path: str, follow: bool) -> Info
+    needs Fs
+    fails IoError
+{
+    if follow { Fs.info(path)? } else { Fs.link_info(path)? }
+}
+
+pub fn is_folder(path: str) -> bool
+    needs Fs
+{
+    let info = Fs.info(path) catch { _ => return false }
+    info.kind == FileKind.Directory
+}
+
+pub fn joined(folder: str, name: str) -> String
+    needs Alloc
+{
+    if folder == "" { return name.to_string() }
+    if folder.ends_with("/") { "{folder}{name}" } else { "{folder}/{name}" }
+}
+
+pub fn parent_of(path: str) -> Option<str> {
+    if path == "/" || path == "" { return None }
+    let slash = path.rfind("/") else { return None }
+    if slash == 0 { Some("/") } else { Some(path[..slash]) }
+}
+
+pub fn resolved(base: str, path: str) -> String
+    needs Alloc
+{
+    let whole: String = if path.starts_with("/") { path.to_string() } else { "{base}/{path}" }
+    var parts: Vec<str> = []
+    for part in whole.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            parts.pop()
+            continue
+        }
+        parts.push(part)
+    }
+    "/{parts.join("/")}"
+}
+
+test "a bounded read tells missing, too large and not regular apart" {
+    Fs.with_temporary_dir(|folder| {
+        let small = joined(folder, "small")
+        Fs.write_text(small, "abc")?
+        Fs.create_link(joined(folder, "link"), small)?
+        expect read_bounded(small, 3, false) is Content(bytes) && bytes.as_slice() == "abc".bytes()
+        expect read_bounded(joined(folder, "absent"), 9, false) is Missing
+        expect read_bounded(joined(small, "below"), 9, false) is Missing
+        expect read_bounded(small, 2, false) is Unavailable("too_large")
+        expect read_bounded(folder, 9, false) is Unavailable(_)
+        expect read_bounded(joined(folder, "link"), 9, false) is Unavailable(_)
+        expect read_bounded(joined(folder, "link"), 9, true) is Content(_)
+        expect read_bounded("relative", 9, true) is Unavailable(_)
+    })?
+}
+
+test "paths are resolved by their text" {
+    expect resolved("/a/b", "../c/./d") == "/a/c/d"
+    expect resolved("/a", "/x//y/") == "/x/y"
+    expect resolved("/", "..") == "/"
+    expect parent_of("/a") == Some("/") && parent_of("/a/b") == Some("/a") && parent_of("/") is None
+}

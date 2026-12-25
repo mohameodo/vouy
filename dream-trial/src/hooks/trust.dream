@@ -1,0 +1,501 @@
+use std.os.File
+use hooks.config.{Hook, Layer, hex}
+use hooks.strict.read_strict_bytes
+use json.tree.Tree
+use std.checksum.Sha256
+use std.json.Writer
+use std.os.{FileKind, IoError}
+use std.path.{file_name, join, parent}
+use std.time.millis
+
+const FILE_BYTES: u64 = 1048576
+const MAX_ENTRIES: usize = 4096
+pub const OTHERS_CAN_WRITE: u32 = 0o022
+const LOCK_WAIT_MS: i64 = 3000
+const LOCK_RETRY_MS: i64 = 10
+const TEMP_ATTEMPTS: usize = 32
+
+@derive(Clone, Debug, Eq)
+pub enum FileState { Runs, WaitsForTrust, Changed }
+
+@derive(Clone, Debug, Eq)
+pub struct Origin {
+    pub path: String
+    pub workspace: Option<String> = None
+}
+
+@derive(Clone, Debug, Eq)
+struct Approval {
+    origin: Origin
+    sha: String
+}
+
+@derive(Clone, Debug, Eq)
+struct Disabled {
+    workspace: String
+    id: String
+}
+
+@derive(Clone, Debug, Eq)
+struct Legacy {
+    digest: String
+    label: String
+    identity: Option<String>
+    by_agent: bool
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Store {
+    folders: Vec<String> = []
+    approved: Vec<Approval> = []
+    disabled: Vec<Disabled> = []
+    legacy: Vec<Legacy> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub enum StoreTrouble { Unsafe, NotRegular, Invalid, Unreadable }
+
+@derive(Clone, Debug, Eq)
+pub enum ChangeTrouble { TrustRefused, TrustFileBusy, HooksChanged, TrustFileNotSaved, Cancelled }
+
+pub fn trust_path(root: str) -> String
+    needs Alloc
+{
+    join(root, "hooks-trust.json")
+}
+
+pub fn is_of_repository(layer: Layer) -> bool {
+    layer == Project || layer == ClaudeProject
+}
+
+impl Store {
+    pub fn trusts(self, folder: str) -> bool {
+        self.folders.iter().any(|f| f == folder)
+    }
+
+    pub fn trust_folder(mut self, folder: str) -> bool
+        needs Alloc
+    {
+        if self.trusts(folder) { return false }
+        self.folders.push(folder.to_string())
+        true
+    }
+
+    pub fn untrust_folder(mut self, folder: str, repository_files: [String]) -> bool
+        needs Alloc
+    {
+        let before = self.folders.len + self.approved.len
+        self.folders.retain(|f| f != folder)
+        self.approved.retain(|a| a.origin.workspace is Some(_) || !repository_files.iter().any(|p| p == a.origin.path))
+        self.folders.len + self.approved.len != before
+    }
+
+    fn approval(self, origin: Origin) -> Option<usize> {
+        self.approved.iter().position(|a| a.origin == origin)
+    }
+
+    pub fn approve(mut self, origin: Origin, sha: str) -> bool
+        needs Alloc
+    {
+        if self.approval(origin) is Some(at) {
+            if self.approved[at].sha == sha { return false }
+            self.approved[at].sha = sha.to_string()
+            return true
+        }
+        self.approved.push(Approval { origin: origin.clone(), sha: sha.to_string() })
+        true
+    }
+
+    pub fn is_disabled(self, workspace: str, id: str) -> bool {
+        self.disabled.iter().any(|d| d.workspace == workspace && d.id == id)
+    }
+
+    pub fn set_disabled(mut self, workspace: str, id: str, on: bool)
+        needs Alloc
+    {
+        if !on {
+            self.disabled.retain(|d| d.workspace != workspace || d.id != id)
+        } else if !self.is_disabled(workspace, id) {
+            self.disabled.push(Disabled { workspace: workspace.to_string(), id: id.to_string() })
+        }
+    }
+
+    pub fn state_of(self, of_repository: bool, folder_trusted: bool, origin: Origin, sha: str) -> FileState {
+        if of_repository && !folder_trusted { return WaitsForTrust }
+        let at = self.approval(origin) else { return WaitsForTrust }
+        if self.approved[at].sha == sha { Runs } else { Changed }
+    }
+
+    pub fn rendered(self) -> String
+        needs Alloc
+    {
+        var out = Writer.new()
+        out.begin_object()
+        out.key("version")
+        out.raw("1")
+        out.key("trusted")
+        out.begin_list()
+        for l in self.legacy {
+            out.item()
+            out.begin_object()
+            out.key("digest")
+            out.string(l.digest)
+            out.key("label")
+            out.string(l.label)
+            if l.identity is Some(identity) {
+                out.key("identity")
+                out.string(identity)
+            }
+            if l.by_agent {
+                out.key("by")
+                out.string("agent")
+            }
+            out.end_object()
+        }
+        out.end_list()
+        out.key("folders")
+        out.begin_list()
+        for f in self.folders {
+            out.item()
+            out.string(f)
+        }
+        out.end_list()
+        out.key("approved")
+        out.begin_list()
+        for a in self.approved {
+            out.item()
+            out.begin_object()
+            out.key("path")
+            out.string(a.origin.path)
+            if a.origin.workspace is Some(workspace) {
+                out.key("workspace")
+                out.string(workspace)
+            }
+            out.key("hooks_sha256")
+            out.string(a.sha)
+            out.end_object()
+        }
+        out.end_list()
+        out.key("disabled")
+        out.begin_list()
+        for d in self.disabled {
+            out.item()
+            out.begin_object()
+            out.key("workspace")
+            out.string(d.workspace)
+            out.key("id")
+            out.string(d.id)
+            out.end_object()
+        }
+        out.end_list()
+        out.end_object()
+        out.finish()
+    }
+}
+
+pub fn hooks_sha(hooks: [Hook], layer: Layer) -> String
+    needs Alloc
+{
+    var all = Sha256.new()
+    for h in hooks {
+        if h.layer != layer { continue }
+        var left = h.id.len as u64
+        var size = [0u8; 8]
+        for i in 0..8 {
+            size[i] = (left & 0xff) as u8
+            left = left >> 8
+        }
+        all.add(size)
+        all.add(h.id.bytes())
+        all.add(h.hash)
+    }
+    hex(all.finish())
+}
+
+fn list_at(root: Tree, key: str) -> [Tree]
+    fails StoreTrouble
+{
+    let value = root.get(key) else { return [] }
+    if !value.is_list() || value.items().len > MAX_ENTRIES { fail Invalid }
+    value.items()
+}
+
+fn need_text(item: Tree, key: str) -> str
+    fails StoreTrouble
+{
+    item.text_at(key) else { fail Invalid }
+}
+
+fn need_hash(item: Tree, key: str) -> String
+    needs Alloc
+    fails StoreTrouble
+{
+    let text = need_text(item, key)?
+    if text.len != 64 || !text.bytes().iter().all(|b| (b as char).digit(16) is Some(_)) { fail Invalid }
+    text.to_lower()
+}
+
+pub fn parse_store(bytes: [u8]) -> Store
+    needs Alloc
+    fails StoreTrouble
+{
+    let root = read_strict_bytes(bytes) catch {
+        _ => fail Invalid
+    }
+    if !root.is_object() || root.whole_at("version") != Some(1) { fail Invalid }
+    var store = Store {}
+    for item in list_at(root, "trusted")? {
+        if !item.is_object() { fail Invalid }
+        let digest = need_hash(item, "digest")?
+        let label = need_text(item, "label")?.to_string()
+        var identity: Option<String> = None
+        if item.get("identity") is Some(value) { identity = Some((value.text() else { fail Invalid }).to_string()) }
+        var by_agent = false
+        if item.get("by") is Some(value) {
+            if value.text() != Some("agent") { fail Invalid }
+            by_agent = true
+        }
+        store.legacy.push(Legacy { move digest, move label, move identity, by_agent })
+    }
+    for item in list_at(root, "folders")? {
+        let folder = item.text() else { fail Invalid }
+        if folder.is_empty() { fail Invalid }
+        store.trust_folder(folder)
+    }
+    for item in list_at(root, "approved")? {
+        if !item.is_object() { fail Invalid }
+        let path = need_text(item, "path")?
+        if path.is_empty() { fail Invalid }
+        let sha = need_hash(item, "hooks_sha256")?
+        var workspace: Option<String> = None
+        if item.get("workspace") is Some(value) { workspace = Some((value.text() else { fail Invalid }).to_string()) }
+        store.approve(Origin { path: path.to_string(), move workspace }, sha)
+    }
+    for item in list_at(root, "disabled")? {
+        if !item.is_object() { fail Invalid }
+        store.set_disabled(need_text(item, "workspace")?, need_text(item, "id")?, true)
+    }
+    store
+}
+
+pub fn load_store(path: str) -> Store
+    needs Alloc, Fs
+    fails StoreTrouble
+{
+    let before = Fs.info(path) catch {
+        NotFound => return Store {}
+        _ => fail Unreadable
+    }
+    if before.kind != FileKind.Regular { fail NotRegular }
+    let file = Fs.open(path) catch {
+        NotFound => return Store {}
+        _ => fail Unreadable
+    }
+    defer Fs.close(move file)
+    let now = Fs.info_of(file) catch {
+        _ => fail Unreadable
+    }
+    if now.kind != FileKind.Regular || !now.is_same_file(before) { fail Unreadable }
+    if now.mode & OTHERS_CAN_WRITE != 0 { fail Unsafe }
+    if now.size > FILE_BYTES { fail Invalid }
+    let bytes = Fs.read_bytes(file) catch {
+        _ => fail Unreadable
+    }
+    parse_store(bytes)?
+}
+
+fn lock_file(path: str) -> File
+    needs Alloc, Fs, Io
+    fails ChangeTrouble
+{
+    if parent(path) is Some(folder) {
+        Fs.create_dirs(folder) catch {
+            Cancelled => fail Cancelled
+            _ => fail TrustFileNotSaved
+        }
+    }
+    let lock = "{path}.lock"
+    let begun = Io.now()
+    loop {
+        if try Fs.info(lock) is Ok(info) && info.kind != FileKind.Regular { fail TrustFileNotSaved }
+        let file = Fs.open_with(lock, Append, 0o600) catch {
+            Cancelled => fail Cancelled
+            _ => fail TrustFileNotSaved
+        }
+        match try Fs.try_lock(file) {
+            Ok(true) => return file
+            Ok(false) => Fs.close(move file)
+            Err(_) => {
+                Fs.close(move file)
+                fail TrustFileNotSaved
+            }
+        }
+        if Io.now() - begun >= millis(LOCK_WAIT_MS) { fail TrustFileBusy }
+        Io.sleep(millis(LOCK_RETRY_MS)) catch {
+            _ => fail Cancelled
+        }
+    }
+}
+
+fn save(path: str, store: Store)
+    needs Alloc, Fs, Rand
+    fails IoError
+{
+    var attempt = 0
+    loop {
+        let temporary = "{path}.tmp.{Rand.next():016x}"
+        let file = Fs.open_with(temporary, CreateNew, 0o600) catch {
+            AlreadyExists => {
+                attempt += 1
+                if attempt == TEMP_ATTEMPTS { fail AlreadyExists }
+                continue
+            }
+            e => fail e
+        }
+        let written = try write_out(file, store)
+        Fs.close(move file)
+        let done = match written {
+            Ok(_) => try Fs.rename(temporary, path)
+            Err(e) => Err(e)
+        }
+        if done is Err(e) {
+            let _ = try Fs.remove(temporary)
+            fail e
+        }
+        return
+    }
+}
+
+fn write_out(file: File, store: Store)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.write_all(file, store.rendered().bytes())?
+    Fs.sync(file)?
+}
+
+pub fn change_store<T>(path: str, change: once fn(mut Store) -> (bool, T) fails ChangeTrouble) -> T
+    needs Alloc, Fs, Io, Rand
+    fails ChangeTrouble
+{
+    let lock = lock_file(path)?
+    defer Fs.close(move lock)
+    var store = load_store(path) catch {
+        _ => fail TrustRefused
+    }
+    let (changed, result) = change(mut store)?
+    if changed {
+        save(path, store) catch {
+            Cancelled => fail Cancelled
+            _ => fail TrustFileNotSaved
+        }
+    }
+    result
+}
+
+@derive(Clone, Debug, Eq)
+pub enum FolderRefusal { FilesystemRoot, ParentOfHome, InsideProfile }
+
+impl FolderRefusal {
+    pub fn text(self) -> str {
+        match self {
+            FilesystemRoot => "vouy doesn't trust the filesystem root as a whole."
+            ParentOfHome => "vouy doesn't trust a folder that holds your home folder as a whole."
+            InsideProfile => "vouy doesn't trust a folder inside its profile as a whole."
+        }
+    }
+}
+
+fn without_slashes(path: str) -> str {
+    var end = path.len
+    while end > 1 && path.bytes()[end - 1] == b'/' { end -= 1 }
+    path[..end]
+}
+
+fn holds(root: str, inside: str) -> bool {
+    if root.is_empty() || inside.is_empty() { return false }
+    if root == "/" { return inside.starts_with("/") }
+    if root == inside { return true }
+    inside.starts_with(root) && inside.bytes().at(root.len) == Some(b'/')
+}
+
+pub fn folder_refusal(folder: str, home: str, profile: str) -> Option<FolderRefusal> {
+    let place = without_slashes(folder)
+    if place == "/" { return Some(FilesystemRoot) }
+    let home = without_slashes(home)
+    if place != home && holds(place, home) { return Some(ParentOfHome) }
+    if holds(without_slashes(profile), place) { return Some(InsideProfile) }
+    None
+}
+
+pub fn real_or_same(path: str) -> String
+    needs Alloc, Fs
+{
+    Fs.real_path(path) catch {
+        _ => path.to_string()
+    }
+}
+
+pub fn refusal_of(folder: str, home: str, root: str) -> Option<FolderRefusal>
+    needs Alloc, Fs
+{
+    let profile = Fs.real_path(root) catch {
+        _ => join(real_or_same(parent(root) else { "/" }), file_name(root) else { ".vouy" })
+    }
+    folder_refusal(folder, real_or_same(home), profile)
+}
+
+fn sha_of(digit: str) -> String
+    needs Alloc
+{
+    digit.repeat(64)
+}
+
+test "a file runs only when the folder and its hooks are trusted" {
+    var store = Store {}
+    let origin = Origin { path: "/w/.vouy/hooks.json" }
+    expect store.state_of(true, false, origin, sha_of("a")) == WaitsForTrust
+    expect store.trust_folder("/w") && !store.trust_folder("/w")
+    expect store.state_of(true, true, origin, sha_of("a")) == WaitsForTrust
+    expect store.approve(origin, sha_of("a")) && !store.approve(origin, sha_of("a"))
+    expect store.state_of(true, true, origin, sha_of("a")) == Runs
+    expect store.state_of(true, true, origin, sha_of("b")) == Changed
+    expect store.state_of(true, false, origin, sha_of("a")) == WaitsForTrust
+    expect store.untrust_folder("/w", ["/w/.vouy/hooks.json".to_string()]) && !store.trusts("/w")
+    expect store.state_of(true, true, origin, sha_of("a")) == WaitsForTrust
+}
+
+test "the trust file is read back as it was written" {
+    let text = "\{\"version\":1,\"trusted\":[\{\"digest\":\"{sha_of("1")}\",\"label\":\"l\",\"by\":\"agent\"\}],\"folders\":[\"/w\"],\"approved\":[\{\"path\":\"/h\",\"workspace\":\"/w\",\"hooks_sha256\":\"{sha_of("2")}\"\}],\"disabled\":[\{\"workspace\":\"/w\",\"id\":\"x\"\}]\}"
+    expect parse_store(text.bytes())?.rendered() == text
+    expect parse_store(b"{\"version\":1}")? == Store {}
+}
+
+test "a trust file with a wrong part is refused" {
+    for bad in ["[]", "\{\}", "\{\"version\":2\}", "\{\"version\":1,\"folders\":[\"\"]\}", "\{\"version\":1,\"folders\":3\}", "\{\"version\":1,\"approved\":[\{\"path\":\"/a\",\"hooks_sha256\":\"zz\"\}]\}"] {
+        expect try parse_store(bad.bytes()) is Err(Invalid)
+    }
+}
+
+test "folders that are never trusted as a whole" {
+    expect folder_refusal("//", "/home/a", "/home/a/.vouy") == Some(FilesystemRoot)
+    expect folder_refusal("/home", "/home/a", "/home/a/.vouy") == Some(ParentOfHome)
+    expect folder_refusal("/home/a", "/home/a", "/home/a/.vouy") is None
+    expect folder_refusal("/home/a/.vouy/x", "/home/a", "/home/a/.vouy") == Some(InsideProfile)
+    expect folder_refusal("/home/ab", "/home/a", "/home/a/.vouy") is None
+}
+
+test "the file on disk is locked, private and checked" {
+    Fs.with_temporary_dir(|root| {
+        let path = "{root}/deep/hooks-trust.json"
+        change_store(path, |mut s| (s.trust_folder("/w"), ())) catch { _ => expect false }
+        expect Fs.info(path)?.mode & 0o777 == 0o600
+        expect (try load_store(path)) is Ok(s) && s.trusts("/w")
+        expect Fs.list("{root}/deep")?.len == 2
+        Fs.set_mode(path, 0o666)?
+        expect try load_store(path) is Err(Unsafe)
+        expect try change_store(path, |mut s| (s.trust_folder("/x"), ())) is Err(TrustRefused)
+        expect try load_store(root) is Err(NotRegular)
+        expect try load_store("{root}/none") is Ok(_)
+    })?
+}

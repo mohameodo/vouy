@@ -1,0 +1,115 @@
+use json.tree.{Tree, read_tree}
+use permissions.strict.strict_tree
+
+const MOST_DEPTH: usize = 4
+
+@derive(Clone, Debug, Eq)
+pub enum Level {
+    Free
+    AskOnly
+    Review
+}
+
+@derive(Clone, Debug)
+pub struct Approval {
+    fallback: Level = Level.Review
+    actions: Vec<(String, Level)> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub enum ApprovalError { Unreadable }
+
+impl Display for ApprovalError {
+    fn fmt(self, mut out: Fmt) { out.write("approval must be an object that gives none, ask or review for each action") }
+}
+
+fn weight(level: Level) -> u8 {
+    match level {
+        Free => 0
+        AskOnly => 1
+        Review => 2
+    }
+}
+
+pub fn builtin_level(tool: str) -> Level {
+    match tool {
+        "read_file" | "glob_files" | "grep_files" | "file_outline" | "find_symbol" | "folder_tree" | "git_history" | "regex_search" | "json_query" | "diff_files" => Free
+        "read_tool_result" | "ask_user_question" | "update_plan" | "toolbox" | "skill" | "mcp_select_tool" | "capability_search" | "subagent" | "web_fetch" | "web_search" => Free
+        "vision" => AskOnly
+        _ => Review
+    }
+}
+
+pub fn read_approval(node: Tree) -> Approval
+    needs Alloc
+    fails ApprovalError
+{
+    if !node.is_object() { fail Unreadable }
+    var approval = Approval {}
+    for m in node.members() {
+        let level = match m.value.text().ok_or(Unreadable)? {
+            "none" => Level.Free
+            "ask" => Level.AskOnly
+            "review" => Level.Review
+            _ => fail Unreadable
+        }
+        if m.name == "*" { approval.fallback = level } else { approval.actions.push((m.name.clone(), level)) }
+    }
+    approval
+}
+
+fn level_of(approval: Approval, value: Tree, depth: usize) -> Level
+    needs Alloc
+{
+    if !value.is_object() || depth > MOST_DEPTH { return Review }
+    var level = approval.fallback.clone()
+    if value.get("action") is Some(action) {
+        let text = action.text() else { return Review }
+        let name = text.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        for (known, its) in approval.actions { if known.eq_ignore_case(name) { level = its.clone() } }
+    }
+    if value.get("actions") is Some(steps) && !steps.is_nothing() {
+        if !steps.is_list() { return Review }
+        for step in steps.items() {
+            let its = level_of(approval, step, depth + 1)
+            if weight(its) > weight(level) { level = its.clone() }
+        }
+    }
+    level
+}
+
+pub fn host_level(approval: Option<Approval>, arguments: str) -> Level
+    needs Alloc
+{
+    match approval {
+        None => Free
+        Some(known) => {
+            let value = strict_tree(arguments) else { return Review }
+            level_of(known, value, 0)
+        }
+    }
+}
+
+test "the level of a call of a host tool" {
+    let map = Some(read_approval(read_tree(r#"{"list":"none","click":"ask","start":"review","batch":"none"}"#)?)?)
+    let cases: Vec<(str, Level)> = [
+        (r#"{"action":"list"}"#, Free), (r#"{"action":"click"}"#, AskOnly), (r#"{"action":" LIST "}"#, Free), (r#"{"action":" START "}"#, Review),
+        (r#"{"action":"other"}"#, Review), ("\{\}", Review), ("not json", Review), ("", Review), ("[]", Review), ("\"list\"", Review),
+        (r#"{"action":["list"]}"#, Review), (r#"{"action":null}"#, Review),
+        (r#"{"action":"batch","actions":[{"action":"list"}]}"#, Free), (r#"{"action":"batch","actions":[{"action":"list"},{"action":"click"}]}"#, AskOnly),
+        (r#"{"action":"batch","actions":[{"action":"list"},{"action":"start"}]}"#, Review), (r#"{"action":"batch","actions":[{"action":"list"},"list"]}"#, Review),
+        (r#"{"action":"batch","actions":"[]"}"#, Review), (r#"{"action":"batch","actions":null}"#, Free), (r#"{"action":"batch","actions":[]}"#, Free),
+        (r#"{"action":"list","action":"start"}"#, Review), (r#"{"action":"list"} {"action":"start"}"#, Review), (r#"{"action":"start","action":"list"}"#, Review),
+        (r#"{"action":"batch","actions":[{"action":"batch","actions":[{"action":"batch","actions":[{"action":"batch","actions":[{"action":"batch","actions":[{"action":"list"}]}]}]}]}]}"#, Review),
+    ]
+    for (arguments, wanted) in cases { if host_level(map, arguments) != wanted { expect arguments == "{wanted:?}" } }
+    expect host_level(None, "not json") == Free
+    let all = Some(read_approval(read_tree(r#"{"*":"ask"}"#)?)?)
+    expect host_level(all, r#"{"x":1}"#) == AskOnly && host_level(all, "x") == Review
+    for bad in [r#"{"start":"never"}"#, r#"{"start":1}"#, "[]", "\"none\""] { expect try read_approval(read_tree(bad)?) is Err(Unreadable) }
+    expect host_level(Some(read_approval(read_tree(r#"{"status":"none","wait":"none","stop":"none","list":"none"}"#)?)?), r#"{"action":"start","command":"x"}"#) == Review
+}
+
+test "an unknown tool is reviewed" {
+    expect builtin_level("read_file") == Free && builtin_level("vision") == AskOnly && builtin_level("shell") == Review && builtin_level("nobody_knows") == Review
+}

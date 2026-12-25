@@ -1,0 +1,195 @@
+use std.os.{File, FileKind, IoError}
+
+@derive(Clone, Debug, Eq)
+pub enum StoreTrouble {
+    NotFound
+    Busy { pid: Option<u32> }
+    Corrupt { why: String }
+    NewerVersion
+    IsChild
+    TooLarge
+    Refused { why: String }
+    Failed { why: String }
+    Cancelled
+}
+
+impl Display for StoreTrouble {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            NotFound => out.write("This session does not exist.")
+            Busy { .. } => out.write("This session is open in another window.")
+            Corrupt { why } => out.write("The saved session is damaged: {why}.")
+            NewerVersion => out.write("This session was saved by a newer version of vouy.")
+            IsChild => out.write("This session belongs to a subagent and can not be opened alone.")
+            TooLarge => out.write("This is too large to be saved in the session.")
+            Refused { why } => out.write("The session did not take this: {why}.")
+            Failed { why } => out.write("The session could not be saved: {why}")
+            Cancelled => out.write("Cancelled.")
+        }
+    }
+}
+
+pub fn failed(e: IoError) -> StoreTrouble
+    needs Alloc
+{
+    match e {
+        IoError.NotFound => StoreTrouble.NotFound
+        IoError.Cancelled => StoreTrouble.Cancelled
+        _ => Failed { why: "{e}" }
+    }
+}
+
+pub fn corrupt(why: str) -> StoreTrouble
+    needs Alloc
+{
+    Corrupt { why: why.to_string() }
+}
+
+pub fn refused(why: str) -> StoreTrouble
+    needs Alloc
+{
+    Refused { why: why.to_string() }
+}
+
+pub fn now_ms() -> u64
+    needs Clock
+{
+    let time = Clock.time()
+    if time.seconds < 0 { return 0 }
+    time.seconds as u64 * 1000 + (time.nanos / 1_000_000) as u64
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len > 255 || id.starts_with(".") { return false }
+    if id == "index.jsonl" || id == "index.lock" { return false }
+    for byte in id.bytes() {
+        let letter = (byte >= b'a' && byte <= b'z') || (byte >= b'A' && byte <= b'Z') || (byte >= b'0' && byte <= b'9')
+        if !letter && byte != b'.' && byte != b'_' && byte != b'-' { return false }
+    }
+    true
+}
+
+const ID_LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+pub fn new_id() -> String
+    needs Alloc, Rand
+{
+    let letters = ID_LETTERS.bytes()
+    var out: String = ""
+    while out.len < 12 {
+        let letter = letters[Rand.below(64) as usize]
+        if out.is_empty() && letter == b'-' { continue }
+        out.push_byte(letter)
+    }
+    out
+}
+
+pub fn random_hex() -> String
+    needs Alloc, Rand
+{
+    "{Rand.next():016x}"
+}
+
+pub fn is_plain_file(path: str) -> bool
+    needs Fs
+{
+    match try Fs.link_info(path) {
+        Ok(info) => info.kind == Regular
+        Err(_) => false
+    }
+}
+
+pub fn is_plain_folder(path: str) -> bool
+    needs Fs
+{
+    match try Fs.link_info(path) {
+        Ok(info) => info.kind == Directory
+        Err(_) => false
+    }
+}
+
+pub fn make_folder(path: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    if Fs.is_dir(path) { return }
+    if path.rfind('/') is Some(at) && at > 0 { make_folder(path[..at])? }
+    match try Fs.create_dir(path) {
+        Ok(_) => Fs.set_mode(path, 0o700)?
+        Err(AlreadyExists) => {}
+        Err(e) => fail e
+    }
+}
+
+pub fn write_whole(file: File, position: u64, bytes: [u8])
+    needs Fs
+    fails IoError
+{
+    var done = 0usize
+    while done < bytes.len {
+        let count = Fs.write_to(file, position + done as u64, bytes[done..])?
+        if count == 0 { fail NoSpace }
+        done += count
+    }
+}
+
+pub fn create_file(path: str, mode: u32, bytes: [u8])
+    needs Fs
+    fails IoError
+{
+    let file = Fs.open_with(path, CreateNew, mode)?
+    defer Fs.close(move file)
+    write_whole(file, 0, bytes)?
+    Fs.sync(file)?
+}
+
+pub fn load_plain(path: str) -> Vec<u8>
+    needs Alloc, Fs
+    fails StoreTrouble
+{
+    if !is_plain_file(path) { fail StoreTrouble.NotFound }
+    Fs.load(path) catch { e => fail failed(e) }
+}
+
+pub fn stamp_of(path: str) -> (u64, u64)
+    needs Fs
+    fails IoError
+{
+    let info = Fs.info(path)?
+    let seconds = if info.modified.seconds > 0 { info.modified.seconds as u64 } else { 0 }
+    (info.size, seconds * 1000 + (info.modified.nanos / 1_000_000) as u64)
+}
+
+pub fn pid_in(bytes: [u8]) -> Option<u32> {
+    let digits = bytes.trim()
+    if digits.is_empty() { return None }
+    for byte in digits {
+        if byte < b'0' || byte > b'9' { return None }
+    }
+    let pid = digits.to_u32()?
+    if pid == 0 { None } else { Some(pid) }
+}
+
+pub fn read_pid(path: str) -> Option<u32>
+    needs Alloc, Fs
+{
+    match try Fs.load(path) {
+        Ok(bytes) => if bytes.len > 64 { None } else { pid_in(bytes) }
+        Err(_) => None
+    }
+}
+
+test "session ids keep the rules of the real engine" {
+    for id in ["OVpxUbwaUlL5", "imp-codex-0a1b2c3d4e5f", "a.b_c-d", "-x"] { expect valid_id(id) }
+    for id in ["", ".", ".tmp", "a/b", "index.jsonl", "index.lock", "a b", "é"] { expect !valid_id(id) }
+    for _ in 0..200 {
+        let id = new_id()
+        expect valid_id(id) && id.len == 12 && !id.starts_with("-")
+    }
+}
+
+test "a lock file names its owner or nobody" {
+    expect pid_in("12345\n".bytes()) == Some(12345)
+    expect pid_in(" \t7\r\n".bytes()) == Some(7)
+    for text in ["", " \n", "0\n", "-1", "+12", "12abc", "1_2", "99999999999999999999999"] { expect pid_in(text.bytes()) is None }
+}

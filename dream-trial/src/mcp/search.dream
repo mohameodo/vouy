@@ -1,0 +1,308 @@
+use core.toolkit.ToolFace
+use json.tree.quoted
+use mcp.dropped.cause
+use mcp.hub.{ServerView, View, described_text}
+use mcp.tools.Tool
+use skills.escape.scalar
+use skills.retrieval.{Document, Search, retrieve}
+use tools.toolbox.{Described, ServerSearch, Toolbox, definition_of}
+use tools.web.words.inline_safe
+
+const NOT_FOUND: str = "\{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"state\":\"server_not_found\"\}"
+const MOST_DESCRIPTION: usize = 1024
+const MOST_SEARCHED_DESCRIPTION: usize = 2048
+const MOST_SEARCHED_SCHEMA: usize = 4096
+const MOST_INSTRUCTIONS: usize = 2048
+const MOST_SCHEMA: usize = 65536
+const MOST_TAGS: usize = 16
+
+pub struct McpToolbox {
+    pub seen: View
+    pub hidden: Vec<ToolFace> = []
+}
+
+struct Found {
+    server: usize
+    tool: usize
+}
+
+fn cut(text: str, most: usize) -> str from text {
+    var end = min(text.len, most)
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+fn is_name_byte(b: u8) -> bool { b.is_alnum() || b == b'_' || b == b'-' }
+
+pub fn tags_for(server: str, tool: str) -> Vec<String>
+    needs Alloc
+{
+    var tags: Vec<String> = ["mcp"]
+    for text in [server, tool] {
+        let bytes = text.bytes()
+        var start = 0usize
+        for at in 0..bytes.len + 1 {
+            if at < bytes.len && is_name_byte(bytes[at]) { continue }
+            let tag = text[start..at].to_lower()
+            start = at + 1
+            if !tag.is_empty() && tags.len < MOST_TAGS && !tags.contains(tag) { tags.push(move tag) }
+            while start < bytes.len && !text.is_boundary(start) { start += 1 }
+        }
+    }
+    move tags
+}
+
+fn login_step(s: ServerView) -> String
+    needs Alloc
+{
+    if s.source == "editor" { "add an Authorization header for {s.name} in the editor's MCP server settings" } else { "run vouy mcp login {s.name} in a terminal" }
+}
+
+fn login_words(s: ServerView) -> String
+    needs Alloc
+{
+    let why = cause(s.name, s.report.login)
+    let start: String = if why.is_empty() { "MCP server '{s.name}' needs a login." } else { "MCP server '{s.name}' needs a login: {why}." }
+    "{start} Ask the user to {login_step(s)}, then try again."
+}
+
+fn login_guidance(s: ServerView) -> String
+    needs Alloc
+{
+    let why = cause(s.name, s.report.login)
+    let step = login_step(s)
+    "{if why.is_empty() { "" } else { "{why}. " }}{step[..1].to_upper()}{step[1..]}, then search again."
+}
+
+pub fn why_no_tools(s: ServerView) -> Option<String>
+    needs Alloc
+{
+    match s.state.as_str() {
+        "needs login" => Some(login_words(s))
+        "failed" => Some("MCP server '{s.name}' is unavailable: {s.report.why}")
+        "retrying" => if s.report.tools.is_empty() { Some("MCP server '{s.name}' is unavailable: {s.report.why}") } else { None }
+        "missing_env" => Some("MCP server '{s.name}' needs {s.missing} set before vouy starts.")
+        "invalid_env" => Some("MCP server '{s.name}' can't use {s.missing}: its value holds a line break or another character a header can't carry. Fix it, then restart vouy.")
+        _ => None
+    }
+}
+
+fn names_server(query: str, name: str) -> bool {
+    if name.is_empty() || name.len > query.len { return false }
+    let (all, one) = (query.bytes(), name.bytes())
+    for at in 0..all.len - one.len + 1 {
+        var same = true
+        for i in 0..one.len { if (all[at + i] as char).to_ascii_lower() != (one[i] as char).to_ascii_lower() { same = false; break } }
+        if !same || (at > 0 && is_name_byte(all[at - 1])) || (at + one.len < all.len && is_name_byte(all[at + one.len])) { continue }
+        return true
+    }
+    false
+}
+
+fn encoded(text: str) -> String
+    needs Alloc
+{
+    quoted(scalar(text))
+}
+
+fn blocked(seen: View, search: ServerSearch) -> Option<String>
+    needs Alloc
+{
+    let named = search.server.clone().or(search.query.clone())
+    for s in seen.servers {
+        if !names_server(named, s.name) { continue }
+        if s.state == "needs login" { return Some("\{\"tools\":[],\"count\":0,\"authentication_required\":\{\"server\":{encoded(s.name)},\"interactive\":true,\"message\":{encoded(login_guidance(s))}\}\}") }
+        if s.state == "missing_env" { return Some("\{\"tools\":[],\"count\":0,\"authentication_required\":\{\"server\":{encoded(s.name)},\"interactive\":false,\"environment\":{encoded(s.missing)},\"message\":\"Set this environment variable before starting vouy.\"\}\}") }
+    }
+    let wanted = search.server.clone()?
+    for s in seen.servers {
+        if s.name != wanted || (s.state != "failed" && s.state != "retrying") { continue }
+        if why_no_tools(s) is Some(why) { return Some("\{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"state\":\"server_failed\",\"error\":{encoded(why)}\}") }
+    }
+    None
+}
+
+fn row(s: ServerView, t: Tool, with_arguments: bool) -> String
+    needs Alloc
+{
+    let whole = scalar(if t.description.trim().is_empty() { "MCP tool" } else { t.description.as_str() })
+    var short = cut(whole, MOST_DESCRIPTION)
+    if short.len < whole.len { if short.rfind("&") is Some(at) { if !short[at..].contains(";") { short = short[..at] } } }
+    var tags: Vec<String> = []
+    for tag in tags_for(s.name, t.name) { tags.push(encoded(tag)) }
+    let limit: String = if short.len < whole.len { ",\"context_limit\":\{\"name\":\"mcp_description_bytes\",\"action\":\"truncated\",\"observed_bytes\":{whole.len},\"effective_bytes\":{MOST_DESCRIPTION},\"source\":\"default\",\"override\":\"--context-limit mcp_description_bytes=BYTES|off\"\}" } else { "" }
+    let arguments: String = if with_arguments { ",\"arguments\":{t.schema}" } else { ",\"open_for_arguments\":true" }
+    "\{\"name\":{encoded(t.alias)},\"server\":{encoded(s.name)},\"description\":{quoted(short)},\"usage\":[{tags.join(",")}]{limit}{arguments}\}"
+}
+
+fn page_text(rows: [String], bare: [String], full: [bool], count: usize, found: usize, total: usize, cursor: Option<String>, observed: usize, most: usize) -> String
+    needs Alloc
+{
+    var out: String = "\{\"tools\":["
+    for i in 0..count {
+        if i > 0 { out.push(',') }
+        out.push_str(if full[i] { rows[i].as_str() } else { bare[i].as_str() })
+    }
+    let next = if cursor is Some(c) { quoted(c) } else { "null" }
+    out.push_str("],\"count\":{count},\"total_matches\":{total},\"more_available\":{cursor is Some(_)},\"next_cursor\":{next}")
+    if observed > 0 { out.push_str(",\"context_limit\":\{\"name\":\"mcp_search_result_bytes\",\"action\":\"omitted\",\"omitted_count\":{found - count},\"observed_bytes\":{observed},\"effective_bytes\":{most},\"source\":\"default\",\"override\":\"--context-limit mcp_search_result_bytes=BYTES|off\"\}") }
+    out.push('\}')
+    out
+}
+
+pub fn search_page(seen: View, search: ServerSearch) -> String
+    needs Alloc
+{
+    if search.server is Some(name) { if !seen.servers.iter().any(|s| s.name == name) { return NOT_FOUND.to_string() } }
+    if blocked(seen, search) is Some(text) { return text.clone() }
+    var places: Vec<Found> = []
+    var documents: Vec<Document> = []
+    for (i, s) in seen.servers.iter().enumerate() {
+        if search.server is Some(name) { if name != s.name { continue } }
+        for (j, t) in s.report.tools.iter().enumerate() {
+            places.push(Found { server: i, tool: j })
+            var primary: Vec<String> = [s.name.clone(), t.name.clone(), t.alias.clone(), t.title.clone()]
+            for tag in tags_for(s.name, t.name) { primary.push(tag.clone()) }
+            documents.push(Document {
+                identities: [t.name.clone(), t.alias.clone()], key: t.alias.clone(), move primary,
+                secondary: [cut(t.description, MOST_SEARCHED_DESCRIPTION).to_string(), cut(t.schema, MOST_SEARCHED_SCHEMA).to_string(), cut(s.report.instructions, MOST_INSTRUCTIONS).to_string()]
+            })
+        }
+    }
+    let page = retrieve(Search { query: search.query.clone(), server: search.server.clone(), limit: search.limit, cursor: search.cursor.clone() }, McpPages, documents) catch {
+        InvalidCursor => return "\{\"tools\":[],\"count\":0,\"error\":\"InvalidCursor\"\}"
+        StaleCursor => return "\{\"tools\":[],\"count\":0,\"error\":\"StaleCursor\"\}"
+    }
+    var rows: Vec<String> = []
+    var bare: Vec<String> = []
+    var full: Vec<bool> = []
+    var may: Vec<bool> = []
+    for index in page.matches {
+        let at = places[index]
+        let s = seen.servers[at.server]
+        let t = s.report.tools[at.tool]
+        rows.push(row(s, t, true))
+        bare.push(row(s, t, false))
+        full.push(t.schema.len <= MOST_SCHEMA)
+        may.push(t.schema.len <= MOST_SCHEMA)
+    }
+    let found = rows.len
+    var text = page_text(rows, bare, full, found, found, page.total, page.cursor_after(found), 0, search.most_bytes)
+    while text.len > search.most_bytes {
+        var last = found
+        while last > 0 && !full[last - 1] { last -= 1 }
+        if last == 0 { break }
+        full[last - 1] = false
+        text = page_text(rows, bare, full, found, found, page.total, page.cursor_after(found), 0, search.most_bytes)
+    }
+    if text.len > search.most_bytes {
+        let observed = text.len
+        var shown = found
+        loop {
+            text = page_text(rows, bare, full, shown, found, page.total, page.cursor_after(shown), observed, search.most_bytes)
+            if text.len <= search.most_bytes || shown == 0 { break }
+            shown -= 1
+        }
+        for i in 0..shown {
+            if !may[i] || full[i] { continue }
+            full[i] = true
+            let more = page_text(rows, bare, full, shown, found, page.total, page.cursor_after(shown), observed, search.most_bytes)
+            if more.len > search.most_bytes { full[i] = false; break }
+            text = move more
+        }
+    }
+    if found == 0 && search.server is None {
+        var reasons: Vec<String> = []
+        for s in seen.servers { if why_no_tools(s) is Some(why) { reasons.push(encoded(why)) } }
+        if !reasons.is_empty() { return "{text[..text.len - 1]},\"unavailable\":[{reasons.join(",")}]\}" }
+    }
+    text
+}
+
+impl Toolbox for McpToolbox {
+    fn behind(self) -> Vec<ToolFace>
+        needs Alloc
+    {
+        self.hidden.clone()
+    }
+    fn servers(self) -> Vec<String>
+        needs Alloc
+    {
+        var out: Vec<String> = []
+        for s in self.seen.servers { if !["waiting_for_approval", "rejected", "disabled", "unsupported"].contains(s.state.as_str()) { out.push(s.name.clone()) } }
+        move out
+    }
+    fn describe(self, name: str) -> Option<Described>
+        needs Alloc
+    {
+        for s in self.seen.servers {
+            for t in s.report.tools {
+                if t.alias != name { continue }
+                let face = ToolFace { name: t.alias.clone(), description: described_text(t.description, s.report.instructions), schema: t.schema.clone(), title: t.name.clone(), kind: "other" }
+                return Some(Definition(definition_of(face)))
+            }
+        }
+        var owner: Option<usize> = None
+        for (i, s) in self.seen.servers.iter().enumerate() {
+            if !name.starts_with("mcp_{s.name.replace(".", "_")}_") { continue }
+            if owner is Some(_) { return None }
+            owner = Some(i)
+        }
+        Some(Unavailable(why_no_tools(self.seen.servers[owner?])?))
+    }
+    fn list_server(self, name: str) -> Option<String>
+        needs Alloc
+    {
+        for s in self.seen.servers {
+            if s.name != name { continue }
+            if s.report.tools.is_empty() { return None }
+            var out: String = ""
+            for t in s.report.tools { out.push_str("{t.alias}\t{inline_safe(t.description)}\n") }
+            return Some(move out)
+        }
+        None
+    }
+    fn search_servers(self, search: ServerSearch) -> String
+        needs Alloc
+    {
+        search_page(self.seen, search)
+    }
+}
+
+fn sample(many: usize, schema: str = "\{\"type\":\"object\"\}") -> View
+    needs Alloc
+{
+    var servers: Vec<ServerView> = [ServerView { name: "linear", state: "ready" }, ServerView { name: "gone", state: "failed" }, ServerView { name: "notes", state: "needs login" }]
+    servers[1].report.why = "it did not start"
+    for i in 0..many { servers[0].report.tools.push(Tool { name: "list_{i}", alias: "mcp_linear_list_{i}", description: "Lists <issues> of team {i}.", schema: schema.to_string() }) }
+    View { known: true, move servers }
+}
+
+test "a search finds tools and says what it could not look in" {
+    let seen = sample(2)
+    let page = search_page(seen, ServerSearch { query: "linear list issues" })
+    expect page.starts_with("\{\"tools\":[\{\"name\":\"mcp_linear_list_0\",\"server\":\"linear\",\"description\":\"Lists &lt;issues&gt; of team 0.\",\"usage\":[\"mcp\",\"linear\",\"list_0\"],\"arguments\":\{\"type\":\"object\"\}\}")
+    expect page.ends_with("\"count\":2,\"total_matches\":2,\"more_available\":false,\"next_cursor\":null\}")
+    expect search_page(seen, ServerSearch { query: "x", server: Some("none") }) == NOT_FOUND
+    expect search_page(seen, ServerSearch { query: "zebra crossing" }).contains("\"unavailable\":[\"MCP server 'gone' is unavailable: it did not start\",\"MCP server 'notes' needs a login. Ask")
+    expect search_page(seen, ServerSearch { query: "", server: Some("gone") }).contains("\"state\":\"server_failed\"")
+    expect search_page(seen, ServerSearch { query: "my notes please" }).contains("authentication_required")
+}
+
+test "a page is cut to its limit" {
+    let seen = sample(12, "\{\"type\":\"object\",\"description\":\"{"x".repeat(200)}\"\}")
+    let small = search_page(seen, ServerSearch { query: "", server: Some("linear"), limit: 12, most_bytes: 4000 })
+    expect small.len <= 4000 && small.contains("open_for_arguments") && small.contains("\"arguments\"") && small.contains("\"count\":12")
+    let less = search_page(seen, ServerSearch { query: "", server: Some("linear"), limit: 12, most_bytes: 900 })
+    expect less.len <= 900 && less.contains("\"context_limit\"") && less.contains("\"more_available\":true")
+}
+
+test "the toolbox opens tools and servers" {
+    provide Toolbox = McpToolbox { seen: sample(1) }
+    expect Toolbox.describe("mcp_linear_list_0") is Some(Definition(_))
+    expect Toolbox.describe("mcp_gone_x") is Some(Unavailable(why)) && why.contains("did not start")
+    expect Toolbox.describe("read_file") is None
+    expect Toolbox.list_server("linear") == Some("mcp_linear_list_0\tLists <issues> of team 0.\n")
+    expect Toolbox.list_server("zz") is None
+    expect Toolbox.servers().len == 3
+}

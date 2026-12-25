@@ -1,0 +1,153 @@
+use std.checksum.Sha256
+use std.os.File
+use std.rand.Rand
+
+const MAGIC: str = "FXRPLY01"
+const HEADER_BYTES: usize = 9
+const FLUSH_BYTES: usize = 65536
+const SMALL_BYTES: u64 = 8000
+
+pub fn is_plain(bytes: [u8]) -> bool {
+    !bytes.contains(0) && str.from_utf8(bytes) is Some(_)
+}
+
+fn hex_of(bytes: [u8]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for b in bytes { out.push_str("{b:02x}") }
+    out
+}
+
+pub fn random_hex(count: usize) -> String
+    needs Alloc, Rand
+{
+    var out: String = ""
+    for _ in 0..count { out.push_str("{Rand.below(256):02x}") }
+    out
+}
+
+fn put_frame(mut into: Vec<u8>, bytes: [u8])
+    needs Alloc
+{
+    into.push(0)
+    let len = bytes.len as u64
+    for i in 0u32..8 { into.push((len >> (i * 8) & 0xff) as u8) }
+    into.extend(bytes)
+}
+
+pub struct Spool {
+    folder: String
+    waiting: Vec<u8> = []
+    place: String = ""
+    sum: Sha256
+    size: u64 = 0
+    has_strange: bool = false
+    is_broken: bool = false
+}
+
+impl Spool {
+    pub fn new(session_folder: str) -> Spool
+        needs Alloc
+    {
+        Spool { folder: session_folder.to_string(), sum: Sha256.new(), is_broken: session_folder.is_empty() }
+    }
+    pub fn put(mut self, bytes: [u8])
+        needs Alloc, Fs, Rand
+    {
+        self.size += bytes.len as u64
+        if self.is_broken { return }
+        self.waiting.extend(bytes)
+        if self.waiting.len >= FLUSH_BYTES { self.flush() }
+    }
+    fn flush(mut self)
+        needs Alloc, Fs, Rand
+    {
+        if self.is_broken || self.waiting.is_empty() { return }
+        if !is_plain(self.waiting) { self.has_strange = true }
+        var block: Vec<u8> = []
+        if self.place.is_empty() {
+            let blobs: String = "{self.folder}/blobs"
+            Fs.create_dirs(blobs) else { self.is_broken = true; return }
+            self.place = "{blobs}/.shell-{random_hex(8)}"
+            let file = Fs.open_with(self.place, CreateNew, 0o600) else { self.is_broken = true; return }
+            Fs.close(move file)
+            block.push_str(MAGIC)
+        }
+        put_frame(mut block, self.waiting)
+        self.waiting.clear()
+        self.sum.add(block)
+        let file = Fs.open(self.place, Append) else { self.is_broken = true; return }
+        defer Fs.close(move file)
+        Fs.write_all(file, block) else { self.is_broken = true }
+    }
+    pub fn finish(mut self) -> String
+        needs Alloc, Fs, Rand
+    {
+        let is_exact = self.place.is_empty() && self.size <= SMALL_BYTES && is_plain(self.waiting)
+        if is_exact || self.is_broken { self.throw_away(); return "" }
+        self.flush()
+        if self.is_broken { self.throw_away(); return "" }
+        let hash = hex_of(self.sum.finish())
+        let blob: String = "{self.folder}/blobs/{hash}"
+        Fs.set_mode(self.place, 0o400) else { self.throw_away(); return "" }
+        Fs.rename(self.place, blob) else { self.throw_away(); return "" }
+        self.place = ""
+        "vouy-command-replay-{random_hex(6)}-{hash}.bin"
+    }
+    pub fn throw_away(mut self)
+        needs Fs
+    {
+        if !self.place.is_empty() { Fs.remove(self.place) else {} }
+        self.is_broken = true
+    }
+}
+
+pub fn replay_text(file: [u8]) -> Option<Vec<u8>>
+    needs Alloc
+{
+    if !file.starts_with(MAGIC.bytes()) { return None }
+    var rest = file[MAGIC.len..]
+    var out: Vec<u8> = []
+    while !rest.is_empty() {
+        if rest.len < HEADER_BYTES || rest[0] > 1 { return None }
+        var len = 0u64
+        for i in 0..8 { len |= rest[i + 1] as u64 << (i as u32 * 8) }
+        rest = rest[HEADER_BYTES..]
+        if len == 0 || len > rest.len as u64 { return None }
+        out.extend(rest[..len as usize])
+        rest = rest[len as usize..]
+    }
+    Some(move out)
+}
+
+test "a small plain output leaves no file and a long one is saved whole" {
+    use std.rand.Random
+    provide Rand = Random.new(7)
+    Fs.with_temporary_dir(|folder| {
+        var small = Spool.new(folder)
+        small.put("hello\n".bytes())
+        expect small.finish() == ""
+        var long = Spool.new(folder)
+        var wanted: Vec<u8> = []
+        for i in 0..20000 {
+            let line: String = "{i}\n"
+            wanted.extend(line.bytes())
+            long.put(line.bytes())
+        }
+        let handle = long.finish()
+        expect handle.starts_with("vouy-command-replay-") && handle.ends_with(".bin")
+        let hash = handle.rsplit_once('-').or(("", "")).1.strip_suffix(".bin").or("")
+        let saved = Fs.load("{folder}/blobs/{hash}")?
+        expect replay_text(saved) == Some(move wanted)
+        expect Fs.list("{folder}/blobs")?.len == 1
+        var strange = Spool.new(folder)
+        strange.put([97, 0, 98])
+        expect strange.finish() != ""
+    })?
+}
+
+test "a damaged replay is refused" {
+    expect replay_text("nothing".bytes()) is None
+    expect replay_text("FXRPLY01\x00\x05".bytes()) is None
+}

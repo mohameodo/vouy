@@ -1,0 +1,264 @@
+const MAX_STEPS: u32 = 20_000
+
+pub struct Flags {
+    pathname: bool = false
+    casefold: bool = false
+}
+
+@derive(Eq)
+enum Outcome {
+    Match
+    NoMatch
+    AbortAll
+    AbortToStarStar
+}
+
+pub fn matches(pattern: [u8], text: [u8], flags: Flags) -> bool {
+    var budget = MAX_STEPS
+    step(pattern, 0, text, 0, flags, mut budget) == Outcome.Match
+}
+
+@inline
+fn byte(text: [u8], at: usize) -> u8 {
+    if at < text.len { text[at] } else { 0 }
+}
+
+@inline
+fn lower(c: u8) -> u8 {
+    if c >= b'A' && c <= b'Z' { c +% 32 } else { c }
+}
+
+fn is_lower(c: u8) -> bool { c >= b'a' && c <= b'z' }
+fn is_upper(c: u8) -> bool { c >= b'A' && c <= b'Z' }
+fn is_digit(c: u8) -> bool { c >= b'0' && c <= b'9' }
+fn is_letter(c: u8) -> bool { is_lower(c) || is_upper(c) }
+fn is_special(c: u8) -> bool { c == b'*' || c == b'?' || c == b'[' || c == b'\\' }
+
+fn next_slash(text: [u8], from: usize) -> Option<usize> {
+    var i = from
+    while i < text.len && text[i] != 0 {
+        if text[i] == b'/' { return Some(i) }
+        i += 1
+    }
+    None
+}
+
+fn step(
+    pattern: [u8],
+    pattern_start: usize,
+    text: [u8],
+    text_start: usize,
+    flags: Flags,
+    mut budget: u32
+) -> Outcome {
+    if budget == 0 { return Outcome.AbortAll }
+    budget -= 1
+    var p = pattern_start
+    var t = text_start
+    while byte(pattern, p) != 0 {
+        var p_ch = byte(pattern, p)
+        var t_ch = byte(text, t)
+        if t_ch == 0 && p_ch != b'*' { return Outcome.AbortAll }
+        if flags.casefold {
+            t_ch = lower(t_ch)
+            p_ch = lower(p_ch)
+        }
+        if p_ch == b'\\' {
+            p += 1
+            if t_ch != byte(pattern, p) { return Outcome.NoMatch }
+        } else if p_ch == b'?' {
+            if flags.pathname && t_ch == b'/' { return Outcome.NoMatch }
+        } else if p_ch == b'*' {
+            p += 1
+            var match_slash = !flags.pathname
+            if byte(pattern, p) == b'*' {
+                let at_boundary = p < pattern_start + 2 || byte(pattern, p - 2) == b'/'
+                while byte(pattern, p) == b'*' { p += 1 }
+                let next = byte(pattern, p)
+                let ends_segment = next == 0 || next == b'/' || next == b'\\' && byte(pattern, p + 1) == b'/'
+                if at_boundary && ends_segment {
+                    if next == b'/' && step(pattern, p + 1, text, t, flags, mut budget) == Outcome.Match {
+                        return Outcome.Match
+                    }
+                    match_slash = true
+                }
+            }
+            let next = byte(pattern, p)
+            if next == 0 {
+                if !match_slash && next_slash(text, t) is Some(_) { return Outcome.NoMatch }
+                return Outcome.Match
+            }
+            if !match_slash && next == b'/' {
+                t = next_slash(text, t) else { return Outcome.NoMatch }
+                t += 1
+                p += 1
+                continue
+            }
+            while t_ch != 0 {
+                if !is_special(byte(pattern, p)) {
+                    var literal = byte(pattern, p)
+                    if flags.casefold { literal = lower(literal) }
+                    loop {
+                        t_ch = byte(text, t)
+                        if t_ch == 0 || !match_slash && t_ch == b'/' { break }
+                        if flags.casefold { t_ch = lower(t_ch) }
+                        if t_ch == literal { break }
+                        t += 1
+                    }
+                    if t_ch != literal {
+                        return if match_slash { Outcome.AbortAll } else { Outcome.AbortToStarStar }
+                    }
+                }
+                let matched = step(pattern, p, text, t, flags, mut budget)
+                if matched != Outcome.NoMatch {
+                    if !match_slash || matched != Outcome.AbortToStarStar { return matched }
+                } else if !match_slash && t_ch == b'/' {
+                    return Outcome.AbortToStarStar
+                }
+                t += 1
+                t_ch = byte(text, t)
+            }
+            return Outcome.AbortAll
+        } else if p_ch == b'[' {
+            p += 1
+            p_ch = byte(pattern, p)
+            if p_ch == b'^' { p_ch = b'!' }
+            let negated = p_ch == b'!'
+            if negated {
+                p += 1
+                p_ch = byte(pattern, p)
+            }
+            var previous = 0u8
+            var matched = false
+            loop {
+                if p_ch == 0 { return Outcome.AbortAll }
+                if p_ch == b'\\' {
+                    p += 1
+                    p_ch = byte(pattern, p)
+                    if p_ch == 0 { return Outcome.AbortAll }
+                    if t_ch == p_ch { matched = true }
+                } else if p_ch == b'-' && previous != 0 && byte(pattern, p + 1) != 0 && byte(pattern, p + 1) != b']' {
+                    p += 1
+                    p_ch = byte(pattern, p)
+                    if p_ch == b'\\' {
+                        p += 1
+                        p_ch = byte(pattern, p)
+                        if p_ch == 0 { return Outcome.AbortAll }
+                    }
+                    if t_ch <= p_ch && t_ch >= previous {
+                        matched = true
+                    } else if flags.casefold && is_lower(t_ch) {
+                        let upper = t_ch -% 32
+                        if upper <= p_ch && upper >= previous { matched = true }
+                    }
+                    p_ch = 0
+                } else if p_ch == b'[' && byte(pattern, p + 1) == b':' {
+                    p += 2
+                    let class_start = p
+                    while byte(pattern, p) != 0 && byte(pattern, p) != b']' { p += 1 }
+                    p_ch = byte(pattern, p)
+                    if p_ch == 0 { return Outcome.AbortAll }
+                    if p < class_start + 1 || byte(pattern, p - 1) != b':' {
+                        p = class_start - 2
+                        p_ch = b'['
+                        if t_ch == p_ch { matched = true }
+                    } else {
+                        let known = in_class(pattern[class_start..p - 1], t_ch, flags.casefold) else {
+                            return Outcome.AbortAll
+                        }
+                        if known { matched = true }
+                        p_ch = 0
+                    }
+                } else if t_ch == p_ch {
+                    matched = true
+                }
+                previous = p_ch
+                p += 1
+                p_ch = byte(pattern, p)
+                if p_ch == b']' { break }
+            }
+            if matched == negated || flags.pathname && t_ch == b'/' { return Outcome.NoMatch }
+        } else if t_ch != p_ch {
+            return Outcome.NoMatch
+        }
+        t += 1
+        p += 1
+    }
+    if byte(text, t) != 0 { Outcome.NoMatch } else { Outcome.Match }
+}
+
+fn in_class(class: [u8], c: u8, casefold: bool) -> Option<bool> {
+    let name = str.from_utf8(class) else { return None }
+    match name {
+        "alnum" => Some(is_letter(c) || is_digit(c))
+        "alpha" => Some(is_letter(c))
+        "blank" => Some(c == b' ' || c == b'\t')
+        "cntrl" => Some(c < 0x20 || c == 0x7f)
+        "digit" => Some(is_digit(c))
+        "graph" => Some(c > 0x20 && c < 0x7f)
+        "lower" => Some(is_lower(c))
+        "print" => Some(c >= 0x20 && c < 0x7f)
+        "punct" => Some(c > 0x20 && c < 0x7f && !is_letter(c) && !is_digit(c))
+        "space" => Some(c == b' ' || c == b'\t' || c == b'\n' || c == b'\r')
+        "upper" => Some(is_upper(c) || casefold && is_lower(c))
+        "xdigit" => Some(is_digit(c) || lower(c) >= b'a' && lower(c) <= b'f')
+        _ => None
+    }
+}
+
+fn check(cases: [(str, str, bool)], flags: Flags) {
+    for (pattern, text, wanted) in cases {
+        if matches(pattern.bytes(), text.bytes(), flags) != wanted {
+            panic("pattern {pattern} text {text} wanted {wanted}")
+        }
+    }
+}
+
+test "literal, single character and bracket rules" {
+    check([
+        ("foo", "foo", true), ("foo", "bar", false), ("", "", true), ("???", "foo", true), ("??", "foo", false),
+        ("*", "foo", true), ("f*", "foo", true), ("*f", "foo", false), ("*foo*", "foo", true),
+        ("*ob*a*r*", "foobar", true), ("*ab", "aaaaaaabababab", true), ("foo\\*", "foo*", true),
+        ("foo\\*bar", "foobar", false), ("f\\\\oo", "f\\oo", true), ("*[al]?", "ball", true),
+        ("[ten]", "ten", false), ("t[a-g]n", "ten", true), ("t[!a-g]n", "ten", false), ("t[!a-g]n", "ton", true),
+        ("t[^a-g]n", "ton", true), ("a[]]b", "a]b", true), ("a[]-]b", "a-b", true), ("a[]-]b", "aab", false),
+        ("a[]a-]b", "aab", true), ("]", "]", true), ("[[:digit:]]x", "7x", true), ("[[:digit:]]x", "ax", false),
+        ("[[:bogus:]]", "a", false), ("[abc", "a", false)
+    ], Flags { pathname: true })
+}
+
+test "slashes and double asterisks" {
+    check([
+        ("foo*bar", "foo/baz/bar", false), ("foo**bar", "foo/baz/bar", false), ("foo**bar", "foobazbar", true),
+        ("foo/**/bar", "foo/baz/bar", true), ("foo/**/bar", "foo/b/a/z/bar", true), ("foo/**/bar", "foo/bar", true),
+        ("foo/**/**/bar", "foo/bar", true), ("foo?bar", "foo/bar", false), ("foo[/]bar", "foo/bar", false),
+        ("foo[^a-z]bar", "foo/bar", false), ("**/foo", "foo", true), ("**/foo", "bar/baz/foo", true),
+        ("*/foo", "bar/baz/foo", false), ("**/bar*", "foo/bar/baz", false), ("**/bar/*", "deep/foo/bar/baz", true),
+        ("**/bar/*", "deep/foo/bar/baz/", false), ("**/bar/**", "deep/foo/bar/baz/", true),
+        ("**/bar/*", "deep/foo/bar", false), ("**/bar**", "foo/bar/baz", false), ("*/bar/**", "foo/bar/baz/x", true),
+        ("*/bar/**", "deep/foo/bar/baz/x", false), ("**", "a/b/c", true), ("a/*", "a/b/c", false)
+    ], Flags { pathname: true })
+}
+
+test "case folding is ASCII only and an escaped character is not folded" {
+    check([
+        ("FOO", "foo", true), ("f*O", "Foo", true), ("[a-c]x", "Bx", true), ("[[:upper:]]x", "bx", true),
+        ("\\Ax", "ax", false), ("É", "é", false)
+    ], Flags { pathname: true, casefold: true })
+}
+
+test "a NUL ends the pattern" {
+    expect matches("ab\0zz".bytes(), "ab".bytes(), Flags { pathname: true })
+}
+
+test "hostile patterns stop at the step budget" {
+    let text = "{"a/".repeat(200)}b"
+    let many_single = "{"*/".repeat(40)}c"
+    let many_double = "{"**/".repeat(30)}c"
+    for pattern in [many_single, many_double, "*a*a*a*a*a*a*a*a*a*a*a*a*c", "a/**/a/**/a/**/a/**/a/**/a/**/c"] {
+        expect !matches(pattern.bytes(), text.bytes(), Flags { pathname: true })
+        expect !matches(pattern.bytes(), text.bytes(), Flags {})
+    }
+    expect matches("**/b".bytes(), text.bytes(), Flags { pathname: true })
+    expect matches("a/**/a/b".bytes(), text.bytes(), Flags { pathname: true })
+}

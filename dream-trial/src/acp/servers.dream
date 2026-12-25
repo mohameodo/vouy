@@ -1,0 +1,117 @@
+use core.toolkit.ToolFace
+use mcp.hub
+use mcp.hub.{Start, View, described_text}
+use mcp.post.Hub
+use mcp.search.McpToolbox
+use permissions.decide.{Policy, hidden}
+use std.task.Cancelled
+
+pub struct Shelf {
+    pub hub: view Hub
+    pub session: str
+    pub with_profile: bool
+    pub policy: Policy
+}
+
+@derive(Clone)
+pub struct ServerTool {
+    pub server: String
+    pub tool: String
+    pub title: String
+    pub schema: String
+    pub description: String
+}
+
+fn prefix_of(server: str) -> String
+    needs Alloc
+{
+    "mcp_{server.replace(".", "_")}_"
+}
+
+impl Shelf {
+    fn may_see(self, source: str) -> bool { self.with_profile || source != "profile" }
+
+    fn trimmed(self, seen: View) -> View
+        needs Alloc
+    {
+        var out = View { known: seen.known }
+        for s in seen.servers {
+            if !self.may_see(s.source) { continue }
+            var kept = s.clone()
+            kept.report.tools.retain(|t| !hidden(t.alias, None, self.policy))
+            out.servers.push(move kept)
+        }
+        move out
+    }
+
+    pub fn known(self) -> View
+        needs Alloc, Io
+        fails Cancelled
+    {
+        self.trimmed(hub.view(self.hub, self.session, Nothing, "")?)
+    }
+
+    pub fn awake(self, name: str) -> View
+        needs Alloc, Io
+        fails Cancelled
+    {
+        let before = self.known()?
+        for s in before.servers {
+            if name.is_empty() || s.name == name || name.starts_with(prefix_of(s.name)) { let _ = hub.view(self.hub, self.session, Start.One, s.name)? }
+        }
+        self.known()?
+    }
+
+    pub fn find(self, name: str) -> Option<ServerTool>
+        needs Alloc, Io
+        fails Cancelled
+    {
+        if !name.starts_with("mcp_") { return None }
+        if find_in(self.known()?, name) is Some(found) { return Some(found.clone()) }
+        find_in(self.awake(name)?, name)
+    }
+
+    pub fn always(self) -> Vec<ToolFace>
+        needs Alloc, Io
+        fails Cancelled
+    {
+        let faces = hub.tools_for_model(self.hub, self.session)?
+        var out: Vec<ToolFace> = []
+        for face in faces { if !hidden(face.name, None, self.policy) { out.push(face.clone()) } }
+        move out
+    }
+
+    pub fn toolbox(self, name: Option<str>, behind: Vec<ToolFace>) -> McpToolbox
+        needs Alloc, Io
+        fails Cancelled
+    {
+        let seen = match name { Some(wanted) => self.awake(wanted)?, None => self.known()? }
+        McpToolbox { seen: seen.clone(), hidden: behind.clone() }
+    }
+}
+
+fn find_in(seen: View, name: str) -> Option<ServerTool>
+    needs Alloc
+{
+    for s in seen.servers {
+        for t in s.report.tools {
+            if t.alias != name { continue }
+            return Some(ServerTool {
+                server: s.name.clone(), tool: t.name.clone(), title: if t.title.is_empty() { t.name.clone() } else { t.title.clone() },
+                schema: t.schema.clone(), description: described_text(t.description, s.report.instructions)
+            })
+        }
+    }
+    None
+}
+
+pub fn question_words(server: str, tool: str) -> String
+    needs Alloc
+{
+    let first = server.chars().next().or(' ')
+    "{first.to_ascii_upper()}{server[first.utf8_len()..]} to {tool}"
+}
+
+test "a question names the server and the tool" {
+    expect question_words("demo", "say") == "Demo to say"
+}

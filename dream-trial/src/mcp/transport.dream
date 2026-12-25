@@ -1,0 +1,301 @@
+use http.{Call, ClientSettings, Connection, HttpError}
+use json.tree.read_tree
+use mcp.config.ServerSpec
+use mcp.post.{Hub, Letter, signal_group}
+use mcp.stream.Events
+use mcp.url.parts_of
+use process.group.{file_of, number_of}
+use std.alloc.Heap
+use std.json.parse
+use std.os.IoError
+use std.refs.Ref
+use std.task.Cancelled
+use std.time.{Duration, millis, seconds}
+
+pub const MOST_MESSAGE: usize = 16777216
+const GRACE: Duration = millis(1500)
+const MOST_TAIL: usize = 240
+const TAIL_LINES: usize = 3
+const MOST_RESUMES: usize = 2
+const MOST_WAIT: i64 = 30000
+
+fn sleep_until_ended(leader: u32, limit: Duration)
+    needs Io
+    fails Cancelled
+{
+    var left = limit.as_millis()
+    while left > 0 && signal_group_alive(leader) {
+        Io.sleep(millis(20))?
+        left -= 20
+    }
+}
+
+fn is_blank(bytes: [u8]) -> bool { bytes.iter().all(|b| b == b' ' || b == b'\t' || b == b'\r' || b == b'\n') }
+
+fn signal_group_alive(leader: u32) -> bool { signal_group(leader, 0) }
+
+fn read_lines(hub: Hub, inbox: usize, key: u64, number: i32)
+    needs Alloc, Io, Fs
+{
+    let file = file_of(number)
+    var held: Vec<u8> = []
+    var block = [0u8; 16384]
+    loop {
+        let count = Fs.read(file, mut block) else { break }
+        if count == 0 { break }
+        var from = 0usize
+        for i in 0..count {
+            if block[i] != b'\n' { continue }
+            held.extend(block[from..i])
+            from = i + 1
+            if !is_blank(held) {
+                let text = str.from_utf8_lossy(held).to_string()
+                hub.push(inbox, Letter { kind: Line, key, a: hub.pack(text) })
+            }
+            held.clear()
+        }
+        held.extend(block[from..count])
+        if held.len > MOST_MESSAGE { break }
+    }
+    Fs.close(move file)
+}
+
+pub fn masked(text: str, most: usize) -> String
+    needs Alloc
+{
+    var end = min(text.len, most)
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    var out: Vec<u8> = []
+    for b in text[..end].bytes() { out.push(if b < 32 || b == 127 { b'?' } else { b }) }
+    str.from_utf8_lossy(out).to_string()
+}
+
+pub fn last_words(lines: Vec<String>) -> String
+    needs Alloc
+{
+    let all = lines.join(" / ")
+    var from = if all.len > MOST_TAIL { all.len - MOST_TAIL } else { 0 }
+    while from < all.len && !all.is_boundary(from) { from += 1 }
+    all[from..].to_string()
+}
+
+fn keep_line(mut lines: Vec<String>, bytes: [u8])
+    needs Alloc
+{
+    let text = str.from_utf8_lossy(bytes)
+    if text.trim().is_empty() { return }
+    if lines.len >= TAIL_LINES { lines.remove(0) }
+    lines.push(masked(text.trim_end(), MOST_TAIL))
+}
+
+fn read_errors(number: i32, is_done: Ref<bool>) -> String
+    needs Alloc, Fs
+{
+    let file = file_of(number)
+    var block = [0u8; 4096]
+    var held: Vec<u8> = []
+    var lines: Vec<String> = []
+    loop {
+        let count = Fs.read(file, mut block) else { break }
+        if count == 0 { break }
+        for b in block[..count] {
+            if b == b'\n' {
+                keep_line(mut lines, held)
+                held.clear()
+            } else if held.len < 4096 { held.push(b) }
+        }
+    }
+    keep_line(mut lines, held)
+    is_done.set(true)
+    Fs.close(move file)
+    last_words(lines)
+}
+
+fn write_lines(hub: Hub, outbox: usize, number: i32)
+    needs Alloc, Io, Fs
+    fails Cancelled
+{
+    let file = file_of(number)
+    defer Fs.close(move file)
+    while hub.fed(outbox)? is Some(l) {
+        if l.kind is Close { l.free(); return }
+        let text = l.a.open()
+        Fs.write_all(file, "{text}\n".bytes()) else { return }
+    }
+}
+
+fn start_problem(e: IoError) -> String
+    needs Alloc
+{
+    match e {
+        NotFound => "its command was not found".to_string()
+        PermissionDenied => "its command could not be run (permission denied)".to_string()
+        _ => "{e}"
+    }
+}
+
+pub fn run_process(hub: Hub, job: Letter, inbox: usize, outbox: usize)
+    needs Io, Proc, Fs
+{
+    provide Alloc = Heap {}
+    let key = job.key
+    let text = job.a.open()
+    let spec = parse<ServerSpec>(text) else {
+        hub.push(inbox, Letter { kind: Ended, key, count: 1, a: hub.pack("its settings could not be read") })
+        return
+    }
+    var command: Vec<str> = [spec.command.as_str()]
+    for a in spec.arguments { command.push(a.as_str()) }
+    var environment: Vec<(str, str)> = []
+    for p in spec.environment { environment.push((p.name.as_str(), p.value.as_str())) }
+    let started = try Proc.start(command, input: Piped, out: Piped, err: Piped, folder: spec.folder, environment: Only(environment), group: Own)
+    var child = match move started {
+        Ok(c) => move c
+        Err(e) => {
+            hub.push(inbox, Letter { kind: Ended, key, count: 1, a: hub.pack(start_problem(e)) })
+            return
+        }
+    }
+    let leader = child.id()
+    let input = number_of(child.take_input())
+    let out = number_of(child.take_out())
+    let err = number_of(child.take_err())
+    hub.push(inbox, Letter { kind: Head, key, count: leader as i64 })
+    let writer = Io.spawn(|| {
+        write_lines(hub, outbox, input) else {}
+        sleep_until_ended(leader, GRACE) else { return }
+        signal_group(leader, 15)
+        sleep_until_ended(leader, GRACE) else { return }
+        signal_group(leader, 9)
+    })
+    let is_done = Ref.new(false)
+    let errors = Io.spawn(|| read_errors(err, is_done))
+    read_lines(hub, inbox, key, out)
+    var ending = ""
+    var code = 0i64
+    match try Proc.wait_within(mut child, millis(500)) {
+        Ok(Some(Code(n))) => { ending = "code"; code = n as i64 }
+        Ok(Some(Signal(n))) => { ending = "signal"; code = n as i64 }
+        _ => {}
+    }
+    var left = 25
+    while left > 0 && !is_done.get() {
+        Io.sleep(millis(10)) else { break }
+        left -= 1
+    }
+    Io.cancel(writer)
+    Io.wait(move writer)
+    Io.cancel(errors)
+    let tail = Io.wait(move errors)
+    signal_group(leader, 9)
+    let _ = Proc.stop(move child, millis(10))
+    hub.push(inbox, Letter { kind: Ended, key, ticket: code as usize, b: hub.pack(ending), c: hub.pack(tail) })
+}
+
+fn is_answer(text: str, id: i64) -> bool
+    needs Alloc
+{
+    let tree = read_tree(text) else { return false }
+    tree.get("method") is None && tree.whole_at("id") == Some(id)
+}
+
+struct Seen {
+    status: i64 = 0
+    session: String = ""
+    challenge: String = ""
+    why: String = ""
+    answered: bool = false
+    last_id: Option<String> = None
+    retry_ms: i64 = 1000
+    is_stream: bool = false
+    other: bool = false
+}
+
+fn one_request(hub: Hub, job: Letter, inbox: usize, url: str, fields: [(str, str)], body: str, resume: Option<String>, mut seen: Seen)
+    needs Alloc, Io, Net
+    fails IoError, HttpError
+{
+    let parts = parts_of(url) else { seen.why = "its address is not valid".to_string(); return }
+    var settings = ClientSettings { connect_time: seconds(30), time: seconds(86400) }
+    settings.limits.body = u64.MAX
+    var c = Connection.open(parts.host, parts.port, settings, parts.scheme == "https")?
+    defer c.close()
+    var headers: Vec<(str, str)> = []
+    for h in fields {
+        if (resume is Some(_) || job.count == 1) && (h.0 == "Content-Type" || h.0 == "Accept") { continue }
+        headers.push(h)
+    }
+    let is_get = resume is Some(_) || job.count == 1
+    if is_get { headers.push(("Accept", "text/event-stream")) }
+    if resume is Some(id) { if !id.is_empty() { headers.push(("Last-Event-ID", id.as_str())) } }
+    let target: String = if parts.rest.starts_with("/") { parts.rest.clone() } else { "/{parts.rest}" }
+    let method = if is_get { "GET" } else if job.count == 2 { "DELETE" } else { "POST" }
+    let head = c.start(Call { method, target, headers, body: if is_get { [] } else { body.bytes() } })?
+    seen.status = head.status as i64
+    if head.header("mcp-session-id") is Some(v) { seen.session = v.to_string() }
+    if head.header("www-authenticate") is Some(v) { seen.challenge = v.to_string() }
+    let kind = head.header("content-type").or("").to_lower()
+    seen.is_stream = kind.starts_with("text/event-stream")
+    hub.push(inbox, Letter { kind: Head, key: job.key, count: seen.status, limit: job.ticket, a: hub.pack(seen.session) })
+    var block = [0u8; 16384]
+    if seen.is_stream && head.status == 200 {
+        var events = Events { last_id: seen.last_id.clone(), retry_ms: seen.retry_ms }
+        loop {
+            let got = try c.read(mut block)
+            seen.last_id = events.last_id.clone()
+            seen.retry_ms = events.retry_ms
+            let count = got?
+            if count == 0 { return }
+            var all: Vec<String> = []
+            events.push(block[..count], mut all)
+            for text in all {
+                if text.trim().is_empty() { continue }
+                let answers = is_answer(text, job.ticket as i64)
+                hub.push(inbox, Letter { kind: Message, key: job.key, limit: job.ticket, a: hub.pack(text) })
+                if answers { seen.answered = true; return }
+            }
+            if events.size() > MOST_MESSAGE { seen.why = "its answer is too large".to_string(); return }
+        }
+    }
+    var whole: Vec<u8> = []
+    loop {
+        let count = c.read(mut block)?
+        if count == 0 { break }
+        whole.extend(block[..count])
+        if whole.len > MOST_MESSAGE { seen.why = "its answer is too large".to_string(); return }
+    }
+    if is_blank(whole) { return }
+    let text = str.from_utf8_lossy(whole).to_string()
+    if kind.contains("json") {
+        seen.answered = is_answer(text, job.ticket as i64)
+        let refused = !seen.answered && head.status >= 400
+        hub.push(inbox, Letter { kind: Message, key: job.key, count: if refused { seen.status } else { 0 }, limit: job.ticket, a: hub.pack(text), b: hub.pack(if refused { seen.challenge.as_str() } else { "" }) })
+        if refused { seen.other = true }
+    } else if head.status == 200 { seen.why = "its answer is neither JSON nor an event stream".to_string() }
+}
+
+pub fn run_exchange(hub: Hub, job: Letter, inbox: usize)
+    needs Io, Net
+{
+    provide Alloc = Heap {}
+    let url = job.a.open()
+    let lines = job.b.open()
+    let body = job.c.open()
+    var fields: Vec<(str, str)> = []
+    for line in lines.split("\n") {
+        if line.find("\t") is Some(at) { fields.push((line[..at], line[at + 1..])) }
+    }
+    var seen = Seen {}
+    var resume: Option<String> = None
+    var resumes = 0usize
+    loop {
+        let done = try one_request(hub, job, inbox, url, fields, body, resume, mut seen)
+        if done is Err(e) { seen.why = "{e}" }
+        if seen.answered || job.count != 0 || !seen.is_stream || seen.last_id is None || resumes >= MOST_RESUMES { break }
+        resumes += 1
+        Io.sleep(millis(min(seen.retry_ms, MOST_WAIT))) else { break }
+        resume = seen.last_id.clone()
+        seen.why = ""
+    }
+    hub.push(inbox, Letter { kind: Finished, key: job.key, count: seen.status, limit: job.ticket, ticket: if seen.answered { 1 } else { 0 }, a: hub.pack(seen.why), b: hub.pack(seen.challenge) })
+}

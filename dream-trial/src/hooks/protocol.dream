@@ -1,0 +1,322 @@
+use hooks.answer.{Answer, Failure, HookResult, OnFailure}
+use hooks.event.{Event, EventName, Field, Scope, Value}
+use hooks.strict.{nests_beyond, read_strict}
+use json.tree.{Tree, quoted}
+use std.json.Writer
+
+const MOST_DEPTH: usize = 256
+
+fn write_optional(mut out: Writer, key: str, text: Option<String>)
+    needs Alloc
+{
+    out.key(key)
+    if text is Some(t) { out.string(t) } else { out.raw("null") }
+}
+
+pub fn build_input(event: Event) -> String
+    needs Alloc
+{
+    var out = Writer.new()
+    out.begin_object()
+    write_optional(mut out, "session_id", event.scope.session_id)
+    write_optional(mut out, "transcript_path", event.scope.transcript)
+    out.key("cwd")
+    out.string(event.scope.folder)
+    out.key("permission_mode")
+    out.string(event.scope.permission_mode)
+    out.key("hook_event_name")
+    out.string(event.name.file_name())
+    out.key("vouy_surface")
+    out.string(event.scope.surface.name())
+    if event.scope.turn_id is Some(turn) {
+        out.key("vouy_turn_id")
+        out.raw("{turn}")
+    }
+    if event.scope.subagent_id is Some(id) {
+        out.key("agent_id")
+        out.string("{id}")
+    }
+    for f in event.fields {
+        out.key(f.key)
+        match f.value {
+            Text(t) => out.string(t)
+            Raw(t) => out.raw(t)
+            Flag(b) => out.raw(if b { "true" } else { "false" })
+            Whole(n) => out.raw("{n}")
+            Nothing => out.raw("null")
+        }
+    }
+    out.end_object()
+    out.finish()
+}
+
+fn is_blank(c: char) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+pub fn first_line(text: str) -> str {
+    let trimmed = text.trim_matches(is_blank)
+    if trimmed.find('\n') is Some(at) { trimmed[..at] } else { trimmed }
+}
+
+fn names_missing_script(text: str) -> bool { text.contains("No such file") || text.contains("Can't open") }
+
+fn some(text: str) -> Option<String>
+    needs Alloc
+{
+    Some(text.to_string())
+}
+
+fn filled(text: str, other: Option<str>) -> Option<String>
+    needs Alloc
+{
+    if !text.is_empty() { return some(text) }
+    if other is Some(o) { some(o) } else { None }
+}
+
+fn exit_failure(code: i32, detail: str) -> HookResult
+    needs Alloc
+{
+    Failed(ExitCode { code, detail: detail.to_string() })
+}
+
+const KEEP_GOING: str = "A Stop hook asked vouy to keep going."
+const STOPPED: str = "A hook stopped the turn."
+
+fn answer_of_two(name: EventName, text: str) -> Answer
+    needs Alloc
+{
+    match name {
+        PreToolUse | PermissionRequest | UserPromptSubmit | InstructionsLoaded | PreCompact | ConfigChange | PreModelSwitch => {
+            Answer { decision: Deny, reason: filled(text, Some("blocked by a hook")) }
+        }
+        Stop | SubagentStop => Answer { continue_reason: filled(text, Some(KEEP_GOING)) }
+        PostToolUse | PostToolUseFailure => Answer { additional_context: filled(text, None) }
+        PostToolBatch => Answer { stop_reason: filled(text, Some(STOPPED)) }
+        _ => Answer { system_message: filled(text, None) }
+    }
+}
+
+fn takes_plain_text(name: EventName) -> bool {
+    name == UserPromptSubmit || name == SessionStart || name == PostModelSwitch || name == PreCompact
+}
+
+pub fn read_output(name: EventName, on_failure: OnFailure, input_depth: usize, code: i32, stdout: str, stderr: str) -> HookResult
+    needs Alloc
+{
+    let out = stdout.trim_matches(is_blank)
+    let err = stderr.trim_matches(is_blank)
+    let first = first_line(err)
+    let looks_json = out.len >= 2 && out.starts_with('\{') && out.ends_with('\}')
+    if code == 2 {
+        if (name == Stop || name == SubagentStop) && out.is_empty() && names_missing_script(err) { return exit_failure(2, first) }
+        return Answered(answer_of_two(name, err))
+    }
+    if code == 0 {
+        if looks_json {
+            let tree = read_strict(out) catch { _ => return Failed(InvalidOutput("stdout is not valid JSON".to_string())) }
+            return judged(name, input_depth, tree)
+        }
+        if !out.is_empty() && takes_plain_text(name) { return Answered(Answer { additional_context: some(out) }) }
+        return Answered(Answer {})
+    }
+    if on_failure == Block { return exit_failure(code, first) }
+    if looks_json {
+        let tree = read_strict(out) catch { _ => return exit_failure(code, first) }
+        return judged(name, input_depth, tree)
+    }
+    exit_failure(code, first)
+}
+
+fn judged(name: EventName, input_depth: usize, tree: Tree) -> HookResult
+    needs Alloc
+{
+    let answer = read_answer(name, input_depth, tree) catch { why => return Failed(InvalidOutput(move why)) }
+    Answered(move answer)
+}
+
+fn text_field(from: Tree, key: str) -> Option<String>
+    needs Alloc
+    fails String
+{
+    let field = from.get(key) else { return None }
+    let text = field.text() else { fail "{key} must be a string" }
+    some(text)
+}
+
+fn read_answer(name: EventName, input_depth: usize, tree: Tree) -> Answer
+    needs Alloc
+    fails String
+{
+    var a = Answer {}
+    a.system_message = text_field(tree, "systemMessage")?
+    if tree.get("continue") is Some(field) {
+        let go_on = field.truth() else { fail "continue must be a boolean" }
+        if !go_on && name != Stop && name != SubagentStop {
+            a.stop_reason = if text_field(tree, "stopReason")? is Some(text) { Some(text.clone()) } else { some(STOPPED) }
+        }
+    }
+    if text_field(tree, "decision")? is Some(decision) {
+        let reason = text_field(tree, "reason")?
+        if decision == "block" {
+            match name {
+                PostToolUse | PostToolUseFailure => { if reason is Some(_) { a.additional_context = move reason } }
+                PostToolBatch => a.stop_reason = if reason is Some(_) { reason } else { some(STOPPED) }
+                Stop | SubagentStop => a.continue_reason = if reason is Some(_) { reason } else { some(KEEP_GOING) }
+                PermissionRequest => {}
+                _ => {
+                    a.decision = Deny
+                    a.reason = move reason
+                }
+            }
+        } else if decision == "approve" && name != PermissionRequest {
+            a.decision = Allow
+            a.reason = move reason
+        }
+    }
+    if tree.get("hookSpecificOutput") is Some(inner) {
+        if !inner.is_object() { fail "hookSpecificOutput must be an object" }
+        read_specific(name, input_depth, inner, mut a)?
+    }
+    a
+}
+
+fn read_specific(name: EventName, input_depth: usize, inner: Tree, mut a: Answer)
+    needs Alloc
+    fails String
+{
+    if text_field(inner, "hookEventName")? is Some(given) && given != name.file_name() {
+        fail "hookEventName is \"{given}\", not \"{name.file_name()}\""
+    }
+    if name == PreToolUse || name == PreModelSwitch {
+        if text_field(inner, "permissionDecision")? is Some(word) {
+            a.decision = match word.as_str() {
+                "allow" => Allow
+                "deny" => Deny
+                "ask" => Ask
+                "defer" => Proceed
+                _ => fail "permissionDecision must be allow, deny, ask, or defer"
+            }
+        }
+        let reason = text_field(inner, "permissionDecisionReason")?
+        if reason is Some(_) { a.reason = move reason }
+    }
+    if name == PreToolUse && inner.get("updatedInput") is Some(field) {
+        if !field.is_object() { fail "updatedInput must be an object" }
+        if nests_beyond(field, min(input_depth, MOST_DEPTH)) { fail "updatedInput nests too deeply" }
+        a.updated_input = Some(field.compact())
+    }
+    if name == PermissionRequest && inner.get("decision") is Some(field) {
+        if !field.is_object() { fail "decision must be an object" }
+        a.decision = match field.text_at("behavior") {
+            Some("allow") => Allow
+            Some("deny") => Deny
+            _ => fail "decision.behavior must be allow or deny"
+        }
+        if field.get("message") is Some(message) {
+            let text = message.text() else { fail "decision.message must be a string" }
+            a.reason = some(text)
+        }
+    }
+    if name == PermissionDenied && inner.get("retry") is Some(field) {
+        a.retry = field.truth() else { fail "retry must be a boolean" }
+    }
+    let takes_context = match name {
+        PreToolUse | PostToolUse | UserPromptSubmit | PostToolUseFailure | PostToolBatch | SubagentStart | PostModelSwitch | SessionStart | PreCompact => true
+        _ => false
+    }
+    if takes_context {
+        let context = text_field(inner, "additionalContext")?
+        if context is Some(_) { a.additional_context = move context }
+    }
+    if name == PostToolUse {
+        let first = inner.get("updatedToolOutput")
+        let output = if first is Some(_) { first } else { inner.get("updatedMCPToolOutput") }
+        if output is Some(field) {
+            if field.text() is Some(text) {
+                a.updated_output = some(text)
+            } else {
+                if nests_beyond(field, MOST_DEPTH) { fail "updatedToolOutput nests too deeply" }
+                a.updated_output = Some(field.compact())
+            }
+        }
+    }
+    if name == UserPromptSubmit {
+        let prompt = text_field(inner, "updatedPrompt")?
+        if prompt is Some(_) { a.updated_input = move prompt }
+    }
+    if (name == Stop || name == SubagentStop) && a.continue_reason is None {
+        a.continue_reason = text_field(inner, "additionalContext")?
+    }
+}
+
+fn answered(name: EventName, code: i32, out: str, err: str) -> Answer
+    needs Alloc
+{
+    match read_output(name, Go, 256, code, out, err) {
+        Answered(a) => a.clone()
+        _ => panic("the hook gave no answer")
+    }
+}
+
+fn failed(name: EventName, how: OnFailure, code: i32, out: str, err: str) -> Failure
+    needs Alloc
+{
+    match read_output(name, how, 256, code, out, err) {
+        Failed(f) => f.clone()
+        _ => panic("the hook did not fail")
+    }
+}
+
+test "the input has its fields in the order of the real engine" {
+    let event = Event {
+        name: PreToolUse,
+        scope: Scope { surface: Acp, session_id: Some("s1".to_string()), turn_id: Some(3), subagent_id: Some(7), folder: "/w", project: "/w", permission_mode: "auto" },
+        fields: [
+            Field { key: "tool_name", value: Text("shell") },
+            Field { key: "tool_input", value: Raw("\{\"command\":\"ls\"\}") },
+            Field { key: "n", value: Whole(-2) }, Field { key: "f", value: Flag(true) }, Field { key: "z", value: Nothing }
+        ]
+    }
+    expect build_input(event) == r#"{"session_id":"s1","transcript_path":null,"cwd":"/w","permission_mode":"auto","hook_event_name":"PreToolUse","vouy_surface":"acp","vouy_turn_id":3,"agent_id":"7","tool_name":"shell","tool_input":{"command":"ls"},"n":-2,"f":true,"z":null}"#
+}
+
+test "exit code 2 blocks, keeps going or adds text" {
+    let a = answered(PreToolUse, 2, "", " no \n")
+    expect a.decision == Deny && a.reason == Some("no".to_string())
+    expect answered(PreToolUse, 2, "", "").reason == Some("blocked by a hook".to_string())
+    expect answered(Stop, 2, "", "").continue_reason == Some(KEEP_GOING.to_string())
+    expect answered(PostToolBatch, 2, "", "").stop_reason == Some(STOPPED.to_string())
+    expect answered(PostToolUse, 2, "", "look").additional_context == Some("look".to_string())
+    expect answered(Notification, 2, "", "look").system_message == Some("look".to_string())
+    expect failed(Stop, Go, 2, "", "sh: x: No such file or directory\nmore") == ExitCode { code: 2, detail: "sh: x: No such file or directory" }
+}
+
+test "plain text is context for some events only" {
+    expect answered(SessionStart, 0, " hello ", "").additional_context == Some("hello".to_string())
+    expect answered(PreToolUse, 0, "hello", "").additional_context is None
+}
+
+test "answers in JSON" {
+    let a = answered(PreToolUse, 0, r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"ok","updatedInput":{"a":[1,2]},"additionalContext":"c"}}"#, "")
+    expect a.decision == Allow && a.reason == Some("ok".to_string()) && a.updated_input == Some(r#"{"a":[1,2]}"#.to_string())
+    expect a.additional_context == Some("c".to_string())
+    let p = answered(PermissionRequest, 0, r#"{"decision":"block","hookSpecificOutput":{"decision":{"behavior":"deny","message":"m"}}}"#, "")
+    expect p.decision == Deny && p.reason == Some("m".to_string())
+    expect answered(PermissionRequest, 0, r#"{"decision":"block"}"#, "").decision == Proceed
+    expect answered(PostToolUse, 0, r#"{"continue":false}"#, "").stop_reason == Some(STOPPED.to_string())
+    expect answered(Stop, 0, r#"{"continue":false,"decision":"block","reason":"more"}"#, "").continue_reason == Some("more".to_string())
+    expect answered(PostToolUse, 0, r#"{"hookSpecificOutput":{"updatedMCPToolOutput":{"x":1}}}"#, "").updated_output == Some(r#"{"x":1}"#.to_string())
+    expect answered(UserPromptSubmit, 0, r#"{"hookSpecificOutput":{"updatedPrompt":"new"}}"#, "").updated_input == Some("new".to_string())
+    expect answered(PermissionDenied, 0, r#"{"hookSpecificOutput":{"retry":true}}"#, "").retry
+    expect answered(PreToolUse, 1, r#"{"decision":"approve"}"#, "").decision == Allow
+}
+
+test "bad answers are failures" {
+    expect failed(PreToolUse, Go, 0, "\{x\}", "") == InvalidOutput("stdout is not valid JSON".to_string())
+    expect failed(PreToolUse, Go, 0, r#"{"continue":1}"#, "") == InvalidOutput("continue must be a boolean".to_string())
+    expect failed(PreToolUse, Go, 0, r#"{"hookSpecificOutput":{"hookEventName":"Stop"}}"#, "") == InvalidOutput("hookEventName is \"Stop\", not \"PreToolUse\"".to_string())
+    expect failed(PreToolUse, Go, 0, r#"{"hookSpecificOutput":{"permissionDecision":"yes"}}"#, "") == InvalidOutput("permissionDecision must be allow, deny, ask, or defer".to_string())
+    expect failed(PreToolUse, Go, 3, "", "a\nb") == ExitCode { code: 3, detail: "a" }
+    expect failed(PreToolUse, Block, 1, r#"{"decision":"approve"}"#, "x") == ExitCode { code: 1, detail: "x" }
+    let deep = "\{\"hookSpecificOutput\":\{\"updatedInput\":\{\"a\":{"[".repeat(300)}{"]".repeat(300)}\}\}\}"
+    expect read_output(PreToolUse, Go, 256, 0, deep, "") is Failed(_)
+}

@@ -1,0 +1,475 @@
+use skills.catalog.{Candidate, Catalog, Cause, Diagnostic, Skill, diagnostic_summary, load, open_plain, open_skill, read_identity, read_up_to}
+use skills.escape.{line_prefix, prefix_at, scalar}
+use std.os.{File, Info, IoError}
+use std.path.{file_name, is_absolute, join}
+
+pub const DISCOVERY_NOTE: str = "<skill_discovery_warning details=\"context_notice\" />\n"
+pub const MOST_RESULT_BYTES: usize = 32768
+const CEILING: usize = 67108864
+
+@derive(Clone, Debug, Eq)
+pub enum LimitSource {
+    Standard
+    UserSettings
+    WorkspaceSettings
+    CommandLine
+}
+
+impl LimitSource {
+    fn label(self) -> str {
+        match self {
+            Standard => "compiled default"
+            UserSettings => "global settings"
+            WorkspaceSettings => "workspace settings"
+            CommandLine => "command line"
+        }
+    }
+    fn phrase(self) -> str {
+        match self {
+            Standard => "set by default"
+            UserSettings => "set in your settings"
+            WorkspaceSettings => "set in this workspace's settings"
+            CommandLine => "set on the command line"
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct Limit {
+    pub bytes: usize
+    pub source: LimitSource = Standard
+}
+
+@derive(Clone, Debug)
+pub struct LoadLimits {
+    pub chunk: Limit = Limit { bytes: 20480 }
+    pub file: Limit = Limit { bytes: 1048576 }
+    pub result: usize = MOST_RESULT_BYTES
+}
+
+@derive(Clone, Debug)
+pub struct Loaded {
+    pub text: String
+    pub failed: bool = false
+    pub complete: bool = false
+    pub not_found: bool = false
+    pub notice: String = ""
+    pub diagnostic: String = ""
+}
+
+@derive(Clone, Debug, Eq)
+pub enum LoadError {
+    FileNotFound
+    AccessDenied
+    IsDir
+    NotDir
+    SymLinkLoop
+    InvalidSkillResource
+    InvalidSkillResourcePath
+    SkillResourceChanged
+    BinarySkillResource
+    UnexpectedEndOfFile
+    InputOutput
+}
+
+impl From<IoError> for LoadError {
+    fn from(move e: IoError) -> LoadError {
+        match e {
+            NotFound => FileNotFound
+            PermissionDenied => AccessDenied
+            IsADirectory => IsDir
+            NotADirectory => NotDir
+            UnexpectedEnd => UnexpectedEndOfFile
+            _ => InputOutput
+        }
+    }
+}
+
+pub struct Request {
+    pub name: String
+    pub location: Option<String> = None
+    pub resource: String = ""
+    pub offset: Option<usize> = None
+    pub whole: bool = false
+}
+
+struct Reading {
+    text: String
+    observed: usize
+}
+
+fn trim_edges(text: str) -> str {
+    text.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+}
+
+fn segments_of(resource: str) -> Vec<str> from resource
+    needs Alloc
+    fails LoadError
+{
+    let text = trim_edges(resource)
+    if text.is_empty() || is_absolute(text) { fail InvalidSkillResourcePath }
+    var out: Vec<str> = []
+    var from = 0usize
+    for i in 0..=text.len {
+        if i < text.len && text[i] != b'/' && text[i] != b'\\' { continue }
+        if i > from { out.push(text[from..i]) }
+        from = i + 1
+    }
+    if out.is_empty() || out.iter().any(|part| part == "." || part == "..") { fail InvalidSkillResourcePath }
+    out
+}
+
+fn is_main(resource: str) -> bool
+    needs Alloc
+{
+    let parts = segments_of(resource) else { return false }
+    parts.len == 1 && parts[0] == "SKILL.md"
+}
+
+fn open_resource(folder: str, resource: str) -> Candidate
+    needs Alloc, Fs
+    fails LoadError
+{
+    let parts = segments_of(resource)?
+    var at = folder.to_string()
+    for part in parts[..parts.len - 1] {
+        let next = join(at, part)
+        if Fs.link_info(next)?.kind != Directory { fail NotDir }
+        at = next.clone()
+    }
+    let name = parts[parts.len - 1]
+    open_plain(at, name) catch {
+        NotSupported => {
+            let kind = Fs.link_info(join(at, name))?.kind
+            if kind == Link { fail SymLinkLoop }
+            fail InvalidSkillResource
+        }
+        e => fail LoadError.from(e)
+    }
+}
+
+fn same_text(file: File, before: Info) -> bool
+    needs Fs
+{
+    let after = Fs.info_of(file) else { return false }
+    after.size == before.size && after.modified == before.modified
+}
+
+fn read_resource(file: File, info: Info, limit: usize) -> Reading
+    needs Alloc, Fs
+    fails LoadError
+{
+    let observed = info.size as usize
+    let bytes = read_up_to(file, observed.min(CEILING))?
+    if !same_text(file, info) { fail SkillResourceChanged }
+    if bytes.len != observed.min(CEILING) { fail UnexpectedEndOfFile }
+    let text = if str.from_utf8(bytes) is Some(all) {
+        all
+    } else {
+        if observed <= CEILING { fail BinarySkillResource }
+        let most = str.from_utf8_prefix(bytes)
+        if most.len + 4 < bytes.len { fail BinarySkillResource }
+        most
+    }
+    let seen = text[..prefix_at(text, limit +| 3)]
+    Reading { text: seen[..line_prefix(seen, limit)].to_string(), observed }
+}
+
+fn bounded_encoding(text: str, most: usize) -> usize {
+    let end = prefix_at(text, most)
+    if text[..end].rfind("&") is Some(at) && !text[at..end].contains(";") { return at }
+    end
+}
+
+fn cut_to(text: str, most: usize) -> String
+    needs Alloc
+{
+    text[..prefix_at(text, most)].to_string()
+}
+
+const NEXT_NAME: str = "Refresh available skills and retry with an advertised name"
+
+fn missing(name: str, most: usize) -> String
+    needs Alloc
+{
+    let fixed = 7 + "\" not found. {NEXT_NAME}.".len
+    if fixed + 3 >= most { return cut_to("Skill not found. {NEXT_NAME}.", most) }
+    let encoded = scalar(name)
+    let room = most - fixed
+    if encoded.len <= room { return "Skill \"{encoded}\" not found. {NEXT_NAME}." }
+    "Skill \"{encoded[..bounded_encoding(encoded, room - 3)]}...\" not found. {NEXT_NAME}."
+}
+
+fn pair_error(name: str, middle: str, location: str, suffix: str, fallback: str, most: usize) -> String
+    needs Alloc
+{
+    let fixed = 7 + middle.len + suffix.len + 6
+    if fixed >= most { return cut_to(fallback, most) }
+    let (first, second) = (scalar(name), scalar(location))
+    let room = most - fixed
+    let first_room = first.len.min(room).min(256)
+    let first_end = bounded_encoding(first, first_room)
+    let second_end = bounded_encoding(second, room - first_room)
+    let first_dots = if first_end < first.len { "..." } else { "" }
+    let second_dots = if second_end < second.len { "..." } else { "" }
+    "Skill \"{first[..first_end]}{first_dots}{middle}{second[..second_end]}{second_dots}{suffix}"
+}
+
+fn missing_at(name: str, location: str, most: usize) -> String
+    needs Alloc
+{
+    pair_error(name, "\" was not found at advertised location \"", location, "\". {NEXT_NAME} and location.", "Skill was not found at the advertised location. {NEXT_NAME} and location.", most)
+}
+
+fn mismatch(name: str, location: str, most: usize) -> String
+    needs Alloc
+{
+    let next = "Refresh available skills and retry with the advertised name and location."
+    pair_error(name, "\" does not match the skill advertised at location \"", location, "\". {next}", "Skill name and location do not match one advertised skill. {next}", most)
+}
+
+fn omitted_places(count: usize, most: usize) -> String
+    needs Alloc
+{
+    if count == 0 { return "." }
+    "; {count} additional advertised location{if count == 1 { "" } else { "s" }} omitted by the {most}-byte tool-result limit. {NEXT_NAME} and location."
+}
+
+pub fn ambiguous(skills: [Skill], name: str, most: usize) -> String
+    needs Alloc
+{
+    let total = skills.iter().filter(|skill| skill.name == name).count()
+    var out: String = "Skill \"{scalar(name)}\" is ambiguous. Retry with the name and one advertised location: "
+    var shown = 0usize
+    for skill in skills {
+        if skill.name != name { continue }
+        let choice = "{if shown > 0 { ", " } else { "" }}\"{scalar(skill.path)}\""
+        if out.len + choice.len + omitted_places(total - shown - 1, most).len > most { break }
+        out.push_str(choice)
+        shown += 1
+    }
+    if shown == 0 {
+        return cut_to("Requested skill name is ambiguous; all {total} advertised locations were omitted by the {most}-byte tool-result limit. {NEXT_NAME} and location.", most)
+    }
+    out.push_str(omitted_places(total - shown, most))
+    cut_to(out, most)
+}
+
+fn failure(move text: String) -> Loaded { Loaded { move text, failed: true } }
+
+fn lost(move text: String) -> Loaded { Loaded { move text, failed: true, not_found: true } }
+
+fn limit_failure(move text: String) -> Loaded
+    needs Alloc
+{
+    let notice = text.clone()
+    Loaded { move text, failed: true, move notice }
+}
+
+fn file_blocked(resource: str, observed: usize, limit: Limit) -> String
+    needs Alloc
+{
+    "<context_limit name=\"skill_file_bytes\" action=\"blocked_remainder\" observed_bytes=\"{observed}\" effective_bytes=\"{limit.bytes}\" source=\"{limit.source.label()}\" resource=\"{scalar(resource)}\" override=\"--context-limit skill_file_bytes=BYTES|off\" />"
+}
+
+fn chunk_blocked(name: str, resource: str, observed: usize, limit: Limit, offset: usize) -> String
+    needs Alloc
+{
+    "<context_limit name=\"skill_chunk_bytes\" action=\"blocked\" skill=\"{scalar(name)}\" resource=\"{scalar(resource)}\" observed_bytes=\"{observed}\" effective_bytes=\"{limit.bytes}\" source=\"{limit.source.label()}\" offset=\"{offset}\" override=\"--context-limit skill_chunk_bytes=BYTES|off\" />"
+}
+
+fn cut_notice(lead: str, name: str, resource: str, what: str, observed: usize, limit: Limit, limit_name: str) -> String
+    needs Alloc
+{
+    let unit = if limit.bytes == 1 { "byte" } else { "bytes" }
+    "{lead}{scalar(name)}/{scalar(resource)}{what}: it is {observed} bytes, over {limit.bytes} {unit}, the {limit_name} limit {limit.source.phrase()}; change it with --context-limit {limit_name}=BYTES|off"
+}
+
+fn identity_holds(file: File, info: Info, skill: Skill) -> bool
+    needs Alloc, Fs
+{
+    if !same_text(file, info) { return false }
+    let metadata = read_identity(file, info, file_name(skill.path).or("")) else { return false }
+    metadata.name == skill.name && same_text(file, info)
+}
+
+fn read_found(skill: Skill, main: Candidate, request: Request, limits: LoadLimits, budget: usize) -> Loaded
+    needs Alloc, Fs
+    fails LoadError
+{
+    let resource = if request.resource.is_empty() { "SKILL.md" } else { request.resource.as_str() }
+    let first = is_main(resource)
+    let reading = if first {
+        read_resource(main.file, main.info, limits.file.bytes)?
+    } else {
+        let other = open_resource(main.folder, resource)?
+        let Candidate { folder: _, file, info } = move other
+        defer Fs.close(move file)
+        read_resource(file, info, limits.file.bytes)?
+    }
+    if !identity_holds(main.file, main.info, skill) { fail SkillResourceChanged }
+    let text = reading.text.as_str()
+    let past = reading.observed > text.len
+    if request.whole {
+        if past { return limit_failure(file_blocked(resource, reading.observed, limits.file)) }
+        if limits.chunk.source != Standard && text.len > limits.chunk.bytes {
+            return limit_failure(chunk_blocked(skill.name, resource, text.len, limits.chunk, 0))
+        }
+        let full: String = "<skill_content name=\"{scalar(skill.name)}\" location=\"{scalar(skill.path)}\" resource=\"{scalar(resource)}\" complete=\"true\">\n{text}\n</skill_content>"
+        let unsafe_text = full.contains("\u{0}")
+        let shown: String = if unsafe_text { "binary or non-utf8 tool output omitted ({full.len} bytes)" } else { full.clone() }
+        if shown.len > budget {
+            return failure(cut_to("Complete skill content exceeds max_tool_result_bytes ({budget} bytes). No complete instructions were loaded.", budget))
+        }
+        return Loaded { text: shown.clone(), complete: true, notice: if unsafe_text { "vouy removed unsafe characters from the skill before the model read it\n" } else { "" } }
+    }
+    let offset = request.offset.or(0)
+    if offset > text.len || !text.is_boundary(offset) { return failure("skill offset must be at a valid UTF-8 boundary within the selected resource") }
+    if offset == text.len && past { return limit_failure(file_blocked(resource, reading.observed, limits.file)) }
+    let rest = text[offset..]
+    let length = line_prefix(rest, limits.chunk.bytes)
+    if !rest.is_empty() && length == 0 { return limit_failure(chunk_blocked(skill.name, resource, rest.len, limits.chunk, offset)) }
+    let next = offset + length
+    var out: String = "<skill_content name=\"{scalar(skill.name)}\" resource=\"{scalar(resource)}\" offset=\"{offset}\" next_offset=\"{next}\">\n{rest[..length]}"
+    var notice: String = ""
+    if next < text.len {
+        out.push_str("\n<context_limit name=\"skill_chunk_bytes\" action=\"truncated\" observed_bytes=\"{rest.len}\" effective_bytes=\"{limits.chunk.bytes}\" source=\"{limits.chunk.source.label()}\" next_offset=\"{next}\" override=\"--context-limit skill_chunk_bytes=BYTES|off\" />")
+        let what = cut_notice("Skill file \"", skill.name, resource, "\" was cut", rest.len, limits.chunk, "skill_chunk_bytes")
+        notice = "{what}; the model can read the rest from byte {next}"
+    } else if past {
+        out.push_str("\n{file_blocked(resource, reading.observed, limits.file)}")
+        notice = cut_notice("The rest of skill file \"", skill.name, resource, "\" was not loaded", reading.observed, limits.file, "skill_file_bytes")
+    }
+    out.push_str("\n</skill_content>")
+    Loaded { text: move out, move notice }
+}
+
+fn with_diagnostics(move found: Loaded, diagnostics: [Diagnostic], most: usize) -> Loaded
+    needs Alloc
+{
+    if diagnostics.is_empty() { return found }
+    var found = move found
+    let room = most -| DISCOVERY_NOTE.len
+    found.text = "{cut_to(DISCOVERY_NOTE, most)}{cut_to(found.text, room)}"
+    found.diagnostic = diagnostic_summary(diagnostics)
+    found
+}
+
+pub fn load_skill(catalog: Catalog, request: Request, limits: LoadLimits = LoadLimits {}) -> Loaded
+    needs Alloc, Fs
+    fails LoadError
+{
+    var diagnostics = catalog.diagnostics.clone()
+    let most = limits.result
+    let budget = |noted: bool| if noted { most -| DISCOVERY_NOTE.len } else { most }
+    let place = request.location.clone()
+    let absent = |room: usize| match place {
+        Some(path) => missing_at(request.name, path, room)
+        None => missing(request.name, room)
+    }
+    let room = budget(!diagnostics.is_empty())
+    let skill = match catalog.find(request.name, match request.location { Some(path) => Some(path.as_str()), None => None }) {
+        One(skill) => skill.clone()
+        Nowhere => { return with_diagnostics(lost(absent(room)), diagnostics, most) }
+        Ambiguous => { return with_diagnostics(failure(ambiguous(catalog.skills, request.name, room)), diagnostics, most) }
+        Mismatch => { return with_diagnostics(failure(mismatch(request.name, request.location.clone().or(""), room)), diagnostics, most) }
+    }
+    let main = match open_skill(skill, catalog.authorities) {
+        Ready(move candidate) => candidate
+        Missing => { return with_diagnostics(lost(absent(room)), diagnostics, most) }
+        Refused(cause) => {
+            diagnostics.push(Diagnostic { path: skill.path.clone(), source: skill.source.clone(), cause: cause.clone() })
+            return with_diagnostics(lost(absent(budget(true))), diagnostics, most)
+        }
+    }
+    let identity = try read_identity(main.file, main.info, file_name(skill.path).or(""))
+    let result = match identity {
+        Err(cause) => {
+            diagnostics.push(Diagnostic { path: skill.path.clone(), source: skill.source.clone(), cause: cause.clone() })
+            Ok(lost(absent(budget(true))))
+        }
+        Ok(metadata) => {
+            if metadata.name != skill.name {
+                Ok(match place {
+                    Some(path) => failure(mismatch(request.name, path, room))
+                    None => lost(missing(request.name, room))
+                })
+            } else {
+                try read_found(skill, main, request, limits, room)
+            }
+        }
+    }
+    let Candidate { folder: _, file, info: _ } = move main
+    Fs.close(move file)
+    match result {
+        Ok(found) => with_diagnostics(found.clone(), diagnostics, most)
+        Err(e) => fail e.clone()
+    }
+}
+
+fn write_file(path: str, text: str)
+    needs Fs
+    fails IoError
+{
+    Fs.create_dirs(path[..path.rfind("/").or(0)])?
+    Fs.write_text(path, text)?
+}
+
+fn read_one(base: str, name: str, resource: str = "", offset: Option<usize> = None, whole: bool = false, limits: LoadLimits = LoadLimits {}) -> Loaded
+    needs Alloc, Fs, Env
+    fails LoadError
+{
+    load_skill(load("", base, join(base, ".vouy/skills")), Request { name: name.to_string(), resource: resource.to_string(), offset, whole }, limits)?
+}
+
+test "a skill is read whole, in pieces and by resource" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let folder = join(base, ".vouy/skills/flow")
+        write_file(join(folder, "SKILL.md"), "---\nname: flow\n---\none\ntwo\n")?
+        write_file(join(folder, "docs/a.md"), "REFERENCE\n")?
+        Fs.create_link(join(folder, "link.md"), join(folder, "docs/a.md"))?
+        Fs.create_link(join(folder, "linked"), join(folder, "docs"))?
+        Fs.save(join(folder, "picture.bin"), [0xff, 0xfe, 0x00])?
+        let whole = read_one(base, "flow", whole: true)?
+        expect whole.complete && whole.text == "<skill_content name=\"flow\" location=\"{folder}\" resource=\"SKILL.md\" complete=\"true\">\n---\nname: flow\n---\none\ntwo\n\n</skill_content>"
+        expect read_one(base, "flow", "docs/a.md")?.text == "<skill_content name=\"flow\" resource=\"docs/a.md\" offset=\"0\" next_offset=\"10\">\nREFERENCE\n\n</skill_content>"
+        expect (try read_one(base, "flow", "docs")) is Err(IsDir)
+        expect (try read_one(base, "flow", "link.md")) is Err(SymLinkLoop)
+        expect (try read_one(base, "flow", "linked/a.md")) is Err(NotDir)
+        expect (try read_one(base, "flow", "../flow/SKILL.md")) is Err(InvalidSkillResourcePath)
+        expect (try read_one(base, "flow", "/etc/passwd")) is Err(InvalidSkillResourcePath)
+        expect (try read_one(base, "flow", "none.md")) is Err(FileNotFound)
+        expect (try read_one(base, "flow", "picture.bin")) is Err(BinarySkillResource)
+        let small = LoadLimits { chunk: Limit { bytes: 9, source: CommandLine } }
+        let piece = read_one(base, "flow", limits: small)?
+        expect piece.text.contains("offset=\"0\" next_offset=\"4\">\n---\n\n<context_limit name=\"skill_chunk_bytes\" action=\"truncated\" observed_bytes=\"27\" effective_bytes=\"9\" source=\"command line\" next_offset=\"4\"")
+        expect piece.notice == "Skill file \"flow/SKILL.md\" was cut: it is 27 bytes, over 9 bytes, the skill_chunk_bytes limit set on the command line; change it with --context-limit skill_chunk_bytes=BYTES|off; the model can read the rest from byte 4"
+        expect read_one(base, "flow", whole: true, limits: small)?.failed
+        expect read_one(base, "flow", offset: Some(99))?.text == "skill offset must be at a valid UTF-8 boundary within the selected resource"
+        expect read_one(base, "flow", whole: true, limits: LoadLimits { result: 60 })?.text == "Complete skill content exceeds max_tool_result_bytes (60 byt"
+        let blocked = read_one(base, "flow", whole: true, limits: LoadLimits { file: Limit { bytes: 5 } })?
+        expect blocked.failed && blocked.text.starts_with("<context_limit name=\"skill_file_bytes\" action=\"blocked_remainder\" observed_bytes=\"27\" effective_bytes=\"5\"")
+    })?
+}
+
+test "a name that is not there, or is there twice, says what to do" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        write_file(join(base, ".vouy/skills/a/SKILL.md"), "---\nname: twin\n---\nA")?
+        write_file(join(base, ".claude/skills/b/SKILL.md"), "---\nname: twin\n---\nB")?
+        let gone = read_one(base, "no<ne")?
+        expect gone.not_found && gone.text == "Skill \"no&lt;ne\" not found. Refresh available skills and retry with an advertised name."
+        let twice = read_one(base, "twin")?
+        expect twice.failed && twice.text == "Skill \"twin\" is ambiguous. Retry with the name and one advertised location: \"{base}/.vouy/skills/a\", \"{base}/.claude/skills/b\"."
+        let catalog = load("", base, join(base, ".vouy/skills"))
+        let other = load_skill(catalog, Request { name: "x", location: Some(join(base, ".vouy/skills/a")) })?
+        expect other.text.contains("\"x\" does not match the skill advertised at location \"")
+        write_file(join(base, ".vouy/skills/a/SKILL.md"), "---\nname: renamed\n---\nSECRET")?
+        let changed = load_skill(catalog, Request { name: "twin", location: Some(join(base, ".vouy/skills/a")), whole: true })?
+        expect changed.failed && !changed.text.contains("SECRET")
+        write_file(join(base, ".vouy/skills/a/SKILL.md"), "---\nname: \n---\nSECRET")?
+        let broken = load_skill(catalog, Request { name: "twin", location: Some(join(base, ".vouy/skills/a")), whole: true })?
+        expect broken.text.starts_with(DISCOVERY_NOTE) && broken.diagnostic.contains("metadata is invalid (missing_name)") && broken.not_found
+    })?
+}

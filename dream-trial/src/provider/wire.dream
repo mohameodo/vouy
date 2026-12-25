@@ -1,0 +1,195 @@
+use core.conversation.{ModelRequest, StreamEvent, ToolDefinition}
+use provider.anthropic
+use provider.chat
+use provider.chat.ChatCodec
+use provider.codec_parts.CodecOptions
+use provider.failure.{Codec, CodecTrouble, trouble, trouble_of}
+use provider.gemini
+use provider.responses
+
+@derive(Clone, Debug, Eq)
+pub enum WireFormat {
+    ChatCompletions
+    Responses
+    Messages
+    Interactions
+}
+
+pub fn request_path(format: WireFormat) -> str {
+    match format {
+        ChatCompletions => chat.PATH
+        Responses => responses.PATH
+        Messages => anthropic.PATH
+        Interactions => gemini.PATH
+    }
+}
+
+pub fn add_format_headers(format: WireFormat, mut headers: Vec<(String, String)>)
+    needs Alloc
+{
+    if format != Messages { return }
+    for (name, _) in headers { if name.eq_ignore_case("anthropic-version") { return } }
+    headers.push(("anthropic-version", "2023-06-01"))
+}
+
+enum Reading {
+    Idle
+    ByResponses(responses.Reducer)
+    ByMessages(anthropic.Reducer)
+    ByInteractions(gemini.Reducer)
+}
+
+pub struct AnyCodec {
+    format: WireFormat
+    request: ModelRequest
+    options: CodecOptions
+    chat: ChatCodec
+    reading: Reading = Idle
+    last: String = ""
+}
+
+fn message_error(events: [StreamEvent], reply: str) -> Option<CodecTrouble>
+    needs Alloc
+{
+    for event in events {
+        let Failed { code, .. } = event else { continue }
+        let kind = if code is Some(word) { word.as_str() } else { "" }
+        let (name, status) = match kind {
+            "invalid_request_error" => ("invalid_request", 400u16)
+            "authentication_error" => ("unauthorized", 401u16)
+            "permission_error" => ("forbidden", 403u16)
+            "request_too_large" => ("request_too_large", 413u16)
+            "rate_limit_error" => ("rate_limited", 429u16)
+            "api_error" | "overloaded_error" => ("server_error", 500u16)
+            "timeout_error" => ("gateway_timeout", 504u16)
+            _ => ("provider_error", 502u16)
+        }
+        return Some(CodecTrouble { name: name.to_string(), status: Some(status), reply: reply.to_string() })
+    }
+    None
+}
+
+fn with_shown_error(events: [StreamEvent]) -> Vec<StreamEvent>
+    needs Alloc
+{
+    var all: Vec<StreamEvent> = []
+    for event in events {
+        if event is Failed { message, retryable: false, .. } {
+            all.push(Text(message.clone()))
+            all.push(Failed { code: Some("ModelError"), message: message.clone(), retryable: false })
+        } else {
+            all.push(event.clone())
+        }
+    }
+    all
+}
+
+pub fn open_codec(format: WireFormat, request: ModelRequest, options: CodecOptions, use_completion_limit: bool = false) -> AnyCodec
+    needs Alloc
+{
+    AnyCodec { format, request: request.clone(), options: options.clone(), chat: ChatCodec.new(request, options, use_completion_limit) }
+}
+
+impl Codec for AnyCodec {
+    fn begin(mut self) -> String
+        needs Alloc
+        fails CodecTrouble
+    {
+        match self.format {
+            ChatCompletions => self.chat.begin()?
+            Responses => {
+                let body = responses.request_body(self.request, self.options) catch { e => fail trouble_of(e) }
+                self.reading = ByResponses(responses.Reducer.start(self.request, self.options) catch { e => fail trouble_of(e) })
+                body
+            }
+            Messages => {
+                let body = anthropic.request_body(self.request, self.options) catch { e => fail trouble_of(e) }
+                self.reading = ByMessages(anthropic.Reducer.start(self.request, self.options) catch { e => fail trouble_of(e) })
+                body
+            }
+            Interactions => {
+                let body = gemini.request_body(self.request, self.options) catch { e => fail trouble_of(e) }
+                self.reading = ByInteractions(gemini.Reducer.start(self.request, self.options) catch { e => fail trouble_of(e) })
+                body
+            }
+        }
+    }
+
+    fn accept(mut self, data: str) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecTrouble
+    {
+        if self.format == ChatCompletions { return self.chat.accept(data)? }
+        if data.trim().len == 0 { return [] }
+        match mut self.reading {
+            Idle => fail trouble("StreamClosed")
+            ByResponses(reducer) => with_shown_error(reducer.accept(data) catch { e => fail trouble_of(e) })
+            ByMessages(reducer) => {
+                let events = reducer.accept(data) catch { e => fail trouble_of(e) }
+                if reducer.done() { self.last = data.to_string() }
+                if message_error(events, data) is Some(problem) { fail problem }
+                events
+            }
+            ByInteractions(reducer) => reducer.accept(data) catch { e => fail trouble_of(e) }
+        }
+    }
+
+    fn done(self) -> bool {
+        match self.reading {
+            Idle => self.chat.done()
+            ByResponses(reducer) => reducer.done()
+            ByMessages(reducer) => reducer.done()
+            ByInteractions(reducer) => reducer.done()
+        }
+    }
+
+    fn finish(mut self) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecTrouble
+    {
+        match mut self.reading {
+            Idle => self.chat.finish()?
+            ByResponses(reducer) => with_shown_error(reducer.finish() catch { e => fail trouble_of(e) })
+            ByMessages(reducer) => {
+                let events = reducer.finish() catch { e => fail trouble_of(e) }
+                if message_error(events, self.last) is Some(problem) { fail problem }
+                events
+            }
+            ByInteractions(reducer) => reducer.finish() catch { e => fail trouble_of(e) }
+        }
+    }
+}
+
+test "every format gives a body and starts over" {
+    let request = ModelRequest { model: "gemini-3-pro", items: [User { text: "hi", pictures: [] }], tools: [] }
+    for format in [WireFormat.ChatCompletions, WireFormat.Responses, WireFormat.Messages, WireFormat.Interactions] {
+        var codec = open_codec(format, request, CodecOptions {})
+        let first = codec.begin()?
+        expect first.contains("\"hi\"")
+        expect codec.begin()? == first
+        expect !codec.done()
+        expect request_path(format).starts_with("/")
+    }
+}
+
+test "only the messages format needs a version header" {
+    var headers: Vec<(String, String)> = []
+    add_format_headers(ChatCompletions, mut headers)
+    expect headers.len == 0
+    add_format_headers(Messages, mut headers)
+    add_format_headers(Messages, mut headers)
+    expect headers.len == 1
+}
+
+test "an error event of the messages format is an HTTP error" {
+    let request = ModelRequest { model: "m", items: [User { text: "hi", pictures: [] }], tools: [] }
+    for (kind, name, status) in [("overloaded_error", "server_error", 500), ("weird", "provider_error", 502), ("invalid_request_error", "invalid_request", 400)] {
+        var codec = open_codec(Messages, request, CodecOptions {})
+        codec.begin()?
+        let data: String = "\{\"type\":\"error\",\"error\":\{\"type\":\"{kind}\",\"message\":\"words\"\}\}"
+        let accepted = try codec.accept(data)
+        let ended = if accepted is Ok(_) { try codec.finish() } else { accepted }
+        let Err(problem) = ended else { panic("no error") }
+        expect problem.name == name && problem.status == Some(status as u16) && problem.reply == data
+    }
+}

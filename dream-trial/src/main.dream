@@ -1,20 +1,83 @@
-use core.conversation.{Item, ModelRequest}
-use core.toolkit.{done, refused}
+use acp.asking.run_ask
+use acp.server.{Place, serve}
+use agent.route.{Keys, new_key_ring}
+use auth.web.{RealWeb, Web}
+use cli.ask.{AskEnd, AskWatch, Showing, start_ask}
+use cli.command.run_command
+use hooks.command.{NoServerTrust, ServerTrust}
+use process.desk.{Shells, new_desk}
+use tools.web.pages.{KeptPages, PageCache}
+use config.home.find_home
+use hooks.process.survive_closed_pipes
+use tls.Tls
+use provider.http.load_trust
+use std.alloc.Heap
+use std.users.Users
+use std.os.IoError
 
 fn main(args: [str])
-    needs Alloc, Out, Err, Proc
+    needs Alloc, Out, Err, Proc, Fs, Io, Env, Clock, Rand, Net, Users
+    fails IoError
 {
-    if args.at(1) is Some("--version") {
-        Out.println("0.0.1")
+    survive_closed_pipes()
+    let command = args.at(1) else { "" }
+    provide Alloc = Heap {}
+    if command == "acp" {
+        let place = find_place()?
+        let input = Fs.standard(Input)?
+        defer Fs.close(move input)
+        let output = Fs.standard(Output)?
+        defer Fs.close(move output)
+        let trust = load_trust()
+        provide Net = Tls { roots: move trust.roots }
+        serve(input, output, Place { trust_problem: trust.problem.clone(), ..place })?
         return
     }
-    Err.println("This engine does not know that command yet.")
-    Proc.exit(2)
+    let folder = Proc.folder()?
+    let trust = load_trust()
+    let problem = trust.problem.clone()
+    provide Net = Tls { roots: move trust.roots }
+    if command == "ask" { Proc.exit(answer_once(args[2..], folder, problem)?) }
+    provide Web = RealWeb {}
+    provide ServerTrust = NoServerTrust {}
+    Proc.exit(run_command(args[1..], folder))
 }
 
-test "the shared types can be made" {
-    let item = Item.User { text: "hi".to_string(), pictures: [] }
-    let request = ModelRequest { model: "m".to_string(), items: [move item], tools: [] }
-    expect request.items.len == 1
-    expect !done("ok").failed && refused("no").failed
+fn find_place() -> Place
+    needs Alloc, Err, Proc, Fs, Env
+    fails IoError
+{
+    let home = find_home() catch {
+        e => {
+            Err.println("{e}")
+            Proc.exit(1)
+        }
+    }
+    Place { move home, launch: Proc.folder()?, pid: Proc.id(), trust_problem: None }
+}
+
+fn answer_once(words: [str], folder: str, trust_problem: Option<String>) -> i32
+    needs Alloc, Out, Err, Proc, Fs, Io, Env, Clock, Rand, Net, Users
+    fails IoError
+{
+    match start_ask(words, folder) {
+        End(status) => status
+        Run { job, printer } => {
+            let place = find_place()?
+            let end = {
+                provide AskWatch = Showing { printer }
+                provide Shells = new_desk()
+                provide PageCache = KeptPages.new()
+                provide Keys = new_key_ring()
+                let desk = Io.spawn(|| Shells.serve()?)
+                defer {
+                    Io.cancel(desk)
+                    Io.wait(move desk) else {}
+                }
+                let made = run_ask(job, Place { trust_problem: trust_problem.clone(), ..place }) else { AskEnd { interrupted: true } }
+                made.clone()
+            }
+            printer.finish(end)
+        }
+    }
 }

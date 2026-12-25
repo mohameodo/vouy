@@ -1,0 +1,214 @@
+use hooks.shown.safe
+
+pub const LOG_LIMIT: usize = 20
+
+@derive(Clone, Debug, Eq)
+pub enum Verb {
+    List
+    Show(String)
+    Trust
+    Untrust
+    Enable(String)
+    Disable(String)
+    Test { word: String, value: Option<String>, input: Option<String> }
+    Log(usize)
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Order {
+    pub verb: Verb
+    pub json: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Misuse {
+    pub code: String
+    pub message: String
+    pub silent: bool = false
+}
+
+const WORDS: [str; 8] = ["list", "show", "trust", "untrust", "enable", "disable", "test", "log"]
+const FLAGS: [(str, bool); 4] = [("--json", false), ("--match", true), ("--input", true), ("--limit", true)]
+
+fn follows(word: str, candidate: str) -> bool {
+    var rest = candidate.bytes()
+    for b in word.bytes() {
+        let at = rest.iter().position(|c| c == b.to_lower()) else { return false }
+        rest = rest[at + 1..]
+    }
+    !word.is_empty()
+}
+
+fn distance(a: str, b: str) -> usize
+    needs Alloc
+{
+    var row: Vec<usize> = []
+    for i in 0..b.len + 1 { row.push(i) }
+    for (i, x) in a.bytes().iter().enumerate() {
+        var before = row[0]
+        row[0] = i + 1
+        for (j, y) in b.bytes().iter().enumerate() {
+            let here = row[j + 1]
+            let change = before + (if x == y { 0 } else { 1 })
+            row[j + 1] = change.min(here + 1).min(row[j] + 1)
+            before = here
+        }
+    }
+    row[b.len]
+}
+
+fn unknown_flag(word: str) -> Misuse
+    needs Alloc
+{
+    let name = word.split("=").next() else { word }
+    var hint: String = ""
+    for (flag, _) in FLAGS {
+        if hint.is_empty() && distance(name, flag) <= 2 { hint = " (did you mean {flag}?)" }
+    }
+    Misuse { code: "InvalidHookFlag", message: "unknown flag {safe(name)}{hint}" }
+}
+
+fn misuse(code: str, message: str) -> Misuse
+    needs Alloc
+{
+    Misuse { code: code.to_string(), message: message.to_string() }
+}
+
+pub fn first_word(arguments: [str]) -> str {
+    arguments.iter().find(|a| !a.starts_with("-")) else { "" }
+}
+
+pub fn wants_json(arguments: [str]) -> bool {
+    arguments.iter().any(|a| a == "--json")
+}
+
+pub fn kind_of(arguments: [str]) -> str {
+    match first_word(arguments) {
+        "list" | "ls" => "hook_list"
+        "show" => "hook_show"
+        "trust" => "hook_trust"
+        "untrust" => "hook_untrust"
+        "test" => "hook_test"
+        "log" => "hook_log"
+        "enable" | "disable" => "hook_state"
+        _ => "hook"
+    }
+}
+
+pub fn read_order(arguments: [str]) -> Order
+    needs Alloc
+    fails Misuse
+{
+    var words: Vec<str> = []
+    var json = false
+    var value: Option<String> = None
+    var input: Option<String> = None
+    var limit: Option<String> = None
+    var ended = false
+    var i = 0
+    while i < arguments.len {
+        let word = arguments[i]
+        i += 1
+        if ended || word == "-" || !word.starts_with("-") {
+            if words.len == 2 { fail misuse("TooManyHookArgs", "got too many arguments") }
+            words.push(word)
+            continue
+        }
+        if word == "--" {
+            ended = true
+            continue
+        }
+        let cut = word.find("=")
+        let name = if cut is Some(at) { word[..at] } else { word }
+        let (flag, takes) = FLAGS.iter().find(|f| f.0 == name) else { fail unknown_flag(word) }
+        if !takes {
+            if cut is Some(_) { fail misuse("InvalidHookFlag", "{flag} doesn't take a value") }
+            json = true
+            continue
+        }
+        var given: str = ""
+        if cut is Some(at) {
+            given = word[at + 1..]
+        } else {
+            given = arguments.at(i) else { fail misuse("InvalidHookFlag", "{flag} needs a value") }
+            i += 1
+        }
+        match flag {
+            "--match" => { value = Some(given.to_string()) }
+            "--input" => { input = Some(given.to_string()) }
+            _ => { limit = Some(given.to_string()) }
+        }
+    }
+    let verb = words.at(0) else { fail misuse("HookNeedsCommand", "needs a command: list, show, trust, untrust, enable, disable, test, or log") }
+    if (value is Some(_) || input is Some(_)) && verb != "test" || limit is Some(_) && verb != "log" {
+        fail Misuse { code: "InvalidHookFlag", message: "unknown flag", silent: true }
+    }
+    let second = words.at(1)
+    let extra = misuse("TooManyHookArgs", "got too many arguments")
+    let chosen: Verb = match verb {
+        "log" => {
+            if second is Some(_) { fail extra }
+            var most = LOG_LIMIT
+            if limit is Some(text) {
+                most = text.to_u64() else { 0 } as usize
+                if most == 0 { fail misuse("InvalidHookLimit", "--limit must be a positive whole number") }
+            }
+            Log(most)
+        }
+        "test" => {
+            let word = second else { fail misuse("HookTestNeedsEvent", "test needs an event name, such as PreToolUse") }
+            Test { word: word.to_string(), move value, move input }
+        }
+        "trust" => {
+            if second is Some(_) { fail misuse("HookTrustTakesNoId", "trust takes no hook ID: it trusts every hook in this folder") }
+            Trust
+        }
+        "untrust" => {
+            if second is Some(_) { fail extra }
+            Untrust
+        }
+        "list" | "ls" => {
+            if second is Some(_) { fail extra }
+            List
+        }
+        "show" | "enable" | "disable" => {
+            let id = second else { fail misuse("HookNeedsId", "{verb} needs the hook ID") }
+            match verb {
+                "show" => Show(id.to_string())
+                "enable" => Enable(id.to_string())
+                _ => Disable(id.to_string())
+            }
+        }
+        _ => {
+            for candidate in WORDS {
+                if follows(verb, candidate) { fail misuse("UnknownHookCommand", "unknown command {safe(verb)} (did you mean {candidate}?)") }
+            }
+            fail misuse("UnknownHookCommand", "unknown command {safe(verb)}")
+        }
+    }
+    Order { verb: move chosen, json }
+}
+
+fn code_of(arguments: [str]) -> String
+    needs Alloc
+{
+    match try read_order(arguments) {
+        Ok(_) => "ok"
+        Err(m) => m.code.clone()
+    }
+}
+
+test "words and flags of the hook command" {
+    expect (try read_order(["ls", "--json"])) == Ok(Order { verb: List, json: true })
+    expect (try read_order(["log", "--limit=5"])) == Ok(Order { verb: Log(5) })
+    expect (try read_order(["test", "Stop", "--input", "-x"])) == Ok(Order { verb: Test { word: "Stop", value: None, input: Some("-x") } })
+    expect code_of(["log", "--limit", "0"]) == "InvalidHookLimit"
+    expect code_of(["log", "--limit", "many"]) == "InvalidHookLimit"
+    expect code_of(["list", "--limit", "5"]) == "InvalidHookFlag"
+    expect code_of(["trust", "lint"]) == "HookTrustTakesNoId"
+    expect code_of(["trust", "--all"]) == "InvalidHookFlag"
+    expect code_of(["untrust", "lint"]) == "TooManyHookArgs"
+    expect code_of(["enable"]) == "HookNeedsId"
+    expect code_of(["test"]) == "HookTestNeedsEvent"
+    expect code_of([]) == "HookNeedsCommand"
+}

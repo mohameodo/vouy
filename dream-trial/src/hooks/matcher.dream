@@ -1,0 +1,147 @@
+use hooks.limits.MATCHER_BYTES
+use hooks.regex.{Regex, compile as compile_regex}
+
+@derive(Clone, Debug, Eq)
+pub enum MatcherError { Invalid, TooLong }
+
+pub enum Matcher {
+    All
+    Names(Vec<String>)
+    Pattern { regex: Regex, names: Vec<String> }
+}
+
+fn in_name(b: u8) -> bool { b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'_' }
+
+pub fn compile(pattern: str) -> Matcher
+    needs Alloc
+    fails MatcherError
+{
+    if pattern.len > MATCHER_BYTES { fail TooLong }
+    if pattern.is_empty() || pattern == "*" { return All }
+    var plain = true
+    for b in pattern.bytes() { if !in_name(b) && b != b'|' { plain = false } }
+    if plain {
+        var names: Vec<String> = []
+        for part in pattern.split('|') { if !part.is_empty() { names.push(part.to_string()) } }
+        if names.is_empty() { fail Invalid }
+        return Names(move names)
+    }
+    let regex = compile_regex(pattern) catch {
+        InvalidPattern => fail Invalid
+        PatternTooLong => fail TooLong
+    }
+    Pattern { move regex, names: plain_alternatives(pattern) }
+}
+
+fn plain_alternatives(pattern: str) -> Vec<String>
+    needs Alloc
+{
+    let bytes = pattern.bytes()
+    var parts: Vec<String> = []
+    var depth = 0usize
+    var in_class = false
+    var start = 0usize
+    var at = 0usize
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == b'\\' {
+            at += 1
+        } else if in_class {
+            in_class = b != b']'
+        } else if b == b'[' {
+            in_class = true
+            if bytes.at(at + 1) is Some(b'^') { at += 1 }
+            if bytes.at(at + 1) is Some(b']') { at += 1 }
+        } else if b == b'(' {
+            depth += 1
+        } else if b == b')' {
+            if depth > 0 { depth -= 1 }
+        } else if b == b'|' && depth == 0 {
+            keep_plain(mut parts, bytes[start..at])
+            start = at + 1
+        }
+        at += 1
+    }
+    if start <= bytes.len { keep_plain(mut parts, bytes[start..]) }
+    parts
+}
+
+fn keep_plain(mut parts: Vec<String>, part: [u8])
+    needs Alloc
+{
+    if part.is_empty() { return }
+    for b in part { if !in_name(b) && b != b'-' { return } }
+    parts.push(str.from_utf8(part).or("").to_string())
+}
+
+pub fn claude_names(tool: str) -> Vec<str>
+    needs Alloc
+{
+    match tool {
+        "shell" => ["Bash"]
+        "read_file" => ["Read"]
+        "write_file" => ["Write"]
+        "edit_file" => ["Edit", "MultiEdit"]
+        "glob_files" => ["Glob"]
+        "grep_files" => ["Grep"]
+        "web_fetch" => ["WebFetch"]
+        "web_search" => ["WebSearch"]
+        "subagent" => ["Task", "Agent"]
+        "ask_user_question" => ["AskUserQuestion"]
+        "skill" => ["Skill"]
+        _ => []
+    }
+}
+
+impl Matcher {
+    pub fn is_exact(self) -> bool { self is Names(_) }
+    pub fn matches(self, value: str) -> bool
+        needs Alloc
+    {
+        match self {
+            All => true
+            Names(names) => names.iter().any(|n| n == value)
+            Pattern { regex, .. } => regex.matches(value)
+        }
+    }
+    pub fn matches_tool(self, tool: str) -> bool
+        needs Alloc
+    {
+        if self.matches(tool) { return true }
+        for name in claude_names(tool) { if self.matches(name) { return true } }
+        false
+    }
+    pub fn spelled_names(self) -> [String] {
+        match self {
+            All => []
+            Names(names) => names
+            Pattern { names, .. } => names
+        }
+    }
+}
+
+test "a list matches whole names only" {
+    let m = compile("Edit|Write")?
+    expect m.is_exact() && m.matches("Edit") && !m.matches("MultiEdit") && !m.matches("edit")
+    expect compile("|Read|")?.matches("Read")
+    expect try compile("|") is Err(Invalid)
+}
+
+test "star and nothing match all" {
+    expect compile("*")?.matches("x") && compile("")?.matches("")
+    expect !compile("*")?.is_exact()
+}
+
+test "a tool is known by its names in Claude Code" {
+    expect compile("Bash")?.matches_tool("shell") && compile("shell")?.matches_tool("shell")
+    expect compile("MultiEdit")?.matches_tool("edit_file") && !compile("Bash")?.matches_tool("read_file")
+    expect compile("Task")?.matches_tool("subagent") && compile("^Agent$")?.matches_tool("subagent")
+}
+
+test "a regular expression searches anywhere and keeps its plain names" {
+    let m = compile("mcp__.*|Read|my-tool|(a|b)|[|]x")?
+    expect m.matches("mcp__memory") && m.matches("xReady")
+    expect m.spelled_names() == ["Read".to_string(), "my-tool".to_string()]
+    expect try compile("(") is Err(Invalid)
+    expect try compile("a".repeat(1025)) is Err(TooLong)
+}

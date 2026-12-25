@@ -1,0 +1,252 @@
+use json.tree.{Member, Tree, read_tree}
+use mcp.config.{Pair, repeats_a_key}
+use mcp.result.deeper_than
+
+pub const MOST_PAGES: usize = 64
+pub const MOST_TOOLS: usize = 2048
+pub const MOST_CURSOR: usize = 4096
+const MOST_NAME: usize = 256
+const MOST_TITLE: usize = 4096
+const MOST_DESCRIPTION: usize = 65536
+const MOST_SCHEMA: usize = 262144
+const MOST_META: usize = 131072
+const MOST_ICONS: usize = 16
+pub const MOST_LEVELS: usize = 64
+pub const MOST_NODES: usize = 4096
+pub const MOST_ARGUMENTS: usize = 1048576
+
+@derive(Clone, Debug, Json)
+pub struct Tool {
+    pub name: String
+    pub alias: String = ""
+    pub title: String = ""
+    pub description: String = ""
+    pub schema: String = ""
+    pub headers: Vec<Pair> = []
+}
+
+@derive(Clone, Debug, Json)
+pub struct Dropped {
+    pub name: String
+    pub why: String
+}
+
+pub enum ListProblem {
+    NotFinished
+    NotAList
+    Unreadable
+}
+
+pub struct Page {
+    pub tools: Vec<Tool> = []
+    pub dropped: Vec<Dropped> = []
+    pub next: Option<String> = None
+}
+
+pub fn nodes(tree: Tree) -> usize {
+    var count = 1usize
+    for m in tree.members() { count += nodes(m.value) }
+    for t in tree.items() { count += nodes(t) }
+    count
+}
+
+fn within(tree: Tree) -> bool { !deeper_than(tree, MOST_LEVELS) && nodes(tree) <= MOST_NODES }
+
+fn known_dialect(schema: Tree) -> bool {
+    let uri = schema.get("$schema") else { return true }
+    let text = uri.text() else { return false }
+    let bare = if text.ends_with("#") { text[..text.len - 1] } else { text }
+    ["https://json-schema.org/draft/2020-12/schema", "http://json-schema.org/draft-07/schema", "https://json-schema.org/draft-07/schema"].contains(bare)
+}
+
+fn is_token(text: str) -> bool {
+    !text.is_empty() && text.bytes().iter().all(|b| (b | 32 >= b'a' && b | 32 <= b'z') || (b >= b'0' && b <= b'9') || "!#$%&'*+-.^_`|~".bytes().contains(b))
+}
+
+fn find_headers(schema: Tree, path: str, mut into: Vec<Pair>) -> bool
+    needs Alloc
+{
+    let properties = schema.get("properties") else { return true }
+    for m in properties.members() {
+        let here: String = if path.is_empty() { m.name.clone() } else { "{path}\n{m.name}" }
+        if m.value.get("x-mcp-header") is Some(h) {
+            let name = h.text() else { return false }
+            let kind = m.value.text_at("type").or("")
+            if !is_token(name) || !["string", "integer", "boolean"].contains(kind) { return false }
+            if into.iter().any(|p| p.value.to_lower() == name.to_lower()) { return false }
+            into.push(Pair { name: here.clone(), value: name.to_string() })
+        }
+        if !find_headers(m.value, here, mut into) { return false }
+    }
+    true
+}
+
+fn text_ok(tool: Tree, name: str) -> bool {
+    let value = tool.get(name) else { return true }
+    value.text() is Some(_)
+}
+
+fn hints_ok(tool: Tree) -> bool {
+    if tool.get("annotations") is Some(a) {
+        if !a.is_object() || !text_ok(a, "title") { return false }
+        for name in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            if a.get(name) is Some(v) { if v.truth() is None { return false } }
+        }
+    }
+    if tool.get("_meta") is Some(m) { if !m.is_object() { return false } }
+    if tool.get("icons") is Some(i) {
+        if !i.is_list() || i.items().len > MOST_ICONS { return false }
+        if !i.items().iter().all(|o| o.text_at("src") is Some(_)) { return false }
+    }
+    if tool.get("outputSchema") is Some(o) { if !o.is_object() || o.text_at("type") != Some("object") || !within(o) { return false } }
+    true
+}
+
+fn read_tool(tool: Tree, with_headers: bool) -> Tool
+    needs Alloc
+    fails str
+{
+    let name = tool.text_at("name") else { fail "a name or schema is missing" }
+    let schema = tool.get("inputSchema") else { fail "a name or schema is missing" }
+    if name.is_empty() { fail "a name or schema is missing" }
+    if repeats_a_key(tool) { fail "a field is written twice" }
+    if !schema.is_object() || schema.text_at("type") != Some("object") || !known_dialect(schema) { fail "a definition can't be used" }
+    if !text_ok(tool, "title") || !text_ok(tool, "description") || !hints_ok(tool) { fail "a definition can't be used" }
+    let shown = schema.compact()
+    let title = tool.text_at("title").or("")
+    let description = tool.text_at("description").or("")
+    if name.len > MOST_NAME || title.len > MOST_TITLE || description.len > MOST_DESCRIPTION || shown.len > MOST_SCHEMA || !within(schema) { fail "a limit on size or nesting is passed" }
+    if tool.get("_meta") is Some(m) { if m.compact().len > MOST_META { fail "a limit on size or nesting is passed" } }
+    var headers: Vec<Pair> = []
+    if with_headers && !find_headers(schema, "", mut headers) { fail "an x-mcp-header is not valid" }
+    Tool { name: name.to_string(), title: title.to_string(), description: description.to_string(), schema: move shown, move headers }
+}
+
+pub fn read_page(result: Tree, with_headers: bool) -> Page
+    needs Alloc
+    fails ListProblem
+{
+    if !result.is_object() { fail Unreadable }
+    if result.get("resultType") is Some(k) { if k.text() != Some("complete") { fail NotFinished } }
+    let tools = result.get("tools") else { fail NotAList }
+    if !tools.is_list() { fail NotAList }
+    var page = Page {}
+    for one in tools.items() {
+        let read = try read_tool(one, with_headers)
+        match move read {
+            Ok(t) => page.tools.push(move t)
+            Err(why) => page.dropped.push(Dropped { name: one.text_at("name").or("").to_string(), why: why.to_string() })
+        }
+    }
+    if result.get("nextCursor") is Some(c) {
+        if !c.is_nothing() {
+            let cursor = c.text() else { fail Unreadable }
+            if cursor.len > MOST_CURSOR { fail Unreadable }
+            page.next = Some(cursor.to_string())
+        }
+    }
+    move page
+}
+
+pub fn drop_repeats(mut page: Page)
+    needs Alloc
+{
+    var kept: Vec<Tool> = []
+    let all = replace(mut page.tools, [])
+    for t in move all {
+        if kept.iter().any(|k| k.name == t.name) {
+            page.dropped.push(Dropped { name: t.name.clone(), why: "a name is used by two tools".to_string() })
+        } else if kept.len < MOST_TOOLS { kept.push(move t) }
+    }
+    page.tools = move kept
+}
+
+fn as_kind(text: str, kind: str) -> Option<Tree>
+    needs Alloc
+{
+    if kind == "string" { return None }
+    let read = read_tree(text) else { return None }
+    let fits = match read {
+        Number(n) => kind == "number" || (kind == "integer" && n.bytes().iter().all(|b| b == b'-' || (b >= b'0' && b <= b'9')))
+        Truth(_) => kind == "boolean" && (text == "true" || text == "false")
+        Items(_) => kind == "array"
+        Members(_) => kind == "object"
+        _ => false
+    }
+    if fits { Some(move read) } else { None }
+}
+
+@derive(Debug)
+pub enum ArgumentsProblem {
+    ArgumentsTooLarge
+    InvalidJson
+    NotAnObject
+    NestingTooDeep
+}
+
+pub fn read_arguments(text: str, schema: str) -> Tree
+    needs Alloc
+    fails ArgumentsProblem
+{
+    if text.len > MOST_ARGUMENTS { fail ArgumentsTooLarge }
+    let given = read_tree(if text.trim().is_empty() { "\{\}" } else { text }) else { fail InvalidJson }
+    if !given.is_object() { fail NotAnObject }
+    if !within(given) { fail NestingTooDeep }
+    let wanted = read_tree(schema) else { return move given }
+    var out: Vec<Member> = []
+    for m in given.members() {
+        var value = m.value.clone()
+        if m.value.text() is Some(t) {
+            if wanted.get("properties") is Some(p) {
+                if p.get(m.name) is Some(one) {
+                    if one.text_at("type") is Some(kind) { if as_kind(t, kind) is Some(better) { value = move better } }
+                }
+            }
+        }
+        out.push(Member { name: m.name.clone(), move value })
+    }
+    Members(move out)
+}
+
+pub fn value_at(tree: Tree, path: str) -> Option<String>
+    needs Alloc
+{
+    var at = tree.clone()
+    for part in path.split("\n") {
+        let next = at.get(part) else { return None }
+        at = next.clone()
+    }
+    match at {
+        Text(t) => Some(t.clone())
+        Number(n) => Some(n.clone())
+        Truth(b) => Some((if b { "true" } else { "false" }).to_string())
+        _ => None
+    }
+}
+
+test "a page keeps the good tools and says why others are left out" {
+    let page = read_page(read_tree(r#"{"tools":[
+        {"name":"a","description":"d","inputSchema":{"type":"object","properties":{"n":{"type":"integer"}}}},
+        {"name":"b"},{"name":"","inputSchema":{"type":"object"}},{"name":"c","inputSchema":{"type":"string"}},
+        {"name":"d","inputSchema":{"type":"object","$schema":"urn:x"}},{"name":"e","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":1}},
+        {"name":"a","inputSchema":{"type":"object"}},{"name":"f","name":"g","inputSchema":{"type":"object"}}],"nextCursor":""}"#)?, false)?
+    var mine = move page
+    drop_repeats(mut mine)
+    expect mine.tools.len == 1 && mine.tools[0].name == "a" && mine.next == Some("".to_string())
+    var whys: Vec<String> = []
+    for d in mine.dropped { whys.push(d.why.clone()) }
+    expect whys.join(";") == "a name or schema is missing;a name or schema is missing;a definition can't be used;a definition can't be used;a definition can't be used;a field is written twice;a name is used by two tools"
+}
+
+test "texts become the type that the schema asks for" {
+    let schema = r#"{"type":"object","properties":{"n":{"type":"integer"},"l":{"type":"array"},"s":{"type":"string"},"m":{"type":["integer","string"]},"b":{"type":"boolean"}}}"#
+    let got = read_arguments(r#"{"n":"12","l":"[1]","s":"5","m":"6","b":"True","x":"1"}"#, schema)?
+    expect got.compact() == r#"{"n":12,"l":[1],"s":"5","m":"6","b":"True","x":"1"}"#
+    expect try read_arguments("[]", schema) is Err(NotAnObject)
+    expect try read_arguments("\{", schema) is Err(InvalidJson)
+}
+
+test "headers come from the schema" {
+    let good = read_page(read_tree(r#"{"tools":[{"name":"a","inputSchema":{"type":"object","properties":{"r":{"type":"string","x-mcp-header":"Region"}}}},{"name":"b","inputSchema":{"type":"object","properties":{"r":{"type":"object","x-mcp-header":"Region"}}}}]}"#)?, true)?
+    expect good.tools.len == 1 && good.tools[0].headers[0].value == "Region" && good.dropped[0].why == "an x-mcp-header is not valid"
+}

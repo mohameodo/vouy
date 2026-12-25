@@ -1,0 +1,231 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use std.os.IoError
+use tools.search.arguments.{Arguments, BadArguments, open_arguments}
+use tools.search.disk.{is_folder, joined}
+use tools.search.glob.{Glob, MOST_GLOB_BYTES, glob_of}
+use tools.search.listing.{ListOptions, Listing, below_hidden, last_part, list_files}
+use tools.search.places.{PlaceError, denied, real_root, relative, resolve_anywhere, resolve_inside, unresolved}
+use tools.search.words.scalar
+
+pub const MOST_ENTRIES: usize = 100
+
+const NAME: str = "glob_files"
+const SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Such as **/*.py or docs/*.md."},"path":{"type":"string","description":"Directory to search. Defaults to the workspace."},"mode":{"type":"string","enum":["matches","count"]}},"required":["pattern"]}"#
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "Find files whose paths match a glob pattern. mode=count returns only the number of matches.",
+        schema: SCHEMA.to_string(),
+        title: "Matching",
+        kind: "read"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs
+{
+    let call = decode(arguments) catch { _ => return Need.Nothing }
+    read_need(context, call.path)
+}
+
+pub fn read_need(context: ToolContext, asked: str) -> Need
+    needs Alloc, Fs
+{
+    let path = resolve_anywhere(real_root(context.workspace), context.home, asked) catch { _ => return Need.Nothing }
+    Need.ReadFile { path: move path }
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Env
+{
+    search(context, arguments) catch { e => refused(e.text) }
+}
+
+struct Call {
+    pattern: String
+    path: String
+    counting: bool
+}
+
+fn call_of(arguments: Arguments) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    let pattern = arguments.need_text("pattern")?.replace("\\", "/")
+    let path = arguments.path()?
+    let mode = arguments.text("mode")?.or("matches")
+    if mode != "matches" && mode != "count" { fail arguments.bad("mode", "must be one of matches, count") }
+    Call { move pattern, move path, counting: mode == "count" }
+}
+
+fn decode(text: str) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    call_of(open_arguments(NAME, SCHEMA, text, |a| try call_of(a) is Ok(_))?)?
+}
+
+struct Found {
+    count: usize = 0
+    paths: Vec<String> = []
+    notes: String = ""
+}
+
+fn search(context: ToolContext, text: str) -> ToolOutput
+    needs Alloc, Fs, Env
+    fails BadArguments
+{
+    let call = decode(text)?
+    let (pattern, asked, counting) = (call.pattern.as_str(), call.path.as_str(), call.counting)
+    let root = real_root(context.workspace)
+    let start = resolve_anywhere(root, context.home, asked) catch { e => return unresolved(asked, e) }
+    if is_folder(start) {
+        Fs.entries_raw(start.bytes()) catch { e => return unopened(asked, PlaceError.Failed(e)) }
+        let (base, rest) = split_base(pattern)
+        var folder = start.clone()
+        if base != "" && base != "." {
+            folder = resolve_inside(start, base) catch {
+                Failed(IoError.NotFound) => return shown(pattern, Found {}, counting)
+                error => {
+                    if error.is_denied() { return denied(NAME, start) }
+                    return unopened(asked, error)
+                }
+            }
+            if !is_folder(folder) { return shown(pattern, Found {}, counting) }
+        }
+        let below = relative(root, folder)
+        let glob = glob_of(rest) else { fail too_long() }
+        let hidden = below_hidden_folder(below) || below_hidden_folder(pattern)
+        let listing = list_files(folder, context.home, ListOptions { keep_hidden: hidden })
+        return shown(pattern, matching(glob, listing, below, counting), counting)
+    }
+    let below = relative(root, start)
+    let glob = glob_of(pattern) else { fail too_long() }
+    var found = Found {}
+    if glob.matches_path(last_part(below)) {
+        found.count = 1
+        found.paths.push(below.to_string())
+    }
+    shown(pattern, found, counting)
+}
+
+fn too_long() -> BadArguments
+    needs Alloc
+{
+    BadArguments { text: "glob_files field \"pattern\" must be at most {MOST_GLOB_BYTES} bytes" }
+}
+
+fn unopened(asked: str, error: PlaceError) -> ToolOutput
+    needs Alloc
+{
+    if error.is_denied() { return denied(NAME, asked) }
+    refused("Unable to resolve glob search root: {scalar(asked)} ({error.name()})")
+}
+
+pub fn below_hidden_folder(path: str) -> bool {
+    let slash = path.rfind("/") else { return false }
+    below_hidden(path[..slash])
+}
+
+fn matching(glob: Glob, listing: Listing, below: str, counting: bool) -> Found
+    needs Alloc
+{
+    var found = Found { notes: listing.notes() }
+    for path in listing.files {
+        if !glob.matches_path(path) { continue }
+        found.count += 1
+        if counting { continue }
+        if found.paths.len == MOST_ENTRIES { break }
+        found.paths.push(joined(below, path))
+    }
+    found
+}
+
+fn split_base(pattern: str) -> (str, str) from pattern {
+    let bytes = pattern.bytes()
+    var glob = 0
+    while glob < bytes.len && !(bytes[glob] == b'*' || bytes[glob] == b'?' || bytes[glob] == b'[' || bytes[glob] == b'\{') {
+        glob += 1
+    }
+    var whole = pattern
+    if glob == bytes.len { while whole.len > 1 && whole.ends_with("/") { whole = whole[..whole.len - 1] } }
+    let slash = (if glob == bytes.len { whole } else { pattern[..glob] }).rfind("/") else { return ("", pattern) }
+    if slash == 0 { return ("/", whole[1..]) }
+    (whole[..slash], whole[slash + 1..])
+}
+
+fn shown(pattern: str, found: Found, counting: bool) -> ToolOutput
+    needs Alloc
+{
+    if counting { return done("[glob] count {found.count} matches for {pattern}\n{found.notes}") }
+    if found.paths.len == 0 { return done("[glob] no matches for {pattern}\n{found.notes}") }
+    var out: String = "[glob] {found.paths.len} matches for {pattern}\n"
+    for path in found.paths { out.push_str(" - {path}\n") }
+    if found.count > found.paths.len { out.push_str("... truncated to first {MOST_ENTRIES} matches\n") }
+    out.push_str(found.notes)
+    done(out)
+}
+
+pub fn test_context(root: str) -> ToolContext
+    needs Alloc
+{
+    ToolContext {
+        workspace: root.to_string(),
+        folder: root.to_string(),
+        home: "/nonexistent",
+        data_folder: "",
+        session_folder: "",
+        session_id: "",
+        call_id: ""
+    }
+}
+
+pub fn put(root: str, path: str, text: str = "x\n")
+    needs Alloc, Fs
+    fails IoError
+{
+    let whole = joined(root, path)
+    if whole.rfind("/") is Some(slash) { Fs.create_dirs(whole[..slash])? }
+    Fs.write_text(whole, text)?
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs, Env
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "a pattern is split at its first special character" {
+    expect split_base("src/**/*.zig") == ("src", "**/*.zig")
+    expect split_base("*.zig") == ("", "*.zig")
+    expect split_base("src/a.zig") == ("src", "a.zig")
+    expect split_base("a.zig") == ("", "a.zig")
+    expect split_base("/a*") == ("/", "a*")
+    expect split_base("a/b[c]") == ("a", "b[c]")
+}
+
+test "files are found, counted and explained" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        for path in ["a.zig", "src/b.zig", "src/deep/c.zig", "src/d.txt", ".github/w.yml", "node_modules/m.js"] { put(root, path)? }
+        let note = "... skipped 1 entry named node_modules outside a git repository; pass path to search one\n"
+        expect said(root, r#"{"pattern":"**/*.zig"}"#) == "[glob] 3 matches for **/*.zig\n - a.zig\n - src/b.zig\n - src/deep/c.zig\n{note}"
+        expect said(root, r#"{"pattern":"src/*.zig","path":""}"#) == "[glob] 2 matches for src/*.zig\n - src/b.zig\n - src/deep/c.zig\n"
+        expect said(root, r#"{"pattern":"src\\**\\*.zig","mode":"count"}"#) == "[glob] count 2 matches for src/**/*.zig\n"
+        expect said(root, r#"{"pattern":"*.yml"}"#) == "[glob] no matches for *.yml\n{note}"
+        expect said(root, r#"{"pattern":".github/*"}"#) == "[glob] 1 matches for .github/*\n - .github/w.yml\n"
+        expect said(root, r#"{"pattern":"gone/*"}"#) == "[glob] no matches for gone/*\n"
+        expect said(root, r#"{"pattern":"*.zig","path":"src/b.zig"}"#) == "[glob] 1 matches for *.zig\n - src/b.zig\n"
+        expect said(root, r#"{"pattern":"*","path":"none"}"#) == "! Path not found: none"
+        expect said(root, r#"{"pattern":"../*"}"#) == "! Unable to resolve glob search root: . (PathOutsideWorkspace)"
+        expect said(root, r#"{"pattern":"*","mode":"x"}"#) == "! glob_files field \"mode\" must be one of matches, count"
+        expect said(root, r#"{}"#) == "! glob_files requires string field \"pattern\""
+        for i in 0..101 { put(root, "many/{i + 100}")? }
+        let many = said(root, r#"{"pattern":"many/*"}"#)
+        expect many.starts_with("[glob] 100 matches for many/*\n - many/100\n") && many.ends_with(" - many/199\n... truncated to first 100 matches\n")
+    })?
+}

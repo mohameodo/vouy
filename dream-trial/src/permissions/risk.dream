@@ -1,0 +1,132 @@
+use permissions.lexer.{Token, is_control_operator, is_redirect, tokens}
+
+enum Danger { Discards, Removes }
+
+fn base(path: str) -> str { path.rsplit_once('/').map(|p| p.1) else { path } }
+
+fn has_letter(text: str, letter: u8) -> bool { text.starts_with("-") && !text.starts_with("--") && text.bytes().contains(letter) }
+
+fn git_danger(all: [Token]) -> Option<Danger> {
+    var i = 0usize
+    while i < all.len && all[i].value.starts_with("-") {
+        let word = all[i].value.as_str()
+        if word == "-C" || word == "-c" || word == "--git-dir" || word == "--work-tree" || word == "--namespace" { i += 2 }
+        else if word.starts_with("--git-dir=") || word.starts_with("--work-tree=") || word == "--no-pager" || word == "-p" || word == "-P" || word == "--no-optional-locks" { i += 1 }
+        else { return None }
+    }
+    let action = all.at(i).map(|t| t.value.as_str())?
+    var options = true
+    var hard = false
+    var dry = false
+    var operand = false
+    i += 1
+    while i < all.len {
+        let word = all[i].value.as_str()
+        i += 1
+        if !options {
+            operand = true
+            continue
+        }
+        if word == "--" {
+            options = false
+            continue
+        }
+        if action == "clean" {
+            if word == "--exclude" {
+                i += 1
+                continue
+            }
+            if word.starts_with("--exclude=") { continue }
+            if !word.starts_with("--") && word.starts_with("-") && word.find('e') is Some(at) {
+                if word[..at].contains("h") { return None }
+                if word[..at].contains("n") { dry = true }
+                if at + 1 == word.len { i += 1 }
+                continue
+            }
+        }
+        if word == "--help" || word == "--version" || has_letter(word, b'h') { return None }
+        if word == "--hard" { hard = true }
+        if word == "--dry-run" || has_letter(word, b'n') { dry = true }
+        if !word.starts_with("-") { operand = true }
+    }
+    match action {
+        "reset" if hard => Some(Discards)
+        "clean" if !dry => Some(Removes)
+        "rm" if !dry && operand => Some(Removes)
+        _ => None
+    }
+}
+
+fn is_assignment(word: str) -> bool {
+    let (name, _) = word.split_once('=') else { return false }
+    if name == "" { return false }
+    for b in name.bytes() { if !b.is_alnum() && b != b'_' { return false } }
+    true
+}
+
+fn danger(all: [Token]) -> Option<Danger> {
+    var i = 0usize
+    while i < all.len && is_assignment(all[i].value) { i += 1 }
+    while i < all.len && (all[i].value == "sudo" || all[i].value == "doas") {
+        i += 1
+        while i < all.len && all[i].value.starts_with("-") { i += if all[i].value == "-u" || all[i].value == "-g" { 2 } else { 1 } }
+    }
+    let name = all.at(i).map(|t| base(t.value))?
+    let rest = all[i + 1..]
+    if name == "git" { return git_danger(rest) }
+    if name != "rm" && name != "rmdir" && name != "unlink" && name != "shred" { return None }
+    for (n, t) in rest.iter().enumerate() {
+        if t.value == "--help" || t.value == "--version" { return None }
+        if t.value == "--" { return if n + 1 < rest.len { Some(Removes) } else { None } }
+        if t.value == "-" || !t.value.starts_with("-") { return Some(Removes) }
+    }
+    None
+}
+
+pub fn risk_suffix(command: str) -> String
+    needs Alloc
+{
+    if command.contains("$") || command.contains("`") { return String.new() }
+    let all = tokens(command) catch { _ => return String.new() }
+    var from = 0usize
+    var plain = !command.contains("\n")
+    var i = 0usize
+    while i <= all.len {
+        let ends = i == all.len || !all[i].quoted && is_control_operator(all[i].value)
+        if i < all.len && !all[i].quoted && (is_redirect(all[i].value) || is_control_operator(all[i].value)) { plain = false }
+        if ends {
+            match danger(all[from..i]) {
+                Some(Discards) => return " (risk: command may discard version-control state; safer: inspect git status first and revert only the intended files)".to_string()
+                Some(Removes) => return " (risk: command may remove files forcefully; safer: inspect targets first)".to_string()
+                None => {}
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    if !plain || all.len == 0 { return String.new() }
+    let advice = match all[0].value.as_str() {
+        "cat" | "less" | "more" => " (safer: use read_file for file inspection)"
+        "ls" | "find" => " (safer: use glob_files for discovery)"
+        "grep" | "egrep" | "fgrep" | "rg" => " (safer: use grep_files for exact local search)"
+        _ => ""
+    }
+    advice.to_string()
+}
+
+test "what a person is told about a risky command" {
+    for command in ["rm -rf /tmp/x", "rm scratch.txt", "rmdir generated", "unlink stale-link", "shred secret.txt", "git clean -fd", "git rm tracked.txt", "/bin/rm scratch.txt", "/usr/bin/git clean -fd",
+        "git -C nested clean -fd", "git --git-dir=.git rm tracked.txt", "git rm -- -n", "git clean -f -- -n", "git clean -f -e --dry-run", "git clean -f --exclude --dry-run", "git clean -f -e-n",
+        "git clean -fe-n", "git clean -f --exclude=--dry-run", "git clean -f -ehelp", "sudo rm -rf /tmp", "doas rm -rf /tmp", "CI=1 rm x", "ls && rm x", "ls\n;rm x", "true | rm x"] {
+        if risk_suffix(command) != " (risk: command may remove files forcefully; safer: inspect targets first)" { expect command == "removes" }
+    }
+    for command in ["git reset --hard", "git reset --hard HEAD~1", "sudo git reset --hard"] { expect risk_suffix(command).contains("discard version-control state") }
+    for command in ["git status", "git log --oneline", "git commit --no-verify -m ok", "git clean --dry-run", "git clean -nd", "git clean -nfeignored", "git -C nested clean --dry-run", "git rm --dry-run tracked.txt",
+        "git rm -n -- tracked.txt", "git rm --help", "git clean --help", "git clean -h", "git clean -hf", "git clean -fh", "git rm -h tracked.txt", "git reset -h --hard", "git reset -hq --hard", "git -C clean status",
+        "git --unknown clean -fd", "rtk rm -rf generated", "rm", "rm -f", "rm --help", "rm --version", "cat src/main.zig | wc -l", "X=$(date) rm x", "", "'unclosed"] {
+        if risk_suffix(command) != "" { expect command == "has no note" }
+    }
+    expect risk_suffix("cat a") == " (safer: use read_file for file inspection)" && risk_suffix("rg needle src") == " (safer: use grep_files for exact local search)"
+}
+
+test "notes never panic"(text: str) { let _ = risk_suffix(text) }

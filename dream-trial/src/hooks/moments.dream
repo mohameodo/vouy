@@ -1,0 +1,494 @@
+use hooks.answer.{Notice, Outcome}
+use hooks.event.{Event, EventName, Field, Scope, Surface, Value}
+use hooks.host.{EXIT_BUDGET_MS, Held, dispatch, held_notices}
+use hooks.limits.{STOP_CONTINUATIONS_PER_TURN, SUBAGENT_STOP_CONTINUATIONS, TEXT_CHARS, cut_chars}
+use hooks.loader.HookHome
+use hooks.shown.safe
+use json.tree.{Tree, quoted, read_tree}
+
+const FRAME_ROOM: usize = 128
+pub const DENIED_RETRIES: usize = 3
+
+@derive(Clone, Debug)
+pub struct HookTurn {
+    pub home: HookHome
+    pub scope: Scope
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Shown {
+    pub warning: bool
+    pub text: String
+}
+
+@derive(Clone, Debug)
+pub struct ToolMoment {
+    pub name: String
+    pub arguments: String
+    pub call: String
+    pub is_mcp: bool = false
+    pub permission_name: Option<String> = None
+    pub aliases_of_others: Vec<String> = []
+    pub inside_toolbox: bool = false
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Hint { Unset, Allow, Ask }
+
+@derive(Clone, Debug)
+pub struct BeforeTool {
+    pub hint: Hint = Unset
+    pub arguments: Option<String> = None
+    pub blocked: Option<String> = None
+    pub stop: Option<String> = None
+    pub context: Option<String> = None
+    pub shown: Vec<Shown> = []
+}
+
+@derive(Clone, Debug)
+pub struct AfterTool {
+    pub output: Option<String> = None
+    pub context: Option<String> = None
+    pub stop: Option<String> = None
+    pub shown: Vec<Shown> = []
+}
+
+@derive(Clone, Debug)
+pub struct AtPrompt {
+    pub blocked: Option<String> = None
+    pub prompt: Option<String> = None
+    pub context: Option<String> = None
+    pub shown: Vec<Shown> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub enum PermissionAnswer {
+    Ask
+    Allow
+    Deny(String)
+    Stopped(String)
+}
+
+@derive(Clone, Debug)
+pub struct AtCompact {
+    pub blocked: Option<String> = None
+    pub by_changed_hook: bool = false
+    pub instructions: Option<String> = None
+    pub shown: Vec<Shown> = []
+}
+
+@derive(Clone, Debug)
+pub struct Change {
+    pub refusal: Option<String> = None
+    pub shown: Vec<Shown> = []
+}
+
+fn text(key: str, value: str) -> Field
+    needs Alloc
+{
+    Field { key: key.to_string(), value: Text(value.to_string()) }
+}
+
+fn raw(key: str, value: str) -> Field
+    needs Alloc
+{
+    Field { key: key.to_string(), value: Raw(value.to_string()) }
+}
+
+fn whole(key: str, value: Option<i64>) -> Field
+    needs Alloc
+{
+    Field { key: key.to_string(), value: if value is Some(n) { Whole(n) } else { Nothing } }
+}
+
+pub fn show_notices(notices: [Notice]) -> Vec<Shown>
+    needs Alloc
+{
+    var all: Vec<Shown> = []
+    for n in notices {
+        let line = if n.kind == Message { "Hook {safe(n.hook_id)}: {safe(n.text)}" } else { "Hook {safe(n.text)}" }
+        all.push(Shown { warning: n.kind != Message && n.kind != Cut, text: line.to_string() })
+    }
+    all
+}
+
+pub fn frame(event: str, tool: Option<str>, body: str) -> String
+    needs Alloc
+{
+    if tool is Some(name) { return "<hook-context event=\"{event}\" tool=\"{name}\">\n{body}\n</hook-context>" }
+    "<hook-context event=\"{event}\">\n{body}\n</hook-context>"
+}
+
+fn by_changed_hook(outcome: Outcome) -> bool {
+    if outcome.decided_by is Some(decider) { return outcome.notices.iter().any(|n| n.kind == Changed && n.hook_id == decider) }
+    false
+}
+
+fn reason_of(outcome: Outcome) -> str {
+    if outcome.reason is Some(why) { why } else { "no reason given" }
+}
+
+fn arguments_of(tool: ToolMoment) -> str {
+    if tool.arguments.is_empty() { "\{\}" } else { tool.arguments }
+}
+
+fn is_object(given: str) -> bool
+    needs Alloc
+{
+    (try read_tree(given)) is Ok(tree) && tree.is_object()
+}
+
+impl HookTurn {
+    fn send(self, name: EventName, value: Option<str>, move fields: Vec<Field>, within_ms: Option<i64> = None) -> Option<Outcome>
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let event = Event { name, scope: self.scope.clone(), match_value: if value is Some(v) { Some(v.to_string()) } else { None }, move fields }
+        dispatch(self.home, event, within_ms)?
+    }
+
+    fn send_tool(self, name: EventName, tool: ToolMoment, more: [Field]) -> Option<Outcome>
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        var fields: Vec<Field> = [text("tool_name", tool.name), raw("tool_input", arguments_of(tool)), text("tool_use_id", tool.call)]
+        for f in more { fields.push(f.clone()) }
+        var other: Option<String> = None
+        if tool.is_mcp && tool.permission_name is Some(permission) {
+            fields.push(text("mcp_permission_name", permission))
+            if permission != tool.name { other = Some(permission.clone()) }
+        }
+        dispatch(self.home, Event {
+            name,
+            scope: self.scope.clone(),
+            match_value: Some(tool.name.clone()),
+            other_match_value: move other,
+            move fields,
+            updated_input_depth: if tool.inside_toolbox { 255 } else { 256 },
+            is_mcp: tool.is_mcp && tool.permission_name is Some(_),
+            aliases_of_others: tool.aliases_of_others.clone()
+        })?
+    }
+
+    pub fn before_tool(self, tool: ToolMoment) -> BeforeTool
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let outcome = self.send_tool(PreToolUse, tool, [])? else { return BeforeTool {} }
+        var given = BeforeTool { shown: show_notices(outcome.notices) }
+        if outcome.stop_reason is Some(why) {
+            given.blocked = Some("A hook ended the turn: {why}")
+            given.stop = Some(why.clone())
+            return given
+        }
+        let name = safe(tool.name)
+        if outcome.decision == Deny {
+            let why = if outcome.reason is Some(r) { r.as_str() } else { "" }
+            let line = if by_changed_hook(outcome) {
+                "Call to {name} stopped: {if why.is_empty() { "a hook changed since you trusted this folder.".to_string() } else { safe(why) }}"
+            } else {
+                let who = safe(if outcome.decided_by is Some(id) { id.as_str() } else { "?" })
+                if why.is_empty() { "Hook {who} blocked {name}." } else { "Hook {who} blocked {name}: {safe(why)}" }
+            }
+            given.shown.push(Shown { warning: true, text: line.to_string() })
+            given.blocked = Some((if outcome.reason is Some(r) { r.as_str() } else { "A hook blocked this call." }).to_string())
+            return given
+        }
+        if outcome.updated_input is Some(input) {
+            if is_object(input) {
+                given.arguments = Some(input.clone())
+            } else {
+                let who = safe(if outcome.decided_by is Some(id) { id.as_str() } else { "?" })
+                given.shown.push(Shown { warning: true, text: "Hook {who} returned updated input that is not a JSON object; vouy ignores it" })
+            }
+        }
+        if outcome.additional_context is Some(body) { given.context = Some(frame("PreToolUse", Some(tool.name), body)) }
+        given.hint = match outcome.decision {
+            Allow => Allow
+            Ask => Ask
+            _ => Unset
+        }
+        given
+    }
+
+    pub fn permission(self, tool: ToolMoment, label: str) -> (PermissionAnswer, Vec<Shown>)
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let outcome = self.send_tool(PermissionRequest, tool, [text("permission_label", label)])? else { return (Ask, []) }
+        let answer: PermissionAnswer = match outcome.decision {
+            Allow => Allow
+            Deny => if by_changed_hook(outcome) { Stopped(reason_of(outcome).to_string()) } else { Deny(reason_of(outcome).to_string()) }
+            _ => Ask
+        }
+        (move answer, show_notices(outcome.notices))
+    }
+
+    pub fn denied(self, tool: ToolMoment, why: str, retries: usize) -> (bool, Vec<Shown>)
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if retries >= DENIED_RETRIES { return (false, []) }
+        let outcome = self.send_tool(PermissionDenied, tool, [text("reason", why)])? else { return (false, []) }
+        (outcome.retry, show_notices(outcome.notices))
+    }
+
+    pub fn after_tool(self, tool: ToolMoment, output: str, failed: bool) -> AfterTool
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let name: EventName = if failed { PostToolUseFailure } else { PostToolUse }
+        let more: Vec<Field> = if failed {
+            [text("error", output), Field { key: "is_interrupt", value: Flag(false) }]
+        } else {
+            [if (try read_tree(output)) is Ok(_) { raw("tool_response", output) } else { text("tool_response", output) }]
+        }
+        let outcome = self.send_tool(name, tool, more)? else { return AfterTool {} }
+        AfterTool {
+            output: if failed { None } else { outcome.updated_output.clone() },
+            context: if outcome.additional_context is Some(body) { Some(frame(name.file_name(), Some(tool.name), body)) } else { None },
+            stop: outcome.stop_reason.clone(),
+            shown: show_notices(outcome.notices)
+        }
+    }
+
+    pub fn after_batch(self, tools: [ToolMoment]) -> AfterTool
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if tools.is_empty() { return AfterTool {} }
+        var list: Vec<String> = []
+        for t in tools {
+            let input = if is_object(t.arguments) { t.arguments.as_str() } else { "\{\}" }
+            list.push("\{\"tool_name\":{quoted(t.name)},\"tool_use_id\":{quoted(t.call)},\"tool_input\":{input}\}")
+        }
+        let outcome = self.send(PostToolBatch, None, [raw("tool_calls", "[{list.join(",")}]")])? else { return AfterTool {} }
+        AfterTool {
+            context: if outcome.additional_context is Some(body) { Some(frame("PostToolBatch", None, body)) } else { None },
+            stop: outcome.stop_reason.clone(),
+            shown: show_notices(outcome.notices)
+        }
+    }
+
+    pub fn prompt(self, prompt: str) -> AtPrompt
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let outcome = self.send(UserPromptSubmit, None, [text("prompt", prompt)])? else { return AtPrompt {} }
+        var given = AtPrompt { shown: show_notices(outcome.notices) }
+        if outcome.decision == Deny {
+            let start = if by_changed_hook(outcome) { "Prompt stopped" } else { "A hook blocked this prompt" }
+            given.blocked = Some("{start}: {safe(reason_of(outcome))}")
+        } else if outcome.stop_reason is Some(why) {
+            given.blocked = Some("A hook blocked this prompt: {safe(why)}")
+        } else {
+            given.prompt = outcome.updated_input.clone()
+            if outcome.additional_context is Some(body) { given.context = Some(frame("UserPromptSubmit", None, body)) }
+        }
+        given
+    }
+
+    pub fn session_start(self, resumed: bool) -> (Option<String>, Vec<Shown>)
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let source = if resumed { "resume" } else { "startup" }
+        let is_child = self.scope.surface == Subagent
+        let name = if is_child { "SubagentStart" } else { "SessionStart" }
+        let got = if is_child { self.send(SubagentStart, None, [])? } else { self.send(SessionStart, Some(source), [text("source", source)])? }
+        let outcome = got else { return (None, []) }
+        var context: Option<String> = None
+        if outcome.additional_context is Some(body) { context = Some(frame(name, None, cut_chars(body, TEXT_CHARS - FRAME_ROOM).0)) }
+        (move context, show_notices(outcome.notices))
+    }
+
+    pub fn session_end(self, reason: str, at_exit: bool)
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if self.scope.surface == Subagent { return }
+        let _ = self.send(SessionEnd, Some(reason), [text("reason", reason)], if at_exit { Some(EXIT_BUDGET_MS) } else { None })?
+    }
+
+    pub fn stop(self, last_reply: str, continuations: u32) -> (Option<String>, Vec<Shown>)
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let is_child = self.scope.surface == Subagent
+        let most = if is_child { SUBAGENT_STOP_CONTINUATIONS } else { STOP_CONTINUATIONS_PER_TURN }
+        if continuations >= most { return (None, []) }
+        let name: EventName = if is_child { SubagentStop } else { Stop }
+        let fields: Vec<Field> = [Field { key: "stop_hook_active", value: Flag(continuations > 0) }, text("last_assistant_message", last_reply)]
+        let outcome = self.send(name, None, move fields)? else { return (None, []) }
+        var go_on: Option<String> = None
+        if outcome.continue_reason is Some(body) { go_on = Some(frame(name.file_name(), None, body)) }
+        (move go_on, show_notices(outcome.notices))
+    }
+
+    pub fn before_compact(self, trigger: str) -> AtCompact
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let outcome = self.send(PreCompact, Some(trigger), [text("trigger", trigger), whole("custom_instructions", None)])? else { return AtCompact {} }
+        let shown = show_notices(outcome.notices)
+        if outcome.decision != Deny { return AtCompact { instructions: outcome.additional_context.clone(), move shown } }
+        let changed = by_changed_hook(outcome)
+        let start = if changed { "Compaction stopped" } else { "A hook blocked this compaction" }
+        AtCompact { blocked: Some("{start}: {safe(reason_of(outcome))}"), by_changed_hook: changed, move shown }
+    }
+
+    pub fn after_compact(self, trigger: str, removed_turns: i64, summary_bytes: i64) -> Vec<Shown>
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let fields: Vec<Field> = [text("trigger", trigger), whole("removed_turns", Some(removed_turns)), whole("summary_bytes", Some(summary_bytes))]
+        self.told(self.send(PostCompact, Some(trigger), move fields)?)
+    }
+
+    fn told(self, outcome: Option<Outcome>) -> Vec<Shown>
+        needs Alloc
+    {
+        if outcome is Some(o) { show_notices(o.notices) } else { [] }
+    }
+
+    pub fn interrupt(self) -> Vec<Shown>
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        self.told(self.send(Interrupt, None, [])?)
+    }
+
+    pub fn stop_failure(self, status: i64, detail: str) -> Vec<Shown>
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        self.told(self.send(StopFailure, None, [text("error", detail), whole("status", Some(status))])?)
+    }
+
+    pub fn before_model(self, model: str, messages: i64) -> Vec<Shown>
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        self.told(self.send(PreModelRequest, None, [text("model", model), whole("message_count", Some(messages))])?)
+    }
+
+    pub fn after_model(self, model: str, outcome: str, input_tokens: Option<i64>, output_tokens: Option<i64>) -> Vec<Shown>
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let fields: Vec<Field> = [text("model", model), text("outcome", outcome), whole("input_tokens", input_tokens), whole("output_tokens", output_tokens)]
+        self.told(self.send(PostModelRequest, None, move fields)?)
+    }
+
+    pub fn notification(self, kind: str, message: str)
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let _ = self.without_mode().send(Notification, Some(kind), [text("notification_type", kind), text("message", message)])?
+    }
+
+    fn without_mode(self) -> HookTurn
+        needs Alloc
+    {
+        var plain = self.clone()
+        plain.scope.permission_mode = ""
+        plain
+    }
+
+    pub fn may_load_instructions(self, path: str, nested: bool) -> bool
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let reason = if nested { "nested_traversal" } else { "session_start" }
+        let outcome = self.without_mode().send(InstructionsLoaded, Some(reason), [text("file_path", path), text("load_reason", reason)])? else { return true }
+        outcome.decision != Deny
+    }
+
+    fn decide(self, move outcome: Option<Outcome>, stopped: str, refused: str) -> Change
+        needs Alloc
+    {
+        let o = move outcome else { return Change {} }
+        let shown = show_notices(o.notices)
+        if o.decision != Deny { return Change { move shown } }
+        Change { refusal: Some("{if by_changed_hook(o) { stopped } else { refused }}: {safe(reason_of(o))}"), move shown }
+    }
+
+    pub fn config_change(self, source: str, key: str, old_value: Option<str>, new_value: str) -> Change
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let old = if old_value is Some(v) { text("old_value", v) } else { whole("old_value", None) }
+        let fields: Vec<Field> = [text("source", source), text("key", key), move old, text("new_value", new_value)]
+        self.decide(self.without_mode().send(ConfigChange, Some(source), move fields)?, "Setting change stopped", "A hook refused this setting change")
+    }
+
+    pub fn before_model_switch(self, old_model: str, new_model: str) -> Change
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let fields: Vec<Field> = [text("old_model", old_model), text("new_model", new_model)]
+        self.decide(self.without_mode().send(PreModelSwitch, None, move fields)?, "Model change stopped", "A hook refused the model change")
+    }
+
+    pub fn after_model_switch(self, old_model: str, new_model: str) -> (Option<String>, Vec<Shown>)
+        needs Alloc, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        let fields: Vec<Field> = [text("old_model", old_model), text("new_model", new_model)]
+        let outcome = self.without_mode().send(PostModelSwitch, None, move fields)? else { return (None, []) }
+        var context: Option<String> = None
+        if outcome.additional_context is Some(body) { context = Some(frame("PostModelSwitch", None, body)) }
+        (move context, show_notices(outcome.notices))
+    }
+
+    pub fn held(self) -> Vec<Shown>
+        needs Alloc, Fs
+    {
+        let Held { waiting, changed } = held_notices(self.home, self.scope.surface)
+        var all: Vec<Shown> = []
+        if waiting is Some(line) { all.push(Shown { warning: false, text: line.clone() }) }
+        if changed is Some(line) { all.push(Shown { warning: true, text: line.clone() }) }
+        all
+    }
+}
+
+fn turn_in(root: str, hooks: str) -> HookTurn
+    needs Alloc, Fs
+{
+    let _ = try Fs.create_dirs("{root}/w/.vouy")
+    let _ = try Fs.write_text("{root}/w/.vouy/hooks.json", "\{\"hooks\":\{{hooks}\}\}")
+    HookTurn {
+        home: HookHome { home: "{root}/home", root: "{root}/home/.vouy", workspace: "{root}/w", trust_required: false },
+        scope: Scope { surface: Acp, session_id: Some("s"), folder: "{root}/w", project: "{root}/w", permission_mode: "auto" }
+    }
+}
+
+fn hook(event: str, command: str) -> String
+    needs Alloc
+{
+    "\"{event}\":[\{\"hooks\":[\{\"type\":\"command\",\"id\":\"{if event == "Stop" { "s" } else { "h" }}\",\"command\":{quoted(command)}\}]\}]"
+}
+
+test "a tool call is blocked, changed or given context" {
+    Fs.with_temporary_dir(|root| {
+        let call = ToolMoment { name: "shell", arguments: "\{\"command\":\"ls\"\}", call: "c1" }
+        let no = (try turn_in(root, hook("PreToolUse", "echo nope >&2; exit 2")).before_tool(call)) else { BeforeTool {} }
+        expect no.blocked == Some("nope".to_string()) && no.shown.len == 1 && no.shown[0] == Shown { warning: true, text: "Hook h blocked shell: nope" }
+        let answer = r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"pwd"},"additionalContext":"look"}}'"#
+        let yes = (try turn_in(root, hook("PreToolUse", answer)).before_tool(call)) else { BeforeTool {} }
+        expect yes.hint == Allow && yes.arguments == Some("\{\"command\":\"pwd\"\}".to_string())
+        expect yes.context == Some("<hook-context event=\"PreToolUse\" tool=\"shell\">\nlook\n</hook-context>".to_string())
+    })?
+}
+
+test "a prompt is blocked and a stop goes on at most three times" {
+    Fs.with_temporary_dir(|root| {
+        let turn = turn_in(root, "{hook("UserPromptSubmit", "echo later >&2; exit 2")},{hook("Stop", "echo more >&2; exit 2")}")
+        let prompt = (try turn.prompt("hi")) else { AtPrompt {} }
+        expect prompt.blocked == Some("A hook blocked this prompt: later".to_string())
+        let (again, _) = (try turn.stop("bye", 0)) else { (None, []) }
+        expect again == Some("<hook-context event=\"Stop\">\nmore\n</hook-context>".to_string())
+        let (last, _) = (try turn.stop("bye", 3)) else { (None, []) }
+        expect last is None
+    })?
+}

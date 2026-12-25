@@ -1,0 +1,154 @@
+use std.task.{Channel, TaskIo}
+use std.time.{Duration, Instant, seconds}
+
+const KEEP: Duration = seconds(900)
+const MOST_PAGES: usize = 1024
+const MOST_BYTES: usize = 50 * 1024 * 1024
+
+@derive(Clone, Debug, Eq)
+pub enum Kind {
+    Html
+    Text
+    Binary
+}
+
+impl Display for Kind {
+    fn fmt(self, mut out: Fmt) {
+        out.write(match self {
+            Html => "html"
+            Text => "text"
+            Binary => "binary"
+        })
+    }
+}
+
+@derive(Clone)
+pub struct Page {
+    pub url: String
+    pub status: u16
+    pub mime: String
+    pub kind: Kind
+    pub content: String
+    pub size: usize = 0
+    pub blob: Option<String> = None
+    pub extension: String = ""
+}
+
+pub service PageCache {
+    fn recall(url: str) -> Option<Page>
+        needs Alloc
+    fn keep(url: str, page: Page)
+}
+
+pub struct NoPages {}
+
+impl PageCache for NoPages {
+    fn recall(self, url: str) -> Option<Page> { None }
+    fn keep(self, url: str, page: Page) {}
+}
+
+struct Entry {
+    asked: String
+    page: Page
+    since: Instant
+    used: u64
+}
+
+struct Shelf {
+    entries: Vec<Entry>
+    uses: u64
+}
+
+pub struct KeptPages {
+    shelf: Channel<Shelf>
+}
+
+impl KeptPages {
+    pub fn new() -> KeptPages
+        needs Alloc, Io
+    {
+        let shelf: Channel<Shelf> = Channel.new(1)
+        shelf.send(Shelf { entries: [], uses: 0 }) else {}
+        KeptPages { move shelf }
+    }
+}
+
+fn weight(entry: Entry) -> usize { entry.asked.len + entry.page.url.len + entry.page.mime.len + entry.page.content.len }
+
+fn copied(page: Page) -> Page
+    needs Alloc
+{
+    page.clone()
+}
+
+impl PageCache for KeptPages {
+    fn recall(self, url: str) -> Option<Page>
+        needs Alloc, Io
+    {
+        let now = Io.now()
+        var shelf = self.shelf.receive_now()?
+        var found: Option<Page> = None
+        for i in 0..shelf.entries.len {
+            if shelf.entries[i].asked != url || now - shelf.entries[i].since > KEEP { continue }
+            shelf.uses += 1
+            shelf.entries[i].used = shelf.uses
+            found = Some(shelf.entries[i].page.clone())
+        }
+        self.shelf.send(move shelf) else {}
+        found
+    }
+    fn keep(self, url: str, page: Page)
+        needs Alloc, Io
+    {
+        let now = Io.now()
+        var shelf = self.shelf.receive_now() else { return }
+        var i = 0usize
+        while i < shelf.entries.len {
+            if shelf.entries[i].asked == url || now - shelf.entries[i].since > KEEP { shelf.entries.swap_remove(i) } else { i += 1 }
+        }
+        shelf.uses += 1
+        shelf.entries.push(Entry { asked: url.to_string(), page: page.clone(), since: now, used: shelf.uses })
+        loop {
+            var total = 0usize
+            var oldest = 0usize
+            for (at, entry) in shelf.entries.iter().enumerate() {
+                total += weight(entry)
+                if entry.used < shelf.entries[oldest].used { oldest = at }
+            }
+            if shelf.entries.len == 0 || (total <= MOST_BYTES && shelf.entries.len <= MOST_PAGES) { break }
+            shelf.entries.swap_remove(oldest)
+        }
+        self.shelf.send(move shelf) else {}
+    }
+}
+
+fn page_of(content: str) -> Page
+    needs Alloc
+{
+    Page { url: "https://example.com/", status: 200, mime: "text/plain", kind: Text, content: content.to_string() }
+}
+
+test "pages are kept for fifteen minutes" {
+    provide Io = TaskIo.with_fake_time()
+    provide PageCache = KeptPages.new()
+    expect PageCache.recall("a") is None
+    PageCache.keep("a", page_of("one"))
+    PageCache.keep("a", page_of("two"))
+    expect PageCache.recall("a") is Some(page) && page.content == "two"
+    Io.sleep(seconds(899))?
+    expect PageCache.recall("a") is Some(_)
+    Io.sleep(seconds(2))?
+    expect PageCache.recall("a") is None
+}
+
+test "the page used longest ago goes first" {
+    provide PageCache = KeptPages.new()
+    let big = "x".repeat(20 * 1024 * 1024)
+    PageCache.keep("a", page_of(big))
+    PageCache.keep("b", page_of(big))
+    expect PageCache.recall("a") is Some(_)
+    PageCache.keep("c", page_of(big))
+    expect PageCache.recall("b") is None && PageCache.recall("a") is Some(_) && PageCache.recall("c") is Some(_)
+    for i in 0..MOST_PAGES { PageCache.keep("n{i}", page_of("")) }
+    expect PageCache.recall("a") is None && PageCache.recall("n0") is Some(_)
+}

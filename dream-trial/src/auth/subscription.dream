@@ -1,0 +1,502 @@
+use auth.encoding.{Pair, form, is_account_id, pair, token_claims}
+use auth.fake.{Asked, FakeWeb, fake_token}
+use auth.fault.{AuthError, endpoint}
+use auth.revocations.{Lease, Source, Tokens, forget, keep, release}
+use auth.storage.{Hold, Removed, check_writable, delete_secret, open_folder, read_secret, take_hold, write_secret}
+use auth.web.{Web, WebAnswer, WebRequest}
+use json.tree.{Tree, quoted, read_tree}
+use std.path.join
+
+const MOST_SESSION: usize = 65536
+const EARLY_MS: i64 = 60000
+pub const CODEX_CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+pub const GROK_CLIENT: str = "b1a00492-073a-47ea-816f-4c329264a828"
+
+@derive(Clone, Debug, Eq)
+pub enum Plan { Codex, Grok }
+
+@derive(Clone, Debug, Eq)
+pub enum Freshness {
+    IfNeeded
+    Force
+    Stored
+    Rejected(String)
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Session {
+    pub access_token: String
+    pub refresh_token: String
+    pub expires_at_ms: i64
+    pub account_id: String
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Grant {
+    pub access_token: String
+    pub refresh_token: Option<String>
+    pub expires_in: Option<i64>
+}
+
+impl Plan {
+    pub fn source(self) -> Source { match self { Codex => Source.Codex, Grok => Source.Grok } }
+    pub fn label(self) -> str { match self { Codex => "Codex", Grok => "Grok" } }
+    pub fn client(self) -> str { match self { Codex => CODEX_CLIENT, Grok => GROK_CLIENT } }
+    pub fn file(self) -> str { match self { Codex => "chatgpt-auth.json", Grok => "grok-auth.json" } }
+    fn lock(self) -> str { match self { Codex => "chatgpt-auth.lock", Grok => "grok-auth.lock" } }
+    pub fn token_url(self) -> String
+        needs Env, Alloc
+        fails AuthError
+    {
+        match self {
+            Codex => endpoint("VOUY_TEST_CHATGPT_TOKEN_URL", "https://auth.openai.com/oauth/token")?
+            Grok => endpoint("VOUY_TEST_GROK_TOKEN_URL", "https://auth.x.ai/oauth2/token")?
+        }
+    }
+    fn revoke_url(self) -> String
+        needs Env, Alloc
+        fails AuthError
+    {
+        match self {
+            Codex => endpoint("VOUY_TEST_CHATGPT_REVOKE_URL", "https://auth.openai.com/oauth/revoke")?
+            Grok => endpoint("VOUY_TEST_GROK_REVOKE_URL", "https://auth.x.ai/oauth2/revoke")?
+        }
+    }
+}
+
+pub fn now_ms() -> i64
+    needs Clock
+{
+    let t = Clock.time()
+    t.seconds * 1000 + (t.nanos / 1000000) as i64
+}
+
+pub fn full_text(from: Tree, name: str) -> Option<String>
+    needs Alloc
+{
+    let text = from.text_at(name)?
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+fn read_session(text: str) -> Option<Session>
+    needs Alloc
+{
+    let tree = read_tree(text) else { return None }
+    if tree.whole_at("version") != Some(1) { return None }
+    let account_id = full_text(tree, "account_id")?
+    if !is_account_id(account_id) { return None }
+    Some(Session {
+        access_token: full_text(tree, "access_token")?,
+        refresh_token: full_text(tree, "refresh_token")?,
+        expires_at_ms: tree.whole_at("expires_at_ms")?,
+        account_id: move account_id
+    })
+}
+
+impl Session {
+    pub fn is_expired(self, now: i64) -> bool { (self.expires_at_ms -| EARLY_MS).max(0) <= now }
+    fn text(self) -> String
+        needs Alloc
+    {
+        "\{\"version\":1,\"access_token\":{quoted(self.access_token)},\"refresh_token\":{quoted(self.refresh_token)},\"expires_at_ms\":{self.expires_at_ms},\"account_id\":{quoted(self.account_id)}\}\n"
+    }
+}
+
+pub fn load(plan: Plan, folder: str) -> Option<Session>
+    needs Fs, Alloc
+    fails AuthError
+{
+    let text = read_secret(folder, plan.file(), MOST_SESSION)? else { return None }
+    let session = read_session(text) else { fail SessionDamaged }
+    Some(move session)
+}
+
+pub fn save(plan: Plan, folder: str, session: Session)
+    needs Fs, Alloc, Io, Clock
+    fails AuthError
+{
+    open_folder(folder, true)?
+    let hold = take_hold(folder, plan.lock())?
+    defer hold.release()
+    write_secret(folder, plan.file(), session.text())?
+}
+
+pub fn send_form(url: str, body: str) -> WebAnswer
+    needs Web, Alloc
+    fails AuthError
+{
+    Web.send(WebRequest { method: "POST", url: url.to_string(), headers: [pair("Content-Type", "application/x-www-form-urlencoded")], body: body.to_string() })?
+}
+
+fn send_json(url: str, body: str) -> WebAnswer
+    needs Web, Alloc
+    fails AuthError
+{
+    Web.send(WebRequest { method: "POST", url: url.to_string(), headers: [pair("Content-Type", "application/json")], body: body.to_string() })?
+}
+
+pub fn read_grant(text: str) -> Option<Grant>
+    needs Alloc
+{
+    let tree = read_tree(text) else { return None }
+    if !tree.is_object() { return None }
+    var grant = Grant { access_token: full_text(tree, "access_token")?, refresh_token: None, expires_in: None }
+    if tree.get("refresh_token") is Some(_) { grant.refresh_token = Some(full_text(tree, "refresh_token")?) }
+    if tree.get("expires_in") is Some(_) {
+        let seconds = tree.whole_at("expires_in")?
+        if seconds <= 0 { return None }
+        grant.expires_in = Some(seconds)
+    }
+    Some(move grant)
+}
+
+fn codex_account(token: str) -> Option<String>
+    needs Alloc
+{
+    let claims = token_claims(token)?
+    let part = claims.get("https://api.openai.com/auth")?
+    let id = full_text(part, "chatgpt_account_id")?
+    if is_account_id(id) { Some(move id) } else { None }
+}
+
+enum Team {
+    Nobody
+    Broken
+    Principal(String)
+}
+
+fn either_text(claims: Tree, first: str, second: str) -> Option<String>
+    needs Alloc
+{
+    let value = claims.get(first) else { claims.get(second)? }
+    Some(value.text()?.to_string())
+}
+
+fn team_of(token: str) -> Team
+    needs Alloc
+{
+    let claims = token_claims(token) else { return Nobody }
+    let kind = either_text(claims, "principal_type", "principalType") else { return Nobody }
+    if kind != "Team" { return Nobody }
+    let id = either_text(claims, "principal_id", "principalId") else { return Broken }
+    if is_account_id(id) { Principal(move id) } else { Broken }
+}
+
+fn grok_account(token: str) -> String
+    needs Web, Env, Alloc
+    fails AuthError
+{
+    match team_of(token) {
+        Principal(id) => return id
+        Broken => fail BadAnswer
+        Nobody => {}
+    }
+    let url = endpoint("VOUY_TEST_GROK_USERINFO_URL", "https://auth.x.ai/oauth2/userinfo")?
+    let answer = Web.send(WebRequest { method: "GET", url: move url, headers: [pair("Authorization", "Bearer {token}")] })?
+    if answer.status != 200 { fail Refused }
+    let tree = read_tree(answer.body) else { fail BadAnswer }
+    let id = full_text(tree, "sub") else { fail BadAnswer }
+    if !is_account_id(id) { fail BadAnswer }
+    id
+}
+
+fn account_of(plan: Plan, token: str) -> String
+    needs Web, Env, Alloc
+    fails AuthError
+{
+    match plan {
+        Codex => codex_account(token) else { fail BadAnswer }
+        Grok => grok_account(token)?
+    }
+}
+
+fn end_of(seconds: i64) -> Option<i64>
+    needs Clock
+{
+    let now = now_ms()
+    if seconds > (i64.MAX - now) / 1000 { None } else { Some(now + seconds * 1000) }
+}
+
+fn token_end(token: str) -> Option<i64>
+    needs Alloc
+{
+    let seconds = token_claims(token)?.whole_at("exp")?
+    if seconds <= 0 || seconds > i64.MAX / 1000 { None } else { Some(seconds * 1000) }
+}
+
+fn session_of(plan: Plan, grant: Grant, old: Session) -> Session
+    needs Web, Env, Clock, Alloc
+    fails AuthError
+{
+    let account_id = account_of(plan, grant.access_token)?
+    if account_id != old.account_id { fail AccountChanged }
+    let ends = match grant.expires_in {
+        Some(seconds) => end_of(seconds)
+        None => if plan == Codex { token_end(grant.access_token) } else { None }
+    }
+    let expires_at_ms = ends else { fail BadAnswer }
+    let refresh_token = if grant.refresh_token is Some(new) { new.clone() } else { old.refresh_token.clone() }
+    Session { access_token: grant.access_token.clone(), refresh_token: move refresh_token, expires_at_ms, account_id: move account_id }
+}
+
+fn is_final(plan: Plan, answer: WebAnswer) -> bool {
+    if answer.status < 400 || answer.status > 499 || answer.status == 429 { return false }
+    if answer.body.contains("\"invalid_grant\"") { return true }
+    if plan == Grok { return false }
+    for code in ["\"refresh_token_expired\"", "\"refresh_token_reused\"", "\"refresh_token_invalidated\""] { if answer.body.contains(code) { return true } }
+    false
+}
+
+fn retire(plan: Plan, folder: str)
+    needs Fs, Alloc
+    fails AuthError
+{
+    let gone = delete_secret(folder, plan.file()) catch { _ => fail SaveUncertain }
+    if gone is NotDurable { fail SaveUncertain }
+}
+
+fn ask_refresh(plan: Plan, session: Session) -> Grant
+    needs Web, Env, Alloc
+    fails AuthError
+{
+    let url = plan.token_url()?
+    let answer = match plan {
+        Codex => send_json(url, "\{\"client_id\":{quoted(CODEX_CLIENT)},\"grant_type\":\"refresh_token\",\"refresh_token\":{quoted(session.refresh_token)}\}")?
+        Grok => {
+            var fields: Vec<Pair> = [pair("grant_type", "refresh_token"), pair("client_id", GROK_CLIENT), pair("refresh_token", session.refresh_token)]
+            match team_of(session.access_token) {
+                Nobody => {}
+                Broken => fail SignInAgain
+                Principal(id) => { fields.push(pair("principal_type", "Team")); fields.push(pair("principal_id", id)) }
+            }
+            send_form(url, form(fields))?
+        }
+    }
+    if answer.status != 200 { if is_final(plan, answer) { fail SignInAgain } else { fail NotAnswered } }
+    read_grant(answer.body) else { fail SignInAgain }
+}
+
+fn rotate(plan: Plan, folder: str, hold: Hold, session: Session) -> Session
+    needs Web, Env, Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    check_writable(folder, plan.file())?
+    hold.restamp()
+    let grant = ask_refresh(plan, session) catch {
+        SignInAgain => { retire(plan, folder)?; fail SignInAgain }
+        e => fail e
+    }
+    hold.restamp()
+    let fresh = session_of(plan, grant, session) catch {
+        e => { retire(plan, folder)?; if e == AccountChanged { fail e } else { fail SignInAgain } }
+    }
+    write_secret(folder, plan.file(), fresh.text()) catch {
+        _ => { let _ = try retire(plan, folder); fail SaveUncertain }
+    }
+    fresh
+}
+
+pub fn open_session(plan: Plan, folder: str, how: Freshness) -> Option<Session>
+    needs Web, Env, Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    if how is Stored { return load(plan, folder)? }
+    if !open_folder(folder, false)? || !Fs.exists(join(folder, plan.file())) { return None }
+    let hold = take_hold(folder, plan.lock())?
+    defer hold.release()
+    let session = load(plan, folder)? else { return None }
+    let is_old = session.is_expired(now_ms())
+    let should = match how {
+        Force => true
+        Rejected(token) => is_old || token == session.access_token
+        _ => is_old
+    }
+    if should { Some(rotate(plan, folder, hold, session)?) } else { Some(move session) }
+}
+
+pub fn first_session(plan: Plan, grant: Grant) -> Session
+    needs Web, Env, Clock, Alloc
+    fails AuthError
+{
+    let account_id = account_of(plan, grant.access_token)?
+    let seconds = grant.expires_in else { fail BadAnswer }
+    let expires_at_ms = end_of(seconds) else { fail BadAnswer }
+    let refresh_token = grant.refresh_token.clone() else { fail BadAnswer }
+    Session { access_token: grant.access_token.clone(), refresh_token: move refresh_token, expires_at_ms, account_id: move account_id }
+}
+
+pub fn exchange(plan: Plan, code: str, verifier: str, redirect: str) -> Grant
+    needs Web, Env, Alloc
+    fails AuthError
+{
+    let fields = [pair("grant_type", "authorization_code"), pair("client_id", plan.client()), pair("code", code), pair("code_verifier", verifier), pair("redirect_uri", redirect)]
+    let answer = send_form(plan.token_url()?, form(fields))?
+    if answer.status != 200 { fail Refused }
+    let grant = read_grant(answer.body) else { fail BadAnswer }
+    if grant.refresh_token is None || grant.expires_in is None { fail BadAnswer }
+    grant
+}
+
+fn keep_session(plan: Plan, folder: str, grant: Grant)
+    needs Web, Env, Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    let session = first_session(plan, grant)?
+    save(plan, folder, session)?
+}
+
+pub fn finish_sign_in(plan: Plan, folder: str, code: str, verifier: str, redirect: str)
+    needs Web, Env, Fs, Io, Clock, Proc, Alloc
+    fails AuthError
+{
+    let grant = exchange(plan, code, verifier, redirect)?
+    if try keep_session(plan, folder, grant) is Err(why) {
+        if grant.refresh_token is Some(token) && keep(folder, plan.source(), Tokens { refresh_token: token.clone() }) is Some(lease) {
+            release(folder, plan.source(), token, lease)
+        }
+        fail why
+    }
+}
+
+pub fn revoke(plan: Plan, refresh_token: str)
+    needs Web, Env, Alloc
+    fails AuthError
+{
+    var fields: Vec<Pair> = [pair("client_id", plan.client()), pair("token", refresh_token)]
+    if plan == Codex { fields.push(pair("token_type_hint", "refresh_token")) }
+    let answer = send_form(plan.revoke_url()?, form(fields))?
+    if answer.status != 200 { fail Refused }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct SignedOut {
+    pub was_there: bool
+    pub is_durable: bool = true
+    pub unconfirmed: bool = false
+    pub will_retry: bool = false
+}
+
+pub fn sign_out(plan: Plan, folder: str) -> SignedOut
+    needs Web, Env, Fs, Io, Clock, Proc, Alloc
+    fails AuthError
+{
+    let source = plan.source()
+    if !open_folder(folder, false)? || !Fs.exists(join(folder, plan.file())) { return SignedOut { was_there: false } }
+    var result = SignedOut { was_there: true }
+    var token: String = ""
+    var kept: Option<Lease> = None
+    {
+        let hold = take_hold(folder, plan.lock())?
+        defer hold.release()
+        match try load(plan, folder) {
+            Ok(Some(session)) => {
+                token = session.refresh_token.clone()
+                kept = keep(folder, source, Tokens { refresh_token: token.clone() })
+            }
+            Ok(None) => {}
+            Err(_) => result.unconfirmed = true
+        }
+        let removed = delete_secret(folder, plan.file()) catch {
+            _ => { if kept.is_some() { forget(folder, source, token) }; fail StoreUnavailable }
+        }
+        result.was_there = removed != Missing
+        result.is_durable = removed != NotDurable
+    }
+    if token.is_empty() { return result }
+    let sent = try revoke(plan, token)
+    let Some(lease) = kept else {
+        result.unconfirmed = sent is Err(_)
+        return result
+    }
+    match sent {
+        Ok(_) => forget(folder, source, token)
+        Err(why) => {
+            result.unconfirmed = true
+            result.will_retry = why != BadTestEndpoint
+            if result.will_retry { release(folder, source, token, lease) } else { forget(folder, source, token) }
+        }
+    }
+    result
+}
+
+test "a session that ends soon is refreshed and saved" {
+    Fs.with_temporary_dir(|folder| {
+        let old = fake_token("\{\"https://api.openai.com/auth\":\{\"chatgpt_account_id\":\"acct\"\}\}")
+        save(Codex, folder, Session { access_token: old.clone(), refresh_token: "r1", expires_at_ms: 5, account_id: "acct" })?
+        var asked = Asked {}
+        let answers = [WebAnswer { status: 200, body: "\{\"access_token\":\"{old}\",\"refresh_token\":\"r2\",\"expires_in\":3600\}" }]
+        {
+            provide Web = FakeWeb { answers, asked: mut asked }
+            let fresh = open_session(Codex, folder, IfNeeded)? else { panic("no session") }
+            expect fresh.refresh_token == "r2"
+            let again = open_session(Codex, folder, IfNeeded)? else { panic("no session") }
+            expect again == fresh
+        }
+        expect asked.count == 1
+        expect asked.text().contains("\{\"client_id\":\"app_EMoamEEZ73f0CkXaXp7hrann\",\"grant_type\":\"refresh_token\",\"refresh_token\":\"r1\"\}")
+    })?
+}
+
+test "a refused refresh ends the session, a lost server does not" {
+    Fs.with_temporary_dir(|folder| {
+        save(Grok, folder, Session { access_token: "a", refresh_token: "r1", expires_at_ms: 5, account_id: "acct" })?
+        var asked = Asked {}
+        let answers = [
+            WebAnswer { status: 503, body: "\"invalid_grant\"" }, WebAnswer { status: 429, body: "\"invalid_grant\"" }, WebAnswer { status: 400, body: "\{\"error\":\"invalid_grant\"\}" }
+        ]
+        provide Web = FakeWeb { answers, asked: mut asked }
+        expect try open_session(Grok, folder, IfNeeded) == Err(NotAnswered)
+        expect try open_session(Grok, folder, IfNeeded) == Err(NotAnswered)
+        expect load(Grok, folder)? is Some(_)
+        expect try open_session(Grok, folder, IfNeeded) == Err(SignInAgain)
+        expect load(Grok, folder)? is None
+        expect open_session(Grok, folder, IfNeeded)? is None
+    })?
+}
+
+test "an other account in the answer ends the session" {
+    Fs.with_temporary_dir(|folder| {
+        save(Codex, folder, Session { access_token: "a", refresh_token: "r1", expires_at_ms: 5, account_id: "acct" })?
+        let other = fake_token("\{\"https://api.openai.com/auth\":\{\"chatgpt_account_id\":\"other\"\},\"exp\":99999999999\}")
+        var asked = Asked {}
+        let answers = [WebAnswer { status: 200, body: "\{\"access_token\":\"{other}\"\}" }]
+        provide Web = FakeWeb { answers, asked: mut asked }
+        expect try open_session(Codex, folder, IfNeeded) == Err(AccountChanged)
+        expect load(Codex, folder)? is None
+    })?
+}
+
+test "a rejected token is replaced only when it is the saved one" {
+    Fs.with_temporary_dir(|folder| {
+        let far = now_ms() + 9000000
+        save(Grok, folder, Session { access_token: "a", refresh_token: "r1", expires_at_ms: far, account_id: "acct" })?
+        let team = fake_token("\{\"principal_type\":\"Team\",\"principal_id\":\"acct\"\}")
+        var asked = Asked {}
+        let answers = [WebAnswer { status: 200, body: "\{\"access_token\":\"{team}\",\"expires_in\":60\}" }]
+        provide Web = FakeWeb { answers, asked: mut asked }
+        let kept = open_session(Grok, folder, Rejected("older"))? else { panic("no session") }
+        expect kept.access_token == "a"
+        let fresh = open_session(Grok, folder, Rejected("a"))? else { panic("no session") }
+        expect fresh.access_token == team && fresh.refresh_token == "r1"
+    })?
+}
+
+test "a sign-out that the server does not confirm is kept" {
+    Fs.with_temporary_dir(|folder| {
+        let session = Session { access_token: "a", refresh_token: "r1", expires_at_ms: 5, account_id: "acct" }
+        save(Codex, folder, session)?
+        var asked = Asked {}
+        let answers = [WebAnswer { status: 500 }, WebAnswer { status: 200 }]
+        {
+            provide Web = FakeWeb { answers, asked: mut asked }
+            let first = sign_out(Codex, folder)?
+            expect first == SignedOut { was_there: true, unconfirmed: true, will_retry: true }
+            expect Fs.exists(join(folder, "chatgpt-revocations.json"))
+            save(Codex, folder, session)?
+            expect sign_out(Codex, folder)? == SignedOut { was_there: true }
+            expect !Fs.exists(join(folder, "chatgpt-revocations.json"))
+            expect sign_out(Codex, folder)? == SignedOut { was_there: false }
+        }
+        expect asked.text().contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann&token=r1&token_type_hint=refresh_token")
+    })?
+}

@@ -1,0 +1,168 @@
+use auth.fault.AuthError
+use std.address.Address
+use std.checksum.to_base64
+use std.net.{Handle, Listener, Setting, Socket}
+use std.os.IoError
+use std.task.Cancelled
+use std.time.{millis, seconds}
+
+const PAGE: str = file_text! { "assets/callback_page.html" }
+const LOGO: str = file_text! { "assets/callback_logo.txt" }
+const MOST_REQUEST: usize = 16384
+const SILENCE_MS: u64 = 250
+
+@derive(Clone, Debug, Eq)
+pub enum Landing {
+    Code(String)
+    Unrelated
+    Failed(AuthError)
+}
+
+enum Reply { Done, Refused, Unrelated }
+
+enum Asked {
+    Callback { target: String, from_origin: bool }
+    Preflight
+    Other
+}
+
+fn page(title: str, detail: str) -> String
+    needs Alloc
+{
+    let drawing: String = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\">{LOGO}</svg>"
+    PAGE.replace("@@ICON@@", to_base64(drawing.bytes())).replace("@@TITLE@@", title).replace("@@DETAIL@@", detail)
+}
+
+fn reply_text(reply: Reply, origin: str) -> String
+    needs Alloc
+{
+    let status = match reply { Done => "200 OK", Refused => "400 Bad Request", Unrelated => "404 Not Found" }
+    let body: String = match reply {
+        Done => page("Authorization complete", "You can close this tab and return to vouy.")
+        Refused => page("Authorization failed", "Return to vouy for details.")
+        Unrelated => "<!doctype html><title>Not found</title>Not found."
+    }
+    var out: String = "HTTP/1.1 {status}\r\n"
+    if !origin.is_empty() { out.push_str("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n") }
+    out.push_str("Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n")
+    out.push_str("Content-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'\r\n")
+    out.push_str("Content-Type: text/html; charset=utf-8\r\nContent-Length: {body.len}\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    out
+}
+
+fn answer(socket: Socket, reply: Reply, origin: str)
+    needs Net, Alloc
+{
+    let _ = try Net.write_all(socket, reply_text(reply, origin).bytes())
+}
+
+fn header(head: str, name: str) -> Option<str> from head {
+    for line in head.lines() {
+        let (key, value) = line.split_once(":") else { continue }
+        if key.eq_ignore_case(name) { return Some(value.trim()) }
+    }
+    None
+}
+
+fn read_head(socket: Socket) -> Option<String>
+    needs Net, Io, Alloc
+    fails Cancelled
+{
+    var head: Vec<u8> = []
+    let read = Io.within(millis(SILENCE_MS as i64)) || {
+        var room = [0u8; 2048]
+        while head.len < MOST_REQUEST {
+            let got = Net.read(socket, mut room)?
+            if got == 0 { return None }
+            head.extend(room[..got])
+            if head.find_bytes("\r\n\r\n".bytes()) is Some(end) { return Some(end) }
+        }
+        None
+    } catch {
+        Cancelled.Cancelled => fail Cancelled
+        _ => return None
+    }
+    let end = read??
+    if end > MOST_REQUEST { return None }
+    Some(str.from_utf8(head[..end])?.to_string())
+}
+
+fn sort_request(head: str, origin: str) -> Asked
+    needs Alloc
+{
+    let (first, headers) = head.split_once("\r\n") else { (head, "") }
+    var words = first.split(" ")
+    let method = words.next() else { return Other }
+    let target = words.next() else { return Other }
+    if words.next() is None { return Other }
+    if origin.is_empty() {
+        return if method == "GET" { Callback { target: target.to_string(), from_origin: false } } else { Other }
+    }
+    let sent_by = header(headers, "origin")
+    let is_allowed = sent_by == Some(origin)
+    if method == "OPTIONS" {
+        let wanted = header(headers, "access-control-request-method") else { "" }
+        let is_path = target == "/callback" || target.starts_with("/callback?")
+        return if is_allowed && is_path && wanted.eq_ignore_case("GET") { Preflight } else { Other }
+    }
+    if method != "GET" || (sent_by is Some(_) && !is_allowed) { return Other }
+    Callback { target: target.to_string(), from_origin: is_allowed }
+}
+
+pub fn open_listener(ports: [u16]) -> Listener
+    needs Net
+    fails AuthError
+{
+    for port in ports { if try Net.listen(Address.local(port)) is Ok(listener) { return listener } }
+    fail NoListener
+}
+
+pub fn serve_callback<T>(listener: Listener, origin: str, read: fn(str) -> Landing, finish: fn(str) -> T fails AuthError) -> T
+    needs Net, Io, Alloc
+    fails AuthError
+{
+    loop {
+        let socket = Net.accept(listener) catch {
+            Cancelled => fail Stopped
+            _ => fail NoListener
+        }
+        defer Net.close(move socket)
+        let _ = try Net.set(Stream(socket), AnswerWithin(seconds(30)))
+        let head = read_head(socket) catch { _ => fail Stopped }
+        let there = head else { answer(socket, Unrelated, ""); continue }
+        match sort_request(there, origin) {
+            Other => answer(socket, Unrelated, "")
+            Preflight => {
+                let text: String = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin, Access-Control-Request-Method, Access-Control-Request-Private-Network\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let _ = try Net.write_all(socket, text.bytes())
+            }
+            Callback { target, from_origin } => {
+                let shown = if from_origin { origin } else { "" }
+                match read(target) {
+                    Unrelated => answer(socket, Unrelated, shown)
+                    Failed(why) => { answer(socket, Refused, shown); fail why }
+                    Code(code) => match try finish(code) {
+                        Ok(value) => { answer(socket, Done, shown); return value }
+                        Err(why) => { answer(socket, Refused, shown); fail why }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the page has the words and the drawing" {
+    let text = reply_text(Done, "")
+    expect text.starts_with("HTTP/1.1 200 OK\r\n") && text.contains("Authorization complete") && !text.contains("@@")
+}
+
+test "an other web site gets nothing" {
+    let site = "https://accounts.x.ai"
+    expect sort_request("GET /callback?code=a HTTP/1.1\r\nOrigin: https://evil.example", site) is Other
+    expect sort_request("GET /callback?code=a HTTP/1.1\r\nOrigin: {site}", site) is Callback { from_origin: true, .. }
+    expect sort_request("GET /callback?code=a HTTP/1.1\r\nHost: a", site) is Callback { from_origin: false, .. }
+    expect sort_request("OPTIONS /callback HTTP/1.1\r\nOrigin: {site}\r\nAccess-Control-Request-Method: GET", site) is Preflight
+    expect sort_request("OPTIONS /other HTTP/1.1\r\nOrigin: {site}\r\nAccess-Control-Request-Method: GET", site) is Other
+    expect sort_request("POST /callback HTTP/1.1", "") is Other
+}

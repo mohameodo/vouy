@@ -1,0 +1,630 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use json.tree.{Tree, quoted, read_tree}
+use skills.catalog.{Catalog, diagnostic_summary, load}
+use skills.escape.{prefix_at, scalar}
+use skills.loading.{Loaded, Request, load_skill}
+use skills.menu.short_line
+use skills.retrieval.{Closeness, Document, MOST_LIMIT, MOST_QUERY_BYTES, Search, USUAL_LIMIT, closeness, closer, retrieve}
+use std.path.{file_name, is_absolute, join}
+
+const SMALL_SERVER_TOOLS: usize = 10
+const SMALL_SERVER_BYTES: usize = 8192
+const SEARCH_BYTES: usize = 16384
+
+@derive(Clone, Debug)
+pub enum Described {
+    Definition(String)
+    Unavailable(String)
+}
+
+@derive(Clone, Debug)
+pub struct ServerSearch {
+    pub query: String
+    pub server: Option<String> = None
+    pub limit: usize = USUAL_LIMIT
+    pub cursor: Option<String> = None
+    pub most_bytes: usize = SEARCH_BYTES
+}
+
+pub service Toolbox {
+    fn behind() -> Vec<ToolFace> needs Alloc
+    fn servers() -> Vec<String> needs Alloc
+    fn describe(name: str) -> Option<Described> needs Alloc
+    fn list_server(name: str) -> Option<String> needs Alloc
+    fn search_servers(search: ServerSearch) -> String needs Alloc
+}
+
+pub struct NoServers {
+    pub tools: Vec<ToolFace> = []
+}
+
+pub const NO_SERVERS_FOUND: str = "\{\"tools\":[],\"count\":0,\"state\":\"unavailable\"\}"
+
+impl Toolbox for NoServers {
+    fn behind(self) -> Vec<ToolFace>
+        needs Alloc
+    {
+        self.tools.clone()
+    }
+    fn servers(self) -> Vec<String>
+        needs Alloc
+    {
+        []
+    }
+    fn describe(self, name: str) -> Option<Described>
+        needs Alloc
+    {
+        None
+    }
+    fn list_server(self, name: str) -> Option<String>
+        needs Alloc
+    {
+        None
+    }
+    fn search_servers(self, search: ServerSearch) -> String
+        needs Alloc
+    {
+        NO_SERVERS_FOUND.to_string()
+    }
+}
+
+@derive(Clone, Debug, Eq)
+enum Action {
+    Open
+    Run
+    Look
+}
+
+@derive(Clone, Debug, Eq)
+enum Kind {
+    SkillKind
+    ServerKind
+    ToolKind
+}
+
+@derive(Clone, Debug)
+struct Wanted {
+    action: Action
+    target: String
+    resource: Option<String> = None
+    offset: Option<usize> = None
+    server: Option<String> = None
+    kind: Option<Kind> = None
+    limit: usize = USUAL_LIMIT
+    cursor: Option<String> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Carried {
+    pub name: String
+    pub arguments: String
+}
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "toolbox",
+        description: "Open, run, or search the skills, MCP servers, and tools in the toolbox list. Pass exactly one of open, run, or search.",
+        schema: r#"{"type":"object","properties":{"open":{"type":"string","description":"A skill, MCP server, or tool from the toolbox list, to read its instructions, tools, or arguments."},"kind":{"type":"string","enum":["skill","mcp_server","tool"],"description":"With open, for a name listed under more than one heading: which one to open."},"resource":{"type":"string","description":"A file inside the skill you open, such as template.md."},"offset":{"type":"integer","description":"Where to continue a skill file whose last result gave next_offset."},"run":{"type":"string","description":"A tool's exact name, to run it."},"arguments":{"type":"object","description":"The tool's arguments, for run."},"search":{"type":"string","description":"What you need, to find skills and tools, with each tool's arguments. With server, leave it empty to list that server's tools."},"server":{"type":"string","description":"With search, an MCP server from the list to search alone."},"limit":{"type":"integer","description":"With search, how many matches to return, 1 to 20. The default is 5."},"cursor":{"type":"string","description":"With search and server, an earlier result's next_cursor, for its next page."}},"additionalProperties":false}"#,
+        title: "Using a skill or tool",
+        kind: "other",
+    }
+}
+
+fn trimmed(text: str) -> str {
+    text.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+}
+
+fn object_of(value: Tree) -> Option<String>
+    needs Alloc
+{
+    if value.is_object() { return Some(value.compact()) }
+    let inner = read_tree(value.text()?) else { return None }
+    if inner.is_object() { Some(inner.compact()) } else { None }
+}
+
+fn text_of(tree: Tree, name: str, wrong: str) -> Option<String>
+    needs Alloc
+    fails String
+{
+    let value = tree.get(name) else { return None }
+    let text = value.text() else { fail wrong.to_string() }
+    if text.is_empty() { fail wrong.to_string() }
+    Some(text.to_string())
+}
+
+fn only_with(tree: Tree, name: str, right: bool, wrong: str)
+    needs Alloc
+    fails String
+{
+    if tree.get(name) is Some(_) && !right { fail wrong.to_string() }
+}
+
+fn decode(arguments: str) -> Wanted
+    needs Alloc
+    fails String
+{
+    let tree = read_tree(arguments) else { fail "toolbox arguments must be valid JSON".to_string() }
+    if !tree.is_object() { fail "toolbox arguments must be an object".to_string() }
+    var chosen: Option<Action> = None
+    var target: String = ""
+    for (name, action) in [("open", Action.Open), ("run", Action.Run), ("search", Action.Look)] {
+        let value = tree.get(name) else { continue }
+        let text = value.text() else { fail "toolbox open, run, and search take a string".to_string() }
+        if action != Look && trimmed(text).is_empty() { fail "toolbox open and run must not be empty".to_string() }
+        if chosen is Some(_) { fail "toolbox takes exactly one of open, run, or search".to_string() }
+        chosen = Some(action.clone())
+        target = text.to_string()
+    }
+    if chosen is None { fail "toolbox needs one of open, run, or search".to_string() }
+    let action = chosen.clone().or(Look)
+    let (opens, runs, looks) = (action == Open, action == Run, action == Look)
+    only_with(tree, "resource", opens, "toolbox resource goes with open")?
+    let resource = text_of(tree, "resource", "toolbox resource must be a file name inside the skill")?
+    only_with(tree, "server", looks, "toolbox server goes with search")?
+    let server = text_of(tree, "server", "toolbox server must be an MCP server's name")?
+    only_with(tree, "offset", opens, "toolbox offset goes with open")?
+    let offset = match tree.get("offset") {
+        None => None
+        Some(value) => {
+            let at = value.whole().or(-1)
+            if at < 0 { fail "toolbox offset must be a non-negative integer".to_string() }
+            Some(at as usize)
+        }
+    }
+    only_with(tree, "arguments", runs, "toolbox arguments go with run")?
+    if tree.get("arguments") is Some(value) && object_of(value) is None { fail "toolbox arguments must be an object".to_string() }
+    only_with(tree, "kind", opens, "toolbox kind goes with open")?
+    let kind = match tree.get("kind") {
+        None => None
+        Some(value) => match value.text().or("") {
+            "skill" => Some(SkillKind)
+            "mcp_server" => Some(ServerKind)
+            "tool" => Some(ToolKind)
+            _ => fail "toolbox kind must be skill, mcp_server, or tool".to_string()
+        }
+    }
+    only_with(tree, "limit", looks, "toolbox limit goes with search")?
+    let limit = match tree.get("limit") {
+        None => USUAL_LIMIT
+        Some(value) => {
+            let most = value.whole().or(0)
+            if most < 1 || most > MOST_LIMIT as i64 { fail "toolbox limit must be a whole number from 1 to {MOST_LIMIT}" }
+            most as usize
+        }
+    }
+    only_with(tree, "cursor", looks, "toolbox cursor goes with search")?
+    let cursor = text_of(tree, "cursor", "toolbox cursor must be an earlier search's next_cursor")?
+    if cursor is Some(_) && server is None { fail "toolbox cursor goes with a search of one server: pass the same server again".to_string() }
+    if looks {
+        if trimmed(target).is_empty() {
+            if server is None { fail "toolbox search needs what you are looking for. To list one MCP server's tools, give its name as server and leave search empty.".to_string() }
+            target = ""
+        }
+        if target.len > MOST_QUERY_BYTES { fail "toolbox search is too long".to_string() }
+    }
+    Wanted { move action, move target, move resource, offset, move server, move kind, limit, move cursor }
+}
+
+pub fn carried_call(arguments: str) -> Option<Carried>
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return None }
+    if !tree.is_object() { return None }
+    for name in ["open", "search", "resource", "server", "offset", "kind", "limit", "cursor"] { if tree.get(name) is Some(_) { return None } }
+    let name = tree.text_at("run")?
+    if trimmed(name).is_empty() { return None }
+    let inner = match tree.get("arguments") {
+        None => "\{\}".to_string()
+        Some(value) => object_of(value)?
+    }
+    Some(Carried { name: name.to_string(), arguments: move inner })
+}
+
+fn is_location(name: str) -> bool { name.starts_with("skill:") || is_absolute(name) }
+
+fn managed(context: ToolContext) -> String
+    needs Alloc
+{
+    join(context.data_folder, "skills")
+}
+
+fn catalog_of(context: ToolContext) -> Catalog
+    needs Alloc, Fs, Env
+{
+    load(context.workspace, context.home, managed(context))
+}
+
+fn behind_has(name: str) -> bool
+    needs Alloc, Toolbox
+{
+    Toolbox.behind().iter().any(|tool| tool.name == name)
+}
+
+fn skill_named(catalog: Catalog, target: str) -> Option<String>
+    needs Alloc
+{
+    if !is_location(target) { return if catalog.skills.iter().any(|skill| skill.name == target) { Some(target.to_string()) } else { None } }
+    let path = catalog.resolve(target) else { return Some(target.to_string()) }
+    for skill in catalog.skills { if skill.path == path { return Some(skill.name.clone()) } }
+    Some(target.to_string())
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs, Env, Toolbox
+{
+    let wanted = decode(arguments) else { return Nothing }
+    if wanted.action == Run { return Nothing }
+    if wanted.action == Look { return Named { tool: "capability_search", detail: "*" } }
+    let name = wanted.target.clone()
+    let built_in = behind_has(name)
+    match wanted.kind {
+        Some(SkillKind) => { return Named { tool: "skill", detail: skill_named(catalog_of(context), name).or(move name) } }
+        Some(ServerKind) => { return Named { tool: "mcp_select_tool", detail: move name } }
+        Some(ToolKind) => { return if built_in { Nothing } else { Named { tool: "mcp_select_tool", detail: move name } } }
+        None => {}
+    }
+    if skill_named(catalog_of(context), name) is Some(skill) { return Named { tool: "skill", detail: skill.clone() } }
+    if built_in { return Nothing }
+    if name.starts_with("mcp_") || Toolbox.servers().iter().any(|server| server == name) { return Named { tool: "mcp_select_tool", detail: move name } }
+    Named { tool: "skill", detail: move name }
+}
+
+pub fn title(arguments: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "Using a skill or tool" }
+    let resource = trimmed(tree.text_at("resource").or(""))
+    let reads_on = tree.whole_at("offset").or(0) > 0
+    if tree.get("open") is Some(_) && (reads_on || !(resource.is_empty() || resource == "SKILL.md")) {
+        return "Reading skill resource {if resource.is_empty() { "SKILL.md" } else { resource }}"
+    }
+    if tree.text_at("search") is Some(asked) {
+        let words = trimmed(asked)
+        let server = trimmed(tree.text_at("server").or(""))
+        if server.is_empty() { return if words.is_empty() { "Searching skills and tools" } else { "Searching skills and tools for {words}" } }
+        return if words.is_empty() { "Listing {server}'s tools" } else { "Searching {server}'s tools for {words}" }
+    }
+    let opened = tree.text_at("open").or("")
+    if opened.is_empty() { return "Using a skill or tool" }
+    "Opening {if is_location(opened) { file_name(opened).or(opened) } else { opened }}"
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Env, Toolbox
+{
+    let wanted = decode(arguments) catch { why => return refused(why) }
+    match wanted.action {
+        Open => open(context, wanted)
+        Run => refused(why_not_run(wanted.target))
+        Look => search(context, wanted)
+    }
+}
+
+fn why_not_run(name: str) -> String
+    needs Alloc, Toolbox
+{
+    if name == "toolbox" { return "toolbox can't run toolbox." }
+    if behind_has(name) { return "{scalar(name)} didn't run: toolbox runs a tool only as part of the agent's turn." }
+    match Toolbox.describe(name) {
+        Some(Definition(_)) => "{scalar(name)} is available now; run it again with toolbox."
+        Some(Unavailable(why)) => why.clone()
+        None => "No tool named {scalar(name)} is in the toolbox. Use toolbox search to find it."
+    }
+}
+
+fn open(context: ToolContext, wanted: Wanted) -> ToolOutput
+    needs Alloc, Fs, Env, Toolbox
+{
+    let name = wanted.target.as_str()
+    match wanted.kind {
+        Some(SkillKind) => { return open_skill_or_nothing(context, catalog_of(context), wanted) }
+        Some(ToolKind) => { return open_tool(name).or(nothing_named("tool", name)) }
+        Some(ServerKind) => { return open_server(name).or(nothing_named("MCP server", name)) }
+        None => {}
+    }
+    let catalog = catalog_of(context)
+    if is_location(name) || catalog.skills.iter().any(|skill| skill.name == name) {
+        let other = if is_location(name) { "" } else if Toolbox.servers().iter().any(|one| one == name) { "mcp_server" } else if behind_has(name) { "tool" } else { "" }
+        if !other.is_empty() {
+            return refused("{scalar(name)} is in the toolbox menu as a skill and as {if other == "tool" { "a tool" } else { "an MCP server" }}. Open it again with kind \"skill\" or kind \"{other}\".")
+        }
+        return open_skill_or_nothing(context, catalog, wanted)
+    }
+    if open_tool(name) is Some(found) { return found.clone() }
+    if open_server(name) is Some(found) { return found.clone() }
+    open_skill_or_nothing(context, catalog, wanted)
+}
+
+fn nothing_named(noun: str, name: str) -> ToolOutput
+    needs Alloc
+{
+    refused("No {noun} named {scalar(name)} is in the toolbox menu. Use toolbox search to find it.")
+}
+
+pub fn definition_of(tool: ToolFace) -> String
+    needs Alloc
+{
+    "\{\"type\":\"function\",\"name\":{quoted(tool.name)},\"description\":{quoted(tool.description)},\"inputSchema\":{tool.schema}\}"
+}
+
+fn open_tool(name: str) -> Option<ToolOutput>
+    needs Alloc, Toolbox
+{
+    for tool in Toolbox.behind() { if tool.name == name { return Some(shown_tool(definition_of(tool), name)) } }
+    match Toolbox.describe(name) {
+        Some(Definition(json)) => Some(shown_tool(json, name))
+        Some(Unavailable(why)) => Some(refused(why))
+        None => None
+    }
+}
+
+fn shown_tool(definition: str, name: str) -> ToolOutput
+    needs Alloc
+{
+    done("{definition}\nRun it with toolbox run: \"{name}\" and arguments matching this schema.")
+}
+
+fn small_server(name: str) -> Option<String>
+    needs Alloc, Toolbox
+{
+    if !Toolbox.servers().iter().any(|one| one == name) { return None }
+    let page = Toolbox.search_servers(ServerSearch { query: "", server: Some(name.to_string()), limit: SMALL_SERVER_TOOLS + 1, most_bytes: SMALL_SERVER_BYTES })
+    let tree = read_tree(page) else { return None }
+    if tree.get("state") is Some(_) || tree.get("context_limit") is Some(_) { return None }
+    let tools = tree.get("tools")?.items()
+    if tools.is_empty() || tools.len > SMALL_SERVER_TOOLS || tree.whole_at("total_matches").or(-1) != tools.len as i64 { return None }
+    if tools.iter().any(|tool| tool.get("arguments") is None) { return None }
+    Some(move page)
+}
+
+fn open_server(name: str) -> Option<ToolOutput>
+    needs Alloc, Toolbox
+{
+    if small_server(name) is Some(page) {
+        return Some(done("Tools of MCP server {name}, each with its arguments:\n{page}\nRun one with toolbox run: its name and arguments matching its schema."))
+    }
+    let list = Toolbox.list_server(name)?
+    Some(done("Tools of MCP server {name}, one per line with what it does:\n{list.trim_end()}\nSearch this server for the tools you need, with toolbox search and server \"{name}\", which gives their arguments. Then run one with toolbox run. Or open one tool by its name."))
+}
+
+fn open_skill_or_nothing(context: ToolContext, catalog: Catalog, wanted: Wanted) -> ToolOutput
+    needs Alloc, Fs
+{
+    let name = wanted.target.as_str()
+    let twins = catalog.skills.iter().filter(|skill| skill.name == name).count()
+    var request = Request { name: name.to_string(), resource: wanted.resource.clone().or(""), offset: wanted.offset }
+    if wanted.offset is None && (is_location(name) || twins == 1) {
+        request.whole = true
+        var path: String = ""
+        if is_location(name) {
+            path = catalog.resolve(name) catch { cause => return refused("skill failed: {cause:?}") }
+            request.name = ""
+        }
+        for skill in catalog.skills {
+            if (path.is_empty() && skill.name == name) || (!path.is_empty() && skill.path == path) {
+                request.name = skill.name.clone()
+                path = skill.path.clone()
+                break
+            }
+        }
+        request.location = Some(move path)
+    }
+    let found = load_skill(catalog, request) catch { cause => return refused("skill failed: {cause:?}") }
+    if found.not_found { return refused("Nothing named {scalar(name)} is in the toolbox menu. Use toolbox search to find it.") }
+    var out = if found.failed { refused(found.text) } else { done(found.text) }
+    for note in [found.notice.trim_end(), found.diagnostic.trim_end()] { if !note.is_empty() { out.notices.push(note.to_string()) } }
+    out
+}
+
+struct SkillsFound {
+    items: String
+    kept: usize
+    total: usize
+}
+
+fn find_skills(catalog: Catalog, wanted: Wanted, most: usize) -> SkillsFound
+    needs Alloc
+{
+    let listed = catalog.listed()
+    var documents: Vec<Document> = []
+    for skill in listed { documents.push(Document { identities: [skill.name.clone()], key: skill.path.clone(), primary: [skill.name.clone()], secondary: [skill.description.clone()] }) }
+    let page = retrieve(Search { query: wanted.target.clone(), limit: wanted.limit }, SkillPages, documents) else { return SkillsFound { items: "", kept: 0, total: 0 } }
+    var items: String = ""
+    var kept = 0usize
+    for index in page.matches {
+        let skill = listed[index]
+        let one = "{if kept > 0 { "," } else { "" }}\{\"name\":{quoted(skill.name)},\"description\":{quoted(skill.description[..prefix_at(skill.description, 1024)])},\"location\":{quoted(skill.path)}\}"
+        if items.len + one.len + 256 > most { break }
+        items.push_str(one)
+        kept += 1
+    }
+    SkillsFound { move items, kept, total: page.total }
+}
+
+struct Match {
+    tool: ToolFace
+    score: Closeness
+}
+
+fn find_built_in(query: str) -> Vec<Match>
+    needs Alloc, Toolbox
+{
+    var out: Vec<Match> = []
+    for tool in Toolbox.behind() {
+        if closeness(query, tool.name, tool.description) is Some(score) { out.push(Match { tool: tool.clone(), score: score.clone() }) }
+    }
+    out.sort_by(|a, b| if closer(a.score, b.score) { Less } else if closer(b.score, a.score) { Greater } else { Equal })
+    out
+}
+
+fn search(context: ToolContext, wanted: Wanted) -> ToolOutput
+    needs Alloc, Fs, Env, Toolbox
+{
+    let alone = wanted.server is Some(_)
+    let most = if alone { SEARCH_BYTES } else { (SEARCH_BYTES - 512) / 2 }
+    var skills = SkillsFound { items: "", kept: 0, total: 0 }
+    var notices: Vec<String> = []
+    if !alone {
+        let catalog = catalog_of(context)
+        if !catalog.diagnostics.is_empty() { notices.push(diagnostic_summary(catalog.diagnostics).trim_end().to_string()) }
+        skills = find_skills(catalog, wanted, most)
+    }
+    let answer = Toolbox.search_servers(ServerSearch { query: wanted.target.clone(), server: wanted.server.clone(), limit: wanted.limit, cursor: wanted.cursor.clone(), most_bytes: most })
+    let tree = read_tree(answer) else { return refused("The combined search failed (InvalidCapabilitySearchResult). Try it again, or open a skill or MCP server by name with toolbox.") }
+    let tools = tree.get("tools") else { return refused("The combined search failed (InvalidCapabilitySearchResult). Try it again, or open a skill or MCP server by name with toolbox.") }
+    let count = tools.items().len
+    let total = tree.whole_at("total_matches").or(0).max(0)
+    let matches: Vec<Match> = if alone { Vec.new() } else { find_built_in(wanted.target) }
+    let more = if matches.is_empty() { "" } else { ",\"tools\":{matches.len}" }
+    var out: String = "\{\"skills\":[{skills.items}],\"mcp_tools\":{tools.compact()},\"counts\":\{\"skills\":{skills.kept},\"mcp_tools\":{count}{more}\},\"total_matches\":\{\"skills\":{skills.total},\"mcp_tools\":{total}{more}\}"
+    var told = false
+    for name in ["authentication_required", "state", "error"] { if tree.get(name) is Some(_) { told = true } }
+    if skills.total == 0 && total == 0 && !told && matches.is_empty() { out.push_str(",\"state\":\"no_match\"") }
+    for (name, shown) in [("authentication_required", "authentication_required"), ("state", "mcp_state"), ("error", "mcp_error"), ("context_limit", "mcp_context_limit"), ("unavailable", "mcp_unavailable")] {
+        if tree.get(name) is Some(value) { out.push_str(",\"{shown}\":{value.compact()}") }
+    }
+    if alone && tree.text_at("next_cursor") is Some(next) { out.push_str(",\"next_cursor\":{quoted(next)}") }
+    out.push('}')
+    if out.len > SEARCH_BYTES { return refused("The combined search failed (CapabilitySearchResultLimitTooSmall). Try it again, or open a skill or MCP server by name with toolbox.") }
+    if !matches.is_empty() {
+        let _ = out.pop()
+        out.push_str(",\"tools\":[")
+        for i in 0..matches.len {
+            let tool = matches[i].tool
+            if i > 0 { out.push(',') }
+            out.push_str("\{\"name\":{quoted(tool.name)},\"description\":{quoted(short_line(tool.description, 100).text)},\"arguments\":{tool.schema}\}")
+        }
+        out.push_str("]\}")
+    }
+    var result = done(out)
+    result.notices = move notices
+    result
+}
+
+struct OneServer {
+    page: String
+    list: String
+}
+
+impl Toolbox for OneServer {
+    fn behind(self) -> Vec<ToolFace>
+        needs Alloc
+    {
+        [ToolFace { name: "json_query", description: "Query a JSON file. Give a path.", schema: "\{\"type\":\"object\"\}", title: "", kind: "read" }, ToolFace { name: "both", description: "x", schema: "\{\}", title: "", kind: "read" }]
+    }
+    fn servers(self) -> Vec<String>
+        needs Alloc
+    {
+        ["docs"]
+    }
+    fn describe(self, name: str) -> Option<Described>
+        needs Alloc
+    {
+        if name == "mcp_docs_find" { Some(Definition("\{\"name\":\"mcp_docs_find\"\}")) } else { None }
+    }
+    fn list_server(self, name: str) -> Option<String>
+        needs Alloc
+    {
+        if name == "docs" { Some(self.list.clone()) } else { None }
+    }
+    fn search_servers(self, search: ServerSearch) -> String
+        needs Alloc
+    {
+        self.page.clone()
+    }
+}
+
+fn context_at(base: str) -> ToolContext
+    needs Alloc
+{
+    ToolContext { workspace: base.to_string(), folder: base.to_string(), home: base.to_string(), data_folder: join(base, ".vouy"), session_folder: "", session_id: "", call_id: "" }
+}
+
+fn told(arguments: str) -> String
+    needs Alloc
+{
+    match try decode(arguments) {
+        Ok(_) => "fine"
+        Err(why) => why.clone()
+    }
+}
+
+test "bad arguments are told in the words of the engine" {
+    let cases = [
+        ("\{", "toolbox arguments must be valid JSON"),
+        ("[]", "toolbox arguments must be an object"),
+        ("\{\}", "toolbox needs one of open, run, or search"),
+        ("\{\"open\":1\}", "toolbox open, run, and search take a string"),
+        ("\{\"open\":\" \"\}", "toolbox open and run must not be empty"),
+        ("\{\"open\":\"a\",\"run\":\"b\"\}", "toolbox takes exactly one of open, run, or search"),
+        ("\{\"run\":\"a\",\"resource\":\"b\"\}", "toolbox resource goes with open"),
+        ("\{\"open\":\"a\",\"resource\":\"\"\}", "toolbox resource must be a file name inside the skill"),
+        ("\{\"open\":\"a\",\"server\":\"b\"\}", "toolbox server goes with search"),
+        ("\{\"search\":\"a\",\"offset\":1\}", "toolbox offset goes with open"),
+        ("\{\"open\":\"a\",\"offset\":-1\}", "toolbox offset must be a non-negative integer"),
+        ("\{\"open\":\"a\",\"arguments\":\{\}\}", "toolbox arguments go with run"),
+        ("\{\"run\":\"a\",\"arguments\":\"x\"\}", "toolbox arguments must be an object"),
+        ("\{\"run\":\"a\",\"kind\":\"tool\"\}", "toolbox kind goes with open"),
+        ("\{\"open\":\"a\",\"kind\":\"x\"\}", "toolbox kind must be skill, mcp_server, or tool"),
+        ("\{\"search\":\"a\",\"limit\":21\}", "toolbox limit must be a whole number from 1 to 20"),
+        ("\{\"search\":\"a\",\"cursor\":\"x\"\}", "toolbox cursor goes with a search of one server: pass the same server again"),
+        ("\{\"search\":\" \"\}", "toolbox search needs what you are looking for. To list one MCP server's tools, give its name as server and leave search empty."),
+        ("\{\"search\":\"\",\"server\":\"docs\",\"limit\":20\}", "fine"),
+        ("\{\"run\":\"a\",\"arguments\":\"\\\{\\\}\"\}".replace("\\\{\\\}", "\{\}"), "fine"),
+    ]
+    for (arguments, expected) in cases { expect told(arguments) == expected }
+    expect told("\{\"search\":\"{"a".repeat(4097)}\"\}") == "toolbox search is too long"
+}
+
+test "a run carries one tool call" {
+    expect carried_call("\{\"run\":\"x\",\"arguments\":\{\"a\":1\}\}") == Some(Carried { name: "x", arguments: "\{\"a\":1\}" })
+    expect carried_call("\{\"run\":\"x\",\"arguments\":\"\{\\\"a\\\":1\}\"\}") == Some(Carried { name: "x", arguments: "\{\"a\":1\}" })
+    expect carried_call("\{\"run\":\"x\"\}") == Some(Carried { name: "x", arguments: "\{\}" })
+    for bad in ["\{\"run\":\" \"\}", "\{\"run\":\"x\",\"limit\":1\}", "\{\"run\":\"x\",\"arguments\":[]\}", "\{\"open\":\"x\"\}", "x"] { expect carried_call(bad) is None }
+}
+
+test "open finds a skill, a tool, a server, or says there is nothing" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let context = context_at(base)
+        for name in ["flow", "both"] {
+            Fs.create_dirs(join(base, ".vouy/skills/{name}"))?
+            Fs.write_text(join(base, ".vouy/skills/{name}/SKILL.md"), "---\nname: {name}\ndescription: Runs a query\n---\nBODY")?
+        }
+        provide Toolbox = OneServer { page: "\{\"tools\":[\{\"name\":\"mcp_docs_find\",\"arguments\":\{\}\}],\"total_matches\":1\}", list: "a: b\n" }
+        expect run(context, "\{\"open\":\"flow\"\}").text.contains("complete=\"true\">\n---\nname: flow")
+        expect run(context, "\{\"open\":\"{base}/.vouy/skills/flow\"\}").text.contains("complete=\"true\"")
+        expect run(context, "\{\"open\":\"skill:zz\"\}").text == "skill failed: InvalidSkillLocation"
+        expect run(context, "\{\"open\":\"flow\",\"offset\":3\}").text.contains("offset=\"3\" next_offset=")
+        expect run(context, "\{\"open\":\"flow\",\"resource\":\"../x\"\}").text == "skill failed: InvalidSkillResourcePath"
+        expect run(context, "\{\"open\":\"both\"\}").text == "both is in the toolbox menu as a skill and as a tool. Open it again with kind \"skill\" or kind \"tool\"."
+        expect !run(context, "\{\"open\":\"both\",\"kind\":\"skill\"\}").failed
+        expect run(context, "\{\"open\":\"json_query\"\}").text == "\{\"type\":\"function\",\"name\":\"json_query\",\"description\":\"Query a JSON file. Give a path.\",\"inputSchema\":\{\"type\":\"object\"\}\}\nRun it with toolbox run: \"json_query\" and arguments matching this schema."
+        expect run(context, "\{\"open\":\"docs\"\}").text.starts_with("Tools of MCP server docs, each with its arguments:\n\{\"tools\":")
+        expect run(context, "\{\"open\":\"no<ne\"\}").text == "Nothing named no&lt;ne is in the toolbox menu. Use toolbox search to find it."
+        expect run(context, "\{\"open\":\"none\",\"kind\":\"mcp_server\"\}").text == "No MCP server named none is in the toolbox menu. Use toolbox search to find it."
+        expect run(context, "\{\"run\":\"none\"\}").text == "No tool named none is in the toolbox. Use toolbox search to find it."
+        expect need(context, "\{\"open\":\"flow\"\}") == Named { tool: "skill", detail: "flow" }
+        expect need(context, "\{\"open\":\"json_query\"\}") == Nothing
+        expect need(context, "\{\"open\":\"docs\"\}") == Named { tool: "mcp_select_tool", detail: "docs" }
+        expect need(context, "\{\"search\":\"x\"\}") == Named { tool: "capability_search", detail: "*" }
+        let found = run(context, "\{\"search\":\"flow query\"\}")
+        expect found.text.starts_with("\{\"skills\":[\{\"name\":\"flow\",\"description\":\"Runs a query\",\"location\":\"{base}/.vouy/skills/flow\"\}],\"mcp_tools\":[")
+        expect found.text.ends_with("\"counts\":\{\"skills\":1,\"mcp_tools\":1,\"tools\":1\},\"total_matches\":\{\"skills\":1,\"mcp_tools\":1,\"tools\":1\},\"tools\":[\{\"name\":\"json_query\",\"description\":\"Query a JSON file.\",\"arguments\":\{\"type\":\"object\"\}\}]\}")
+    })?
+}
+
+test "a large server is listed by line" {
+    provide Toolbox = OneServer { page: "\{\"tools\":[],\"state\":\"unavailable\"\}", list: "find: Finds\n" }
+    let shown = open_server("docs") else { refused("") }
+    expect shown.text.starts_with("Tools of MCP server docs, one per line with what it does:\nfind: Finds\nSearch this server")
+    expect open_server("other") is None
+}
+
+test "titles say what a call does" {
+    expect title("\{\"open\":\"flow\"\}") == "Opening flow" && title("\{\"open\":\"flow\",\"resource\":\"a.md\"\}") == "Reading skill resource a.md"
+    expect title("\{\"search\":\"x\",\"server\":\"docs\"\}") == "Searching docs's tools for x" && title("\{\"search\":\"\",\"server\":\"docs\"\}") == "Listing docs's tools"
+    expect title("\{\"run\":\"toolbox\"\}") == "Using a skill or tool" && title("\{\"open\":\"/a/x\"\}") == "Opening x" && title("\{\"search\":\"x\"\}") == "Searching skills and tools for x"
+}

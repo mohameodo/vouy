@@ -1,0 +1,184 @@
+use auth.dpop.{new_key, read_key}
+use auth.encoding.is_account_id
+use auth.fault.AuthError
+use auth.storage.{Removed, delete_secret, read_secret, write_secret}
+use auth.subscription.full_text
+use json.tree.{Tree, quoted, read_tree}
+
+pub const GOOGLE_FILE: str = "google-auth.json"
+pub const GOOGLE_LOCK: str = "google-auth.lock"
+const MOST_RECORD: usize = 262144
+const MOST_ACCOUNTS: usize = 16
+const MOST_FIELD: usize = 8192
+pub const MOST_SCOPES: usize = 32
+
+@derive(Clone, Debug, Eq)
+pub struct Account {
+    pub subject: String
+    pub email: String
+    pub client_id: String
+    pub refresh_token: String
+    pub refresh_ends_s: i64
+    pub access_token: String
+    pub access_ends_s: i64
+    pub proof_key: String
+    pub nonce: String = ""
+    pub scopes: Vec<String> = []
+}
+
+@derive(Clone, Debug, Default, Eq)
+pub struct Record {
+    pub active: String = ""
+    pub accounts: Vec<Account> = []
+}
+
+fn is_field(text: str) -> bool {
+    if text.is_empty() || text.len > MOST_FIELD { return false }
+    for b in text.bytes() { if b < 0x20 || b == 0x7f { return false } }
+    true
+}
+
+impl Account {
+    fn is_valid(self) -> bool
+        needs Alloc
+    {
+        if !is_account_id(self.subject) { return false }
+        for good in [is_field(self.email), is_field(self.client_id), is_field(self.refresh_token), is_field(self.access_token), self.nonce.is_empty() || is_field(self.nonce)] {
+            if !good { return false }
+        }
+        if self.scopes.is_empty() || self.scopes.len > MOST_SCOPES { return false }
+        for scope in self.scopes { if !is_field(scope) { return false } }
+        if self.refresh_ends_s <= 0 || self.access_ends_s <= 0 { return false }
+        try read_key(self.proof_key) is Ok(_)
+    }
+
+    fn text(self) -> String
+        needs Alloc
+    {
+        var out: String = "\{\"subject\":{quoted(self.subject)},\"email\":{quoted(self.email)},\"client_id\":{quoted(self.client_id)}"
+        out.push_str(",\"refresh_token\":{quoted(self.refresh_token)},\"refresh_token_expires_at_s\":{self.refresh_ends_s}")
+        out.push_str(",\"access_token\":{quoted(self.access_token)},\"access_token_expires_at_s\":{self.access_ends_s}")
+        out.push_str(",\"dpop_private_key\":{quoted(self.proof_key)}")
+        if !self.nonce.is_empty() { out.push_str(",\"dpop_nonce\":{quoted(self.nonce)}") }
+        out.push_str(",\"granted_scopes\":[")
+        for (i, scope) in self.scopes.iter().enumerate() {
+            if i > 0 { out.push_str(",") }
+            out.push_str(quoted(scope))
+        }
+        out.push_str("]\}")
+        out
+    }
+}
+
+fn read_account(from: Tree) -> Option<Account>
+    needs Alloc
+{
+    var account = Account {
+        subject: full_text(from, "subject")?,
+        email: full_text(from, "email")?,
+        client_id: full_text(from, "client_id")?,
+        refresh_token: full_text(from, "refresh_token")?,
+        refresh_ends_s: from.whole_at("refresh_token_expires_at_s")?,
+        access_token: full_text(from, "access_token")?,
+        access_ends_s: from.whole_at("access_token_expires_at_s")?,
+        proof_key: full_text(from, "dpop_private_key")?
+    }
+    if from.get("dpop_nonce") is Some(value) && !value.is_nothing() { account.nonce = value.text()?.to_string() }
+    let scopes = from.get("granted_scopes")?
+    if !scopes.is_list() { return None }
+    for scope in scopes.items() { account.scopes.push(scope.text()?.to_string()) }
+    if account.is_valid() { Some(move account) } else { None }
+}
+
+pub fn read_record(text: str) -> Option<Record>
+    needs Alloc
+{
+    let tree = read_tree(text) else { return None }
+    if tree.whole_at("schema_version") != Some(1) { return None }
+    var record = Record { active: full_text(tree, "active_account_sub")? }
+    let accounts = tree.get("accounts")?
+    if !accounts.is_object() { return None }
+    for member in accounts.members() {
+        let account = read_account(member.value)?
+        if account.subject != member.name || record.find(member.name) is Some(_) { return None }
+        record.accounts.push(move account)
+    }
+    if record.accounts.is_empty() || record.accounts.len > MOST_ACCOUNTS { return None }
+    record.find(record.active)?
+    Some(move record)
+}
+
+impl Record {
+    pub fn find(self, subject: str) -> Option<usize> {
+        for (i, account) in self.accounts.iter().enumerate() { if account.subject == subject { return Some(i) } }
+        None
+    }
+
+    pub fn put(mut self, move account: Account)
+        fails AuthError
+        needs Alloc
+    {
+        if !account.is_valid() { fail BadAnswer }
+        self.active = account.subject.clone()
+        match self.find(account.subject) {
+            Some(at) => self.accounts[at] = move account
+            None => {
+                if self.accounts.len >= MOST_ACCOUNTS { fail SessionDamaged }
+                self.accounts.push(move account)
+            }
+        }
+    }
+
+    pub fn remove(mut self, subject: str)
+        needs Alloc
+    {
+        let at = self.find(subject) else { return }
+        let was_active = self.active == subject
+        self.accounts.remove(at)
+        if was_active { self.active = if self.accounts.is_empty() { "" } else { self.accounts[0].subject.clone() } }
+    }
+
+    pub fn text(self) -> String
+        needs Alloc
+    {
+        var out: String = "\{\"schema_version\":1,\"active_account_sub\":{quoted(self.active)},\"accounts\":\{"
+        for (i, account) in self.accounts.iter().enumerate() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{quoted(account.subject)}:{account.text()}")
+        }
+        out.push_str("\}\}\n")
+        out
+    }
+}
+
+pub fn load_record(folder: str) -> Option<Record>
+    needs Fs, Alloc
+    fails AuthError
+{
+    let text = read_secret(folder, GOOGLE_FILE, MOST_RECORD)? else { return None }
+    let record = read_record(text) else { fail SessionDamaged }
+    Some(move record)
+}
+
+pub fn store_record(folder: str, record: Record)
+    needs Fs, Alloc
+    fails AuthError
+{
+    if record.accounts.is_empty() {
+        if delete_secret(folder, GOOGLE_FILE)? is NotDurable { fail SaveUncertain }
+        return
+    }
+    let text = record.text()
+    if text.len > MOST_RECORD { fail SessionDamaged }
+    write_secret(folder, GOOGLE_FILE, text)?
+}
+
+test "the record keeps its exact text" {
+    let key = new_key()?.text()
+    let text: String = "\{\"schema_version\":1,\"active_account_sub\":\"1\",\"accounts\":\{\"1\":\{\"subject\":\"1\",\"email\":\"a@b.example\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":9,\"access_token\":\"t\",\"access_token_expires_at_s\":8,\"dpop_private_key\":\"{key}\",\"dpop_nonce\":\"n\",\"granted_scopes\":[\"openid\"]\}\}\}\n"
+    let record = read_record(text) else { panic("not read") }
+    expect record.text() == text
+    expect read_record(text.replace("\"active_account_sub\":\"1\"", "\"active_account_sub\":\"2\"")) is None
+    expect read_record(text.replace("\"subject\":\"1\"", "\"subject\":\"2\"")) is None
+    expect read_record(text.replace("a@b", "a\\u0001b")) is None
+}

@@ -1,0 +1,581 @@
+use json.tree.{Member, Tree, quoted, read_tree}
+
+pub const MOST_COMMAND_BYTES: usize = 65536
+pub const MOST_TYPED_BYTES: usize = 65536
+pub const RUN_WAIT: u64 = 30000
+pub const INTERACT_WAIT: u64 = 5000
+pub const LONGEST_WAIT: u64 = 300000
+const MOST_CORRECTED_BYTES: usize = 16384
+const MOST_CORRECTED_FIELDS: usize = 32
+
+@derive(Clone, Debug, Eq)
+pub enum Action {
+    Run
+    Interact
+    Stop
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Profile {
+    Clean
+    User
+}
+
+@derive(Clone, Debug, Eq)
+pub struct ShellChoice {
+    pub path: String
+    pub clean_start: bool = false
+}
+
+@derive(Clone, Debug)
+pub struct ShellCall {
+    pub action: Action
+    pub command: String = ""
+    pub cwd: Option<String> = None
+    pub profile: Option<Profile> = None
+    pub shell: Option<ShellChoice> = None
+    pub tty: bool = false
+    pub wait: u64 = RUN_WAIT
+    pub timeout: Option<u64> = None
+    pub reload: bool = false
+    pub session: String = ""
+    pub chars: String = ""
+    pub force: bool = false
+}
+
+const FIELDS: [str; 12] = [
+    "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload",
+    "session_id", "chars", "force"
+]
+const RUN_FIELDS: [str; 9] = [
+    "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload"
+]
+const INTERACT_FIELDS: [str; 4] = ["action", "session_id", "chars", "yield_time_ms"]
+const STOP_FIELDS: [str; 3] = ["action", "session_id", "force"]
+const FOLDER_NAMES: [str; 7] = [
+    "workdir", "working_directory", "working_dir", "workingDirectory", "cwd_path", "directory", "dir"
+]
+const SHELL_PROGRAMS: [str; 10] = [
+    "bash", "sh", "zsh", "bash.exe", "sh.exe", "zsh.exe", "pwsh", "pwsh.exe", "powershell",
+    "powershell.exe"
+]
+const SCRIPT_FLAGS: [str; 7] = ["-c", "-lc", "-ic", "-lic", "-ilc", "-Command", "-command"]
+
+fn action_named(name: str) -> Action? {
+    match name {
+        "run" => Some(Run)
+        "interact" => Some(Interact)
+        "stop" => Some(Stop)
+        _ => None
+    }
+}
+
+fn name_of(action: Action) -> str {
+    match action {
+        Run => "run"
+        Interact => "interact"
+        Stop => "stop"
+    }
+}
+
+fn takes(action: Action, name: str) -> bool {
+    match action {
+        Run => RUN_FIELDS.contains(name)
+        Interact => INTERACT_FIELDS.contains(name)
+        Stop => STOP_FIELDS.contains(name)
+    }
+}
+
+fn is_blank(text: str) -> bool { text.trim().is_empty() }
+
+fn is_absent(value: Tree) -> bool {
+    match value {
+        Nothing => true
+        Text(t) => t.trim().eq_ignore_case("null")
+        _ => false
+    }
+}
+
+fn is_empty(value: Tree) -> bool {
+    match value {
+        Truth(b) => !b
+        Text(t) => t.is_empty()
+        _ => false
+    }
+}
+
+fn says_nothing(value: view Tree?) -> bool {
+    if value is Some(v) { is_absent(v) || is_empty(v) } else { true }
+}
+
+fn take_away(mut all: Vec<Member>, name: str) {
+    all.retain(|m| m.name != name)
+}
+
+fn put(mut all: Vec<Member>, name: str, move value: Tree)
+    needs Alloc
+{
+    if all.iter().position(|m| m.name == name) is Some(i) {
+        all[i] = Member { name: name.to_string(), move value }
+    } else {
+        all.push(Member { name: name.to_string(), move value })
+    }
+}
+
+fn find(all: [Member], name: str) -> view Tree? {
+    for m in all { if m.name == name { return Some(m.value) } }
+    None
+}
+
+fn text_in(all: [Member], name: str) -> str? { find(all, name)?.text() }
+
+fn reads_as_command_line(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || trimmed.len > MOST_COMMAND_BYTES { return false }
+    trimmed.bytes().iter().any(|b| !(b as char).is_ascii_alnum() && b != b'_' && b != b'-')
+}
+
+fn mend_folder(mut all: Vec<Member>) -> bool
+    needs Alloc
+{
+    if !says_nothing(find(all, "cwd")) { return false }
+    for name in FOLDER_NAMES {
+        let value = find(all, name) else { continue }
+        let text = if value.text() is Some(t) { t.to_string() } else { "".to_string() }
+        if is_blank(text) || is_absent(value) {
+            if says_nothing(Some(value)) { take_away(mut all, name); return true }
+            return false
+        }
+        take_away(mut all, name)
+        take_away(mut all, "cwd")
+        put(mut all, "cwd", Text(move text))
+        return true
+    }
+    false
+}
+
+fn is_shell_program(word: str) -> bool {
+    let base = if word.rsplit_once('/') is Some((_, last)) { last } else { word }
+    SHELL_PROGRAMS.iter().any(|p| base.eq_ignore_case(p))
+}
+
+fn mend_words(mut all: Vec<Member>) -> bool
+    needs Alloc
+{
+    let value = find(all, "command") else { return false }
+    let items = value.items()
+    if items.len == 0 { return false }
+    var words: Vec<String> = []
+    for item in items {
+        let word = item.text() else { return false }
+        words.push(word.to_string())
+    }
+    var script: String = ""
+    if words.len == 3 && is_shell_program(words[0]) && SCRIPT_FLAGS.contains(words[1].as_str()) {
+        script = words[2].clone()
+    } else {
+        for word in words {
+            if word.is_empty() { return false }
+            for b in word.bytes() {
+                if !(b as char).is_ascii_alnum() && !b"-_./=:,+@%".contains(b) { return false }
+            }
+        }
+        script = words.join(" ")
+    }
+    if is_blank(script) { return false }
+    put(mut all, "command", Text(move script))
+    true
+}
+
+fn mend_action(mut all: Vec<Member>) -> bool
+    needs Alloc
+{
+    if find(all, "action") is Some(value) {
+        let is_unknown_word = if value.text() is Some(t) {
+            action_named(t) is None && !reads_as_command_line(t)
+        } else {
+            false
+        }
+        if !is_unknown_word && !says_nothing(Some(value)) { return false }
+    }
+    let command = text_in(all, "command") else { return false }
+    if is_blank(command) { return false }
+    for name in ["session_id", "chars", "force"] {
+        if !says_nothing(find(all, name)) { return false }
+    }
+    take_away(mut all, "action")
+    put(mut all, "action", Text("run".to_string()))
+    true
+}
+
+fn mend_command_in_action(mut all: Vec<Member>) -> bool
+    needs Alloc
+{
+    let action = text_in(all, "action") else { return false }
+    if action_named(action) is Some(_) || !reads_as_command_line(action) { return false }
+    for name in ["command", "session_id", "chars", "force"] {
+        if !says_nothing(find(all, name)) { return false }
+    }
+    let line = action.to_string()
+    take_away(mut all, "command")
+    put(mut all, "command", Text(move line))
+    put(mut all, "action", Text("run".to_string()))
+    true
+}
+
+fn infer_action(mut all: Vec<Member>)
+    needs Alloc
+{
+    if find(all, "action") is Some(_) { return }
+    for skips_empty in [false, true] {
+        var fitting: Vec<str> = []
+        for name in ["run", "interact", "stop"] {
+            let action = action_named(name) else { continue }
+            let needed = if action is Run { "command" } else { "session_id" }
+            let wanted = find(all, needed)
+            if wanted is None || (wanted is Some(w) && is_absent(w)) { continue }
+            var fits = true
+            for m in all {
+                if is_absent(m.value) || takes(action, m.name) { continue }
+                if skips_empty && FIELDS[1..].contains(m.name.as_str()) && is_empty(m.value) { continue }
+                fits = false
+            }
+            if fits { fitting.push(name) }
+        }
+        if fitting.len > 1 { return }
+        if fitting.len == 1 {
+            let name = fitting[0]
+            put(mut all, "action", Text(name.to_string()))
+            return
+        }
+    }
+}
+
+fn mend(mut all: Vec<Member>)
+    needs Alloc
+{
+    infer_action(mut all)
+    for _ in 0..4 {
+        if !(mend_folder(mut all) || mend_words(mut all) || mend_action(mut all) || mend_command_in_action(mut all)) {
+            return
+        }
+    }
+}
+
+fn drop_unsaid(mut all: Vec<Member>) {
+    all.retain(|m| m.name == "action" || !FIELDS.contains(m.name.as_str()) || !is_absent(m.value))
+}
+
+fn drop_empty_outside(mut all: Vec<Member>, action: Action) {
+    all.retain(|m| m.name == "action" || !FIELDS.contains(m.name.as_str()) || takes(action, m.name) || !is_empty(m.value))
+}
+
+fn drop_login_shell(mut all: Vec<Member>, action: Action, login: str) {
+    if !(action is Run) || login.is_empty() { return }
+    if find(all, "tty") is Some(tty) && !(tty is Truth(false)) { return }
+    var profile = "user"
+    if find(all, "profile") is Some(p) { profile = p.text() else { return } }
+    let shell = find(all, "shell") else { return }
+    if !shell.is_object() || shell.text_at("kind") != Some("executable") || shell.text_at("path") != Some(login) { return }
+    for m in shell.members() { if !["kind", "path", "clean_start"].contains(m.name.as_str()) { return } }
+    if shell.get("clean_start") is Some(clean) {
+        let is_clean = clean.truth() else { return }
+        if is_clean && profile != "clean" { return }
+    }
+    take_away(mut all, "shell")
+}
+
+fn number_in(value: Tree) -> u64? {
+    let text = match value {
+        Number(n) => n.as_str()
+        Text(t) => t.as_str()
+        _ => return None
+    }
+    if text.to_u64() is Some(n) { return Some(n) }
+    let real = text.to_f64()?
+    if real >= 0.0 && real < 1.0e15 && real == (real as u64) as f64 { Some(real as u64) } else { None }
+}
+
+fn shell_in(value: Tree) -> ShellChoice?
+    needs Alloc
+{
+    if !value.is_object() { return None }
+    for m in value.members() { if !["kind", "path", "clean_start"].contains(m.name.as_str()) { return None } }
+    if value.text_at("kind") != Some("executable") { return None }
+    let path = value.text_at("path")?
+    let clean_start = if value.get("clean_start") is Some(c) { c.truth()? } else { false }
+    Some(ShellChoice { path: path.to_string(), clean_start })
+}
+
+const EXPECTED: [str; 12] = [
+    "an advertised value", "a string", "a string", "an advertised value", "an object matching its schema",
+    "a boolean", "an integer", "an integer", "a boolean", "a string", "a string", "a boolean"
+]
+
+fn fits_type(name: str, value: Tree) -> bool
+    needs Alloc
+{
+    match name {
+        "action" => if value.text() is Some(t) { action_named(t) is Some(_) } else { false }
+        "profile" => value.text() == Some("clean") || value.text() == Some("user")
+        "shell" => shell_in(value) is Some(_)
+        "tty" | "reload" | "force" => value.truth() is Some(_)
+        "yield_time_ms" => if number_in(value) is Some(n) { n <= u32.MAX as u64 } else { false }
+        "timeout_ms" => number_in(value) is Some(_)
+        _ => value.text() is Some(_)
+    }
+}
+
+fn call_of(all: [Member], action: Action) -> ShellCall
+    needs Alloc
+{
+    var call = ShellCall { action: action.clone() }
+    call.wait = if action is Run { RUN_WAIT } else { INTERACT_WAIT }
+    for m in all {
+        match m.name.as_str() {
+            "command" => call.command = m.value.text().or("").to_string()
+            "cwd" => call.cwd = Some(m.value.text().or("").to_string())
+            "profile" => call.profile = Some(if m.value.text() == Some("clean") { Clean } else { User })
+            "shell" => call.shell = shell_in(m.value)
+            "tty" => call.tty = m.value.truth().or(false)
+            "yield_time_ms" => call.wait = min(number_in(m.value).or(RUN_WAIT), LONGEST_WAIT)
+            "timeout_ms" => call.timeout = number_in(m.value)
+            "reload" => call.reload = m.value.truth().or(false)
+            "session_id" => call.session = m.value.text().or("").to_string()
+            "chars" => call.chars = m.value.text().or("").to_string()
+            "force" => call.force = m.value.truth().or(false)
+            _ => {}
+        }
+    }
+    call
+}
+
+fn problem_of(call: ShellCall, has_command: bool) -> str? {
+    match call.action {
+        Run => {
+            if !has_command { return Some("command is required for run.") }
+            if call.command.is_empty() || call.command.len > MOST_COMMAND_BYTES {
+                return Some("command must contain 1-65536 bytes.")
+            }
+            if call.timeout == Some(0) {
+                return Some("timeout_ms must be at least 1; choose the intended deadline.")
+            }
+            if call.profile is Some(_) && call.shell is Some(_) { return Some("Choose either profile or shell.") }
+            if !call.tty && call.shell is Some(_) {
+                return Some("shell applies only with tty=true; remove shell for an ordinary command, or set tty=true for an interactive terminal.")
+            }
+            None
+        }
+        Interact => if call.chars.len > MOST_TYPED_BYTES { Some("chars exceed 65536 bytes.") } else { None }
+        Stop => None
+    }
+}
+
+fn correction(problems: [String], retry: Option<Vec<Member>>) -> String
+    needs Alloc
+{
+    var out: String = "\{\"error\":\{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":["
+    for (i, p) in problems.iter().enumerate() {
+        if i > 0 { out.push(',') }
+        out.push_str(quoted(p))
+    }
+    out.push(']')
+    if retry is Some(members) {
+        out.push_str(",\"instruction\":\"Call shell once using retry_with exactly.\",\"retry_with\":\{")
+        for (i, m) in members.iter().enumerate() {
+            if i > 0 { out.push(',') }
+            out.push_str("{quoted(m.name)}:{m.value.compact()}")
+        }
+        out.push('}')
+    }
+    out.push_str("\}\}")
+    out
+}
+
+fn missing_and_strange(all: [Member], action: Action, mut problems: Vec<String>) -> (Vec<String>, bool)
+    needs Alloc
+{
+    var strange: Vec<String> = []
+    for m in all { if !takes(action, m.name) { strange.push(m.name.clone()) } }
+    strange.sort()
+    let verb = name_of(action)
+    for name in strange {
+        problems.push("{str.from_utf8_prefix(name.bytes()[..min(name.len, 64)])} is not accepted for {verb}.")
+    }
+    var is_clean = strange.is_empty()
+    let needed = if action is Run { "command" } else { "session_id" }
+    if find(all, needed) is None {
+        problems.push("{needed} is required for {verb}.")
+        is_clean = false
+    }
+    if action is Run && find(all, "profile") is Some(_) && find(all, "shell") is Some(_) {
+        problems.push("Choose either profile or shell.")
+        is_clean = false
+    }
+    (move strange, is_clean)
+}
+
+fn correct(arguments: str, login: str) -> String
+    needs Alloc
+{
+    if arguments.len > MOST_CORRECTED_BYTES {
+        return correction(["Arguments are too large to suggest a repair; submit the intended action with only its required fields.".to_string()], None)
+    }
+    let tree = read_tree(arguments) else { return correction(["Shell arguments must be a JSON object.".to_string()], None) }
+    let Members(given) = move tree else {
+        return correction(["Shell arguments must be one bounded object.".to_string()], None)
+    }
+    if given.len > MOST_CORRECTED_FIELDS {
+        return correction(["Shell arguments must be one bounded object.".to_string()], None)
+    }
+    var problems: Vec<String> = []
+    var is_repairable = true
+    var all: Vec<Member> = given.clone()
+    if find(given, "request") is Some(wrapper) {
+        problems.push("Put the action fields at the top level; shell takes no request wrapper.".to_string())
+        var inner = wrapper.clone()
+        if wrapper.text() is Some(t) { inner = read_tree(t) else { return correction(problems, None) } }
+        let Members(held) = move inner else { return correction(problems, None) }
+        if held.len > MOST_CORRECTED_FIELDS { return correction(problems, None) }
+        all = move held
+        for m in given {
+            if m.name == "request" { continue }
+            if find(all, m.name) is Some(_) { is_repairable = false } else { put(mut all, m.name, m.value.clone()) }
+        }
+    }
+    drop_unsaid(mut all)
+    var action = Run
+    if find(all, "action") is Some(value) {
+        let known = action_named(value.text().or("")) else {
+            problems.push("action must be run, interact, or stop; put the shell command in command.".to_string())
+            return correction(problems, None)
+        }
+        action = known
+    } else {
+        problems.push("action is required.".to_string())
+        if text_in(all, "command") is None { return correction(problems, None) }
+        for name in ["session_id", "chars", "force"] { if find(all, name) is Some(_) { return correction(problems, None) } }
+        put(mut all, "action", Text("run".to_string()))
+    }
+    drop_empty_outside(mut all, action)
+    drop_login_shell(mut all, action, login)
+    let (strange, is_clean) = missing_and_strange(all, action, mut problems)
+    if !is_clean { is_repairable = false }
+    for name in strange { take_away(mut all, name) }
+    var kept: Vec<Member> = []
+    var all_fit = true
+    for (i, name) in FIELDS.iter().enumerate() {
+        let original = find(all, name) else { continue }
+        var value = original.clone()
+        var told = false
+        if name.ends_with("_ms") && value.text() is Some(t) {
+            problems.push("{name} must be an integer.")
+            told = true
+            if t.to_u64() is Some(n) { value = Number("{n}") } else { is_repairable = false }
+        }
+        if !fits_type(name, value) {
+            if !told { problems.push("{name} must be {EXPECTED[i]}.") }
+            is_repairable = false
+            all_fit = false
+        }
+        kept.push(Member { name: name.to_string(), move value })
+    }
+    if !all_fit { return correction(problems, None) }
+    if problem_of(call_of(kept, action), find(kept, "command") is Some(_)) is Some(problem) {
+        if !problems.iter().any(|p| p == problem) { problems.push(problem.to_string()) }
+        is_repairable = false
+    }
+    if problems.is_empty() { problems.push("Submit one Shell action.".to_string()) }
+    correction(problems, if is_repairable { Some(move kept) } else { None })
+}
+
+pub struct Refused { pub text: String }
+
+pub fn read_call(arguments: str, login: str) -> ShellCall
+    needs Alloc
+    fails Refused
+{
+    let tree = read_tree(arguments) else { fail Refused { text: correct(arguments, login) } }
+    let Members(given) = move tree else { fail Refused { text: correct(arguments, login) } }
+    var all = move given
+    mend(mut all)
+    let Members(first) = Tree.Members(all.clone()) else { fail Refused { text: correct(arguments, login) } }
+    let mended = Tree.Members(move first).compact()
+    let action = action_named(text_in(all, "action").or("")) else { fail Refused { text: correct(mended, login) } }
+    drop_unsaid(mut all)
+    drop_empty_outside(mut all, action)
+    drop_login_shell(mut all, action, login)
+    var problems: Vec<String> = []
+    let (_, is_clean) = missing_and_strange(all, action, mut problems)
+    if !is_clean { fail Refused { text: correct(mended, login) } }
+    if text_in(all, "shell") is Some(t) {
+        let inner = read_tree(t) else { fail Refused { text: correct(mended, login) } }
+        put(mut all, "shell", move inner)
+    }
+    for m in all { if !fits_type(m.name, m.value) { fail Refused { text: correct(mended, login) } } }
+    let call = call_of(all, action)
+    if problem_of(call, true) is Some(_) { fail Refused { text: correct(mended, login) } }
+    move call
+}
+
+fn refusal(arguments: str) -> String
+    needs Alloc
+{
+    match try read_call(arguments, "/bin/bash") {
+        Ok(_) => "accepted".to_string()
+        Err(e) => e.text.clone()
+    }
+}
+
+test "a call without an action or with the command elsewhere is run" {
+    let plain = read_call("\{\"command\":\"ls\"\}", "")?
+    expect plain.action is Run && plain.command == "ls" && plain.wait == 30000
+    let inside = read_call("\{\"action\":\"cd src && make\"\}", "")?
+    expect inside.command == "cd src && make"
+    let words = read_call("\{\"command\":[\"bash\",\"-lc\",\"make test\"],\"workdir\":\"sub\"\}", "")?
+    expect words.command == "make test" && words.cwd == Some("sub".to_string())
+    let joined = read_call("\{\"action\":\"execute\",\"command\":[\"git\",\"status\"]\}", "")?
+    expect joined.command == "git status"
+}
+
+test "a misspelled action stays refused" {
+    expect refusal("\{\"action\":\"interactt\"\}") == "\{\"error\":\{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"action must be run, interact, or stop; put the shell command in command.\"]\}\}"
+}
+
+test "empty and null fields that an action does not take are dropped" {
+    let call = read_call("\{\"action\":\"interact\",\"session_id\":\"shell-1\",\"command\":\"\",\"tty\":false,\"cwd\":null,\"chars\":\"null\"\}", "")?
+    expect call.action is Interact && call.session == "shell-1" && call.chars == "" && call.wait == 5000
+}
+
+test "wrong fields get the wording of the engine" {
+    expect refusal("\{\"action\":\"interact\"\}") == "\{\"error\":\{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"session_id is required for interact.\"]\}\}"
+    expect refusal("\{\"action\":\"run\",\"command\":\"pwd\",\"foo\":1\}") == "\{\"error\":\{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"foo is not accepted for run.\"]\}\}"
+    expect refusal("\{\"action\":\"interact\",\"session_id\":\"\",\"command\":\"x\"\}") == "\{\"error\":\{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"command is not accepted for interact.\"]\}\}"
+}
+
+test "a number in quotes is taken as in the engine" {
+    let call = read_call("\{\"action\":\"run\",\"command\":\"pwd\",\"yield_time_ms\":\"50\"\}", "")?
+    expect call.wait == 50
+    let text = refusal("\{\"action\":\"run\",\"command\":\"pwd\",\"yield_time_ms\":\"soon\"\}")
+    expect text.ends_with("\"problems\":[\"yield_time_ms must be an integer.\"]\}\}")
+}
+
+test "a request wrapper gets the call to send instead" {
+    let text = refusal("\{\"request\":\{\"action\":\"run\",\"command\":\"pwd\",\"timeout_ms\":\"9\"\}\}")
+    expect text.contains("Put the action fields at the top level; shell takes no request wrapper.")
+    expect text.ends_with("\"instruction\":\"Call shell once using retry_with exactly.\",\"retry_with\":\{\"action\":\"run\",\"command\":\"pwd\",\"timeout_ms\":9\}\}\}")
+}
+
+test "the login shell on a plain run is dropped and another one is refused" {
+    let call = read_call("\{\"action\":\"run\",\"command\":\"ls\",\"shell\":\{\"kind\":\"executable\",\"path\":\"/bin/bash\"\}\}", "/bin/bash")?
+    expect call.shell is None
+    expect refusal("\{\"action\":\"run\",\"command\":\"ls\",\"shell\":\{\"kind\":\"executable\",\"path\":\"/bin/zsh\"\}\}").contains("shell applies only with tty=true")
+}
+
+test "limits are kept" {
+    expect refusal("\{\"action\":\"run\",\"command\":\"ls\",\"timeout_ms\":0\}").contains("timeout_ms must be at least 1")
+    expect read_call("\{\"action\":\"run\",\"command\":\"ls\",\"yield_time_ms\":999999\}", "")?.wait == 300000
+    expect refusal("\{\"action\":\"run\",\"command\":\"\"\}").contains("command must contain 1-65536 bytes.")
+    expect refusal("[1]").contains("one bounded object")
+    expect refusal("nope").contains("must be a JSON object")
+}

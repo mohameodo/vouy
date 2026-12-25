@@ -1,0 +1,4 @@
+- files: `ToolContext.approved_path: Option<String> = None` in src/core/toolkit.dream. The path of the ReadFile or WriteFile need that was allowed. write_file, edit_file and read_file refuse a call whose path resolves to another file than this one.
+- skills: `ToolOutput.notices: Vec<String> = []` in src/core/toolkit.dream. Notes for the person, not for the model. The core sends each as a `notice` update with severity info. toolbox uses it for skills that were skipped or cut.
+- files: `ToolContext.approved_stamp: Option<String> = None` in src/core/toolkit.dream. What `write_file.stamp` or `edit_file.stamp` gave before the permission question. `run` refuses when the file changed since.
+- shell: `ToolOutput.command_result: Option<String> = None` in src/core/toolkit.dream. JSON of a command that ended. The core sends it as the field `command_result` of the last tool_call_update (`updates.tool_ended` has `extra` for it).

@@ -1,0 +1,144 @@
+pub const HEX: str = "0123456789abcdef"
+
+fn put_hex(mut out: String, value: u32, least: usize)
+    needs Alloc
+{
+    var digits = least
+    while digits < 8 && value >> (digits * 4) as u32 != 0 { digits += 1 }
+    while digits > 0 {
+        digits -= 1
+        let digit = (value >> (digits * 4) as u32 & 15) as usize
+        out.push_str(HEX[digit..digit + 1])
+    }
+}
+
+pub fn scalar(text: str) -> String
+    needs Alloc
+{
+    var out = String.with_capacity(text.len)
+    for c in text.chars() {
+        let code = c as u32
+        match c {
+            '&' => out.push_str("&amp;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '"' => out.push_str("&quot;")
+            _ => {
+                if code < 0x20 || code == 0x7f || code == 0x85 || code == 0x2028 || code == 0x2029 {
+                    out.push_str("&#x")
+                    put_hex(mut out, code, 2)
+                    out.push(';')
+                } else {
+                    out.push(c)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_unseen(code: u32) -> bool {
+    code >= 0x80 && code <= 0x9f || code == 0x61c || code >= 0x200b && code <= 0x200f || code >= 0x2028 && code <= 0x202e
+        || code >= 0x2060 && code <= 0x206f || code == 0xfeff || code >= 0xe0000 && code <= 0xe007f
+        || code >= 0xe0100 && code <= 0xe01ef
+}
+
+fn is_plain(bytes: [u8]) -> bool {
+    for b in bytes { if b < 0x20 || b >= 0x7f { return false } }
+    true
+}
+
+fn put_safe(mut out: String, text: str, keep_tabs: bool)
+    needs Alloc
+{
+    if is_plain(text.bytes()) {
+        out.push_str(text)
+        return
+    }
+    for c in text.chars() {
+        let code = c as u32
+        if keep_tabs && c == '\t' {
+            out.push(c)
+        } else if code < 0x20 || code == 0x7f {
+            out.push_str("\\x")
+            put_hex(mut out, code, 2)
+        } else if is_unseen(code) {
+            out.push_str("\\u\{")
+            put_hex(mut out, code, 4)
+            out.push('\}')
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+pub fn terminal_safe(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    put_safe(mut out, text, false)
+    out
+}
+
+pub fn cut_at(text: str, most: usize) -> usize {
+    if text.len <= most { return text.len }
+    var end = most
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    end
+}
+
+pub fn put_clipped(mut out: String, line: str, most: usize)
+    needs Alloc
+{
+    let end = cut_at(line, most)
+    let kept = line[..end]
+    put_safe(mut out, if kept.ends_with("\r") { kept[..end - 1] } else { kept }, true)
+    if end < line.len { out.push_str("...") }
+    out.push('\n')
+}
+
+pub fn first_of(text: str, wanted: str) -> Option<usize> { text.bytes().iter().position(|b| wanted.bytes().contains(b)) }
+
+pub fn last_of(text: str, wanted: str) -> Option<usize> {
+    let bytes = text.bytes()
+    var i = bytes.len
+    while i > 0 {
+        i -= 1
+        if wanted.bytes().contains(bytes[i]) { return Some(i) }
+    }
+    None
+}
+
+pub fn is_text(bytes: [u8]) -> bool { bytes.is_utf8() && !bytes.contains(0) }
+
+pub fn each_line(text: str) -> Iter<str> from text {
+    var start = 0
+    while start < text.len {
+        let end = match text[start..].find("\n") {
+            Some(length) => start + length
+            None => text.len
+        }
+        let line = text[start..end]
+        yield if line.ends_with("\r") { line[..line.len - 1] } else { line }
+        start = end + 1
+    }
+}
+
+pub fn plural(count: usize) -> str { if count == 1 { "" } else { "s" } }
+
+test "text for a model is encoded" {
+    expect scalar("a<b>&\"\x01\u{85}\u{2028}é") == "a&lt;b&gt;&amp;&quot;&#x01;&#x85;&#x2028;é"
+}
+
+test "text for a terminal shows what would act on it" {
+    expect terminal_safe("a\x1b[1m\t\u{200b}\u{e0001}é") == "a\\x1b[1m\\x09\\u\{200b\}\\u\{e0001\}é"
+    var out: String = ""
+    put_clipped(mut out, "a\tb\r", 100)
+    put_clipped(mut out, "ééé", 3)
+    expect out == "a\tb\né...\n"
+}
+
+test "lines lose their ends and a last newline starts none" {
+    expect each_line("a\r\nb\n\nc\n").collect().join("|") == "a|b||c"
+    expect each_line("").collect().len == 0
+}

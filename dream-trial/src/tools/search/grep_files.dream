@@ -1,0 +1,419 @@
+use std.os.File
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use std.os.{FileKind, IoError}
+use tools.search.arguments.{Arguments, BadArguments, open_arguments}
+use tools.search.disk.{Refusal, joined, read_regular}
+use tools.search.glob.{Glob, MOST_GLOB_BYTES, glob_of}
+use tools.search.glob_files.{MOST_ENTRIES, put, read_need, test_context}
+use tools.search.listing.{ListOptions, last_part, list_files}
+use tools.search.places.{denied, error_name, is_inside, real_root, relative, resolve_anywhere, unresolved}
+use tools.search.words.{is_text, put_clipped, scalar, terminal_safe}
+
+pub const MOST_LINE: usize = 2000
+
+const NAME: str = "grep_files"
+const SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Literal text to find."},"path":{"type":"string","description":"File or directory to search. Defaults to the workspace."},"include":{"type":"string","description":"Only search files matching this glob, such as *.py."},"case_insensitive":{"type":"boolean"},"mode":{"type":"string","enum":["matches","files_with_matches","count"],"description":"matches lists lines (default), files_with_matches lists paths, count gives totals."},"context_lines":{"type":"integer","description":"Lines to show before and after each match."},"head_limit":{"type":"integer","description":"Maximum results."},"offset":{"type":"integer","description":"Results to skip, for paging."}},"required":["pattern"]}"#
+const MOST_LIMIT: usize = 200
+const MOST_CONTEXT: usize = 5
+const MOST_MATCHES: usize = 2000
+const CHUNK: usize = 1024 * 1024
+const KEPT_LINE: usize = 65537
+const MOST_CONTEXT_FILE: usize = 200 * 1024
+const MOST_OPEN_LINE: usize = 64 * 1024 * 1024
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "Search file contents for literal text (not a regex).",
+        schema: SCHEMA.to_string(),
+        title: "Searching",
+        kind: "search"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs
+{
+    let call = decode(arguments) catch { _ => return Need.Nothing }
+    read_need(context, call.path)
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Env
+{
+    search(context, arguments) catch { e => refused(e.text) }
+}
+
+enum Mode {
+    Matches
+    Files
+    Count
+}
+
+struct Hit {
+    file: usize
+    number: usize
+    line: String
+}
+
+struct Scan {
+    needle: Vec<u8>
+    fold_case: bool
+    counting: bool
+    files: Vec<String> = []
+    hits: Vec<Hit> = []
+    lines: usize = 0
+    full: bool = false
+    unread: bool = false
+    buffer: Vec<u8> = []
+    lowered: Vec<u8> = []
+}
+
+pub fn lower_into(mut out: Vec<u8>, bytes: [u8])
+    needs Alloc
+{
+    out.clear()
+    out.extend(bytes)
+    for i in 0..out.len {
+        let c = out[i]
+        if c >= b'A' && c <= b'Z' { out[i] = c + 32 }
+    }
+}
+
+impl Scan {
+    fn is_in(mut self, from: usize, to: usize) -> bool
+        needs Alloc
+    {
+        if self.needle.len == 0 { return true }
+        if self.fold_case {
+            lower_into(mut self.lowered, self.buffer[from..to])
+            return self.lowered.find_bytes(self.needle) is Some(_)
+        }
+        self.buffer[from..to].find_bytes(self.needle) is Some(_)
+    }
+
+    fn file(mut self, path: str, file: File)
+        needs Alloc, Fs
+        fails IoError
+    {
+        self.buffer.clear()
+        let hits_before = self.hits.len
+        var found = 0usize
+        var number = 0usize
+        var ended = false
+        var start = 0usize
+        while !ended && !self.full {
+            let count = Fs.read_more(file, mut self.buffer, CHUNK)?
+            ended = count == 0
+            var end = self.buffer.len
+            if !ended {
+                while end > 0 && self.buffer[end - 1] != b'\n' { end -= 1 }
+                if end == 0 {
+                    if self.buffer.len > MOST_OPEN_LINE {
+                        self.unread = true
+                        self.forget(hits_before)
+                        return
+                    }
+                    continue
+                }
+            }
+            if !is_text(self.buffer[..end]) {
+                self.forget(hits_before)
+                return
+            }
+            if ended || self.is_in(0, end) {
+                start = 0
+                loop {
+                    if start >= end && !ended { break }
+                    var stop = end
+                    if self.buffer[start..end].find(b'\n') is Some(length) { stop = start + length }
+                    number += 1
+                    if self.is_in(start, stop) {
+                        found += 1
+                        if !self.counting {
+                            let line = self.buffer[start..min(stop, start + KEPT_LINE)]
+                            self.hits.push(Hit { file: self.files.len, number, line: str.from_utf8_prefix(line).to_string() })
+                            if self.hits.len >= MOST_MATCHES {
+                                self.full = true
+                                break
+                            }
+                        }
+                    }
+                    if stop == end { break }
+                    start = stop + 1
+                }
+            } else {
+                number += self.buffer[..end].count(b'\n')
+            }
+            self.buffer.drain_front(end)
+        }
+        self.lines += found
+        if found > 0 { self.files.push(path.to_string()) }
+    }
+
+    fn forget(mut self, hits: usize) { self.hits.truncate(hits) }
+}
+
+fn open_candidate(root: str, path: str, listed: bool) -> File
+    needs Alloc, Fs
+    fails Refusal
+{
+    var place = path.to_string()
+    if listed {
+        let info = Fs.link_info(path) catch { e => fail Failed(e) }
+        if info.kind == FileKind.Link {
+            place = Fs.real_path(path) catch { e => fail Failed(e) }
+            if !is_inside(root, place) { fail NotRegular }
+        }
+    }
+    let before = Fs.info(place) catch { e => fail Failed(e) }
+    if before.kind != FileKind.Regular { fail NotRegular }
+    Fs.open(place) catch { e => fail Failed(e) }
+}
+
+fn whole_number(arguments: Arguments, name: str, least: i64, wrong: str) -> Option<usize>
+    needs Alloc
+    fails BadArguments
+{
+    match arguments.whole(name, false) {
+        Absent => None
+        Whole(number) => {
+            if number < least { fail arguments.bad(name, wrong) }
+            Some(number as usize)
+        }
+        NotWhole => fail arguments.bad(name, wrong)
+    }
+}
+
+struct Call {
+    pattern: String
+    path: String
+    include: Option<String>
+    fold_case: bool
+    mode: Mode
+    limit: usize
+    offset: usize
+    around: usize
+}
+
+fn call_of(arguments: Arguments) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    let pattern = arguments.need_text("pattern")?
+    let path = arguments.path()?
+    let include = arguments.text("include")?
+    let fold_case = arguments.truth("case_insensitive")?
+    let mode = match arguments.text("mode")?.or("matches").as_str() {
+        "matches" => Mode.Matches
+        "files_with_matches" => Mode.Files
+        "count" => Mode.Count
+        _ => fail arguments.bad("mode", "must be one of matches, files_with_matches, count")
+    }
+    let limit = min(whole_number(arguments, "head_limit", 1, "must be a positive integer")?.or(MOST_LIMIT), MOST_ENTRIES)
+    let offset = whole_number(arguments, "offset", 0, "must be a non-negative integer")?.or(0)
+    let around = min(whole_number(arguments, "context_lines", 0, "must be a non-negative integer")?.or(0), MOST_CONTEXT)
+    Call { move pattern, move path, move include, fold_case, mode, limit, offset, around }
+}
+
+fn decode(text: str) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    call_of(open_arguments(NAME, SCHEMA, text, |a| try call_of(a) is Ok(_))?)?
+}
+
+fn search(context: ToolContext, text: str) -> ToolOutput
+    needs Alloc, Fs, Env
+    fails BadArguments
+{
+    let call = decode(text)?
+    let (pattern, asked, fold_case) = (call.pattern.as_str(), call.path.as_str(), call.fold_case)
+    let (limit, offset, around) = (call.limit, call.offset, call.around)
+    let root = real_root(context.workspace)
+    let start = resolve_anywhere(root, context.home, asked) catch {
+        error => return unresolved(asked, error)
+    }
+    var glob: Option<Glob> = None
+    if call.include is Some(raw) {
+        glob = Some(glob_of(raw.replace("\\", "/")) else {
+            return refused("grep_files field \"include\" must be at most {MOST_GLOB_BYTES} bytes")
+        })
+    }
+    let info = Fs.info(start) catch { e => return trouble("stat grep search root", start, e) }
+    var scan = Scan { needle: pattern.bytes().to_vec(), fold_case, counting: call.mode is Count }
+    if fold_case {
+        let folded = scan.needle.clone()
+        lower_into(mut scan.needle, folded)
+    }
+    var notes: String = ""
+    if info.kind == FileKind.Directory {
+        Fs.entries_raw(start.bytes()) catch { e => return trouble("walk grep search root", start, e) }
+        let listing = list_files(start, context.home, ListOptions { keep_hidden_in_repository: true })
+        for path in listing.files {
+            if scan.full { break }
+            if glob is Some(wanted) && !wanted.matches_path(path) { continue }
+            let whole = joined(start, path)
+            let file = open_candidate(root, whole, true) catch { _ => continue }
+            defer Fs.close(move file)
+            scan.file(relative(root, whole), file) catch { _ => continue }
+        }
+        var shown = move listing
+        if scan.unread { shown.incomplete = true }
+        notes = shown.notes()
+    } else if info.kind == FileKind.Regular {
+        let below = relative(root, start)
+        let wanted = match glob {
+            Some(one) => if one.has_slash { one.matches_path(below) } else { one.matches_name(last_part(start)) }
+            None => true
+        }
+        if wanted {
+            let file = open_candidate(root, start, false) catch {
+                Failed(error) => return trouble("scan grep file root", start, error)
+                _ => return refused("Not a regular file or directory: {scalar(start)}")
+            }
+            defer Fs.close(move file)
+            scan.file(below, file) catch { e => return trouble("scan grep file root", start, e) }
+        }
+        if scan.unread { return refused("Unable to scan grep file root: {scalar(start)} (StreamTooLong)") }
+    } else {
+        return refused("Not a regular file or directory: {scalar(start)}")
+    }
+    let named = terminal_safe(pattern)
+    if call.mode is Count { return done("[grep] count {scan.lines} matching lines in {scan.files.len} files for {named}\n{notes}") }
+    var out: String = ""
+    if call.mode is Files {
+        let total = scan.files.len
+        let from = min(offset, total)
+        let to = min(from + limit, total)
+        put_heading(mut out, "files with matches", "files", named, from, to, total, offset)
+        for i in from..to { out.push_str(" - {terminal_safe(scan.files[i])}\n") }
+        if to < total { out.push_str("... more files available; use offset {to} to continue\n") }
+    } else {
+        let total = scan.hits.len
+        let from = min(offset, total)
+        let to = min(from + limit, total)
+        put_heading(mut out, "matches", "matches", named, from, to, total, offset)
+        for i in from..to { put_hit(mut out, root, scan.files[scan.hits[i].file], scan.hits[i], around) }
+        if to < total { out.push_str("... more matches available; use offset {to} to continue\n") }
+    }
+    if scan.full {
+        out.push_str("... match collection cap reached at {MOST_MATCHES} matches before all candidate files were scanned\n")
+    }
+    out.push_str(notes)
+    done(out)
+}
+
+fn trouble(action: str, path: str, error: IoError) -> ToolOutput
+    needs Alloc
+{
+    if error is PermissionDenied { return denied(NAME, path) }
+    refused("Unable to {action}: {scalar(path)} ({error_name(error)})")
+}
+
+fn put_heading(mut out: String, what: str, unit: str, named: str, from: usize, to: usize, total: usize, offset: usize)
+    needs Alloc
+{
+    if total == 0 {
+        out.push_str("[grep] no {what} for {named}\n")
+    } else if from == to {
+        out.push_str("[grep] no {what} for {named} at offset {offset} ({total} total {unit})\n")
+    } else if from == 0 && to == total {
+        out.push_str("[grep] {total} {what} for {named}\n")
+    } else {
+        out.push_str("[grep] {to - from} {what} for {named} (showing {from + 1}-{to} of {total})\n")
+    }
+}
+
+fn put_hit(mut out: String, root: str, path: str, hit: Hit, around: usize)
+    needs Alloc, Fs
+{
+    let named = terminal_safe(path)
+    var lines: Vec<str> = []
+    let content = if around == 0 { "" } else { read_context(joined(root, path), path) }
+    if content != "" {
+        lines = content.split("\n").collect()
+        if content.ends_with("\n") { lines.pop() }
+    }
+    let at = hit.number - 1
+    for i in at -| around..min(at, lines.len) { put_context(mut out, named, i, lines[i]) }
+    out.push_str(" - {named}:{hit.number}: ")
+    put_clipped(mut out, hit.line, MOST_LINE)
+    for i in hit.number..min(hit.number + around, lines.len) { put_context(mut out, named, i, lines[i]) }
+}
+
+fn put_context(mut out: String, named: str, index: usize, line: str)
+    needs Alloc
+{
+    out.push_str("   {named}:{index + 1}- ")
+    put_clipped(mut out, line, MOST_LINE)
+}
+
+fn read_context(whole: str, path: str) -> String
+    needs Alloc, Fs
+{
+    let bytes = read_regular(if path.starts_with("/") { path } else { whole }, MOST_CONTEXT_FILE, true) catch { _ => return "" }
+    if !is_text(bytes) { return "" }
+    String.from_utf8(move bytes).or("")
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs, Env
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "lines are found with paths and numbers" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "a.txt", "one\nTwo two\nthree\r\ntwo")?
+        put(root, "src/b.txt", "two\n")?
+        put(root, "src/b.md", "two\n")?
+        put(root, "nul", "two\0\n")?
+        Fs.save("{root}/broken", [b't', b'w', b'o', 0xff])?
+        expect said(root, r#"{"pattern":"two"}"#) == "[grep] 4 matches for two\n - a.txt:2: Two two\n - a.txt:4: two\n - src/b.md:1: two\n - src/b.txt:1: two\n"
+        expect said(root, r#"{"pattern":"TWO","case_insensitive":true,"mode":"count"}"#) == "[grep] count 4 matching lines in 3 files for TWO\n"
+        expect said(root, r#"{"pattern":"two","include":"src\\*.txt"}"#) == "[grep] 1 matches for two\n - src/b.txt:1: two\n"
+        expect said(root, r#"{"pattern":"two","include":"*.md","mode":"files_with_matches"}"#) == "[grep] 1 files with matches for two\n - src/b.md\n"
+        expect said(root, r#"{"pattern":"two","head_limit":2,"offset":1}"#) == "[grep] 2 matches for two (showing 2-3 of 4)\n - a.txt:4: two\n - src/b.md:1: two\n... more matches available; use offset 3 to continue\n"
+        expect said(root, r#"{"pattern":"two","offset":9}"#) == "[grep] no matches for two at offset 9 (4 total matches)\n"
+        expect said(root, r#"{"pattern":"two","mode":"files_with_matches","offset":9}"#) == "[grep] no files with matches for two at offset 9 (3 total files)\n"
+        expect said(root, r#"{"pattern":"three","context_lines":1}"#) == "[grep] 1 matches for three\n   a.txt:2- Two two\n - a.txt:3: three\n   a.txt:4- two\n"
+        expect said(root, r#"{"pattern":"one","path":"a.txt","include":"src/*"}"#) == "[grep] no matches for one\n"
+        expect said(root, r#"{"pattern":"","path":"src/b.txt"}"#) == "[grep] 2 matches for \n - src/b.txt:1: two\n - src/b.txt:2: \n"
+        expect said(root, r#"{"pattern":"x","path":"gone"}"#) == "! Path not found: gone"
+        expect said(root, r#"{"pattern":"x","head_limit":0}"#) == "! grep_files field \"head_limit\" must be a positive integer"
+        expect said(root, r#"{"pattern":"one","offset":null,"head_limit":"3"}"#) == "[grep] 1 matches for one\n - a.txt:1: one\n"
+        expect said(root, r#"{"pattern":"x","context_lines":1.5}"#) == "! grep_files field \"context_lines\" must be a non-negative integer"
+    })?
+}
+
+test "long lines are clipped and matches across reads are found" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "long", "{"a".repeat(3_000_000)}needle\nlast needle")?
+        expect said(root, r#"{"pattern":"needle"}"#) == "[grep] 2 matches for needle\n - long:1: {"a".repeat(2000)}...\n - long:2: last needle\n"
+        put(root, "many", "hit\n".repeat(2500))?
+        let out = said(root, r#"{"pattern":"hit"}"#)
+        expect out.starts_with("[grep] 100 matches for hit (showing 1-100 of 2000)\n")
+        expect out.ends_with("... more matches available; use offset 100 to continue\n... match collection cap reached at 2000 matches before all candidate files were scanned\n")
+        expect said(root, r#"{"pattern":"hit","mode":"count"}"#) == "[grep] count 2500 matching lines in 1 files for hit\n"
+    })?
+}
+
+test "links are read only inside the workspace" {
+    Fs.with_temporary_dir(|made| {
+        let base = Fs.real_path(made)?
+        let root = "{base}/ws"
+        put(base, "secret", "key\n")?
+        put(root, "real", "key\n")?
+        Fs.create_link("{root}/in", "real")?
+        Fs.create_link("{root}/out", "../secret")?
+        Fs.create_link("{root}/loop", "loop")?
+        expect said(root, r#"{"pattern":"key"}"#) == "[grep] 2 matches for key\n - in:1: key\n - real:1: key\n"
+        expect said(root, r#"{"pattern":"key","path":"../secret"}"#) == "[grep] 1 matches for key\n - {base}/secret:1: key\n"
+    })?
+}

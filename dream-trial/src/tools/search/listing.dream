@@ -1,0 +1,350 @@
+use std.os.FileKind
+use tools.search.disk.{joined, read_bounded}
+use tools.search.git_config.{IgnoreSettings, Places, ignore_settings, load_all, places_from_environment}
+use tools.search.git_index.{build_index, read_index}
+use tools.search.ignore.{Decision, MOST_BYTES, PatternList, decide, is_excluded, parse_list}
+use tools.search.repository.{Layout, discover, has_own_repository, make_repository}
+
+pub const MOST_FILES: usize = 100_000
+pub const SKIPPED_NAMES: [str] = [".git", ".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage"]
+
+const COLLECT_FACTOR: usize = 4
+
+pub struct ListOptions {
+    keep_hidden: bool = false
+    keep_hidden_in_repository: bool = false
+    most_files: usize = MOST_FILES
+    most_path: usize = 2048
+}
+
+pub struct Listing {
+    files: Vec<String> = []
+    incomplete: bool = false
+    cap_reached: bool = false
+    overlong: usize = 0
+    skipped: Vec<String> = []
+    repository: bool = false
+}
+
+impl Listing {
+    pub fn notes(self) -> String
+        needs Alloc
+    {
+        var out: String = ""
+        if self.cap_reached {
+            out.push_str("... candidate list may be incomplete; candidate cap {MOST_FILES} reached before all files were discovered\n")
+        } else if self.incomplete {
+            out.push_str("... candidate list may be incomplete; some folders or git files could not be read\n")
+        }
+        if self.overlong > 0 {
+            out.push_str("... skipped {self.overlong} overlong candidate path{if self.overlong == 1 { "" } else { "s" }}\n")
+        }
+        if self.skipped.len > 0 {
+            var names: Vec<String> = []
+            for path in self.skipped {
+                let name = last_part(path)
+                if !names.iter().any(|known| known == name) { names.push(name.to_string()) }
+            }
+            names.sort()
+            let word = if self.skipped.len == 1 { "entry" } else { "entries" }
+            out.push_str("... skipped {self.skipped.len} {word} named {names.join(", ")} outside a git repository; pass path to search one\n")
+        }
+        out
+    }
+}
+
+pub fn last_part(path: str) -> str {
+    let slash = path.rfind("/") else { return path }
+    path[slash + 1..]
+}
+
+struct Rules {
+    repository: bool = false
+    fold_case: bool = false
+    prefix: String = ""
+    files: Set<String> = Set.new()
+    folders: Set<String> = Set.new()
+    gitlinks: Set<String> = Set.new()
+    lists: Vec<PatternList> = []
+    top: Option<usize> = None
+    incomplete: bool = false
+}
+
+struct Job {
+    path: String
+    rule_path: String
+    top: Option<usize>
+    excluded: bool
+    tracked: bool
+}
+
+pub fn list_files(root: str, home: str, options: ListOptions = ListOptions {}) -> Listing
+    needs Alloc, Fs, Env
+{
+    var rules = Rules {}
+    if discover(root) is Repository(layout) {
+        let places = places_from_environment(home, Some(layout.clone()))
+        add_repository_rules(mut rules, layout, places)
+    }
+    walk(root, options, mut rules)
+}
+
+fn add_list(mut rules: Rules, path: str, base: str, follow: bool)
+    needs Alloc, Fs
+{
+    match read_bounded(path, MOST_BYTES, follow) {
+        Content(bytes) => {
+            rules.lists.push(parse_list(base, bytes, rules.top))
+            rules.top = Some(rules.lists.len - 1)
+        }
+        Missing => {}
+        Unavailable(_) => rules.incomplete = true
+    }
+}
+
+fn add_repository_rules(mut rules: Rules, layout: Layout, places: Places)
+    needs Alloc, Fs
+{
+    let loaded = load_all(places)
+    let settings = ignore_settings(loaded, places)
+    if loaded.unavailable.len > 0 || settings.invalid { rules.incomplete = true }
+    if settings.excludes_file is Some(path) { add_list(mut rules, path, "", settings.excludes_follow) }
+    add_list(mut rules, joined(layout.common_dir, "info/exclude"), "", false)
+    if layout.prefix != "" {
+        add_list(mut rules, joined(layout.worktree, ".gitignore"), "", false)
+        let bytes = layout.prefix.bytes()
+        for i in 0..bytes.len {
+            if bytes[i] != b'/' { continue }
+            let folder = layout.prefix[..i]
+            add_list(mut rules, joined(layout.worktree, "{folder}/.gitignore"), "{folder}/", false)
+        }
+        if is_excluded(rules.lists, rules.top, layout.prefix, true, settings.ignore_case) {
+            rules.lists.clear()
+            rules.top = None
+            return
+        }
+    }
+    rules.repository = true
+    rules.fold_case = settings.ignore_case
+    rules.prefix = layout.prefix.clone()
+    match read_index(joined(layout.git_dir, "index"), settings.long_hash) {
+        Missing => {}
+        Unavailable(_) => rules.incomplete = true
+        Entries(all) => {
+            for entry in all {
+                let path = str.from_utf8(entry.path) else { continue }
+                var parent = path
+                while parent.rfind("/") is Some(slash) {
+                    parent = parent[..slash]
+                    if !rules.folders.insert(parent.to_string()) { break }
+                }
+                if entry.gitlink {
+                    rules.gitlinks.insert(path.to_string())
+                } else {
+                    rules.files.insert(path.to_string())
+                }
+            }
+        }
+    }
+}
+
+pub fn below_hidden(path: str) -> bool {
+    for part in path.split("/") {
+        if part.starts_with(".") && part.len > 1 { return true }
+    }
+    false
+}
+
+pub fn folder_of(path: str) -> str {
+    let slash = path.rfind("/") else { return "" }
+    path[..slash]
+}
+
+fn walk(root: str, options: ListOptions, mut rules: Rules) -> Listing
+    needs Alloc, Fs
+{
+    var out = Listing { repository: rules.repository }
+    let keep_hidden = options.keep_hidden || options.keep_hidden_in_repository && rules.repository
+    let limit = options.most_files.checked_mul(COLLECT_FACTOR).or(usize.MAX)
+    var collected = 0usize
+    var jobs: Vec<Job> = [Job { path: "", rule_path: rules.prefix.clone(), top: rules.top, excluded: false, tracked: true }]
+    var failed = false
+    while jobs.pop() is Some(job) {
+        let folder: String = if job.path == "" { root.to_string() } else { joined(root, job.path) }
+        if job.path != "" {
+            let info = Fs.link_info(folder) catch {
+                _ => {
+                    failed = true
+                    continue
+                }
+            }
+            if info.kind != FileKind.Directory {
+                failed = true
+                continue
+            }
+        }
+        let entries = Fs.entries_raw(folder.bytes()) catch {
+            _ => {
+                failed = true
+                continue
+            }
+        }
+        var top = job.top
+        if !job.excluded {
+            let base: String = if job.rule_path == "" { "" } else { "{job.rule_path}/" }
+            let before = rules.top
+            rules.top = top
+            if entries.iter().any(|entry| entry.name.as_slice() == ".gitignore".bytes()) {
+                add_list(mut rules, joined(folder, ".gitignore"), base, false)
+            }
+            top = rules.top
+            rules.top = before
+        }
+        var files: Vec<String> = []
+        var children: Vec<Job> = []
+        var skipped: Vec<String> = []
+        var overlong = 0usize
+        var count = 0usize
+        var saw_git = false
+        for entry in entries {
+            let name = str.from_utf8(entry.name) else {
+                failed = true
+                continue
+            }
+            if name == ".git" {
+                saw_git = true
+                continue
+            }
+            let path = joined(job.path, name)
+            let too_long = path.len > options.most_path
+            if !rules.repository && SKIPPED_NAMES.contains(name) {
+                if too_long { overlong += 1 } else { skipped.push(move path) }
+                continue
+            }
+            let rule_path = joined(job.rule_path, name)
+            if entry.kind == FileKind.Regular || entry.kind == FileKind.Link {
+                let tracked = rules.repository && rules.files.contains(rule_path)
+                if !tracked && (job.excluded || ignores(rules, top, rule_path, false)) { continue }
+                if too_long {
+                    overlong += 1
+                    continue
+                }
+                files.push(move path)
+                count += 1
+            } else if entry.kind == FileKind.Directory {
+                let gitlink = rules.repository && rules.gitlinks.contains(rule_path)
+                let tracked = rules.repository && rules.folders.contains(rule_path)
+                let excluded = !gitlink && (job.excluded || ignores(rules, top, rule_path, true))
+                if excluded && !tracked { continue }
+                if too_long {
+                    overlong += 1
+                    continue
+                }
+                count += 1
+                if gitlink { continue }
+                children.push(Job { path: move path, rule_path: move rule_path, top, excluded, tracked })
+            }
+        }
+        if rules.repository && saw_git && !job.tracked && job.path != "" && has_own_repository(folder) { continue }
+        out.overlong += overlong
+        out.files.append(mut files)
+        out.skipped.append(mut skipped)
+        collected += count
+        if collected > limit {
+            out.cap_reached = true
+            failed = true
+            break
+        }
+        jobs.append(mut children)
+    }
+    out.incomplete = rules.incomplete || failed
+    out.files.sort_unstable()
+    if out.files.len > options.most_files {
+        out.files.truncate(options.most_files)
+        out.cap_reached = true
+    }
+    if !keep_hidden {
+        out.files.retain(|path| !below_hidden(folder_of(path)))
+        out.skipped.retain(|path| !below_hidden(path))
+    }
+    out.skipped.sort_unstable()
+    out
+}
+
+fn ignores(rules: Rules, top: Option<usize>, path: str, is_dir: bool) -> bool {
+    decide(rules.lists, top, path, is_dir, rules.fold_case) == Decision.Excluded
+}
+
+pub fn put(root: str, path: str, text: str = "x\n")
+    needs Alloc, Fs
+    fails IoError
+{
+    let whole = joined(root, path)
+    if whole.rfind("/") is Some(slash) { Fs.create_dirs(whole[..slash])? }
+    Fs.write_text(whole, text)?
+}
+
+fn listed(root: str, options: ListOptions = ListOptions {}) -> String
+    needs Alloc, Fs, Env
+{
+    list_files(root, "/nonexistent", options).files.join(" ")
+}
+
+test "outside a repository ignore files and fixed names decide" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, ".gitignore", "*.log\nout/\n")?
+        for path in ["a.txt", "b.log", "out/x", "src/main.zig", "src/node_modules/y", "dist/z", ".hidden/h", ".env", "src/.gitignore"] { put(root, path)? }
+        let found = list_files(root, "")
+        expect !found.repository
+        expect found.files.join(" ") == ".env .gitignore a.txt src/.gitignore src/main.zig"
+        expect found.notes() == "... skipped 2 entries named dist, node_modules outside a git repository; pass path to search one\n"
+        expect listed(root, ListOptions { keep_hidden: true }) == ".env .gitignore .hidden/h a.txt src/.gitignore src/main.zig"
+    })?
+}
+
+test "in a repository the index and the ignore files decide" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        make_repository("{root}/.git", "ref: refs/heads/main\n")?
+        put(root, ".gitignore", "*.log\nbuild/\n/vendor/\n")?
+        for path in ["a.txt", "b.log", "kept.log", "build/out", "vendor/tracked.c", "vendor/untracked.c", "node_modules/m.js", "sub/deep/c.log", "sub/.gitignore", "nested/file", "module/inside", ".config/f"] { put(root, path)? }
+        put(root, "sub/.gitignore", "!c.log\n")?
+        put(root, ".git/info/exclude", "secret\n")?
+        put(root, "secret")?
+        make_repository("{root}/nested/.git", "ref: refs/heads/main\n")?
+        let plain = 0o100644u32
+        let index = build_index(2, 20, [("kept.log", plain, 0u32), ("module", 0o160000, 0), ("vendor/tracked.c", plain, 0)], [])
+        Fs.save("{root}/.git/index", index)?
+        let found = list_files(root, "/nonexistent", ListOptions { keep_hidden_in_repository: true })
+        expect found.repository && !found.incomplete
+        expect found.files.join(" ") == ".config/f .gitignore a.txt kept.log node_modules/m.js sub/.gitignore sub/deep/c.log vendor/tracked.c"
+        expect listed(root) == ".gitignore a.txt kept.log node_modules/m.js sub/.gitignore sub/deep/c.log vendor/tracked.c"
+        expect listed("{root}/sub") == ".gitignore deep/c.log"
+        expect listed("{root}/build") == "out"
+    })?
+}
+
+test "links are listed and not entered, special files are left out" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "real/a")?
+        Fs.create_link("{root}/link", "real")?
+        Fs.create_link("{root}/.gitignore", "real/a")?
+        let found = list_files(root, "")
+        expect found.files.join(" ") == ".gitignore link real/a"
+        expect found.incomplete
+        expect found.notes() == "... candidate list may be incomplete; some folders or git files could not be read\n"
+    })?
+}
+
+test "the cap keeps the first files and says so" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        for path in ["a", "b", "c"] { put(root, path)? }
+        let found = list_files(root, "", ListOptions { most_files: 2 })
+        expect found.files.join(" ") == "a b" && found.cap_reached && !found.incomplete
+        expect found.notes().starts_with("... candidate list may be incomplete; candidate cap 100000 reached")
+        expect list_files(root, "", ListOptions { most_path: 0 }).notes() == "... skipped 3 overlong candidate paths\n"
+    })?
+}

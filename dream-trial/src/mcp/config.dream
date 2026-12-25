@@ -1,0 +1,849 @@
+use json.tree.{Member, Tree, read_tree}
+use mcp.url.{UrlProblem, check_endpoint, parts_of, without_end_slashes}
+
+pub const STARTUP_MS: i64 = 30000
+pub const OPERATION_MS: i64 = 300000
+pub const MOST_LIMIT_MS: i64 = 4294967295
+pub const CLIENT_METADATA_URL: str = "https://vo.uy/oauth/client-metadata.json"
+const MOST_CONFIG_BYTES: u64 = 1048576
+const MOST_EXPANDED: usize = 1048576
+
+@derive(Clone, Debug, Eq, Json)
+pub struct Pair {
+    pub name: String = ""
+    pub value: String = ""
+}
+
+@derive(Clone, Debug, Eq, Json)
+pub struct SignIn {
+    pub resource: Option<String> = None
+    pub issuer: Option<String> = None
+    pub client_id: Option<String> = None
+    pub client_secret: Option<String> = None
+    pub client_secret_env: Option<String> = None
+    pub client_metadata_url: Option<String> = None
+    pub scopes: Option<String> = None
+    pub callback_port: Option<u16> = None
+}
+
+@derive(Clone, Debug, Eq, Json)
+pub struct ServerSpec {
+    pub name: String = ""
+    pub source: String = ""
+    pub kind: String = ""
+    pub enabled: bool = true
+    pub shared: bool = true
+    pub required: bool = false
+    pub always_loaded: bool = false
+    pub admission: String = ""
+    pub command: String = ""
+    pub arguments: Vec<String> = []
+    pub environment: Vec<Pair> = []
+    pub folder: String = ""
+    pub url: String = ""
+    pub headers: Vec<Pair> = []
+    pub header_env: Vec<Pair> = []
+    pub bearer_token_env: Option<String> = None
+    pub sign_in: SignIn = SignIn {}
+    pub stores_login: bool = false
+    pub startup_ms: i64 = STARTUP_MS
+    pub operation_ms: i64 = OPERATION_MS
+    pub restart_limit: i64 = 1
+    pub held: String = ""
+    pub missing: String = ""
+    pub workspace: String = ""
+    pub idle_ms: i64 = 0
+}
+
+@derive(Clone, Debug, Eq)
+pub enum EntryProblem {
+    NotObject
+    UrlWithoutType
+    Command
+    Variable
+    Name
+    Authorization
+    UrlInsecure
+    UrlCredentials
+    UrlFragment
+    UrlSpaceOrControl
+    UrlNoHost
+    UrlScheme
+    BadField(str)
+}
+
+impl Display for EntryProblem {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            NotObject => out.write("it isn't a JSON object")
+            UrlWithoutType => out.write("it has a \"url\" but no \"type\"; add \"type\": \"http\"")
+            Command => out.write("it needs a \"command\", with any \"args\" as strings")
+            Variable => out.write("a $\{...\} in it isn't valid")
+            Name => out.write("its name has a character vouy won't print")
+            Authorization => out.write("vouy won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login")
+            UrlInsecure => out.write("vouy uses plain http only for localhost, 127.0.0.1 and [::1]; use https")
+            UrlCredentials => out.write("its \"url\" has a user name or password in it; remove it")
+            UrlFragment => out.write("its \"url\" has a #fragment; remove it")
+            UrlSpaceOrControl => out.write("its \"url\" has a space or control character in it; remove it, or write a space as %20")
+            UrlNoHost => out.write("its \"url\" has no host name")
+            UrlScheme => out.write("its \"url\" must start with https:// (or http:// for localhost)")
+            BadField(name) => out.write("its \"{name}\" isn't valid")
+        }
+    }
+}
+
+pub fn printable_name(name: str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| (c as u32) < 0x20 || c as u32 == 0x7f || (c as u32 >= 0x80 && (c as u32) < 0xa0) || c as u32 == 0x200b || (c as u32 >= 0x202a && c as u32 <= 0x202e) || (c as u32 >= 0x2066 && c as u32 <= 0x2069) || c as u32 == 0xfeff)
+}
+
+pub fn valid_env_name(name: str) -> bool {
+    let bytes = name.bytes()
+    if bytes.is_empty() || (bytes[0] >= b'0' && bytes[0] <= b'9') { return false }
+    bytes.iter().all(|b| (b | 32 >= b'a' && b | 32 <= b'z') || (b >= b'0' && b <= b'9') || b == b'_')
+}
+
+fn valid_header_name(name: str) -> bool {
+    !name.is_empty() && name.bytes().iter().all(|b| (b | 32 >= b'a' && b | 32 <= b'z') || (b >= b'0' && b <= b'9') || "!#$%&'*+-.^_`|~".bytes().contains(b))
+}
+
+pub fn valid_header_value(value: str) -> bool {
+    value.bytes().iter().all(|b| (b >= 0x20 && b != 0x7f) || b == b'\t')
+}
+
+const RESERVED: [str; 12] = [
+    "accept", "accept-encoding", "connection", "content-length", "content-type", "host", "last-event-id",
+    "mcp-method", "mcp-name", "mcp-protocol-version", "mcp-session-id", "transfer-encoding"
+]
+
+fn valid_headers(headers: [Pair]) -> bool
+    needs Alloc
+{
+    for (i, h) in headers.iter().enumerate() {
+        if !valid_header_name(h.name) || !valid_header_value(h.value) { return false }
+        if RESERVED.iter().any(|r| r.eq_ignore_case(h.name)) || h.name.to_lower().starts_with("mcp-param-") { return false }
+        if headers[..i].iter().any(|p| p.name.eq_ignore_case(h.name)) { return false }
+    }
+    true
+}
+
+fn texts_of(value: Tree) -> Option<Vec<String>>
+    needs Alloc
+{
+    if !value.is_list() { return None }
+    var out: Vec<String> = []
+    for item in value.items() { out.push(item.text()?.to_string()) }
+    Some(move out)
+}
+
+fn pairs_of(value: Tree) -> Option<Vec<Pair>>
+    needs Alloc
+{
+    if !value.is_object() { return None }
+    var out: Vec<Pair> = []
+    for m in value.members() { out.push(Pair { name: m.name.clone(), value: m.value.text()?.to_string() }) }
+    Some(move out)
+}
+
+fn flag(entry: Tree, name: str, usual: bool) -> bool
+    fails EntryProblem
+{
+    let value = entry.get(name) else { return usual }
+    value.truth() else { fail BadField(static_name(name)) }
+}
+
+fn static_name(name: str) -> str {
+    for known in ["type", "enabled", "shared", "required", "url", "headers", "header_env", "bearer_token_env", "oauth", "env", "environment", "startup_timeout_ms", "operation_timeout_ms", "restart_limit"] {
+        if known == name { return known }
+    }
+    "field"
+}
+
+fn limit_of(entry: Tree, name: str, usual: i64, least: i64, most: i64) -> i64
+    fails EntryProblem
+{
+    let value = entry.get(name) else { return usual }
+    let number = value.whole() else { fail BadField(static_name(name)) }
+    if number < least || number > most { fail BadField(static_name(name)) }
+    number
+}
+
+fn optional_text(group: Tree, name: str) -> Option<String>
+    needs Alloc
+    fails EntryProblem
+{
+    let value = group.get(name) else { return None }
+    if value.is_nothing() { return None }
+    let text = value.text() else { fail BadField("oauth") }
+    if text.trim().is_empty() { fail BadField("oauth") }
+    Some(text.to_string())
+}
+
+fn endpoint_problem(problem: UrlProblem) -> EntryProblem {
+    match problem {
+        SpaceOrControl => UrlSpaceOrControl
+        Credentials => UrlCredentials
+        Fragment => UrlFragment
+        NoHost => UrlNoHost
+        Scheme => UrlScheme
+        Insecure => UrlInsecure
+        Other => BadField("url")
+    }
+}
+
+fn read_sign_in(entry: Tree) -> SignIn
+    needs Alloc
+    fails EntryProblem
+{
+    let group = entry.get("oauth") else { return SignIn {} }
+    if !group.is_object() { fail BadField("oauth") }
+    var it = SignIn {
+        resource: optional_text(group, "resource")?,
+        issuer: optional_text(group, "issuer")?,
+        client_id: optional_text(group, "client_id")?,
+        client_secret_env: optional_text(group, "client_secret_env")?,
+        client_metadata_url: optional_text(group, "client_metadata_url")?
+    }
+    if group.get("scopes") is Some(scopes) {
+        let all = texts_of(scopes) else { fail BadField("oauth") }
+        if !all.is_empty() { it.scopes = Some(all.join(" ")) }
+    }
+    if group.get("callback_port") is Some(port) {
+        let number = port.whole() else { fail BadField("oauth") }
+        if number < 1 || number > 65535 { fail BadField("oauth") }
+        it.callback_port = Some(number as u16)
+    }
+    if it.client_secret_env is Some(name) {
+        if !valid_env_name(name) || it.client_id is None { fail BadField("oauth") }
+    }
+    if it.resource is Some(url) { if check_endpoint(url) is Some(_) { fail BadField("oauth") } }
+    if it.client_metadata_url is Some(url) {
+        if !url.to_lower().starts_with("https://") || url.contains('@') || url.contains('#') { fail BadField("oauth") }
+        let parts = parts_of(url) else { fail BadField("oauth") }
+        if without_end_slashes(parts.path).is_empty() { fail BadField("oauth") }
+    }
+    move it
+}
+
+pub fn read_entry(name: str, entry: Tree, project: bool) -> ServerSpec
+    needs Alloc
+    fails EntryProblem
+{
+    if !entry.is_object() { fail NotObject }
+    if !printable_name(name) { fail Name }
+    var it = ServerSpec { name: name.to_string(), source: (if project { "project" } else { "profile" }).to_string(), kind: "stdio".to_string() }
+    let given = entry.get("type")
+    if given is Some(t) {
+        let kind = t.text() else { fail BadField("type") }
+        it.kind = match kind {
+            "local" | "stdio" => "stdio".to_string()
+            "http" | "streamable-http" => "http".to_string()
+            "sse" => "sse".to_string()
+            _ => fail BadField("type")
+        }
+    }
+    it.enabled = flag(entry, "enabled", true)?
+    it.shared = flag(entry, "shared", true)?
+    it.required = flag(entry, "required", false)? && !project
+    it.startup_ms = limit_of(entry, "startup_timeout_ms", STARTUP_MS, 1, MOST_LIMIT_MS)?
+    it.operation_ms = limit_of(entry, "operation_timeout_ms", OPERATION_MS, 1, MOST_LIMIT_MS)?
+    if it.kind != "stdio" {
+        let url = entry.text_at("url") else { fail BadField("url") }
+        if !url.contains("$\{") { if check_endpoint(url) is Some(problem) { fail endpoint_problem(problem) } }
+        it.url = url.to_string()
+        if entry.get("headers") is Some(headers) {
+            let pairs = pairs_of(headers) else { fail BadField("headers") }
+            if !project && pairs.iter().any(|p| p.name.eq_ignore_case("authorization")) { fail Authorization }
+            if !valid_headers(pairs) { fail BadField("headers") }
+            it.headers = move pairs
+        }
+        if entry.get("header_env") is Some(names) {
+            let pairs = pairs_of(names) else { fail BadField("header_env") }
+            if pairs.iter().any(|p| p.name.eq_ignore_case("authorization")) { fail Authorization }
+            if !pairs.iter().all(|p| valid_env_name(p.value)) || !valid_headers(pairs) { fail BadField("header_env") }
+            it.header_env = move pairs
+        }
+        if entry.get("bearer_token_env") is Some(variable) {
+            let text = variable.text() else { fail BadField("bearer_token_env") }
+            if !valid_env_name(text) { fail BadField("bearer_token_env") }
+            it.bearer_token_env = Some(text.to_string())
+        }
+        it.sign_in = read_sign_in(entry)?
+        it.stores_login = true
+        return move it
+    }
+    it.restart_limit = limit_of(entry, "restart_limit", 1, 0, 255)?
+    if given is None && entry.get("url") is Some(_) { fail UrlWithoutType }
+    let command = entry.get("command") else { fail Command }
+    if command.text() is Some(text) {
+        it.command = text.to_string()
+        if entry.get("args") is Some(args) { it.arguments = texts_of(args) else { fail Command } }
+    } else {
+        let words = texts_of(command) else { fail Command }
+        if words.is_empty() { fail Command }
+        it.command = words[0].clone()
+        for w in words.iter().skip(1) { it.arguments.push(w.clone()) }
+    }
+    let environment = if entry.get("environment") is Some(e) { Some(e) } else { entry.get("env") }
+    if environment is Some(e) { it.environment = pairs_of(e) else { fail BadField("env") } }
+    move it
+}
+
+@derive(Clone, Debug)
+pub enum ExpandProblem {
+    Missing { variable: String, field: String }
+    Malformed
+}
+
+pub fn expand(text: str, field: str) -> String
+    needs Alloc, Env
+    fails ExpandProblem
+{
+    var out: String = ""
+    var rest = text
+    loop {
+        let at = rest.find('$') else { break }
+        out.push_str(rest[..at])
+        rest = rest[at..]
+        if rest.starts_with("$$\{") {
+            out.push_str("$\{")
+            rest = rest[3..]
+            continue
+        }
+        if !rest.starts_with("$\{") {
+            out.push('$')
+            rest = rest[1..]
+            continue
+        }
+        let end = rest.find('\}') else { fail Malformed }
+        let inside = rest[2..end]
+        let (name, usual) = if inside.split_once(":-") is Some((n, d)) { (n, Some(d)) } else { (inside, None) }
+        if !valid_env_name(name) { fail Malformed }
+        if Env.get(name) is Some(value) { out.push_str(value) } else if usual is Some(d) { out.push_str(d) } else {
+            fail Missing { variable: name.to_string(), field: field.to_string() }
+        }
+        rest = rest[end + 1..]
+        if out.len > MOST_EXPANDED { fail Malformed }
+    }
+    out.push_str(rest)
+    if out.len > MOST_EXPANDED { fail Malformed }
+    move out
+}
+
+pub fn expand_spec(mut spec: ServerSpec)
+    needs Alloc, Env
+    fails ExpandProblem
+{
+    if spec.kind == "stdio" {
+        spec.command = expand(spec.command, "command")?
+        for mut a in spec.arguments.iter_mut() { a = expand(a, "argument")? }
+        for mut e in spec.environment.iter_mut() { e.value = expand(e.value, "environment")? }
+    } else {
+        for mut h in spec.headers.iter_mut() { h.value = expand(h.value, "http_header")? }
+        if !valid_headers(spec.headers) { fail Malformed }
+    }
+}
+
+pub fn invalid_note(file: str, name: str, why: str) -> String
+    needs Alloc
+{
+    "{file} server '{name}' was skipped: {why}."
+}
+
+pub fn missing_note(file: str, name: str, field: str, variable: str) -> String
+    needs Alloc
+{
+    "{file} server '{name}' field {field} requires environment variable '{variable}'; set it or use $\{{variable}:-default\}."
+}
+
+fn whole_note(file: str, why: str) -> String
+    needs Alloc
+{
+    "{file} was skipped: {why}, so vouy loads none of its servers."
+}
+
+@derive(Clone, Debug)
+pub struct Choices {
+    pub enabled: Vec<String> = []
+    pub disabled: Vec<String> = []
+    pub all: bool = false
+}
+
+pub fn admission_of(choices: Choices, name: str) -> str {
+    if choices.disabled.iter().any(|n| n == name) { return "rejected" }
+    if choices.all || choices.enabled.iter().any(|n| n == name) { return "approved" }
+    "pending"
+}
+
+pub fn read_choices(settings_text: str, workspace: str) -> Choices
+    needs Alloc
+{
+    var it = Choices {}
+    let root = read_tree(settings_text) else { return move it }
+    let all = root.get("workspaces") else { return move it }
+    let mine = all.get(workspace) else { return move it }
+    if mine.get("enabledMcpjsonServers") is Some(v) { it.enabled = texts_of(v).or([]) }
+    if mine.get("disabledMcpjsonServers") is Some(v) { it.disabled = texts_of(v).or([]) }
+    it.all = mine.truth_at("enableAllProjectMcpServers").or(false)
+    move it
+}
+
+@derive(Clone, Debug)
+pub struct Loaded {
+    pub servers: Vec<ServerSpec> = []
+    pub notes: Vec<String> = []
+    pub broken: String = ""
+}
+
+fn server_shape(value: Tree) -> bool {
+    if !value.is_object() { return false }
+    if value.get("command") is Some(c) { if c.text() is Some(_) || c.is_list() { return true } }
+    if value.text_at("url") is Some(_) { return true }
+    if value.text_at("type") is Some(t) { return ["local", "stdio", "http", "streamable-http", "sse"].contains(t) }
+    false
+}
+
+pub fn misspelled_key(root: Tree) -> Option<String>
+    needs Alloc
+{
+    if root.members().len > 64 { return None }
+    for m in root.members() {
+        if m.name == "mcp" || m.name == "mcpServers" || m.name.len > 128 { continue }
+        var plain: String = ""
+        for b in m.name.bytes() {
+            if (b | 32 >= b'a' && b | 32 <= b'z') || (b >= b'0' && b <= b'9') { plain.push_byte(b) }
+        }
+        let low = plain.to_lower()
+        if !["mcpserver", "mcpservers", "modelcontextprotocol", "modelcontextprotocolserver", "modelcontextprotocolservers", "servers"].contains(low.as_str()) { continue }
+        if m.value.members().iter().take(64).any(|e| server_shape(e.value)) { return Some(m.name.clone()) }
+    }
+    None
+}
+
+pub fn repeats_a_key(tree: Tree) -> bool {
+    let all = tree.members()
+    for (i, m) in all.iter().enumerate() {
+        if all[..i].iter().any(|p| p.name == m.name) || repeats_a_key(m.value) { return true }
+    }
+    tree.items().iter().any(|t| repeats_a_key(t))
+}
+
+fn add_entries(mut loaded: Loaded, file: str, servers: Tree, project: bool)
+    needs Alloc
+{
+    for m in servers.members() {
+        match try read_entry(m.name, m.value, project) {
+            Ok(spec) => {
+                if spec.required { loaded.notes.push("{file} server '{m.name}' sets \"required\", which vouy ignores; remove it.") }
+                if spec.restart_limit != 1 { loaded.notes.push("{file} server '{m.name}' sets \"restart_limit\", which vouy ignores; remove it.") }
+                loaded.servers.push(move spec)
+            }
+            Err(problem) => {
+                let name = if printable_name(m.name) { m.name.clone() } else { "?".to_string() }
+                loaded.notes.push(invalid_note(file, name, "{problem}"))
+            }
+        }
+    }
+}
+
+const UNREADABLE_ENTRY: str = "~/.vouy/mcp.json has a server entry vouy can't read"
+
+pub fn read_profile(text: str) -> Loaded
+    needs Alloc
+{
+    let file = "~/.vouy/mcp.json"
+    var loaded = Loaded {}
+    let root = read_tree(text) else {
+        loaded.notes.push(whole_note(file, "it isn't valid JSON"))
+        loaded.broken = "~/.vouy/mcp.json isn't valid JSON"
+        return move loaded
+    }
+    if repeats_a_key(root) {
+        loaded.notes.push(whole_note(file, "it isn't valid JSON"))
+        loaded.broken = "~/.vouy/mcp.json isn't valid JSON"
+        return move loaded
+    }
+    if !root.is_object() {
+        loaded.notes.push(whole_note(file, "it isn't a JSON object"))
+        loaded.broken = UNREADABLE_ENTRY.to_string()
+        return move loaded
+    }
+    let own = root.get("mcp")
+    let other = root.get("mcpServers")
+    let real = if own is Some(_) { "mcp" } else { "mcpServers" }
+    let servers = if own is Some(s) { Some(s) } else { other }
+    if servers is Some(all) {
+        if !all.is_object() {
+            loaded.notes.push(whole_note(file, "its \"{real}\" isn't a JSON object"))
+            loaded.broken = UNREADABLE_ENTRY.to_string()
+            return move loaded
+        }
+        add_entries(mut loaded, file, all, false)
+    }
+    if misspelled_key(root) is Some(key) {
+        loaded.notes.push("{file}: the key \"{key}\" looks like a misspelling of \"{real}\", so vouy doesn't read it. Move its servers into \"{real}\", then delete \"{key}\".")
+    } else if own is Some(mine) && other is Some(alias) {
+        for m in alias.members() {
+            if mine.get(m.name) is None {
+                loaded.notes.push(invalid_note(file, m.name, "the file has both \"mcp\" and \"mcpServers\", and vouy reads only \"mcp\"; merge them into one"))
+            }
+        }
+    }
+    move loaded
+}
+
+pub fn read_project(text: str, choices: Choices) -> Loaded
+    needs Alloc
+{
+    let file = ".mcp.json"
+    var loaded = Loaded {}
+    let root = read_tree(text) else {
+        loaded.notes.push(whole_note(file, "it isn't valid JSON"))
+        return move loaded
+    }
+    if repeats_a_key(root) {
+        loaded.notes.push(whole_note(file, "it isn't valid JSON"))
+        return move loaded
+    }
+    if !root.is_object() {
+        loaded.notes.push(whole_note(file, "it isn't a JSON object"))
+        return move loaded
+    }
+    let servers = root.get("mcpServers") else { return move loaded }
+    if !servers.is_object() {
+        loaded.notes.push(whole_note(file, "its \"mcpServers\" isn't a JSON object"))
+        return move loaded
+    }
+    add_entries(mut loaded, file, servers, true)
+    for mut s in loaded.servers.iter_mut() { s.admission = admission_of(choices, s.name).to_string() }
+    move loaded
+}
+
+@derive(Clone, Debug, Eq)
+pub enum FileProblem { Absent, NotPlain, TooLarge, Unreadable }
+
+pub fn read_plain_file(path: str) -> String
+    needs Alloc, Fs
+    fails FileProblem
+{
+    let info = Fs.link_info(path) catch {
+        NotFound => fail Absent
+        _ => fail Unreadable
+    }
+    if info.kind != Regular || info.links > 1 { fail NotPlain }
+    if info.size > MOST_CONFIG_BYTES { fail TooLarge }
+    let bytes = Fs.load(path) catch { _ => fail Unreadable }
+    if bytes.len as u64 > MOST_CONFIG_BYTES { fail TooLarge }
+    String.from_utf8(move bytes) else { fail Unreadable }
+}
+
+fn file_why(problem: FileProblem) -> str {
+    match problem {
+        NotPlain => "it is a directory, device, FIFO, socket, or link, not a plain file"
+        TooLarge => "it is larger than 1 MiB"
+        _ => "vouy can't read it"
+    }
+}
+
+pub fn load_files(home: str, workspace: str) -> Loaded
+    needs Alloc, Fs, Env
+{
+    var all = Loaded {}
+    match try read_profile_file("{home}/mcp.json") {
+        Ok(text) => all = read_profile(text)
+        Err(Absent) => {}
+        Err(problem) => {
+            all.notes.push(whole_note("~/.vouy/mcp.json", file_why(problem)))
+            all.broken = match problem {
+                NotPlain => "~/.vouy/mcp.json isn't a plain file; replace it with one"
+                TooLarge => "~/.vouy/mcp.json is over 1 MB, the most vouy reads; make it smaller"
+                _ => "something went wrong"
+            }
+        }
+    }
+    expand_all(mut all, "~/.vouy/mcp.json")
+    let settings = try read_profile_file("{home}/settings.json")
+    let choices = if settings is Ok(text) { read_choices(text, workspace) } else { Choices {} }
+    match try read_plain_file("{workspace}/.mcp.json") {
+        Ok(text) => {
+            var mine = read_project(text, choices)
+            expand_all(mut mine, ".mcp.json")
+            for n in mine.notes { all.notes.push(n.clone()) }
+            for s in move mine.servers {
+                if !all.servers.iter().any(|o| o.name == s.name) {
+                    var one = move s
+                    one.workspace = workspace.to_string()
+                    all.servers.push(move one)
+                }
+            }
+        }
+        Err(Absent) => {}
+        Err(problem) => all.notes.push(whole_note(".mcp.json", file_why(problem)))
+    }
+    move all
+}
+
+fn read_profile_file(path: str) -> String
+    needs Alloc, Fs
+    fails FileProblem
+{
+    let info = Fs.info(path) catch {
+        NotFound => fail Absent
+        _ => fail Unreadable
+    }
+    if info.kind != Regular { fail NotPlain }
+    if info.size > MOST_CONFIG_BYTES { fail TooLarge }
+    let bytes = Fs.load(path) catch { _ => fail Unreadable }
+    String.from_utf8(move bytes) else { fail Unreadable }
+}
+
+fn expand_all(mut loaded: Loaded, file: str)
+    needs Alloc, Env
+{
+    var kept: Vec<ServerSpec> = []
+    let all = replace(mut loaded.servers, [])
+    for s in move all {
+        var one = move s
+        if one.source == "project" && one.admission != "approved" {
+            kept.push(move one)
+            continue
+        }
+        match try expand_spec(mut one) {
+            Ok(_) => kept.push(move one)
+            Err(Missing { variable, field }) => loaded.notes.push(missing_note(file, one.name, field, variable))
+            Err(Malformed) => loaded.notes.push(invalid_note(file, one.name, "{EntryProblem.Variable}"))
+        }
+    }
+    loaded.servers = move kept
+}
+
+@derive(Clone, Debug, Eq)
+pub struct EditorError { pub text: String }
+
+impl Display for EditorError {
+    fn fmt(self, mut out: Fmt) { out.write(self.text) }
+}
+
+fn wrong(text: str) -> EditorError
+    needs Alloc
+{
+    EditorError { text: text.to_string() }
+}
+
+fn vouy_flag(server: Tree, name: str, usual: bool) -> bool {
+    let meta = server.get("_meta") else { return usual }
+    let mine = meta.get("vouy") else { return usual }
+    mine.truth_at(name).or(usual)
+}
+
+fn read_editor_server(server: Tree) -> ServerSpec
+    needs Alloc
+    fails EditorError
+{
+    if !server.is_object() { fail wrong("Each mcpServers entry must be an object") }
+    let given = server.get("name") else { fail wrong("Each MCP server requires name") }
+    let name = given.text().or("")
+    if name.is_empty() { fail wrong("MCP server name must be a non-empty string") }
+    var it = ServerSpec {
+        name: name.to_string(), source: "editor".to_string(), kind: "stdio".to_string(), required: true,
+        always_loaded: vouy_flag(server, "alwaysLoaded", true), shared: vouy_flag(server, "shared", true)
+    }
+    if server.get("type") is Some(t) {
+        let kind = t.text().or("")
+        if kind == "acp" {
+            let given_id = server.get("serverId") else { fail wrong("Each ACP MCP server requires serverId") }
+            let id = given_id.text().or("")
+            if id.is_empty() || id.len > 256 { fail wrong("MCP server serverId must be a non-empty string of at most 256 bytes") }
+            it.kind = "acp".to_string()
+            it.url = "acp:{id}"
+            it.required = false
+            return move it
+        }
+        if kind != "http" && kind != "sse" { fail wrong("Unsupported MCP server transport") }
+        it.kind = kind.to_string()
+        let given_url = server.get("url") else { fail wrong("Each HTTP MCP server requires url") }
+        let url = given_url.text().or("")
+        if url.is_empty() || check_endpoint(url) is Some(_) { fail wrong("MCP server url must be a valid HTTPS or explicit loopback HTTP endpoint") }
+        it.url = url.to_string()
+        let headers = server.get("headers") else { fail wrong("Each HTTP MCP server requires headers") }
+        if !headers.is_list() { fail wrong("MCP server headers must be valid unique name/value string entries") }
+        it.headers = entries_of(headers) else { fail wrong("MCP server headers must be valid unique name/value string entries") }
+        if !valid_headers(it.headers) { fail wrong("MCP server headers must be valid unique name/value string entries") }
+        return move it
+    }
+    let given_command = server.get("command") else { fail wrong("Each stdio MCP server requires command") }
+    let command = given_command.text().or("")
+    if command.is_empty() { fail wrong("MCP server command must be a non-empty string") }
+    if !command.starts_with('/') { fail wrong("MCP server command must be an absolute executable path") }
+    let args = server.get("args") else { fail wrong("Each stdio MCP server requires args") }
+    let env = server.get("env") else { fail wrong("Each stdio MCP server requires env") }
+    it.command = command.to_string()
+    it.arguments = texts_of(args) else { fail wrong("MCP server args must be an array of strings") }
+    if !env.is_list() { fail wrong("MCP server env must be an array of name/value string entries") }
+    it.environment = entries_of(env) else { fail wrong("MCP server env must be an array of name/value string entries") }
+    if it.environment.iter().any(|e| e.name.is_empty()) { fail wrong("MCP server env must be an array of name/value string entries") }
+    move it
+}
+
+fn entries_of(list: Tree) -> Option<Vec<Pair>>
+    needs Alloc
+{
+    var out: Vec<Pair> = []
+    for e in list.items() {
+        out.push(Pair { name: e.text_at("name")?.to_string(), value: e.text_at("value")?.to_string() })
+    }
+    Some(move out)
+}
+
+pub fn read_editor_servers(json: str) -> Vec<ServerSpec>
+    needs Alloc
+    fails EditorError
+{
+    if json.trim().is_empty() { return [] }
+    let root = read_tree(json) else { fail wrong("Invalid params") }
+    if root.is_nothing() { return [] }
+    if !root.is_list() { fail wrong("mcpServers must be an array") }
+    var out: Vec<ServerSpec> = []
+    for server in root.items() { out.push(read_editor_server(server)?) }
+    move out
+}
+
+pub fn repeated_name(servers: [ServerSpec]) -> Option<String>
+    needs Alloc
+{
+    for (i, s) in servers.iter().enumerate() {
+        if servers[..i].iter().any(|o| o.name == s.name) {
+            return Some("MCP server names must be unique: {s.name} appears more than once")
+        }
+    }
+    None
+}
+
+const INHERITED: [str; 6] = ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"]
+
+fn hold(mut spec: ServerSpec, why: str, variable: str)
+    needs Alloc
+{
+    spec.held = why.to_string()
+    spec.missing = variable.to_string()
+}
+
+pub fn resolve(mut spec: ServerSpec, workspace: str, user_home: str)
+    needs Alloc, Env
+{
+    if !spec.enabled { hold(mut spec, "disabled", ""); return }
+    if spec.source == "project" && spec.admission == "pending" { hold(mut spec, "waiting_for_approval", ""); return }
+    if spec.source == "project" && spec.admission == "rejected" { hold(mut spec, "rejected", ""); return }
+    if spec.kind == "sse" || spec.kind == "acp" { hold(mut spec, "unsupported", ""); return }
+    if spec.kind == "stdio" {
+        if spec.folder.is_empty() && spec.shared { spec.folder = (if spec.source == "profile" { user_home } else { workspace }).to_string() }
+        if spec.folder.is_empty() { spec.folder = workspace.to_string() }
+        var all: Vec<Pair> = []
+        for name in INHERITED {
+            if Env.get(name) is Some(value) {
+                if !value.starts_with("()") && !spec.environment.iter().any(|e| e.name == name) { all.push(Pair { name: name.to_string(), value: value.to_string() }) }
+            }
+        }
+        for e in spec.environment { if !all.iter().any(|o| o.name == e.name) { all.push(e.clone()) } }
+        spec.environment = move all
+        return
+    }
+    for h in spec.header_env.clone() {
+        let value = Env.get(h.value) else { hold(mut spec, "missing_env", h.value); return }
+        if !valid_header_value(value) { hold(mut spec, "invalid_env", h.value); return }
+        spec.headers.push(Pair { name: h.name.clone(), value: value.to_string() })
+    }
+    if spec.bearer_token_env.clone() is Some(variable) {
+        let value = Env.get(variable) else { hold(mut spec, "missing_env", variable); return }
+        if !valid_header_value(value) { hold(mut spec, "invalid_env", variable); return }
+        spec.headers.push(Pair { name: "Authorization".to_string(), value: "Bearer {value}" })
+    }
+    if spec.sign_in.client_secret_env.clone() is Some(variable) {
+        let value = Env.get(variable) else { hold(mut spec, "missing_env", variable); return }
+        spec.sign_in.client_secret = Some(value.to_string())
+    }
+    if spec.sign_in.client_metadata_url is None { spec.sign_in.client_metadata_url = Some(CLIENT_METADATA_URL.to_string()) }
+}
+
+test "a profile keeps good servers and says why others are skipped" {
+    let loaded = read_profile(r#"{"mcp":{
+      "a":{"command":"node","args":["x.js"],"env":{"K":"v"},"restart_limit":3},
+      "b":{"type":"http","url":"https://example.com/mcp","headers":{"X-A":"1"},"required":true},
+      "c":{"url":"https://example.com/mcp"},
+      "d":{"type":"http","url":"http://example.com/mcp"},
+      "e":{"type":"http","url":"https://example.com/","headers":{"authorization":"x"}},
+      "f":{"command":["npx","-y","z"],"environment":{"A":"1"}},
+      "g":{"type":"weird"},
+      "h":{"command":"x","startup_timeout_ms":0},
+      "i":4,
+      "j":{"args":[]}}}"#)
+    expect loaded.servers.len == 3
+    expect loaded.servers[0].arguments[0] == "x.js" && loaded.servers[0].environment[0].value == "v"
+    expect loaded.servers[2].command == "npx" && loaded.servers[2].arguments.len == 2
+    expect loaded.notes[0] == "~/.vouy/mcp.json server 'a' sets \"restart_limit\", which vouy ignores; remove it."
+    expect loaded.notes[1] == "~/.vouy/mcp.json server 'b' sets \"required\", which vouy ignores; remove it."
+    expect loaded.notes[2] == "~/.vouy/mcp.json server 'c' was skipped: it has a \"url\" but no \"type\"; add \"type\": \"http\"."
+    expect loaded.notes[3] == "~/.vouy/mcp.json server 'd' was skipped: vouy uses plain http only for localhost, 127.0.0.1 and [::1]; use https."
+    expect loaded.notes[4].contains("won't send its Authorization header")
+    expect loaded.notes[5] == "~/.vouy/mcp.json server 'g' was skipped: its \"type\" isn't valid."
+    expect loaded.notes[6] == "~/.vouy/mcp.json server 'h' was skipped: its \"startup_timeout_ms\" isn't valid."
+    expect loaded.notes[7].contains("it isn't a JSON object")
+    expect loaded.notes[8].contains("it needs a \"command\"")
+}
+
+test "both keys, a misspelled key and broken files get a note" {
+    let both = read_profile(r#"{"mcp":{"a":{"command":"x"}},"mcpServers":{"a":{"command":"y"},"b":{"command":"z"}}}"#)
+    expect both.servers.len == 1 && both.servers[0].command == "x"
+    expect both.notes.len == 1 && both.notes[0].contains("server 'b' was skipped: the file has both")
+    let wrong_key = read_profile(r#"{"mcp_servers":{"a":{"command":"x"}}}"#)
+    expect wrong_key.servers.is_empty() && wrong_key.notes[0].contains("the key \"mcp_servers\" looks like a misspelling of \"mcpServers\"")
+    expect read_profile("[").notes[0] == "~/.vouy/mcp.json was skipped: it isn't valid JSON, so vouy loads none of its servers."
+    expect read_profile("\{\"mcp\":[]\}").notes[0].contains("its \"mcp\" isn't a JSON object")
+    expect read_profile("\{\"a\":1,\"a\":2\}").notes[0].contains("isn't valid JSON")
+}
+
+test "a project server runs only when the person approved it" {
+    let choices = read_choices(r#"{"workspaces":{"/w":{"enabledMcpjsonServers":["a","b"],"disabledMcpjsonServers":["b"]}},"enableAllProjectMcpServers":true}"#, "/w")
+    let text = r#"{"mcpServers":{"a":{"command":"x"},"b":{"command":"x"},"c":{"command":"x","required":true}}}"#
+    let loaded = read_project(text, choices)
+    expect loaded.servers[0].admission == "approved"
+    expect loaded.servers[1].admission == "rejected"
+    expect loaded.servers[2].admission == "pending" && !loaded.servers[2].required
+    expect admission_of(Choices { all: true }, "z") == "approved"
+    expect read_choices("\{\}", "/w").enabled.is_empty()
+}
+
+test "the editor's servers follow the protocol" {
+    let good = read_editor_servers(r#"[{"name":"a","command":"/bin/x","args":["1"],"env":[{"name":"K","value":"v"}]},{"type":"http","name":"b","url":"http://localhost:1/","headers":[{"name":"A","value":"b"}],"_meta":{"vouy":{"alwaysLoaded":false}}},{"type":"acp","name":"c","serverId":"s"}]"#)?
+    expect good.len == 3 && good[0].always_loaded && !good[1].always_loaded && good[2].kind == "acp"
+    let cases = [
+        ("\{\}", "mcpServers must be an array"),
+        ("[1]", "Each mcpServers entry must be an object"),
+        ("[\{\}]", "Each MCP server requires name"),
+        ("[\{\"name\":\"\"\}]", "MCP server name must be a non-empty string"),
+        ("[\{\"name\":\"a\"\}]", "Each stdio MCP server requires command"),
+        ("[\{\"name\":\"a\",\"command\":\"node\"\}]", "MCP server command must be an absolute executable path"),
+        ("[\{\"name\":\"a\",\"command\":\"/n\"\}]", "Each stdio MCP server requires args"),
+        ("[\{\"name\":\"a\",\"command\":\"/n\",\"args\":[]\}]", "Each stdio MCP server requires env"),
+        ("[\{\"name\":\"a\",\"command\":\"/n\",\"args\":[1],\"env\":[]\}]", "MCP server args must be an array of strings"),
+        ("[\{\"name\":\"a\",\"type\":\"ws\"\}]", "Unsupported MCP server transport"),
+        ("[\{\"name\":\"a\",\"type\":\"http\",\"url\":\"http://x.com\",\"headers\":[]\}]", "MCP server url must be a valid HTTPS or explicit loopback HTTP endpoint"),
+        ("[\{\"name\":\"a\",\"type\":\"http\",\"url\":\"https://x.com\"\}]", "Each HTTP MCP server requires headers")
+    ]
+    for (json, text) in cases {
+        match try read_editor_servers(json) {
+            Ok(_) => expect false
+            Err(e) => expect e.text == text
+        }
+    }
+    expect repeated_name([good[0].clone(), good[0].clone()])? == "MCP server names must be unique: a appears more than once"
+}
+
+test "templates are filled from the environment" {
+    use std.os.FakeEnv
+    provide Env = FakeEnv { entries: [("A", "one"), ("EMPTY", "")] }
+    expect expand("x$\{A\}y$\{B:-two\}$$\{A\}$", "command")? == "xoneytwo$\{A\}$"
+    expect expand("$\{EMPTY:-d\}", "command")? == ""
+    expect try expand("$\{B\}", "command") is Err(Missing { .. })
+    expect try expand("$\{B", "command") is Err(Malformed)
+    expect try expand("$\{1B\}", "command") is Err(Malformed)
+}

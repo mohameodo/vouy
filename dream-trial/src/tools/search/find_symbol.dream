@@ -1,0 +1,218 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
+use tools.search.disk.{is_folder, joined, read_regular}
+use tools.search.glob_files.{put, test_context}
+use tools.search.listing.{ListOptions, list_files}
+use tools.search.places.{real_root, shown_path, asked_entry}
+use tools.search.regex_search.MOST_FILE_BYTES
+use tools.search.symbols.{blank_trimmed, defines_something, is_name_byte, language_of, next_filled}
+use tools.search.words.{cut_at, each_line, first_of, is_text, last_of, plural, put_clipped, terminal_safe}
+
+const NAME: str = "find_symbol"
+const SCHEMA: str = r#"{"type":"object","properties":{"name":{"type":"string","description":"One identifier, such as parseConfig."},"path":{"type":"string","description":"File or folder in the workspace. Defaults to the workspace."}},"additionalProperties":false,"required":["name"]}"#
+const MOST_NAME: usize = 256
+const MOST_DEFINITIONS: usize = 40
+const MOST_REFERENCES: usize = 80
+const MOST_LINE: usize = 200
+const DECLARING: [str] = ["fn", "func", "function", "def", "class", "struct", "enum", "union", "trait", "interface", "type", "const", "let", "var", "val", "mod", "module", "object", "record", "protocol", "namespace", "typedef", "function*", "macro", "actor", "define"]
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "Find where a function, type, or constant is defined and every line that uses its name as a whole word. Heuristic, by file extension.",
+        schema: SCHEMA.to_string(),
+        title: "Finding",
+        kind: "search"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc
+{
+    Need.Nothing
+}
+
+struct Call {
+    name: String
+    path: String
+}
+
+fn last_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let name = trimmed.strip_suffix("()").or(trimmed)
+    let at = last_of(name, ".:#") else { return name }
+    name[at + 1..]
+}
+
+fn call_of(arguments: Arguments) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    let raw = arguments.need_text("name")?
+    let path = arguments.path()?
+    let name = last_name(raw)
+    let bytes = name.bytes()
+    if name == "" || name.len > MOST_NAME || !bytes.iter().all(|b| is_name_byte(b)) || bytes[0] >= b'0' && bytes[0] <= b'9' {
+        fail arguments.bad("name", "must be one identifier, such as parseConfig. Use grep_files or regex_search for other text.")
+    }
+    Call { name: name.to_string(), move path }
+}
+
+struct Hit {
+    path: String
+    number: usize
+    line: String
+}
+
+struct Scan {
+    definitions: Vec<Hit> = []
+    references: Vec<Hit> = []
+    defined: usize = 0
+    used: usize = 0
+    matched: usize = 0
+    searched: usize = 0
+    skipped: usize = 0
+}
+
+impl Scan {
+    fn file(mut self, name: str, whole: str, shown: str)
+        needs Alloc, Fs
+    {
+        let bytes = read_regular(whole, MOST_FILE_BYTES, true) catch {
+            _ => {
+                self.skipped += 1
+                return
+            }
+        }
+        if !is_text(bytes) {
+            self.skipped += 1
+            return
+        }
+        self.searched += 1
+        let text = str.from_utf8(bytes) else { return }
+        if !text.contains(name) { return }
+        let language = language_of(whole)
+        let lines: Vec<str> = each_line(text).collect()
+        var found = false
+        for i in 0..lines.len {
+            let line = lines[i]
+            if whole_word(line, name) is None { continue }
+            found = true
+            let defines = declares(line, name) && defines_something(language, line, next_filled(lines, i + 1))
+            let trimmed = blank_trimmed(line)
+            if defines { self.defined += 1 } else { self.used += 1 }
+            if (if defines { self.definitions.len >= MOST_DEFINITIONS } else { self.references.len >= MOST_REFERENCES }) { continue }
+            let hit = Hit { path: shown.to_string(), number: i + 1, line: trimmed[..cut_at(trimmed, MOST_LINE + 4)].to_string() }
+            if defines { self.definitions.push(move hit) } else { self.references.push(move hit) }
+        }
+        if found { self.matched += 1 }
+    }
+}
+
+fn whole_word(line: str, name: str) -> Option<usize> {
+    let bytes = line.bytes()
+    var start = 0
+    while bytes[start..].find_bytes(name.bytes()) is Some(step) {
+        let at = start + step
+        let end = at + name.len
+        if (at == 0 || !is_name_byte(bytes[at - 1])) && (end == bytes.len || !is_name_byte(bytes[end])) { return Some(at) }
+        start = at + 1
+    }
+    None
+}
+
+fn declares(line: str, name: str) -> bool {
+    var text = blank_trimmed(line)
+    if text.starts_with("func (") {
+        let close = text.find(")") else { return false }
+        text = text[close + 1..].trim_matches(|c| c == ' ')
+    }
+    let stop = first_of(text, "(=:")
+    let at = whole_word(text, name) else { return false }
+    if stop is Some(end) {
+        if at >= end { return false }
+        if blank_trimmed(text[at + name.len..end]) == "" { return true }
+    }
+    let before = text[..at].trim_matches(|c| c == ' ' || c == '\t')
+    let word = match last_of(before, " \t") {
+        Some(space) => before[space + 1..]
+        None => before
+    }
+    DECLARING.contains(word)
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Env
+{
+    let read = read_arguments(NAME, arguments) catch { e => return refused(e.text) }
+    let call = call_of(read) catch { e => return refused(e.text) }
+    let root = real_root(context.workspace)
+    let start = match asked_entry(root, call.path) {
+        At(path) => path
+        Refused(output) => return output
+    }
+    var scan = Scan {}
+    var notes: String = ""
+    if is_folder(start) {
+        let listing = list_files(start, context.home, ListOptions {})
+        notes = listing.notes()
+        for path in listing.files {
+            let whole = joined(start, path)
+            scan.file(call.name, whole, shown_path(root, whole))
+        }
+    } else {
+        scan.file(call.name, start, shown_path(root, start))
+    }
+    var out: String = "[symbol] {terminal_safe(call.name)}: {scan.defined} definition{plural(scan.defined)}, {scan.used} other line{plural(scan.used)} in {scan.matched} file{plural(scan.matched)} ({scan.searched} searched)\n"
+    put_hits(mut out, "definitions", scan.definitions, scan.defined)
+    put_hits(mut out, "references", scan.references, scan.used)
+    if scan.skipped > 0 { out.push_str("... skipped {scan.skipped} large, binary or unreadable file{plural(scan.skipped)}\n") }
+    out.push_str(notes)
+    done(out)
+}
+
+fn put_hits(mut out: String, label: str, hits: [Hit], total: usize)
+    needs Alloc
+{
+    if total == 0 { return }
+    out.push_str("{label}:\n")
+    for hit in hits {
+        out.push_str(" - {terminal_safe(hit.path)}:{hit.number}: ")
+        put_clipped(mut out, hit.line, MOST_LINE)
+    }
+    if total > hits.len { out.push_str("... {total - hits.len} more; pass a narrower path to see them\n") }
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs, Env
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "a definition is told from a use" {
+    for (line, name, wanted) in [
+        ("pub fn load(config: Config) void \{", "load", true), ("pub fn load(config: Config) void \{", "Config", false),
+        ("func (s *Server) Start(ctx Context) error \{", "Start", true), ("func (s *Server) Start(ctx Context) error \{", "Server", false),
+        ("class Dog extends Animal \{", "Dog", true), ("class Dog extends Animal \{", "Animal", false),
+        ("static Foo make_foo(int a) \{", "make_foo", true), ("static Foo make_foo(int a) \{", "Foo", false),
+        ("export const useThing = () => \{", "useThing", true)
+    ] {
+        if declares(line, name) != wanted { panic("{line} {name}") }
+    }
+    expect whole_word("loader.load()", "load") == Some(7)
+    expect whole_word("reload loaded", "load") is None
+}
+
+test "definitions come first, then whole word uses" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "a.zig", "const b = @import(\"b.zig\");\npub fn main() void \{\n    b.load(1);\n    reload();\n\}\n")?
+        put(root, "b.zig", "pub fn load(n: u8) void \{\}\n")?
+        expect said(root, r#"{"name":"b.load()"}"#) == "[symbol] load: 1 definition, 1 other line in 2 files (2 searched)\ndefinitions:\n - b.zig:1: pub fn load(n: u8) void \{\}\nreferences:\n - a.zig:3: b.load(1);\n"
+        expect said(root, r#"{"name":"two words"}"#).contains("one identifier")
+        expect said(root, r#"{"name":"load","path":"/"}"#).starts_with("!")
+    })?
+}

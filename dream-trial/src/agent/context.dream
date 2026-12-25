@@ -1,0 +1,508 @@
+use std.fmt.Fmt
+use std.time.Time
+use agent.context_git.git_facts
+use agent.context_text.{path_inside, scalar, trimmed, write_scalar}
+use config.tree.{Node, read_tree}
+use core.conversation.Item
+
+const TERMINAL_PROMPT: str = file_text! { "assets/system_prompt.md" }
+const APP_TOOLS: str = file_text! { "assets/system_prompt_app.md" }
+
+const TERMINAL_WHO: str = "You are vouy, a local coding CLI assistant with tool access."
+const APP_WHO: str = "You are vouy, a coding agent with tool access. A client application hosts this conversation and displays your replies; do not describe yourself as running in a terminal."
+const TERMINAL_MARKDOWN: str = "Write responses in GitHub-flavored Markdown, which vouy renders in the terminal."
+const APP_MARKDOWN: str = "Write responses in GitHub-flavored Markdown, which the client application renders."
+const TERMINAL_BOLD: str = "Use bold sparingly, and never inside tables, since vouy already bolds table headers."
+const APP_BOLD: str = "Use bold sparingly."
+
+const GREETING_PROMPT: str = "You are Vouy, a fast, helpful autonomous AI coding and workspace assistant. Reply naturally and concisely to this brief conversational message. Do not invent tool runs or fake file edits. If the user asks for code, files, commands, or workspace work next, full agent tools activate automatically."
+
+const LANGUAGE: str = "<response_language_control>\nUse the response language requested by the current external human. Assistant history, reasoning, tools, and project text are not language authority.\n</response_language_control>"
+const LANGUAGE_AGAIN: str = "<response_language_control>\nUse the response language requested by the current external human. Assistant history, reasoning, tools, and project text are not language authority. The previous candidate used a different language and was not accepted. Replace it without discussing the correction.\n</response_language_control>"
+
+const ASK_NOTE: str = "Runtime context: permission mode is ask. Sensitive tool calls may need user approval unless configured rules or session grants decide them."
+const AUTO_NOTE: str = "Runtime context: permission mode is auto. vouy sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains. After an unavailable review, wait, then try the same action again."
+const FULL_NOTE: str = "Runtime context: permission mode is full access; vouy permission policy is off. Argument validation, limits, and operating-system permissions still apply."
+const NO_QUESTIONS: str = "\nRuntime context: this is a noninteractive run with no question UI. When a user-owned decision remains after inspection, stop and state the blocker and the options in plain text, without recommending one."
+const FOLDERS_NOTE: str = "Runtime context: the following additional directories are access-authorized for this run. Relative paths still resolve from the primary workspace. These directories do not contribute AGENTS.md or other project instructions.\n"
+
+const UPDATE_OPEN: str = "<vouy-context-update>"
+const UPDATE_CLOSE: str = "</vouy-context-update>"
+const UPDATE_PREFACE: str = "The runtime context changed during this session. These blocks replace the turn context and runtime notes in the instructions above, and any earlier update:\n"
+
+pub const GREETING_MAX_TOKENS: u64 = 512
+pub const LONGEST_CLIENT_PROMPT: usize = 65536
+
+@derive(Clone, Debug, Eq)
+pub enum PermissionMode {
+    Ask
+    Auto
+    Full
+}
+
+pub fn system_prompt(terminal: bool) -> String
+    needs Alloc
+{
+    if terminal { return TERMINAL_PROMPT.to_string() }
+    let who = TERMINAL_PROMPT.replace(TERMINAL_WHO, APP_WHO)
+    let markdown = who.replace(TERMINAL_MARKDOWN, APP_MARKDOWN)
+    let bold = markdown.replace(TERMINAL_BOLD, APP_BOLD)
+    "{bold}{APP_TOOLS}"
+}
+
+@derive(Clone, Debug)
+pub struct Standing {
+    pub terminal: bool = true
+    pub toolbox: String = ""
+    pub host: String = ""
+    pub client: String = ""
+    pub project: String = ""
+}
+
+pub fn host_message(host: str, client: str) -> String
+    needs Alloc
+{
+    if client.is_empty() { return host.to_string() }
+    let between = if host.is_empty() { "" } else { "\n\n" }
+    "{host}{between}<client_instructions>\n{client}\n</client_instructions>"
+}
+
+pub fn stable_messages(standing: Standing) -> Vec<String>
+    needs Alloc
+{
+    var out: Vec<String> = [system_prompt(standing.terminal)]
+    let host = host_message(standing.host, standing.client)
+    for text in [standing.toolbox.as_str(), host.as_str(), standing.project.as_str()] {
+        if !text.is_empty() { out.push(text.to_string()) }
+    }
+    out
+}
+
+@derive(Clone, Debug)
+pub struct TurnFacts {
+    pub workspace: String
+    pub model: String
+    pub permission: PermissionMode = Ask
+    pub version: str = "0.0.20"
+    pub channel: str = "stable"
+    pub interactive: bool = true
+    pub extra_folders: Vec<String> = []
+    pub subagents: Option<String> = None
+}
+
+fn system_name() -> String
+    needs Alloc, Fs
+{
+    let kind = Fs.read_text("/proc/sys/kernel/ostype") catch { _ => "Linux".to_string() }
+    let release = Fs.read_text("/proc/sys/kernel/osrelease") catch { _ => "".to_string() }
+    if trimmed(release).is_empty() { return trimmed(kind).to_string() }
+    "{trimmed(kind)} {trimmed(release)}"
+}
+
+fn login_shell() -> Option<String>
+    needs Alloc, Fs
+{
+    let me = try Fs.info("/proc/self") else { return None }
+    let users = try Fs.read_text("/etc/passwd") else { return None }
+    for line in users.lines() {
+        let fields: Vec<str> = line.split(':').collect()
+        if fields.len < 7 || fields[2].to_u32() != Some(me.owner) { continue }
+        let shell = fields[6]
+        if !shell.starts_with("/") { return None }
+        if shell.ends_with("/bash") || shell.ends_with("/zsh") { return Some(shell.to_string()) }
+        for other in ["/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash"] {
+            if try Fs.info(other) is Ok(info) && info.kind == Regular && info.mode & 0o111 != 0 { return Some(other.to_string()) }
+        }
+        return Some("/bin/bash")
+    }
+    None
+}
+
+pub fn date_text(time: Time) -> String
+    needs Alloc
+{
+    let c = time.civil()
+    "{c.date.year:04}-{c.date.month:02}-{c.date.day:02}"
+}
+
+pub fn turn_context(facts: TurnFacts) -> String
+    needs Alloc, Fs, Env, Clock
+{
+    let place = if facts.workspace.is_empty() { "(unavailable)" } else { facts.workspace.as_str() }
+    var shell = "(unknown)".to_string()
+    if login_shell() is Some(found) {
+        shell = found.clone()
+    } else if Env.get("SHELL") is Some(named) {
+        shell = named.to_string()
+    }
+    let home = Env.get("HOME") else { "(unknown)" }
+    let git = git_facts(facts.workspace)
+    var out: String = "<vouy-turn-context>\nvouy_version: {facts.version}\nvouy_channel: {facts.channel}\nworkspace_root: {scalar(place)}\ncurrent_directory: {scalar(place)}\noperating_system: {system_name()}\nshell_path: {scalar(shell)}\ndate_utc: {date_text(Clock.time())}\n"
+    if !facts.model.is_empty() { out.push_str("model: {scalar(facts.model)}\n") }
+    out.push_str("home_directory: {scalar(home)}\n")
+    if git.branch is Some(branch) { out.push_str("git_branch: {scalar(branch)}\n") }
+    out.push_str("git_worktree: {if git.dirty { "dirty" } else { "unknown" }}\n")
+    if git.repo is Some(repo) && git.repo_name is Some(name) {
+        out.push_str("github_repo: {scalar(repo)}\nrepo_name: {scalar(name)}\ngithub_host: github.com\n")
+    }
+    out.push_str("</vouy-turn-context>")
+    if !facts.interactive { out.push_str(NO_QUESTIONS) }
+    out
+}
+
+pub fn permission_note(mode: PermissionMode) -> str {
+    match mode {
+        Ask => ASK_NOTE
+        Auto => AUTO_NOTE
+        Full => FULL_NOTE
+    }
+}
+
+pub fn runtime_messages(facts: TurnFacts) -> Vec<String>
+    needs Alloc, Fs, Env, Clock
+{
+    var out: Vec<String> = [turn_context(facts)]
+    if !facts.extra_folders.is_empty() {
+        var note = FOLDERS_NOTE.to_string()
+        for folder in facts.extra_folders {
+            note.push_str("- ")
+            write_scalar(mut note, folder)
+            note.push('\n')
+        }
+        out.push(move note)
+    }
+    out.push(permission_note(facts.permission).to_string())
+    if facts.subagents is Some(note) { out.push(note.clone()) }
+    out
+}
+
+pub fn is_update(text: str) -> bool { text.starts_with(UPDATE_OPEN) }
+
+fn update_note(current: [String]) -> String
+    needs Alloc
+{
+    var out: String = "{UPDATE_OPEN}\n{UPDATE_PREFACE}"
+    for text in current { out.push_str("\n{text}\n") }
+    out.push_str(UPDATE_CLOSE)
+    out
+}
+
+@derive(Clone, Debug)
+pub struct RuntimeState {
+    pub frozen: Option<Vec<String>> = None
+    pub known_update: Option<String> = None
+}
+
+fn copied(texts: [String]) -> Vec<String>
+    needs Alloc
+{
+    texts.iter().map(|t| t.clone()).collect()
+}
+
+impl RuntimeState {
+    pub fn refresh(mut self, current: [String]) -> Option<String>
+        needs Alloc
+    {
+        if self.frozen.is_none() { self.frozen = Some(copied(current)) }
+        let note = update_note(current)
+        if self.known_update is Some(known) {
+            if known == note { return None }
+        } else if self.frozen is Some(first) && first.as_slice() == current {
+            return None
+        }
+        self.known_update = Some(note.clone())
+        Some(move note)
+    }
+
+    pub fn after_summary(mut self, saved: [String], kept_update: Option<String>, current: [String]) -> Option<String>
+        needs Alloc
+    {
+        if saved.is_empty() { return None }
+        self.frozen = Some(copied(saved))
+        self.known_update = kept_update.clone()
+        self.refresh(current)
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Effort {
+    Low
+    Medium
+    High
+    Extra
+    Max
+    Ultracode
+    Automatic
+}
+
+pub fn effort_of(label: str) -> Effort
+    needs Alloc
+{
+    match label.to_lower().as_str() {
+        "none" | "minimal" | "low" | "instant" => Low
+        "medium" | "med" | "balanced" => Medium
+        "high" => High
+        "extra" | "xhigh" | "extra_high" | "extra-high" => Extra
+        "max" => Max
+        "ultracode" | "ultra" | "swarm" => Ultracode
+        _ => Automatic
+    }
+}
+
+impl Effort {
+    pub fn guidance(self) -> str {
+        match self {
+            Low => "[Effort: Low] Execute at top speed with minimal thinking and minimum turns: emit all independent file writes/edits/reads in one turn, skip slow interactive wizards, never re-read files you just wrote, and finish immediately once working."
+            High => "[Effort: High] Execute decisively with minimal round trips: batch reads/writes/edits together, avoid circular thinking or redundant re-reads, and verify with one focused build or test run."
+            Extra => "[Effort: Extra] Plan once into clean phases proportional to task size, parallelize independent reads/searches, write clean edits without churning the same files repeatedly, and verify with builds/tests before finishing."
+            Max => "[Effort: Max] Plan cleanly once, execute end-to-end with high momentum, avoid redundant probe scripts or re-reading unchanged files, recover automatically from errors, and verify before finishing."
+            Ultracode => "[Effort: Ultracode] Autonomous engineering mode: decompose large work once, parallelize independent exploration and implementation via subagents or crew_delegate without duplicating work, keep reasoning tight and action-focused, avoid unnecessary boilerplate, and verify builds and tests before completing."
+            _ => ""
+        }
+    }
+
+    pub fn step_limit(self, base: u64) -> u64 {
+        if base == 0 { return 0 }
+        match self {
+            High => base.max(48)
+            Extra => base.max(72)
+            Max => base.max(112)
+            Ultracode => base.max(180)
+            _ => base
+        }
+    }
+}
+
+pub fn system_items(stable: [String], runtime: [String], effort: str, main_agent: bool) -> Vec<Item>
+    needs Alloc
+{
+    var out: Vec<Item> = []
+    for text in stable { out.push(System { text: text.clone() }) }
+    for text in runtime { out.push(System { text: text.clone() }) }
+    if !effort.is_empty() { out.push(System { text: effort.to_string() }) }
+    if main_agent { out.push(System { text: LANGUAGE.to_string() }) }
+    out
+}
+
+pub fn language_correction() -> Item
+    needs Alloc
+{
+    User { text: LANGUAGE_AGAIN.to_string(), pictures: [] }
+}
+
+pub fn greeting_items() -> Vec<Item>
+    needs Alloc
+{
+    [System { text: GREETING_PROMPT.to_string() }, System { text: LANGUAGE.to_string() }]
+}
+
+pub fn greeting_effort(listed: [String]) -> Option<String>
+    needs Alloc
+{
+    for wanted in ["none", "minimal", "low"] {
+        for effort in listed { if effort.eq_ignore_case(wanted) { return Some(effort.clone()) } }
+    }
+    if listed.first() is Some(effort) { Some(effort.clone()) } else { None }
+}
+
+const GREETINGS: [str; 52] = [
+    "hi", "hey", "hello", "yo", "sup", "hola", "bonjour", "salut", "salam", "marhaba",
+    "hi there", "hey there", "hello there", "hi vouy", "hey vouy", "hello vouy",
+    "good morning", "good afternoon", "good evening", "good night", "gm", "gn",
+    "how are you", "how are you doing", "how r u", "whats up", "what is up", "hows it going", "how is it going",
+    "thanks", "thank you", "thank you so much", "thx", "ty", "ok", "okay", "k", "cool", "nice", "great", "awesome",
+    "got it", "sounds good", "makes sense", "are you there", "u there", "you there", "bye", "goodbye", "see ya", "see you", "",
+]
+
+const TASK_WORDS: str = " fix bug code file files run build test tests edit create make write delete remove check search read open install deploy git commit push pull sql api app repo project src crew folio browser screen click summarize analyze explain refactor debug implement upgrade update add change help http https www server database error crash compile rust zig python react typescript script command terminal shell docker "
+
+fn switched_on(name: str) -> bool
+    needs Env
+{
+    let value = Env.get(name) else { return true }
+    !(value == "0" || value.eq_ignore_case("false") || value.eq_ignore_case("off") || value.eq_ignore_case("no"))
+}
+
+fn plain_words(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for c in text.chars() {
+        let lower = if c >= 'A' && c <= 'Z' { ((c as u32 + 32) as u8) as char } else { c }
+        if (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') {
+            out.push(lower)
+        } else if c == '-' || c == ' ' || (c >= '\t' && c <= '\r') {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(' ') }
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn reads_as_greeting(prompt: str) -> bool
+    needs Alloc
+{
+    let text = trimmed(prompt)
+    if text.is_empty() || text.len > 80 { return false }
+    for b in text.bytes() { if b"/\\`{}[]()$=<>@#|;\n".contains(b) { return false } }
+    let words = plain_words(text)
+    if words.is_empty() { return false }
+    for greeting in GREETINGS { if words == greeting { return true } }
+    if words.len > 48 { return false }
+    if !(words.starts_with("hi ") || words.starts_with("hey ") || words.starts_with("hello ")) { return false }
+    for word in words.split(' ') { if TASK_WORDS.contains(" {word} ") { return false } }
+    true
+}
+
+pub fn is_greeting(prompt: str, has_tools_in_history: bool, has_attachments: bool, resumed: bool) -> bool
+    needs Alloc, Env
+{
+    if has_tools_in_history || has_attachments || resumed { return false }
+    switched_on("VOUY_TRIVIAL_FAST_PATH") && reads_as_greeting(prompt)
+}
+
+@derive(Clone, Debug, Eq)
+pub enum ClientPromptTrouble {
+    BadParams
+    NotBlocks
+    NoBlocks
+    Blank
+    NotText
+    TooLarge
+    BadText
+    Twice
+    ModeAlone
+    BadMode
+}
+
+impl Display for ClientPromptTrouble {
+    fn fmt(self, mut out: Fmt) {
+        out.write(
+            match self {
+                BadParams => "Invalid params"
+                NotBlocks => "systemPrompt must be an array of content blocks"
+                NoBlocks => "systemPrompt must contain at least one content block"
+                Blank => "systemPrompt text cannot be empty"
+                NotText => "systemPrompt supports text content blocks only"
+                TooLarge => "systemPrompt exceeds the 64 KiB limit"
+                BadText => "systemPrompt text must be valid UTF-8 without NUL bytes"
+                Twice => "Send systemPrompt or _meta.vouy.systemPrompt, not both"
+                ModeAlone => "systemPromptMode requires systemPrompt"
+                BadMode => "systemPromptMode supports only \"append\""
+            },
+        )
+    }
+}
+
+fn extension_of(params: Node) -> Option<view Node> {
+    let meta = params.get("_meta") else { return None }
+    let vouy = meta.get("vouy") else { return None }
+    vouy.get("systemPrompt")
+}
+
+pub fn client_prompt(params: str) -> Option<String>
+    needs Alloc
+    fails ClientPromptTrouble
+{
+    let tree = try read_tree(params) else { fail BadParams }
+    if !tree.is_group() { fail BadParams }
+    let plain = tree.get("systemPrompt")
+    let extension = extension_of(tree)
+    if plain.is_some() && extension.is_some() { fail Twice }
+    let blocks = if plain.is_some() { plain } else { extension }
+    if tree.get("systemPromptMode") is Some(mode) {
+        if blocks.is_none() { fail ModeAlone }
+        if mode.text() != Some("append") { fail BadMode }
+    }
+    let list = blocks else { return None }
+    let List(items) = list else { fail NotBlocks }
+    if items.is_empty() { fail NoBlocks }
+    var out: String = ""
+    for (i, block) in items.iter().enumerate() {
+        let kind = block.get("type") else { fail NotText }
+        let value = block.get("text") else { fail NotText }
+        if kind.text() != Some("text") { fail NotText }
+        let text = value.text() else { fail NotText }
+        if i > 0 { out.push_str("\n\n") }
+        if text.len > LONGEST_CLIENT_PROMPT -| out.len { fail TooLarge }
+        out.push_str(text)
+    }
+    if trimmed(out).is_empty() { fail Blank }
+    if out.contains('\0') { fail BadText }
+    Some(move out)
+}
+
+test "the app gets its own wording" {
+    let text = system_prompt(false)
+    expect text.contains(APP_WHO)
+    expect text.contains(APP_MARKDOWN)
+    expect !text.contains("renders in the terminal")
+    expect !text.contains("never inside tables")
+    expect text.ends_with(APP_TOOLS)
+    expect text.len == TERMINAL_PROMPT.len + APP_TOOLS.len + APP_WHO.len + APP_MARKDOWN.len + APP_BOLD.len - TERMINAL_WHO.len - TERMINAL_MARKDOWN.len - TERMINAL_BOLD.len
+}
+
+test "standing messages keep their order and skip what is empty" {
+    let all = stable_messages(Standing { toolbox: "T", host: "H", client: "C", project: "P" })
+    expect all.len == 4
+    expect all[1] == "T"
+    expect all[2] == "H\n\n<client_instructions>\nC\n</client_instructions>"
+    expect all[3] == "P"
+    expect stable_messages(Standing {}).len == 1
+}
+
+test "greetings take the short way and work does not" {
+    for text in ["hi", "Hi!", "hello", "Hello there!", "hey vouy", "How are you?", "thanks!", "thank you", "ok", "hi how is it going", "good morning", "what's up"] {
+        expect reads_as_greeting(text)
+    }
+    for text in ["", " ", "hi, fix the bug in src/main.zig", "read package.json", "run cargo test", "hi can you help", "hey code", "ok do it", "hi (you)", "hi\nthere", "!!!", "hi there my friend this is a very long greeting text ok"] {
+        expect !reads_as_greeting(text)
+    }
+}
+
+test "the short way can be switched off" {
+    use std.os.FakeEnv
+    {
+        provide Env = FakeEnv { entries: [("VOUY_TRIVIAL_FAST_PATH", "Off")] }
+        expect !is_greeting("hi", false, false, false)
+    }
+    provide Env = FakeEnv { entries: [("VOUY_TRIVIAL_FAST_PATH", "1")] }
+    expect is_greeting("hi", false, false, false)
+    expect !is_greeting("hi", true, false, false)
+    expect !is_greeting("hi", false, true, false)
+    expect !is_greeting("hi", false, false, true)
+}
+
+test "a changed runtime context is told once and back again" {
+    var state = RuntimeState {}
+    let one: Vec<String> = ["a", "b"]
+    let two: Vec<String> = ["a", "c"]
+    expect state.refresh(one).is_none()
+    expect state.refresh(one).is_none()
+    let note = state.refresh(two)?
+    expect note == "<vouy-context-update>\n{UPDATE_PREFACE}\na\n\nc\n</vouy-context-update>"
+    expect is_update(note)
+    expect state.refresh(two).is_none()
+    expect state.refresh(one).is_some()
+    expect state.frozen? == one
+}
+
+test "the client prompt is checked" {
+    expect client_prompt("\{\}")?.is_none()
+    expect client_prompt(r#"{"systemPrompt":[{"type":"text","text":"a"},{"type":"text","text":"b"}],"systemPromptMode":"append"}"#)? == Some("a\n\nb".to_string())
+    expect client_prompt(r#"{"_meta":{"vouy":{"systemPrompt":[{"type":"text","text":"x"}]}}}"#)? == Some("x".to_string())
+    expect try client_prompt(r#"{"systemPrompt":"a"}"#) is Err(NotBlocks)
+    expect try client_prompt(r#"{"systemPrompt":[]}"#) is Err(NoBlocks)
+    expect try client_prompt(r#"{"systemPrompt":[{"type":"text","text":" "}]}"#) is Err(Blank)
+    expect try client_prompt(r#"{"systemPrompt":[{"type":"image"}]}"#) is Err(NotText)
+    expect try client_prompt(r#"{"systemPromptMode":"append"}"#) is Err(ModeAlone)
+    expect try client_prompt(r#"{"systemPrompt":[{"type":"text","text":"a"}],"systemPromptMode":"replace"}"#) is Err(BadMode)
+    expect "{ClientPromptTrouble.TooLarge}" == "systemPrompt exceeds the 64 KiB limit"
+}
+
+test "extra folders are listed before the mode" {
+    let made = runtime_messages(TurnFacts { workspace: "/no-such-folder", model: "m", permission: Full, extra_folders: ["/a<b"], interactive: false })
+    expect made.len == 3
+    expect made[0].ends_with("without recommending one.")
+    expect made[1].ends_with("instructions.\n- /a&lt;b\n")
+    expect made[2] == FULL_NOTE
+}

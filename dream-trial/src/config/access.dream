@@ -1,0 +1,341 @@
+use config.connections.{Auth, Connection, HeaderSlot, Timeouts, header_problem}
+use config.keep.{Shelf, new_shelf}
+use config.tree.{Node, empty_group, read_tree, text_node, write_tree}
+use process.launch.{Launch, launch}
+use std.os.FakeEnv
+use std.task.Cancelled
+use std.time.{Time, millis}
+
+const MOST_TOKEN: usize = 16384
+const MOST_OUTPUT: usize = 16384
+const MOST_HELPER_HEADERS: usize = 16
+const MOST_HELPER_VALUE: usize = 4096
+const HELPER_MS: i64 = 30000
+const EARLY_S: i64 = 60
+const FARTHEST_S: i64 = 1099511627776
+const LISTED: usize = 3
+const RESERVED: [str] = ["authorization", "content-type", "content-length", "host", "accept", "accept-encoding", "user-agent", "connection", "transfer-encoding"]
+const NO_KEY: str = "Configured provider authentication is unavailable"
+
+pub struct Access {
+    pub authorization: Option<String> = None
+    pub headers: Vec<(String, String)> = []
+    pub token: String = ""
+    pub from_helper: bool = false
+}
+
+@derive(Debug)
+pub enum AccessError {
+    NoKey { variable: String }
+    BadHeaders { text: String }
+    HelperFailed { text: String }
+    Cancelled
+}
+
+impl From<Cancelled> for AccessError {
+    fn from(move e: Cancelled) -> AccessError { AccessError.Cancelled }
+}
+
+impl Display for AccessError {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            NoKey { .. } => out.write(NO_KEY)
+            BadHeaders { text } => out.write(text)
+            HelperFailed { text } => out.write(text)
+            Cancelled => out.write("the helper was cancelled")
+        }
+    }
+}
+
+struct Ticket {
+    token: String
+    expires_at: Option<i64>
+    headers: Vec<(String, String)>
+}
+
+fn is_token(text: str) -> bool {
+    if text.is_empty() || text.len > MOST_TOKEN { return false }
+    for b in text.bytes() { if b < 0x21 || b > 0x7e { return false } }
+    true
+}
+
+fn is_helper_header(name: str) -> bool {
+    if name.is_empty() || name.len > 64 { return false }
+    for b in name.bytes() { if !b.is_alnum() && b != b'-' { return false } }
+    for taken in RESERVED { if name.eq_ignore_case(taken) { return false } }
+    true
+}
+
+fn is_helper_value(text: str) -> bool {
+    if text.len > MOST_HELPER_VALUE { return false }
+    for b in text.bytes() { if b < 0x20 || b > 0x7e { return false } }
+    true
+}
+
+fn read_ticket(text: str) -> Ticket
+    needs Alloc
+    fails str
+{
+    let root = read_tree(text) else { fail "NotJson" }
+    if !root.is_group() { fail "NotAnObject" }
+    let named = root.get("token") else { fail "MissingToken" }
+    let token = named.text() else { fail "MissingToken" }
+    if !is_token(token) { fail "BadToken" }
+    var expires_at: Option<i64> = None
+    if root.get("expires_at") is Some(node) {
+        let at = node.whole() else { fail "BadExpiry" }
+        if at <= 0 || at >= FARTHEST_S { fail "BadExpiry" }
+        expires_at = Some(at)
+    }
+    var headers: Vec<(String, String)> = []
+    if root.get("headers") is Some(node) {
+        if !node.is_group() || node.entries().len > MOST_HELPER_HEADERS { fail "BadHeaders" }
+        for entry in node.entries() {
+            let value = entry.value.text() else { fail "BadHeaders" }
+            if !is_helper_header(entry.key) || !is_helper_value(value) { fail "BadHeaders" }
+            for (earlier, _) in headers.iter() { if earlier.eq_ignore_case(entry.key) { fail "BadHeaders" } }
+            headers.push((entry.key.clone(), value.to_string()))
+        }
+    }
+    Ticket { token: token.to_string(), expires_at, move headers }
+}
+
+fn shorten(text: str, most: usize) -> str {
+    if text.len <= most { return text }
+    var end = most
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+fn plain(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for c in text.chars() { if (c as u32) < 32 || c as u32 == 127 { out.push_str("\\x{c as u32:02x}") } else { out.push(c) } }
+    out
+}
+
+enum HelperTrouble {
+    Said(String)
+    Stopped
+}
+
+fn said(text: str) -> HelperTrouble
+    needs Alloc
+{
+    Said(text.to_string())
+}
+
+fn ask_helper(arguments: [String], folder: str, limit_ms: i64) -> String
+    needs Alloc, Io, Proc, Fs
+    fails HelperTrouble
+{
+    var words: Vec<str> = []
+    for word in arguments { words.push(word) }
+    let ended = match try launch(Launch { command: words, folder, limit: millis(limit_ms), most_bytes: MOST_OUTPUT }) {
+        Ok(done) => move done
+        Err(NotStarted(e)) => {
+            let reason = match e {
+                NotFound => "FileNotFound"
+                PermissionDenied => "AccessDenied"
+                _ => "Unexpected"
+            }
+            fail said("the helper could not be run: {reason}")
+        }
+        Err(Cancelled) => fail Stopped
+    }
+    if ended.timed_out { fail said("the helper did not finish within {limit_ms} ms") }
+    if ended.was_cut { fail said("the helper printed more output than vouy reads") }
+    match ended.ending {
+        Code(0) => str.from_utf8_lossy(ended.out).to_string()
+        Code(status) => {
+            let words = str.from_utf8_lossy(ended.err)
+            let first = words.split_once('\n') else { (words, "") }
+            let line = first.0.trim()
+            if line.is_empty() { fail said("the helper exited with status {status}") }
+            fail said("the helper exited with status {status}: {plain(line)}")
+        }
+        Signal(signal) => fail said("the helper was stopped by signal {signal}")
+    }
+}
+
+fn still_good(shelf: Shelf, name: str, now: i64) -> Option<Ticket>
+    needs Alloc, Io
+{
+    let (text, _) = shelf.get(name)?
+    let ticket = read_ticket(text) else { return None }
+    if ticket.expires_at is Some(at) && at - EARLY_S <= now { return None }
+    Some(move ticket)
+}
+
+fn helper_ticket(connection: Connection, arguments: [String], shelf: Shelf, folder: str, limit_ms: i64) -> Ticket
+    needs Alloc, Io, Proc, Fs, Clock
+    fails AccessError
+{
+    let name: String = "token {connection.binding()}"
+    if still_good(shelf, name, Clock.time().seconds) is Some(ticket) { return ticket }
+    shelf.wait_turn()?
+    defer shelf.end_turn()
+    if still_good(shelf, name, Clock.time().seconds) is Some(ticket) { return ticket }
+    let program = shorten(arguments[0], 128)
+    let result = match try ask_helper(arguments, folder, limit_ms) {
+        Ok(text) => match try read_ticket(text) {
+            Ok(ticket) => {
+                shelf.put(name, text)
+                return ticket
+            }
+            Err(problem) => "the helper did not print a valid token: {problem}"
+        }
+        Err(Stopped) => fail AccessError.Cancelled
+        Err(Said(text)) => text.clone()
+    }
+    fail HelperFailed { text: "the sign-in command of connection {connection.id} ({plain(program)}) failed: {shorten(result, 300)}; run it yourself to sign in, or fix providers.{connection.id}.auth.command in ~/.vouy/settings.json" }
+}
+
+pub fn refuse_token(connection: Connection, access: Access, shelf: Shelf)
+    needs Alloc, Io
+{
+    if !access.from_helper { return }
+    let name: String = "token {connection.binding()}"
+    if shelf.get(name) is Some(kept) && try read_ticket(kept.0) is Ok(ticket) { if ticket.token == access.token { shelf.drop(name) } }
+}
+
+pub fn header_message(connections: [Connection]) -> Option<String>
+    needs Alloc, Env
+{
+    var only: String = ""
+    var listed: String = ""
+    var count = 0usize
+    for connection in connections {
+        for slot in connection.headers.iter() {
+            let value = Env.get(slot.variable)
+            let problem = header_problem(value) else { continue }
+            count += 1
+            if count == 1 {
+                let fix = if problem.contains("not set") || problem.contains("empty") { "set it, or remove the header from ~/.vouy/settings.json" } else if problem.contains("longer") { "shorten it" } else { "fix the variable" }
+                only = "the header {slot.name} of connection {connection.id} reads {slot.variable}, {problem}; {fix}"
+            }
+            if count > LISTED { continue }
+            if count > 1 { listed.push_str("; ") }
+            listed.push_str("{slot.name} of connection {connection.id} reads {slot.variable}, {problem}")
+        }
+    }
+    if count == 0 { return None }
+    if count == 1 { return Some(move only) }
+    let more: String = if count > LISTED { " ({count - LISTED} more)" } else { "" }
+    Some("{count} headers can't be sent: {listed}{more}. Set or fix each variable, or remove its header from ~/.vouy/settings.json or its mod")
+}
+
+pub fn has_key(connection: Connection) -> bool
+    needs Alloc, Env
+{
+    match connection.auth {
+        Bearer { variable } => if Env.get(variable) is Some(value) { !value.trim().is_empty() } else { false }
+        _ => true
+    }
+}
+
+pub fn open_access(connection: Connection, shelf: Shelf, home_folder: str, limit_ms: i64 = HELPER_MS) -> Access
+    needs Alloc, Io, Proc, Fs, Clock, Env
+    fails AccessError
+{
+    var access = Access {}
+    var extra: Vec<(String, String)> = []
+    match connection.auth {
+        Open => {}
+        Bearer { variable } => {
+            let token = Env.get(variable) else { fail NoKey { variable: variable.clone() } }
+            if !is_token(token) { fail NoKey { variable: variable.clone() } }
+            access.token = token.to_string()
+        }
+        Command { arguments } => {
+            let ticket = helper_ticket(connection, arguments, shelf, home_folder, limit_ms)?
+            access.token = ticket.token.clone()
+            access.from_helper = true
+            extra = ticket.headers.clone()
+        }
+    }
+    if !access.token.is_empty() { access.authorization = Some("Bearer {access.token}") }
+    if header_message([connection.clone()]) is Some(text) { fail BadHeaders { move text } }
+    var version = false
+    for slot in connection.headers.iter() {
+        if Env.get(slot.variable) is Some(value) { access.headers.push((slot.name.clone(), value.to_string())) }
+    }
+    for (name, value) in extra.iter() {
+        var taken = false
+        for slot in connection.headers.iter() { if slot.name.eq_ignore_case(name) { taken = true } }
+        if !taken { access.headers.push((name.clone(), value.clone())) }
+    }
+    for (name, _) in access.headers.iter() { if name.eq_ignore_case("anthropic-version") { version = true } }
+    if connection.protocol is Messages && !version { access.headers.push(("anthropic-version", "2023-06-01")) }
+    access
+}
+
+fn sample(move auth: Auth) -> Connection
+    needs Alloc
+{
+    Connection { id: "mine", protocol: Messages, base_url: "http://127.0.0.1:9/v1", move auth, headers: [HeaderSlot { name: "X-Team", variable: "TEAM" }] }
+}
+
+fn script(text: str) -> Auth
+    needs Alloc
+{
+    Command { arguments: ["/bin/sh", "-c", text.to_string()] }
+}
+
+test "a key and headers come from the environment" {
+    let shelf = new_shelf()
+    provide Env = FakeEnv { entries: [("KEY", "k1"), ("TEAM", "blue"), ("GAP", "a b")] }
+    let access = open_access(sample(Bearer { variable: "KEY" }), shelf, "/")?
+    expect access.authorization == Some("Bearer k1")
+    expect access.headers == [("X-Team", "blue"), ("anthropic-version", "2023-06-01")]
+    expect (try open_access(sample(Bearer { variable: "GONE" }), shelf, "/")) is Err(NoKey { .. })
+    expect (try open_access(sample(Bearer { variable: "GAP" }), shelf, "/")) is Err(NoKey { .. })
+}
+
+test "a missing header variable is named" {
+    let shelf = new_shelf()
+    provide Env = FakeEnv { entries: [] }
+    let failed = try open_access(sample(Open), shelf, "/")
+    expect failed is Err(_)
+    if failed is Err(e) { expect "{e}" == "the header X-Team of connection mine reads TEAM, which is not set; set it, or remove the header from ~/.vouy/settings.json" }
+    expect header_message([sample(Open), sample(Open), sample(Open), sample(Open)]).unwrap().starts_with("4 headers can't be sent: X-Team of connection mine reads TEAM, which is not set; ")
+}
+
+test "a helper's token is kept until it is refused" {
+    let shelf = new_shelf()
+    provide Env = FakeEnv { entries: [("TEAM", "blue")] }
+    Fs.with_temporary_dir(|folder| {
+        let auth = script("echo x >> runs; echo '\{\"token\":\"t1\",\"headers\":\{\"X-Team\":\"no\",\"X-Two\":\"yes\"\}\}'")
+        let connection = sample(move auth)
+        let first = open_access(connection, shelf, folder) else { panic("no access") }
+        expect first.authorization == Some("Bearer t1")
+        expect first.headers == [("X-Team", "blue"), ("X-Two", "yes"), ("anthropic-version", "2023-06-01")]
+        let again = open_access(connection, shelf, folder) else { panic("no access") }
+        expect Fs.read_text("{folder}/runs")? == "x\n"
+        refuse_token(connection, again, shelf)
+        let _ = try open_access(connection, shelf, folder)
+        expect Fs.read_text("{folder}/runs")? == "x\nx\n"
+    })?
+}
+
+fn helper_failure(text: str, limit_ms: i64 = 5000) -> String
+    needs Alloc, Io, Proc, Fs, Clock, Env
+{
+    match try open_access(sample(script(text)), new_shelf(), "/", limit_ms) {
+        Ok(_) => "accepted"
+        Err(e) => "{e}"
+    }
+}
+
+test "a failing helper is explained" {
+    provide Env = FakeEnv { entries: [("TEAM", "blue")] }
+    let end = "; run it yourself to sign in, or fix providers.mine.auth.command in ~/.vouy/settings.json"
+    let start = "the sign-in command of connection mine (/bin/sh) failed: "
+    expect helper_failure("echo 'log in first' >&2; exit 3") == "{start}the helper exited with status 3: log in first{end}"
+    expect helper_failure("exit 4") == "{start}the helper exited with status 4{end}"
+    expect helper_failure("echo hello") == "{start}the helper did not print a valid token: NotJson{end}"
+    expect helper_failure("echo '\{\}'") == "{start}the helper did not print a valid token: MissingToken{end}"
+    expect helper_failure("sleep 5", 200) == "{start}the helper did not finish within 200 ms{end}"
+    expect helper_failure("kill -9 $$") == "{start}the helper was stopped by signal 9{end}"
+}

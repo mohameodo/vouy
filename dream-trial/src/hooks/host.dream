@@ -1,0 +1,415 @@
+use hooks.answer.{Answer, Decision, Failure, HandlerResult, HookResult, NoticeKind, Outcome}
+use hooks.config.Hook
+use hooks.event.{Event, EventName, Field, Scope, Surface}
+use hooks.limits.{STDERR_BYTES, STDOUT_BYTES, cut_chars}
+use hooks.loader.{HookHome, Snapshot, load_hooks, shown_name, state_now}
+use hooks.merge.merge
+use hooks.process.{Ended, Program, run_program}
+use hooks.protocol.{build_input, first_line, read_output}
+use hooks.shown.safe
+use std.json.Writer
+use std.os.{FileKind, IoError}
+use std.path.join
+use std.time.millis
+
+const ALIAS_BYTES: usize = 64
+const HASH_END: usize = 17
+const MCP_PREFIX: str = "mcp_"
+const LOG_BYTES: u64 = 1048576
+const LOG_REASON_CHARS: usize = 200
+pub const EXIT_BUDGET_MS: i64 = 1500
+
+@derive(Clone, Debug, Eq)
+enum Older { Nothing, Listed, Definite }
+
+fn matches_value(hook: Hook, event: EventName, value: Option<String>) -> bool
+    needs Alloc
+{
+    if hook.event != event { return false }
+    let text = if value is Some(v) { v.as_str() } else { "" }
+    match event.capabilities().matched {
+        Never => true
+        ToolName => hook.matcher.matches_tool(text)
+        _ => hook.matcher.matches(text)
+    }
+}
+
+fn is_hashed_alias(name: str) -> bool {
+    if name.len < MCP_PREFIX.len + HASH_END { return false }
+    let tail = name.bytes()[name.len - HASH_END..]
+    tail[0] == b'_' && tail[1..].iter().all(|b| b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f')
+}
+
+fn numbered_start(name: str) -> Option<usize> {
+    if is_hashed_alias(name) { return None }
+    let bytes = name.bytes()
+    var start = name.len
+    while start > 0 && bytes[start - 1] >= b'0' && bytes[start - 1] <= b'9' { start -= 1 }
+    if start == name.len || start == 0 || bytes[start - 1] != b'_' { return None }
+    let kept = start - 1
+    if kept <= MCP_PREFIX.len || bytes[start] == b'0' || name[start..] == "1" { return None }
+    Some(kept)
+}
+
+pub fn is_older_alias(name: str, permission: str) -> bool {
+    if name.len > ALIAS_BYTES || !name.starts_with(MCP_PREFIX) { return false }
+    let asked = permission.bytes()
+    if asked.len > ALIAS_BYTES && name.bytes() == asked[..ALIAS_BYTES] { return true }
+    let kept = numbered_start(name) else { return false }
+    let room = ALIAS_BYTES - (name.len - kept)
+    name.bytes()[..kept] == asked[..asked.len.min(room)]
+}
+
+fn older_match(hook: Hook, event: Event) -> Older
+    needs Alloc
+{
+    if !event.is_mcp || hook.event != event.name { return Nothing }
+    let permission = event.other_match_value.clone() else { event.match_value.clone() else { return Nothing } }
+    var found: Older = Nothing
+    for name in hook.matcher.spelled_names() {
+        if !is_older_alias(name, permission) { continue }
+        if !event.aliases_of_others.iter().any(|a| a == name) { return Definite }
+        found = Listed
+    }
+    found
+}
+
+fn runs_for_older(older: Older, event: EventName) -> bool {
+    match older {
+        Nothing => false
+        Definite => true
+        Listed => event.capabilities().deny || event.capabilities().ask
+    }
+}
+
+fn restrictive_only(result: HookResult) -> HookResult
+    needs Alloc
+{
+    match result {
+        Answered(given) => Answered(Answer {
+            decision: if given.decision == Deny || given.decision == Ask { given.decision } else { Proceed },
+            reason: given.reason.clone(),
+            stop_reason: given.stop_reason.clone()
+        })
+        _ => result.clone()
+    }
+}
+
+fn without_allow(move result: HookResult) -> HookResult
+    needs Alloc
+{
+    match result {
+        Answered(given) => {
+            var kept = given.clone()
+            if kept.decision == Allow { kept.decision = Proceed }
+            Answered(move kept)
+        }
+        _ => result.clone()
+    }
+}
+
+fn is_session_id(text: str) -> bool {
+    !text.is_empty() && text.len <= 128 && text.bytes().iter().all(|b| {
+        b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_'
+    })
+}
+
+fn put(mut all: Vec<(String, String)>, name: str, value: Option<str>)
+    needs Alloc
+{
+    all.retain(|p| p.0 != name)
+    if value is Some(text) && !text.is_empty() { all.push((name.to_string(), text.to_string())) }
+}
+
+fn environment_of(event: Event) -> Vec<(String, String)>
+    needs Alloc, Env, Fs
+{
+    var all: Vec<(String, String)> = []
+    var outer: Option<String> = None
+    for (name, value) in Env.all() {
+        if name == "VOUY_SESSION_ID" && is_session_id(value) { outer = Some(value.to_string()) }
+        all.push((name.to_string(), value.to_string()))
+    }
+    let scope = event.scope
+    let session = if scope.chat_session_id is Some(id) { Some(id.as_str()) } else if scope.session_id is Some(id) { Some(id.as_str()) } else { None }
+    put(mut all, "AI_AGENT", Some("vouy"))
+    put(mut all, "VOUY_SESSION_ID", session)
+    put(mut all, "VOUY_AGENT", if scope.agent is Some(agent) { Some(agent.as_str()) } else { None })
+    put(mut all, "VOUY_PARENT_SESSION_ID", if outer is Some(id) { Some(id.as_str()) } else { None })
+    let itself = Fs.read_link("/proc/self/exe") catch { _ => "".to_string() }
+    put(mut all, "VOUY_BIN", Some(itself))
+    put(mut all, "VOUY_MCP_CALL_SOCKET", None)
+    put(mut all, "VOUY_MCP_CALL_TOKEN", None)
+    put(mut all, "VOUY_PROJECT_DIR", Some(scope.project))
+    put(mut all, "VOUY_HOOK_EVENT", Some(event.name.file_name()))
+    put(mut all, "CLAUDE_PROJECT_DIR", Some(scope.project))
+    all
+}
+
+fn words_of(hook: Hook) -> Vec<String>
+    needs Alloc
+{
+    match hook.command {
+        Shell(text) => ["/bin/sh".to_string(), "-c".to_string(), text.clone()]
+        Program(items) => items.clone()
+    }
+}
+
+fn result_of(ended: Ended, hook: Hook, event: Event) -> HookResult
+    needs Alloc
+{
+    match ended {
+        Exited { code, out, err } => read_output(event.name, hook.on_failure, event.updated_input_depth, code, str.from_utf8_lossy(out), str.from_utf8_lossy(err))
+        Signaled { signal, err } => Failed(Signaled { signal, detail: first_line(str.from_utf8_lossy(err)).to_string() })
+        NotStarted(text) => Failed(SpawnFailed(text.clone()))
+        TimedOut => Failed(TimedOut)
+        TooMuchOutput => Failed(OutputTooLarge)
+    }
+}
+
+fn listens(all: Snapshot, home: HookHome, event: Event) -> bool
+    needs Alloc
+{
+    all.hooks.iter().any(|l| all.may_run(l, home.trust_required) && fits(all.hook(l), event))
+}
+
+fn fits(hook: Hook, event: Event) -> bool
+    needs Alloc
+{
+    matches_value(hook, event.name, event.match_value) || event.other_match_value is Some(_) && matches_value(hook, event.name, event.other_match_value) ||
+        runs_for_older(older_match(hook, event), event.name)
+}
+
+pub fn wants(home: HookHome, event: Event) -> bool
+    needs Alloc, Fs
+{
+    home.enabled && listens(load_hooks(home), home, event)
+}
+
+pub fn count_waiting(home: HookHome, event: EventName, value: Option<String>) -> usize
+    needs Alloc, Fs
+{
+    let all = load_hooks(home)
+    if all.trust_refused { return 0 }
+    all.hooks.iter().filter(|l| !l.disabled && all.state(l) == WaitsForTrust && matches_value(all.hook(l), event, value)).count()
+}
+
+pub fn dispatch(home: HookHome, event: Event, within_ms: Option<i64> = None) -> Option<Outcome>
+    needs Alloc, Fs, Io, Proc, Env, Clock
+    fails Cancelled
+{
+    if !home.enabled { return None }
+    let all = load_hooks(home)
+    if !listens(all, home, event) { return None }
+    let begun = Io.now()
+    var results: Vec<HandlerResult> = []
+    var input: Option<String> = None
+    for l in all.hooks {
+        if !all.may_run(l, home.trust_required) { continue }
+        let hook = all.hook(l)
+        let on_name = matches_value(hook, event.name, event.match_value)
+        let has_other = event.other_match_value is Some(_)
+        let on_other = has_other && matches_value(hook, event.name, event.other_match_value)
+        let older = older_match(hook, event)
+        if !on_name && !on_other && !runs_for_older(older, event.name) { continue }
+        if home.trust_required {
+            match state_now(all.sources[l.source], home) {
+                Runs => {}
+                WaitsForTrust => continue
+                Changed => {
+                    results.push(HandlerResult { hook_id: hook.id.clone(), result: Changed })
+                    continue
+                }
+            }
+        }
+        if input is None { input = Some(build_input(event)) }
+        var timeout_ms = hook.timeout_ms as i64
+        if within_ms is Some(budget) { timeout_ms = timeout_ms.min(budget - (Io.now() - begun).as_millis()) }
+        let ended = if timeout_ms <= 0 {
+            Ended.TimedOut
+        } else {
+            run_program(Program {
+                words: words_of(hook),
+                input: input.clone() else { "" },
+                folder: event.scope.folder.clone(),
+                environment: environment_of(event),
+                timeout_ms: timeout_ms as u32,
+                out_limit: STDOUT_BYTES,
+                err_limit: STDERR_BYTES
+            })?
+        }
+        let given = result_of(ended, hook, event)
+        let older_only = !on_name && !on_other
+        let on_permission = if has_other { on_other } else { on_name }
+        let allows = !older_only && (!event.is_mcp || on_name && (hook.matcher.is_exact() || on_permission))
+        let result = if older_only && older == Listed { restrictive_only(given) } else if allows { given } else { without_allow(move given) }
+        results.push(HandlerResult { hook_id: hook.id.clone(), on_failure: hook.on_failure, move result })
+    }
+    let outcome = merge(event.name, results)
+    if outcome.ran > 0 || outcome.changed > 0 { log_run(home, event, outcome) }
+    Some(move outcome)
+}
+
+pub fn log_path(root: str) -> String
+    needs Alloc
+{
+    join(root, "logs/hooks.jsonl")
+}
+
+fn text_or_null(mut out: Writer, key: str, text: Option<str>)
+    needs Alloc
+{
+    out.key(key)
+    if text is Some(value) { out.string(value) } else { out.raw("null") }
+}
+
+fn log_line(event: Event, outcome: Outcome) -> String
+    needs Alloc, Clock
+{
+    let now = Clock.time()
+    var out = Writer.new()
+    out.begin_object()
+    out.key("time_ms")
+    out.raw("{now.seconds * 1000 + now.nanos as i64 / 1_000_000}")
+    out.key("event")
+    out.string(event.name.file_name())
+    text_or_null(mut out, "match", if event.match_value is Some(v) { Some(v.as_str()) } else { None })
+    out.key("surface")
+    out.string(event.scope.surface.name())
+    text_or_null(mut out, "session_id", if event.scope.session_id is Some(v) { Some(v.as_str()) } else { None })
+    out.key("ran")
+    out.raw("{outcome.ran}")
+    out.key("decision")
+    out.string(if outcome.cancelled { "cancelled" } else { outcome.decision_name() })
+    text_or_null(mut out, "decided_by", if outcome.decided_by is Some(v) && !outcome.cancelled { Some(v.as_str()) } else { None })
+    text_or_null(mut out, "reason", if outcome.reason is Some(v) && !outcome.cancelled { Some(cut_chars(v, LOG_REASON_CHARS).0) } else { None })
+    out.key("changed")
+    out.begin_list()
+    for n in outcome.notices {
+        if n.kind != Changed { continue }
+        out.item()
+        out.string(n.hook_id)
+    }
+    out.end_list()
+    out.key("notices")
+    out.raw("{outcome.notices.len}")
+    out.end_object()
+    "{out.finish()}\n"
+}
+
+fn append_line(root: str, line: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.create_dirs(join(root, "logs"))?
+    let path = log_path(root)
+    let lock = Fs.open_with("{path}.lock", Append, 0o600)?
+    defer Fs.close(move lock)
+    if !Fs.try_lock(lock)? { return }
+    if (try Fs.info(path)) is Ok(info) {
+        if info.kind != FileKind.Regular { return }
+        if info.size > LOG_BYTES { Fs.rename(path, "{path}.1")? }
+    }
+    let file = Fs.open_with(path, Append, 0o600)?
+    defer Fs.close(move file)
+    Fs.write_all(file, line.bytes())?
+}
+
+fn log_run(home: HookHome, event: Event, outcome: Outcome)
+    needs Alloc, Fs, Clock
+{
+    let _ = try append_line(home.root, log_line(event, outcome))
+}
+
+pub struct Held {
+    pub waiting: Option<String> = None
+    pub changed: Option<String> = None
+}
+
+pub fn held_notices(home: HookHome, surface: Surface) -> Held
+    needs Alloc, Fs
+{
+    if !home.enabled || !home.trust_required || surface == Subagent { return Held {} }
+    let all = load_hooks(home)
+    if all.trust_refused { return Held {} }
+    var waiting: Vec<String> = []
+    var changed: Vec<String> = []
+    for (i, source) in all.sources.iter().enumerate() {
+        if !all.hooks.iter().any(|l| l.source == i && !l.disabled) { continue }
+        let name = safe(shown_name(source.path, home.workspace, home.root, home.home))
+        match source.state {
+            Runs => {}
+            WaitsForTrust => if !waiting.contains(name) { waiting.push(move name) }
+            Changed => if !changed.contains(name) { changed.push(move name) }
+        }
+    }
+    let run = ": run vouy hook trust in {safe(home.workspace)}."
+    var held = Held {}
+    if !waiting.is_empty() {
+        let count = all.count_in(WaitsForTrust)
+        let ending = if surface == Interactive { ". Run /trust.".to_string() } else { run.clone().to_string() }
+        held.waiting = Some(if count == 1 {
+            "This folder has 1 hook ({waiting.join(", ")}). It doesn't run until you trust this folder{ending}"
+        } else {
+            "This folder has {count} hooks ({waiting.join(", ")}). They don't run until you trust this folder{ending}"
+        })
+    }
+    if !changed.is_empty() {
+        let ending = if surface == Interactive { ". Run /trust to review them.".to_string() } else { run.to_string() }
+        held.changed = Some("Hooks in {changed.join(", ")} changed since you trusted this folder{ending}")
+    }
+    held
+}
+
+fn event_for(name: EventName, value: Option<str>, folder: str) -> Event
+    needs Alloc
+{
+    Event {
+        name,
+        scope: Scope { surface: Acp, session_id: Some("s-1"), folder: folder.to_string(), project: folder.to_string(), permission_mode: "auto" },
+        match_value: if value is Some(v) { Some(v.to_string()) } else { None },
+        fields: [Field { key: "tool_name", value: Text((value else { "" }).to_string()) }]
+    }
+}
+
+fn home_with(root: str, hooks: str) -> HookHome
+    needs Alloc, Fs
+    fails IoError
+{
+    Fs.create_dirs("{root}/home/.vouy")?
+    Fs.create_dirs("{root}/w/.vouy")?
+    Fs.write_text("{root}/w/.vouy/hooks.json", "\{\"hooks\":\{{hooks}\}\}")?
+    HookHome { home: "{root}/home", root: "{root}/home/.vouy", workspace: "{root}/w", trust_required: false }
+}
+
+test "a hook reads the event and denies a call" {
+    Fs.with_temporary_dir(|root| {
+        let home = home_with(root, r#""PreToolUse":[{"matcher":"shell","hooks":[{"type":"command","id":"g","command":"cat > seen; echo \"$VOUY_HOOK_EVENT $AI_AGENT\" >> seen; echo no >&2; exit 2"}]}]"#)?
+        let event = event_for(PreToolUse, Some("shell"), home.workspace)
+        let got = (try dispatch(home, event)) else { None }
+        let outcome = got else { Outcome {} }
+        expect outcome.decision == Deny && outcome.reason == Some("no".to_string())
+        let seen = Fs.read_text("{root}/w/seen")?
+        expect seen.contains("\"hook_event_name\":\"PreToolUse\"") && seen.trim().ends_with("PreToolUse vouy")
+        expect Fs.read_text("{root}/home/.vouy/logs/hooks.jsonl")?.ends_with("\"session_id\":\"s-1\",\"ran\":1,\"decision\":\"deny\",\"decided_by\":\"g\",\"reason\":\"no\",\"changed\":[],\"notices\":0\}\n")
+        expect (try dispatch(home, event_for(PreToolUse, Some("read_file"), home.workspace))) is Ok(None)
+    })?
+}
+
+test "an untrusted folder runs no hook and says so" {
+    Fs.with_temporary_dir(|root| {
+        var home = home_with(root, r#""Stop":[{"hooks":[{"type":"command","command":"touch ran"}]}]"#)?
+        home.trust_required = true
+        expect (try dispatch(home, event_for(Stop, None, home.workspace))) is Ok(None)
+        expect !Fs.exists("{root}/w/ran")
+        expect held_notices(home, Acp).waiting == Some("This folder has 1 hook (.vouy/hooks.json). It doesn't run until you trust this folder: run vouy hook trust in {root}/w.")
+        expect held_notices(home, Subagent).waiting is None
+    })?
+}
+
+test "older names of MCP tools" {
+    expect is_older_alias("mcp_docs_find_2", "mcp_docs_find")
+    expect !is_older_alias("mcp_docs_find_1", "mcp_docs_find")
+    expect !is_older_alias("mcp_docs_find", "mcp_docs_find")
+    expect is_older_alias("mcp_{"a".repeat(60)}", "mcp_{"a".repeat(80)}")
+}

@@ -1,0 +1,495 @@
+use auth.browser.{port_of, read_line_from, show_page, wait_for_ever}
+use auth.callback.{Landing, open_listener, serve_callback}
+use auth.dpop.{ProofClaims, ProofKey, code_id, new_key, read_key}
+use auth.encoding.{Found, Pair, form, is_account_id, is_loopback_url, new_proofkey, pair, query_value, random_text, token_claims}
+use auth.fault.{AuthError, endpoint}
+use auth.google_store.{Account, GOOGLE_FILE, GOOGLE_LOCK, MOST_SCOPES, Record, load_record, store_record}
+use auth.revocations.{Lease, Source, Tokens, forget, keep, release}
+use auth.storage.{check_writable, open_folder, take_hold}
+use auth.subscription.{Freshness, SignedOut, full_text, now_ms}
+use auth.web.{Web, WebAnswer, WebRequest}
+use json.tree.{Tree, read_tree}
+use std.net.Listener
+use std.path.join
+use std.task.Cancelled
+use std.time.seconds
+
+pub const SIGN_IN_AGAIN: str = "Sign in with Google again: run vouy login google."
+pub const SIGN_IN_DAMAGED: str = "Your saved Google sign-in is damaged. Run vouy login google to sign in again."
+const CLIENT: str = "4117256784-doof8aerdr54fofhim6jcsajalvrp9gf.apps.googleusercontent.com"
+const CLIENT_SECRET: str = ""
+const NEEDED_SCOPE: str = "https://www.googleapis.com/auth/generative-language.peruserquota"
+const SCOPES: str = "openid email profile https://www.googleapis.com/auth/generative-language.peruserquota"
+const TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+const EARLY_S: i64 = 300
+const WEEK_S: i64 = 604800
+const USUAL_TOKEN_S: i64 = 3599
+const SKEW_S: i64 = 60
+const MOST_PASTED: usize = 4096
+const RETURN_PATH: str = "/oauth2callback"
+
+struct Client {
+    id: String
+    secret: String
+}
+
+fn set_text(name: str) -> Option<String>
+    needs Env, Alloc
+{
+    let text = Env.get(name)?.trim()
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+fn client() -> Client
+    needs Env, Alloc
+    fails AuthError
+{
+    var id: String = CLIENT.to_string()
+    var secret: String = CLIENT_SECRET.to_string()
+    if Env.get("VOUY_TEST_GOOGLE_TOKEN_URL") is Some(url) {
+        if !is_loopback_url(url) { fail BadTestEndpoint }
+        if set_text("VOUY_TEST_GOOGLE_CLIENT_ID") is Some(given) { id = move given }
+        if set_text("VOUY_TEST_GOOGLE_CLIENT_SECRET") is Some(given) { secret = move given }
+    }
+    if secret.is_empty() { fail NotConfigured }
+    Client { id: move id, secret: move secret }
+}
+
+fn now_s() -> i64
+    needs Clock
+{
+    Clock.time().seconds
+}
+
+fn same_text(actual: str, expected: str) -> bool {
+    if expected.is_empty() || actual.len != expected.len { return false }
+    var difference = 0u8
+    for i in 0..actual.len { difference |= actual.bytes()[i] ^ expected.bytes()[i] }
+    difference == 0
+}
+
+fn send(url: str, body: str, proof: str) -> WebAnswer
+    needs Web, Alloc
+    fails AuthError
+{
+    var headers: Vec<Pair> = [pair("Content-Type", "application/x-www-form-urlencoded")]
+    if !proof.is_empty() { headers.push(pair("DPoP", proof)) }
+    Web.send(WebRequest { method: "POST", url: url.to_string(), headers: move headers, body: body.to_string() })?
+}
+
+fn sign_proof(key: ProofKey, url: str, at_s: i64, id: str, nonce: str) -> String
+    needs Alloc
+    fails AuthError
+{
+    key.proof(ProofClaims { url, at_s, id, nonce }) catch { _ => fail SessionDamaged }
+}
+
+fn whole_over_zero(from: Tree, name: str) -> Option<i64>
+    fails AuthError
+{
+    let value = from.get(name) else { return None }
+    let number = value.whole() else { fail BadAnswer }
+    if number <= 0 || number > 1000000000000 { fail BadAnswer }
+    Some(number)
+}
+
+fn check_kind(from: Tree, needed: bool)
+    fails AuthError
+{
+    let value = from.get("token_type") else { if needed { fail BadAnswer } else { return } }
+    let text = value.text() else { fail BadAnswer }
+    if !text.eq_ignore_case("Bearer") { fail BadAnswer }
+}
+
+fn check_identity(token: str, client_id: str, nonce: str, now: i64) -> (String, String)
+    needs Alloc
+    fails AuthError
+{
+    let claims = token_claims(token) else { fail BadAnswer }
+    let issuer = claims.text_at("iss") else { "" }
+    if issuer != "https://accounts.google.com" && issuer != "accounts.google.com" { fail BadAnswer }
+    if claims.text_at("aud") != Some(client_id) { fail BadAnswer }
+    let ends = claims.whole_at("exp") else { fail BadAnswer }
+    if ends <= now - SKEW_S { fail BadAnswer }
+    let sent = claims.text_at("nonce") else { "" }
+    if !same_text(sent, nonce) { fail BadAnswer }
+    let subject = full_text(claims, "sub") else { fail BadAnswer }
+    if !is_account_id(subject) { fail BadAnswer }
+    let email = full_text(claims, "email") else { fail BadAnswer }
+    (move subject, move email)
+}
+
+struct Attempt {
+    client: Client
+    verifier: String
+    state: String
+    nonce: String
+    redirect: String
+    token_url: String
+}
+
+fn exchange(attempt: Attempt, code: str) -> Account
+    needs Web, Clock, Alloc
+    fails AuthError
+{
+    let key = new_key() catch { _ => fail NotAnswered }
+    let now = now_s()
+    let proof = sign_proof(key, attempt.token_url, now, code_id(code), "")?
+    let fields = [
+        pair("grant_type", "authorization_code"), pair("code", code), pair("code_verifier", attempt.verifier), pair("redirect_uri", attempt.redirect),
+        pair("client_id", attempt.client.id), pair("client_secret", attempt.client.secret)
+    ]
+    let answer = send(attempt.token_url, form(fields), proof)?
+    if answer.status != 200 { fail Refused }
+    let tree = read_tree(answer.body) else { fail BadAnswer }
+    if !tree.is_object() { fail BadAnswer }
+    check_kind(tree, true)?
+    let granted = tree.text_at("scope") else { fail ScopeMissing }
+    var scopes: Vec<String> = []
+    var has_needed = false
+    for scope in granted.split(" ") {
+        if scope == NEEDED_SCOPE { has_needed = true }
+        if !scope.is_empty() && scopes.len < MOST_SCOPES { scopes.push(scope.to_string()) }
+    }
+    if !has_needed { fail ScopeMissing }
+    let identity = full_text(tree, "id_token") else { fail BadAnswer }
+    let (subject, email) = check_identity(identity, attempt.client.id, attempt.nonce, now)?
+    let access_token = full_text(tree, "access_token") else { fail BadAnswer }
+    let refresh_token = full_text(tree, "refresh_token") else { fail BadAnswer }
+    let lasts = whole_over_zero(tree, "expires_in")? else { fail BadAnswer }
+    let refresh_lasts = whole_over_zero(tree, "refresh_token_expires_in")? else { WEEK_S }
+    Account {
+        subject: move subject, email: move email, client_id: attempt.client.id.clone(), refresh_token: move refresh_token, refresh_ends_s: now + refresh_lasts,
+        access_token: move access_token, access_ends_s: now_s() + lasts, proof_key: key.text(), nonce: (answer.header("DPoP-Nonce") else { "" }).to_string(), scopes: move scopes
+    }
+}
+
+fn save_account(folder: str, account: Account)
+    needs Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    open_folder(folder, true)?
+    let hold = take_hold(folder, GOOGLE_LOCK)?
+    defer hold.release()
+    var record = load_record(folder)? else { Record {} }
+    record.put(account.clone())?
+    store_record(folder, record)?
+}
+
+fn finish(attempt: Attempt, folder: str, code: str) -> String
+    needs Web, Fs, Io, Clock, Proc, Alloc
+    fails AuthError
+{
+    let account = exchange(attempt, code)?
+    save_account(folder, account) catch {
+        why => {
+            if keep(folder, Google, Tokens { refresh_token: account.refresh_token.clone() }) is Some(lease) { release(folder, Google, account.refresh_token, lease) }
+            fail why
+        }
+    }
+    account.email.clone()
+}
+
+fn read_target(target: str, state: str) -> Landing
+    needs Alloc
+{
+    let rest = target.strip_prefix(RETURN_PATH) else { return Unrelated }
+    let query = rest.strip_prefix("?") else { return Unrelated }
+    if target.contains("#") { return Unrelated }
+    let Value(sent) = query_value(query, "state") else { return Failed(StateMismatch) }
+    if !same_text(sent, state) { return Failed(StateMismatch) }
+    match query_value(query, "error") {
+        Value(text) => return Failed(if text == "access_denied" { Denied } else { Refused })
+        Broken => return Unrelated
+        Absent => {}
+    }
+    if query_value(query, "code") is Value(code) && !code.is_empty() { Code(move code) } else { Unrelated }
+}
+
+fn pasted_target(text: str, redirect: str) -> Option<str> from text {
+    let url = text.trim()
+    if url.is_empty() || url.len > MOST_PASTED || url.contains("#") { return None }
+    for b in url.bytes() { if b < 0x21 || b > 0x7e { return None } }
+    if url.len <= redirect.len + 1 || !url[..redirect.len].eq_ignore_case(redirect) || !url.contains(RETURN_PATH) { return None }
+    let query = url[redirect.len..].strip_prefix("?")?
+    if query.is_empty() { None } else { Some(url[redirect.len - RETURN_PATH.len..]) }
+}
+
+fn page_url(attempt: Attempt, challenge: str, force_consent: bool) -> String
+    needs Env, Alloc
+    fails AuthError
+{
+    let base = endpoint("VOUY_TEST_GOOGLE_AUTH_URL", "https://accounts.google.com/o/oauth2/v2/auth")?
+    var fields: Vec<Pair> = [
+        pair("client_id", attempt.client.id), pair("redirect_uri", attempt.redirect), pair("response_type", "code"), pair("scope", SCOPES),
+        pair("code_challenge", challenge), pair("code_challenge_method", "S256"), pair("state", attempt.state), pair("nonce", attempt.nonce)
+    ]
+    if force_consent { fields.push(pair("prompt", "consent")) }
+    "{base}?{form(fields)}"
+}
+
+fn by_hand(attempt: Attempt, folder: str) -> String
+    needs Web, Fs, Io, Clock, Proc, Out, Alloc
+    fails AuthError
+{
+    let input = Fs.open("/dev/stdin") else { wait_for_ever()? }
+    defer Fs.close(move input)
+    var held: Vec<u8> = []
+    loop {
+        let end = held.find(b'\n') else {
+            if held.len > MOST_PASTED { fail CodeTooLong }
+            let got = Fs.read_more(input, mut held) else { 0 }
+            if got == 0 { wait_for_ever()? }
+            continue
+        }
+        let line = (str.from_utf8(held[..end]) else { "" }).to_string()
+        held.drain_front(end + 1)
+        let target = pasted_target(line, attempt.redirect) else {
+            Out.print("Paste the full callback URL from your browser (http://127.0.0.1:.../oauth2callback?...).\n")
+            Out.flush()
+            continue
+        }
+        match read_target(target, attempt.state) {
+            Code(code) => return finish(attempt, folder, code)?
+            Failed(StateMismatch) => {
+                Out.print("Ignored callback URL for a different sign-in attempt. Paste the current callback URL or finish in the browser.\n")
+                Out.flush()
+            }
+            Failed(why) => fail why
+            Unrelated => fail BadCallback
+        }
+    }
+}
+
+fn by_browser(attempt: Attempt, folder: str, listener: Listener) -> String
+    needs Web, Fs, Io, Clock, Proc, Net, Alloc
+    fails AuthError
+{
+    let landed = |target: str| match read_target(target, attempt.state) {
+        Failed(StateMismatch) => Landing.Unrelated
+        other => other
+    }
+    serve_callback(listener, "", landed, |code| finish(attempt, folder, code)?)?
+}
+
+pub fn sign_in_google(folder: str, force_consent: bool = false) -> String
+    needs Web, Env, Fs, Io, Clock, Proc, Net, Out, Alloc
+    fails AuthError
+{
+    let found = client()?
+    let token_url = endpoint("VOUY_TEST_GOOGLE_TOKEN_URL", TOKEN_URL)?
+    open_folder(folder, true)?
+    check_writable(folder, GOOGLE_FILE)?
+    let listener = open_listener([0])?
+    defer Net.unlisten(move listener)
+    let port = port_of(listener)?
+    let proof = new_proofkey()
+    let attempt = Attempt {
+        client: move found, verifier: proof.verifier.clone(), state: random_text(32), nonce: random_text(32), redirect: "http://127.0.0.1:{port}{RETURN_PATH}", token_url: move token_url
+    }
+    let url = page_url(attempt, proof.challenge, force_consent)?
+    Out.print("Open this URL to sign in with Google:\n{url}\n\nWaiting for browser authorization...\nPaste the full callback URL and press enter if the browser cannot reach 127.0.0.1.\n")
+    Out.flush()
+    show_page(url)
+    let email = Io.within(seconds(600)) || {
+        Io.race(|| by_browser(attempt, folder, listener)?, || by_hand(attempt, folder)?)?
+    } catch {
+        AuthError.Stopped => fail Stopped
+        Cancelled.Cancelled => fail Stopped
+        e => fail e
+    }
+    email else { fail TimedOut }
+}
+
+@derive(Clone, Debug, Eq)
+enum Next { SignIn, Adopt, Refresh }
+
+fn decide(account: Account, rejected: Option<String>, now: i64) -> Next {
+    if account.refresh_ends_s <= now { return SignIn }
+    if rejected is Some(token) && token == account.access_token { return Refresh }
+    if account.access_ends_s - now > EARLY_S { Adopt } else { Refresh }
+}
+
+pub fn open_account(folder: str, how: Freshness) -> Option<Account>
+    needs Web, Env, Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    if how is Stored {
+        let record = load_record(folder)? else { return None }
+        let at = record.find(record.active)?
+        return Some(record.accounts[at].clone())
+    }
+    if !open_folder(folder, false)? || !Fs.exists(join(folder, GOOGLE_FILE)) { return None }
+    let hold = take_hold(folder, GOOGLE_LOCK)?
+    defer hold.release()
+    var record = load_record(folder)? else { return None }
+    let at = record.find(record.active)?
+    let account = record.accounts[at].clone()
+    let rejected: Option<String> = match how {
+        Force => Some(account.access_token.clone())
+        Rejected(token) => Some(token.clone())
+        _ => None
+    }
+    match decide(account, rejected, now_s()) {
+        SignIn => fail SignInAgain
+        Adopt => return Some(move account)
+        Refresh => {}
+    }
+    let who = client()?
+    let url = endpoint("VOUY_TEST_GOOGLE_TOKEN_URL", TOKEN_URL)?
+    let key = read_key(account.proof_key) catch { _ => fail SessionDamaged }
+    let body = form([pair("grant_type", "refresh_token"), pair("refresh_token", account.refresh_token), pair("client_id", account.client_id), pair("client_secret", who.secret)])
+    var nonce = account.nonce.clone()
+    var at_s = now_s()
+    var nonce_again = false
+    var clock_again = false
+    loop {
+        hold.restamp()
+        let proof = sign_proof(key, url, at_s, random_text(24), nonce)?
+        let answer = send(url, body, proof)?
+        if answer.status == 200 {
+            if answer.header("DPoP-Nonce") is Some(new) && !new.is_empty() { nonce = new.to_string() }
+            let fresh = refreshed(account, answer.body, nonce)?
+            record.put(fresh.clone())?
+            store_record(folder, record)?
+            return Some(move fresh)
+        }
+        if answer.status != 400 { fail NotAnswered }
+        let code = error_code(answer.body)
+        if code == "use_dpop_nonce" && !nonce_again && answer.header("DPoP-Nonce") is Some(new) && !new.is_empty() {
+            nonce = new.to_string()
+            nonce_again = true
+            continue
+        }
+        if code == "invalid_dpop_proof" && !clock_again && answer.header("Date") is Some(date) && http_date(date) is Some(server) {
+            at_s = server
+            clock_again = true
+            continue
+        }
+        if code == "invalid_grant" || code == "unauthorized_client" {
+            record.remove(account.subject)
+            store_record(folder, record)?
+            fail SignInAgain
+        }
+        fail NotAnswered
+    }
+}
+
+fn error_code(body: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(body) else { return "" }
+    (tree.text_at("error") else { "" }).to_string()
+}
+
+fn refreshed(old: Account, body: str, nonce: str) -> Account
+    needs Clock, Alloc
+    fails AuthError
+{
+    let tree = read_tree(body) else { fail BadAnswer }
+    if !tree.is_object() { fail BadAnswer }
+    check_kind(tree, false)?
+    var fresh = old.clone()
+    fresh.access_token = full_text(tree, "access_token") else { fail BadAnswer }
+    if tree.get("refresh_token") is Some(_) { fresh.refresh_token = full_text(tree, "refresh_token") else { fail BadAnswer } }
+    let lasts = whole_over_zero(tree, "expires_in")? else { USUAL_TOKEN_S }
+    fresh.access_ends_s = now_s() + lasts
+    if whole_over_zero(tree, "refresh_token_expires_in")? is Some(more) { fresh.refresh_ends_s = now_s() + more }
+    fresh.nonce = nonce.to_string()
+    fresh
+}
+
+fn digits(text: str) -> Option<i64> {
+    for b in text.bytes() { if b < b'0' || b > b'9' { return None } }
+    text.to_i64()
+}
+
+pub fn http_date(raw: str) -> Option<i64> {
+    let text = raw.trim()
+    if text.len != 29 { return None }
+    for c in text.bytes() { if c >= 0x80 { return None } }
+    let b = text.bytes()
+    if b[3] != b',' || b[4] != b' ' || b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' || b[25] != b' ' { return None }
+    if !["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].contains(text[..3]) || text[26..] != "GMT" { return None }
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| m == text[8..11])? as i64 + 1
+    let day = digits(text[5..7])?
+    let year = digits(text[12..16])?
+    let hour = digits(text[17..19])?
+    let minute = digits(text[20..22])?
+    let second = digits(text[23..25])?
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let most = match month { 2 => if is_leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+    if year < 1970 || day < 1 || day > most || hour > 23 || minute > 59 || second > 59 { return None }
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (month + (if month > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    let days = era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+pub fn revoke_google(refresh_token: str)
+    needs Web, Env, Alloc
+    fails AuthError
+{
+    let url = endpoint("VOUY_TEST_GOOGLE_REVOKE_URL", "https://oauth2.googleapis.com/revoke")?
+    let answer = send(url, form([pair("token", refresh_token)]), "")?
+    if answer.status >= 200 && answer.status < 300 { return }
+    if answer.status == 400 && error_code(answer.body) == "invalid_token" { return }
+    fail Refused
+}
+
+pub fn sign_out_google(folder: str, disconnect: bool) -> SignedOut
+    needs Web, Env, Fs, Io, Clock, Proc, Alloc
+    fails AuthError
+{
+    if !open_folder(folder, false)? || !Fs.exists(join(folder, GOOGLE_FILE)) { return SignedOut { was_there: false } }
+    var token: String = ""
+    var kept: Option<Lease> = None
+    {
+        let hold = take_hold(folder, GOOGLE_LOCK)?
+        defer hold.release()
+        var record = load_record(folder)? else { return SignedOut { was_there: false } }
+        let at = record.find(record.active) else { return SignedOut { was_there: false } }
+        if disconnect {
+            token = record.accounts[at].refresh_token.clone()
+            kept = keep(folder, Google, Tokens { refresh_token: token.clone() })
+        }
+        let subject = record.active.clone()
+        record.remove(subject)
+        store_record(folder, record) catch {
+            why => { if kept.is_some() { forget(folder, Google, token) }; fail why }
+        }
+    }
+    var result = SignedOut { was_there: true }
+    if token.is_empty() { return result }
+    match try revoke_google(token) {
+        Ok(_) => if kept.is_some() { forget(folder, Google, token) }
+        Err(why) => {
+            result.unconfirmed = true
+            if kept is Some(lease) {
+                result.will_retry = why != BadTestEndpoint
+                if result.will_retry { release(folder, Google, token, lease) } else { forget(folder, Google, token) }
+            }
+        }
+    }
+    result
+}
+
+test "the date of a server is read" {
+    expect http_date("Sun, 06 Nov 1994 08:49:37 GMT") == Some(784111777)
+    expect http_date("Thu, 29 Feb 2024 00:00:00 GMT") == Some(1709164800)
+    expect http_date("Wed, 29 Feb 2023 00:00:00 GMT") is None
+    expect http_date("Sun, 06 Nov 1994 08:49:37 UTC") is None
+}
+
+test "a pasted address must be the callback of this sign-in" {
+    let here = "http://127.0.0.1:81/oauth2callback"
+    expect pasted_target(" http://127.0.0.1:81/oauth2callback?code=a&state=s ", here) == Some("/oauth2callback?code=a&state=s")
+    for bad in ["", "http://127.0.0.1:82/oauth2callback?code=a", "https://127.0.0.1:81/oauth2callback?code=a", "http://127.0.0.1:81/oauth2callback?", "http://127.0.0.1:81/oauth2callback?a=b#c", "http://127.0.0.1:81/oauth2callbackx?a=b"] {
+        expect pasted_target(bad, here) is None
+    }
+    expect read_target("/oauth2callback?error=access_denied&state=s", "s") == Failed(Denied)
+    expect read_target("/oauth2callback?code=a&state=x", "s") == Failed(StateMismatch)
+    expect read_target("/oauth2callback?code=a&state=s", "s") == Code("a")
+}

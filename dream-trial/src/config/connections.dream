@@ -1,0 +1,883 @@
+use std.checksum.sha256
+use config.effort.is_auto
+use config.tree.{Node, read_tree, write_tree}
+
+const MOST_CONNECTIONS: usize = 32
+const MOST_MODELS: usize = 256
+const MOST_ID: usize = 64
+pub const MOST_MODEL_ID: usize = 1024
+const MOST_URL: usize = 2048
+const MOST_VARIABLE: usize = 128
+const MOST_LEVELS: usize = 16
+const MOST_HEADERS: usize = 16
+const MOST_ARGUMENTS: usize = 16
+const MOST_ARGUMENT: usize = 1024
+const MOST_TIMEOUT: i64 = 86400000
+const MOST_HEADER_VALUE: usize = 16384
+const MOST_FIELDS: usize = 32
+const MOST_FIELD_KEY: usize = 128
+const MOST_FIELD_BYTES: usize = 16384
+const MOST_FIELD_DEPTH: usize = 16
+
+@derive(Clone, Debug, Eq)
+pub enum Protocol { ChatCompletions, Responses, Messages }
+
+impl Protocol {
+    pub fn name(self) -> str {
+        match self {
+            ChatCompletions => "openai-chat-completions"
+            Responses => "openai-responses"
+            Messages => "anthropic-messages"
+        }
+    }
+
+    pub fn request_path(self) -> str {
+        match self {
+            ChatCompletions => "/chat/completions"
+            Responses => "/responses"
+            Messages => "/messages"
+        }
+    }
+
+    pub fn owns(self, field: str) -> bool {
+        match self {
+            ChatCompletions => match field {
+                "model" | "messages" | "stream" | "stream_options" | "tools" | "tool_choice" | "parallel_tool_calls" | "max_tokens" | "max_completion_tokens" | "response_format" => true
+                _ => false
+            }
+            Responses => match field {
+                "model" | "input" | "instructions" | "stream" | "store" | "tools" | "tool_choice" | "parallel_tool_calls" | "max_output_tokens" | "include" | "text" => true
+                _ => false
+            }
+            Messages => match field {
+                "model" | "messages" | "system" | "stream" | "tools" | "tool_choice" | "max_tokens" => true
+                _ => false
+            }
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Auth {
+    Open
+    Bearer { variable: String }
+    Command { arguments: Vec<String> }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct HeaderSlot {
+    pub name: String
+    pub variable: String
+}
+
+@derive(Clone, Debug, Default, Eq)
+pub struct Timeouts {
+    pub connect_ms: Option<u32> = None
+    pub first_response_ms: Option<u32> = None
+    pub stall_ms: Option<u32> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub struct RequestField {
+    pub key: String
+    pub json: String
+}
+
+@derive(Clone, Debug, Eq)
+pub struct EffortLevel {
+    pub name: String
+    pub fields: Vec<RequestField>
+}
+
+@derive(Clone, Debug, Eq)
+pub enum OutputLimit { MaxTokens, MaxCompletionTokens }
+
+impl OutputLimit {
+    pub fn field(self) -> str {
+        match self {
+            MaxTokens => "max_tokens"
+            MaxCompletionTokens => "max_completion_tokens"
+        }
+    }
+}
+
+@derive(Clone, Debug, Default, Eq)
+pub struct ModelFacts {
+    pub id: String = ""
+    pub context_window: Option<u32> = None
+    pub max_output_tokens: Option<u32> = None
+    pub supports_tool_use: Option<bool> = None
+    pub supports_vision: Option<bool> = None
+    pub output_limit: Option<OutputLimit> = None
+    pub request: Option<Vec<RequestField>> = None
+    pub efforts: Option<Vec<EffortLevel>> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Connection {
+    pub id: String
+    pub protocol: Protocol
+    pub base_url: String
+    pub auth: Auth
+    pub send_tool_choice: bool = false
+    pub reviewer_model: Option<String> = None
+    pub title_model: Option<String> = None
+    pub vision_model: Option<String> = None
+    pub headers: Vec<HeaderSlot> = []
+    pub timeouts: Timeouts = Timeouts {}
+    pub fetch_models: bool = false
+    pub defaults: Option<ModelFacts> = None
+    pub models: Vec<ModelFacts> = []
+}
+
+@derive(Clone, Debug, Default)
+pub struct Registry {
+    pub connections: Vec<Connection> = []
+    pub warnings: Vec<String> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Fault {
+    InvalidJson
+    DuplicateField
+    LimitExceeded
+    InvalidObject
+    UnknownField
+    MissingField
+    InvalidProviderId
+    ReservedProviderId
+    InvalidProtocol
+    InvalidBaseUrl
+    InsecureBaseUrl
+    InvalidAuth
+    InvalidEnvironmentName
+    InvalidToolChoiceMode
+    InvalidModelId
+    InvalidModelMetadata
+    InvalidRequestFields
+    ReservedRequestField
+    InvalidEffortLevel
+    InvalidHeader
+    InvalidHeaderName
+    ReservedHeader
+    InvalidTimeout
+    InvalidConnectionOption
+}
+
+impl Fault {
+    pub fn advice(self) -> str {
+        match self {
+            InvalidJson => "vouy can't read this as JSON"
+            ReservedRequestField => "vouy writes this field itself; remove it"
+            ReservedHeader => "vouy sets this header itself; remove it"
+            InvalidHeader => r#"a header's value is {"env": "VARIABLE"}, the environment variable that holds it"#
+            InvalidHeaderName => "a header's name uses letters, digits, and !#$%&'*+-.^_`|~"
+            DuplicateField => "another key here names the same thing, perhaps in other letter case; keep one"
+            InvalidTimeout => "a timeout is a whole number of milliseconds from 1 to 86400000"
+            InvalidEffortLevel => "an effort level's name uses letters, digits, -, _, and ., and is not auto, adaptive, or default"
+            UnknownField => "vouy doesn't know this field; check its spelling or remove it"
+            MissingField => "this field is required; add it"
+            InvalidObject => "this must be a JSON object"
+            InvalidProtocol => "the protocol is openai-chat-completions, openai-responses, or anthropic-messages"
+            InvalidBaseUrl => "base_url is an http or https URL with no user, query, or fragment"
+            InsecureBaseUrl => "base_url uses https, or http only for localhost, 127.0.0.1, or [::1]"
+            InvalidAuth => r#"auth is {"type": "none"}, {"type": "bearer", "env": "VARIABLE"}, or {"type": "command", "command": ["program", "argument"]} where program is a bare name or an absolute path"#
+            InvalidEnvironmentName => "a variable's name uses letters, digits, and _, and does not start with a digit"
+            InvalidProviderId => "a connection's name starts with a letter and uses letters, digits, _, and -"
+            ReservedProviderId => "gateway, google, codex, and grok are vouy's own providers; give the connection another name"
+            InvalidToolChoiceMode => "tool_choice_mode is omit or send"
+            InvalidConnectionOption => "this is true or false"
+            InvalidModelId => "a model id is text with no control characters and no spaces at either end"
+            InvalidModelMetadata => "vouy can't use this value; vo.uy/docs/configure-vouy/custom-model-connections lists each field"
+            InvalidRequestFields => "request fields are a JSON object with non-empty keys, nested at most 16 deep"
+            LimitExceeded => "this is over vouy's limit; make it shorter, or use fewer entries"
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct ConnectionError {
+    pub fault: Fault
+    pub path: String
+}
+
+impl Display for ConnectionError {
+    fn fmt(self, mut out: Fmt) {
+        if self.path.is_empty() {
+            out.write("~/.vouy/settings.json: providers: {self.fault.advice()}")
+        } else {
+            out.write("~/.vouy/settings.json: providers.{self.path}: {self.fault.advice()}")
+        }
+    }
+}
+
+struct Trail {
+    parts: Vec<String> = []
+}
+
+impl Trail {
+    fn enter(mut self, key: str)
+        needs Alloc
+    {
+        var plain = !key.is_empty()
+        for b in key.bytes() { if !b.is_alnum() && b != b'_' && b != b'-' { plain = false } }
+        var end = if key.len > 48 { 48 } else { key.len }
+        while end > 0 && !key.is_boundary(end) { end -= 1 }
+        var shown: String = ""
+        if !plain { shown.push('"') }
+        for c in key[..end].chars() { shown.push(if (c as u32) < 32 || c == '\u{7f}' { '?' } else { c }) }
+        if end < key.len { shown.push('…') }
+        if !plain { shown.push('"') }
+        self.parts.push(move shown)
+    }
+
+    fn leave(mut self) { let _ = self.parts.pop() }
+
+    fn refuse(self, fault: Fault) -> ConnectionError
+        needs Alloc
+    {
+        ConnectionError { fault: fault.clone(), path: self.parts.join(".") }
+    }
+
+    fn refuse_at(mut self, key: str, fault: Fault) -> ConnectionError
+        needs Alloc
+    {
+        self.enter(key)
+        self.refuse(fault)
+    }
+
+    fn fields(mut self, value: Node, allowed: [str])
+        needs Alloc
+        fails ConnectionError
+    {
+        if !value.is_group() { fail self.refuse(InvalidObject) }
+        for entry in value.entries() {
+            var known = false
+            for name in allowed { if entry.key == name { known = true } }
+            if !known { fail self.refuse_at(entry.key, UnknownField) }
+        }
+    }
+
+    fn need(self, value: Node, key: str) -> view Node from value
+        needs Alloc
+        fails ConnectionError
+    {
+        value.get(key) else { fail self.refuse(MissingField) }
+    }
+}
+
+pub fn model_id_fault(id: str) -> Option<Fault> {
+    if id.len > MOST_MODEL_ID { return Some(LimitExceeded) }
+    if id.is_empty() { return Some(InvalidModelId) }
+    let first = id.bytes()[0]
+    let last = id.bytes()[id.len - 1]
+    if first == b' ' || last == b' ' { return Some(InvalidModelId) }
+    for b in id.bytes() { if b < 32 || b == 127 { return Some(InvalidModelId) } }
+    None
+}
+
+fn connection_id_fault(id: str) -> Option<Fault> {
+    if id.len > MOST_ID { return Some(LimitExceeded) }
+    if id.is_empty() || !id.bytes()[0].is_alpha() { return Some(InvalidProviderId) }
+    for b in id.bytes() { if !b.is_alnum() && b != b'_' && b != b'-' { return Some(InvalidProviderId) } }
+    for taken in ["gateway", "codex", "grok"] { if id.eq_ignore_case(taken) { return Some(ReservedProviderId) } }
+    None
+}
+
+fn is_hex(b: u8) -> bool { b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F' }
+
+fn is_ip6(text: str) -> bool {
+    if text.is_empty() { return false }
+    var groups = 0usize
+    var gaps = 0usize
+    var rest = text
+    if rest.starts_with("::") {
+        gaps = 1
+        rest = rest[2..]
+        if rest.is_empty() { return true }
+    } else if rest.starts_with(":") {
+        return false
+    }
+    loop {
+        let cut = rest.find(":") else { rest.len }
+        let part = rest[..cut]
+        if part.is_empty() { return false }
+        if part.contains(".") {
+            if cut != rest.len { return false }
+            var count = 0usize
+            for number in part.split(".") {
+                if number.is_empty() || number.len > 3 { return false }
+                for b in number.bytes() { if b < b'0' || b > b'9' { return false } }
+                let value = number.to_u32() else { return false }
+                if value > 255 || number.len > 1 && number.starts_with("0") { return false }
+                count += 1
+            }
+            if count != 4 { return false }
+            groups += 2
+            break
+        }
+        if part.len > 4 { return false }
+        for b in part.bytes() { if !is_hex(b) { return false } }
+        groups += 1
+        if cut == rest.len { break }
+        rest = rest[cut + 1..]
+        if rest.is_empty() { return false }
+        if rest.starts_with(":") {
+            gaps += 1
+            rest = rest[1..]
+            if rest.is_empty() { break }
+        }
+    }
+    if gaps > 1 { return false }
+    if gaps == 1 { groups < 8 } else { groups == 8 }
+}
+
+fn url_fault(url: str) -> Option<Fault> {
+    if url.len > MOST_URL { return Some(LimitExceeded) }
+    for b in url.bytes() { if b <= 32 || b >= 127 || b == b'\\' { return Some(InvalidBaseUrl) } }
+    let (scheme, rest) = url.split_once("://") else { return Some(InvalidBaseUrl) }
+    if scheme.is_empty() || !scheme.bytes()[0].is_alpha() { return Some(InvalidBaseUrl) }
+    for b in scheme.bytes() { if !b.is_alnum() && b != b'+' && b != b'-' && b != b'.' { return Some(InvalidBaseUrl) } }
+    if url.contains("?") || url.contains("#") { return Some(InvalidBaseUrl) }
+    let slash = rest.find("/") else { rest.len }
+    let authority = rest[..slash]
+    let path = rest[slash..]
+    if authority.contains("@") { return Some(InvalidBaseUrl) }
+    var host = authority
+    var port = ""
+    if authority.starts_with("[") {
+        let end = authority.find("]") else { return Some(InvalidBaseUrl) }
+        host = authority[..end + 1]
+        port = authority[end + 1..]
+        if !is_ip6(host[1..end]) { return Some(InvalidBaseUrl) }
+    } else {
+        if authority.find(":") is Some(at) {
+            host = authority[..at]
+            port = authority[at..]
+        }
+        if host.is_empty() || host.len > 253 { return Some(InvalidBaseUrl) }
+        for label in host.split(".") {
+            if label.is_empty() || label.len > 63 || label.starts_with("-") || label.ends_with("-") { return Some(InvalidBaseUrl) }
+            for b in label.bytes() { if !b.is_alnum() && b != b'-' { return Some(InvalidBaseUrl) } }
+        }
+    }
+    if !port.is_empty() {
+        if !port.starts_with(":") || port.len < 2 || port.len > 6 { return Some(InvalidBaseUrl) }
+        for b in port[1..].bytes() { if b < b'0' || b > b'9' { return Some(InvalidBaseUrl) } }
+        let number = port[1..].to_u32() else { return Some(InvalidBaseUrl) }
+        if number == 0 || number > 65535 { return Some(InvalidBaseUrl) }
+    }
+    if !scheme.eq_ignore_case("https") && !scheme.eq_ignore_case("http") { return Some(InsecureBaseUrl) }
+    let bytes = path.bytes()
+    var i = 0usize
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == b'%' {
+            if bytes.len - i < 3 || !is_hex(bytes[i + 1]) || !is_hex(bytes[i + 2]) { return Some(InvalidBaseUrl) }
+            if bytes[i + 1] == b'0' || bytes[i + 1] == b'1' { return Some(InvalidBaseUrl) }
+            if bytes[i + 1] == b'7' && (bytes[i + 2] == b'f' || bytes[i + 2] == b'F') { return Some(InvalidBaseUrl) }
+            i += 3
+            continue
+        }
+        if !b.is_alnum() && !"/-._~!$&'()*+,;=:@".bytes().contains(b) { return Some(InvalidBaseUrl) }
+        i += 1
+    }
+    None
+}
+
+fn read_variable(value: Node, trail: Trail) -> String
+    needs Alloc
+    fails ConnectionError
+{
+    let name = value.text() else { fail trail.refuse(InvalidEnvironmentName) }
+    if name.len > MOST_VARIABLE { fail trail.refuse(LimitExceeded) }
+    if name.is_empty() || name.bytes()[0] >= b'0' && name.bytes()[0] <= b'9' { fail trail.refuse(InvalidEnvironmentName) }
+    for b in name.bytes() { if !b.is_alnum() && b != b'_' { fail trail.refuse(InvalidEnvironmentName) } }
+    name.to_string()
+}
+
+fn read_auth(value: Node, mut trail: Trail) -> Auth
+    needs Alloc
+    fails ConnectionError
+{
+    trail.fields(value, ["type", "env", "command"])?
+    let kind = trail.need(value, "type")?.text() else { fail trail.refuse(InvalidAuth) }
+    match kind {
+        "none" => {
+            if value.has("env") || value.has("command") { fail trail.refuse(InvalidAuth) }
+            Open
+        }
+        "bearer" => {
+            if value.has("command") { fail trail.refuse(InvalidAuth) }
+            trail.enter("env")
+            let variable = read_variable(trail.need(value, "env")?, trail)?
+            trail.leave()
+            Bearer { variable: move variable }
+        }
+        "command" => {
+            if value.has("env") { fail trail.refuse(InvalidAuth) }
+            trail.enter("command")
+            let words = trail.need(value, "command")?
+            if words.items().is_empty() { fail trail.refuse(InvalidAuth) }
+            if words.items().len > MOST_ARGUMENTS { fail trail.refuse(LimitExceeded) }
+            var arguments: Vec<String> = []
+            for (i, word) in words.items().iter().enumerate() {
+                let text = word.text() else { fail trail.refuse(InvalidAuth) }
+                if text.is_empty() { fail trail.refuse(InvalidAuth) }
+                if text.len > MOST_ARGUMENT { fail trail.refuse(LimitExceeded) }
+                if text.contains("\0") { fail trail.refuse(InvalidAuth) }
+                if i == 0 && !text.starts_with("/") && text.contains("/") { fail trail.refuse(InvalidAuth) }
+                arguments.push(text.to_string())
+            }
+            trail.leave()
+            Command { arguments: move arguments }
+        }
+        _ => fail trail.refuse(InvalidAuth)
+    }
+}
+
+fn read_headers(value: Node, mut trail: Trail) -> Vec<HeaderSlot>
+    needs Alloc
+    fails ConnectionError
+{
+    trail.enter("headers")
+    if !value.is_group() { fail trail.refuse(InvalidObject) }
+    if value.entries().len > MOST_HEADERS { fail trail.refuse(LimitExceeded) }
+    var out: Vec<HeaderSlot> = []
+    for entry in value.entries() {
+        let name = entry.key.as_str()
+        trail.enter(name)
+        if name.len > 64 { fail trail.refuse(LimitExceeded) }
+        if name.is_empty() { fail trail.refuse(InvalidHeaderName) }
+        for b in name.bytes() {
+            if !b.is_alnum() && !"!#$%&'*+-.^_`|~".bytes().contains(b) { fail trail.refuse(InvalidHeaderName) }
+        }
+        for taken in ["authorization", "content-type", "content-length", "host", "accept", "accept-encoding", "user-agent", "connection", "transfer-encoding"] {
+            if name.eq_ignore_case(taken) { fail trail.refuse(ReservedHeader) }
+        }
+        for earlier in out.iter() { if earlier.name.eq_ignore_case(name) { fail trail.refuse(DuplicateField) } }
+        if !entry.value.is_group() { fail trail.refuse(InvalidHeader) }
+        trail.fields(entry.value, ["env"])?
+        trail.enter("env")
+        let variable = read_variable(trail.need(entry.value, "env")?, trail)?
+        trail.leave()
+        out.push(HeaderSlot { name: name.to_string(), variable: move variable })
+        trail.leave()
+    }
+    trail.leave()
+    out
+}
+
+fn read_timeout(value: Node, key: str, mut trail: Trail) -> Option<u32>
+    needs Alloc
+    fails ConnectionError
+{
+    let present = value.get(key) else { return None }
+    let number = present.whole() else { fail trail.refuse_at(key, InvalidTimeout) }
+    if number <= 0 || number > MOST_TIMEOUT { fail trail.refuse_at(key, InvalidTimeout) }
+    Some(number as u32)
+}
+
+fn read_limit(value: Node, key: str, mut trail: Trail) -> Option<u32>
+    needs Alloc
+    fails ConnectionError
+{
+    let present = value.get(key) else { return None }
+    let number = present.whole() else { fail trail.refuse_at(key, InvalidModelMetadata) }
+    if number <= 0 || number > 4294967295 { fail trail.refuse_at(key, InvalidModelMetadata) }
+    Some(number as u32)
+}
+
+fn read_choice(value: Node, key: str, mut trail: Trail) -> Option<bool>
+    needs Alloc
+    fails ConnectionError
+{
+    let present = value.get(key) else { return None }
+    let choice = present.flag() else { fail trail.refuse_at(key, InvalidModelMetadata) }
+    Some(choice)
+}
+
+fn within_depth(value: Node, left: usize) -> bool {
+    match value {
+        Group(entries) => {
+            if left == 0 { return false }
+            for entry in entries.iter() { if !within_depth(entry.value, left - 1) { return false } }
+            true
+        }
+        List(items) => {
+            if left == 0 { return false }
+            for item in items.iter() { if !within_depth(item, left - 1) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+fn read_fields(value: Node, protocol: Protocol, mut trail: Trail) -> Vec<RequestField>
+    needs Alloc
+    fails ConnectionError
+{
+    if !value.is_group() { fail trail.refuse(InvalidRequestFields) }
+    if value.entries().len > MOST_FIELDS { fail trail.refuse(LimitExceeded) }
+    var out: Vec<RequestField> = []
+    var total = 0usize
+    for entry in value.entries() {
+        trail.enter(entry.key)
+        if entry.key.is_empty() { fail trail.refuse(InvalidRequestFields) }
+        if entry.key.len > MOST_FIELD_KEY { fail trail.refuse(LimitExceeded) }
+        if protocol.owns(entry.key) { fail trail.refuse(ReservedRequestField) }
+        if !within_depth(entry.value, MOST_FIELD_DEPTH) { fail trail.refuse(InvalidRequestFields) }
+        let json = write_tree(entry.value)
+        total += entry.key.len + json.len
+        if total > MOST_FIELD_BYTES { fail trail.refuse(LimitExceeded) }
+        out.push(RequestField { key: entry.key.clone(), json: move json })
+        trail.leave()
+    }
+    out
+}
+
+fn read_model(id: str, value: Node, protocol: Protocol, mut trail: Trail) -> ModelFacts
+    needs Alloc
+    fails ConnectionError
+{
+    trail.fields(value, ["context_window", "max_output_tokens", "supports_tool_use", "supports_vision", "output_limit_field", "request", "reasoning_efforts"])?
+    var facts = ModelFacts { id: id.to_string() }
+    facts.context_window = read_limit(value, "context_window", mut trail)?
+    facts.max_output_tokens = read_limit(value, "max_output_tokens", mut trail)?
+    if facts.context_window is Some(window) && facts.max_output_tokens is Some(output) && output >= window {
+        fail trail.refuse_at("max_output_tokens", InvalidModelMetadata)
+    }
+    if value.get("output_limit_field") is Some(field) {
+        trail.enter("output_limit_field")
+        if protocol != ChatCompletions { fail trail.refuse(InvalidModelMetadata) }
+        facts.output_limit = match field.text() else { "" } {
+            "max_tokens" => Some(MaxTokens)
+            "max_completion_tokens" => Some(MaxCompletionTokens)
+            _ => fail trail.refuse(InvalidModelMetadata)
+        }
+        trail.leave()
+    }
+    if value.get("request") is Some(fields) {
+        trail.enter("request")
+        facts.request = Some(read_fields(fields, protocol, mut trail)?)
+        trail.leave()
+    }
+    if value.get("reasoning_efforts") is Some(levels) {
+        trail.enter("reasoning_efforts")
+        if !levels.is_group() { fail trail.refuse(InvalidObject) }
+        if levels.entries().len > MOST_LEVELS { fail trail.refuse(LimitExceeded) }
+        var out: Vec<EffortLevel> = []
+        for entry in levels.entries() {
+            trail.enter(entry.key)
+            if entry.key.len > 64 { fail trail.refuse(LimitExceeded) }
+            if entry.key.is_empty() || is_auto(entry.key) { fail trail.refuse(InvalidEffortLevel) }
+            for b in entry.key.bytes() {
+                if !b.is_alnum() && b != b'-' && b != b'_' && b != b'.' { fail trail.refuse(InvalidEffortLevel) }
+            }
+            out.push(EffortLevel { name: entry.key.clone(), fields: read_fields(entry.value, protocol, mut trail)? })
+            trail.leave()
+        }
+        facts.efforts = Some(move out)
+        trail.leave()
+    }
+    facts.supports_tool_use = read_choice(value, "supports_tool_use", mut trail)?
+    facts.supports_vision = read_choice(value, "supports_vision", mut trail)?
+    facts
+}
+
+fn read_model_name(value: Node, key: str, mut trail: Trail) -> Option<String>
+    needs Alloc
+    fails ConnectionError
+{
+    let present = value.get(key) else { return None }
+    let id = present.text() else { fail trail.refuse_at(key, InvalidModelId) }
+    if model_id_fault(id) is Some(fault) { fail trail.refuse_at(key, fault) }
+    Some(id.to_string())
+}
+
+fn read_connection(id: str, value: Node, mut trail: Trail) -> Connection
+    needs Alloc
+    fails ConnectionError
+{
+    if connection_id_fault(id) is Some(fault) { fail trail.refuse(fault) }
+    trail.fields(value, ["protocol", "base_url", "auth", "tool_choice_mode", "reviewer_model", "title_model", "vision_model", "headers", "timeouts", "fetch_models", "model_defaults", "model_metadata"])?
+    trail.enter("protocol")
+    let protocol = match trail.need(value, "protocol")?.text() else { "" } {
+        "openai-chat-completions" => ChatCompletions
+        "openai-responses" => Responses
+        "anthropic-messages" => Messages
+        _ => fail trail.refuse(InvalidProtocol)
+    }
+    trail.leave()
+    trail.enter("base_url")
+    let url = trail.need(value, "base_url")?.text() else { fail trail.refuse(InvalidBaseUrl) }
+    if url_fault(url) is Some(fault) { fail trail.refuse(fault) }
+    trail.leave()
+    trail.enter("auth")
+    let auth = read_auth(trail.need(value, "auth")?, mut trail)?
+    trail.leave()
+    let base_url = if url.ends_with("/") { url[..url.len - 1] } else { url }
+    var made = Connection { id: id.to_string(), protocol: protocol.clone(), base_url: base_url.to_string(), auth: move auth }
+    if value.get("tool_choice_mode") is Some(mode) {
+        match mode.text() else { "" } {
+            "omit" => {}
+            "send" => made.send_tool_choice = true
+            _ => fail trail.refuse_at("tool_choice_mode", InvalidToolChoiceMode)
+        }
+    }
+    if value.get("fetch_models") is Some(choice) {
+        made.fetch_models = choice.flag() else { fail trail.refuse_at("fetch_models", InvalidConnectionOption) }
+    }
+    made.reviewer_model = read_model_name(value, "reviewer_model", mut trail)?
+    made.title_model = read_model_name(value, "title_model", mut trail)?
+    made.vision_model = read_model_name(value, "vision_model", mut trail)?
+    if value.get("headers") is Some(headers) { made.headers = read_headers(headers, mut trail)? }
+    if value.get("timeouts") is Some(times) {
+        trail.enter("timeouts")
+        trail.fields(times, ["connect_ms", "first_response_ms", "stall_ms"])?
+        made.timeouts.connect_ms = read_timeout(times, "connect_ms", mut trail)?
+        made.timeouts.first_response_ms = read_timeout(times, "first_response_ms", mut trail)?
+        made.timeouts.stall_ms = read_timeout(times, "stall_ms", mut trail)?
+        trail.leave()
+    }
+    if value.get("model_defaults") is Some(facts) {
+        trail.enter("model_defaults")
+        made.defaults = Some(read_model("", facts, protocol, mut trail)?)
+        trail.leave()
+    }
+    if value.get("model_metadata") is Some(all) {
+        trail.enter("model_metadata")
+        if !all.is_group() { fail trail.refuse(InvalidObject) }
+        if all.entries().len > MOST_MODELS { fail trail.refuse(LimitExceeded) }
+        for entry in all.entries() {
+            trail.enter(entry.key)
+            if model_id_fault(entry.key) is Some(fault) { fail trail.refuse(fault) }
+            made.models.push(read_model(entry.key, entry.value, protocol, mut trail)?)
+            trail.leave()
+        }
+        trail.leave()
+    }
+    made
+}
+
+pub fn read_connections(providers: Node) -> Registry
+    needs Alloc
+    fails ConnectionError
+{
+    var trail = Trail {}
+    if !providers.is_group() { fail trail.refuse(InvalidObject) }
+    if providers.entries().len > MOST_CONNECTIONS { fail trail.refuse(LimitExceeded) }
+    var out = Registry {}
+    for entry in providers.entries() {
+        if entry.key.eq_ignore_case("google") {
+            out.warnings.push("providers.{entry.key}: google is now vouy's own provider; rename this connection to keep using it")
+            continue
+        }
+        trail.enter(entry.key)
+        out.connections.push(read_connection(entry.key, entry.value, mut trail)?)
+        trail.leave()
+    }
+    out
+}
+
+fn add_part(mut out: Vec<u8>, part: str)
+    needs Alloc
+{
+    let length = part.len as u64
+    for step in 0..8 { out.push((length >> ((7 - step) * 8) as u32 & 255) as u8) }
+    out.extend(part.bytes())
+}
+
+impl Connection {
+    pub fn request_url(self) -> String
+        needs Alloc
+    {
+        "{self.base_url}{self.protocol.request_path()}"
+    }
+
+    pub fn models_url(self) -> String
+        needs Alloc
+    {
+        "{self.base_url}/models"
+    }
+
+    pub fn first_model(self) -> Option<str> {
+        if self.models.is_empty() { None } else { Some(self.models[0].id.as_str()) }
+    }
+
+    pub fn declared(self, id: str) -> Option<view ModelFacts> {
+        for facts in self.models.iter() { if facts.id == id { return Some(facts) } }
+        None
+    }
+
+    pub fn model(self, id: str) -> Option<ModelFacts>
+        needs Alloc
+    {
+        if id.len > MOST_MODEL_ID { return None }
+        let own = self.declared(id)
+        if own is None && self.defaults is None { return None }
+        var facts = if own is Some(known) { known.clone() } else { ModelFacts { id: id.to_string() } }
+        if self.defaults is Some(defaults) {
+            if facts.context_window is None { facts.context_window = defaults.context_window }
+            if facts.max_output_tokens is None { facts.max_output_tokens = defaults.max_output_tokens }
+            if facts.supports_tool_use is None { facts.supports_tool_use = defaults.supports_tool_use }
+            if facts.supports_vision is None { facts.supports_vision = defaults.supports_vision }
+            if facts.output_limit is None { facts.output_limit = defaults.output_limit.clone() }
+            if facts.request is None { facts.request = defaults.request.clone() }
+            if facts.efforts is None { facts.efforts = defaults.efforts.clone() }
+        }
+        Some(move facts)
+    }
+
+    pub fn effort_names(self, model: str) -> Vec<String>
+        needs Alloc
+    {
+        var out: Vec<String> = []
+        if self.model(model) is Some(facts) && facts.efforts is Some(levels) {
+            for level in levels.iter() { out.push(level.name.clone()) }
+        }
+        out
+    }
+
+    pub fn binding(self) -> String
+        needs Alloc
+    {
+        var bytes: Vec<u8> = []
+        bytes.extend("vouy-configured-provider-v1".bytes())
+        add_part(mut bytes, self.id)
+        add_part(mut bytes, self.protocol.name())
+        add_part(mut bytes, self.base_url)
+        match self.auth {
+            Open => add_part(mut bytes, "none")
+            Bearer { variable } => {
+                add_part(mut bytes, "bearer")
+                add_part(mut bytes, variable)
+            }
+            Command { arguments } => {
+                add_part(mut bytes, "command")
+                bytes.push((arguments.len & 255) as u8)
+                bytes.push(0)
+                bytes.push(0)
+                bytes.push(0)
+                for word in arguments.iter() { add_part(mut bytes, word) }
+            }
+        }
+        let digest = sha256(bytes)
+        var out: String = ""
+        for b in digest { out.push_str("{b:02x}") }
+        out
+    }
+}
+
+pub fn request_fields(facts: ModelFacts, effort: Option<str>) -> Vec<RequestField>
+    needs Alloc
+{
+    var chosen: Vec<RequestField> = []
+    if effort is Some(wanted) && facts.efforts is Some(levels) {
+        for level in levels.iter() { if level.name == wanted { chosen = level.fields.clone() } }
+    }
+    var out: Vec<RequestField> = []
+    if facts.request is Some(fields) {
+        for field in fields.iter() {
+            var replaced = false
+            for other in chosen.iter() { if other.key == field.key { replaced = true } }
+            if !replaced { out.push(field.clone()) }
+        }
+    }
+    for field in chosen.iter() { out.push(field.clone()) }
+    out
+}
+
+pub fn header_problem(value: Option<str>) -> Option<str> {
+    let text = value else { return Some("which is not set") }
+    if text.is_empty() { return Some("which is empty") }
+    if text.len > MOST_HEADER_VALUE { return Some("whose value is longer than 16384 bytes") }
+    for b in text.bytes() { if b < 32 || b == 127 { return Some("whose value has a character a header can't carry") } }
+    None
+}
+
+const BASE: str = r#""protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"}"#
+
+fn failure_of(json: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(json) else { return "not JSON" }
+    if try read_connections(tree) is Err(error) { return "{error.path}|{error.fault:?}" }
+    "accepted"
+}
+
+fn option_failure(extra: str) -> String
+    needs Alloc
+{
+    failure_of("\{\"x\":\{{BASE},{extra}\}\}")
+}
+
+fn url_result(url: str) -> String
+    needs Alloc
+{
+    let json: String = "\{\"x\":\{\"protocol\":\"openai-responses\",\"base_url\":\"{url}\",\"auth\":\{\"type\":\"none\"\}\}\}"
+    failure_of(json)
+}
+
+test "the binding is the one the real engine saved" {
+    let tree = read_tree(r#"{"fake":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:35659/v1","auth":{"type":"none"}}}"#)?
+    let all = read_connections(tree)?
+    expect all.connections[0].binding() == "8c3c0db4e8e7c6d5a33ba5f241c82d167c47d54e1bd42c87cb57175cbd07d2b2"
+}
+
+test "every option is read, with defaults under a model's own facts" {
+    let tree = read_tree(r#"{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:8080/v1/","auth":{"type":"bearer","env":"KEY"},"tool_choice_mode":"send","headers":{"X-Team":{"env":"TEAM"}},"timeouts":{"stall_ms":5},"fetch_models":true,"model_defaults":{"context_window":1000,"request":{"a":1,"b":{"c":[1.50,true]}}},"model_metadata":{"m":{"max_output_tokens":9,"output_limit_field":"max_completion_tokens","reasoning_efforts":{"high":{"a":2},"low":{}}}}}}"#)?
+    let all = read_connections(tree)?
+    let one = all.connections[0]
+    expect one.request_url() == "http://localhost:8080/v1/chat/completions"
+    expect one.models_url() == "http://localhost:8080/v1/models"
+    expect one.send_tool_choice && one.fetch_models && one.timeouts.stall_ms == Some(5)
+    let facts = one.model("m").unwrap()
+    expect facts.context_window == Some(1000) && facts.max_output_tokens == Some(9)
+    expect one.effort_names("m").join(",") == "high,low"
+    let plain = request_fields(facts, None)
+    expect plain.len == 2 && plain[1].json == r#"{"c":[1.5,true]}"#
+    let high = request_fields(facts, Some("high"))
+    expect high.len == 2 && high[0].key == "b" && high[1].json == "2"
+    expect one.model("other").unwrap().context_window == Some(1000)
+}
+
+test "a refused setting is named by its path" {
+    expect option_failure(r#""model_metadata":{"m.1":{"request":{"messages":[]}}}"#) == r#"x.model_metadata."m.1".request.messages|ReservedRequestField"#
+    expect option_failure(r#""headers":{"Accept":{"env":"A"}}"#) == "x.headers.Accept|ReservedHeader"
+    expect option_failure(r#""headers":{"X-a":{"env":"A"},"x-A":{"env":"A"}}"#) == "x.headers.x-A|DuplicateField"
+    expect option_failure(r#""headers":{"X-a":"A"}"#) == "x.headers.X-a|InvalidHeader"
+    expect option_failure(r#""timeouts":{"stall_ms":0}"#) == "x.timeouts.stall_ms|InvalidTimeout"
+    expect option_failure(r#""fetch_models":"yes""#) == "x.fetch_models|InvalidConnectionOption"
+    expect option_failure(r#""tool_choice_mode":"maybe""#) == "x.tool_choice_mode|InvalidToolChoiceMode"
+    expect option_failure(r#""model_metadata":{"m":{"reasoning_efforts":{"Auto":{}}}}"#) == "x.model_metadata.m.reasoning_efforts.Auto|InvalidEffortLevel"
+    expect option_failure(r#""model_metadata":{"m":{"context_window":5,"max_output_tokens":5}}"#) == "x.model_metadata.m.max_output_tokens|InvalidModelMetadata"
+    expect option_failure(r#""colour":1"#) == "x.colour|UnknownField"
+    expect option_failure(r#""model_metadata":{" m":{}}"#) == r#"x.model_metadata." m"|InvalidModelId"#
+    expect failure_of(r#"{"Grok":{}}"#) == "Grok|ReservedProviderId"
+    expect failure_of(r#"{"x":{}}"#) == "x.protocol|MissingField"
+    expect failure_of("[]") == "|InvalidObject"
+    expect failure_of(r#"{"Google":{"anything":1}}"#) == "accepted"
+}
+
+test "auth takes none, a variable or a command" {
+    fn auth(text: str) -> String
+        needs Alloc
+    {
+        failure_of("\{\"x\":\{\"protocol\":\"openai-responses\",\"base_url\":\"https://a.b\",\"auth\":{text}\}\}")
+    }
+    expect auth(r#"{"type":"command","command":["/usr/bin/key","--x"]}"#) == "accepted"
+    expect auth(r#"{"type":"command","command":["bin/key"]}"#) == "x.auth.command|InvalidAuth"
+    expect auth(r#"{"type":"command","command":[]}"#) == "x.auth.command|InvalidAuth"
+    expect auth(r#"{"type":"bearer","env":"1A"}"#) == "x.auth.env|InvalidEnvironmentName"
+    expect auth(r#"{"type":"none","env":"A"}"#) == "x.auth|InvalidAuth"
+    expect auth(r#"{"type":"bearer"}"#) == "x.auth.env|MissingField"
+}
+
+test "a base url is checked whole" {
+    for good in ["https://example.com", "http://10.0.0.1:80/v1/", "https://[::1]:8080/a%20b", "https://[2001:db8::1]/v1", "HTTPS://A.b"] { expect url_result(good) == "accepted" }
+    for bad in ["https://", "https://u@a.b", "https://a.b/?q", "https://a.b/#f", "https://a.b:0", "https://a.b:99999", "https://a.b:+1", "https://-a.b", "https://a..b", "https://a.b/%0a", "https://a.b/%zz", "https://[::1]x/", "https://[:::1]", "a.b", "https://a b"] {
+        expect url_result(bad) == "x.base_url|InvalidBaseUrl"
+    }
+    expect url_result("ftp://a.b") == "x.base_url|InsecureBaseUrl"
+}

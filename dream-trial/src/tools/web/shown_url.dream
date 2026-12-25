@@ -1,0 +1,665 @@
+use tools.web.words.{BLANKS, find_any, find_from, has_secret_token, hex_value, is_digit, is_hex, is_secret_key, is_word, lower, trimmed}
+
+const HIDDEN: str = "[redacted]"
+const UNREADABLE: str = "[redacted URL]"
+const MOST_DEPTH: usize = 3
+
+pub struct Url {
+    pub scheme: str
+    pub has_login: bool
+    pub host: str
+    pub port: Option<str>
+    pub host_and_port: str
+    pub after_login: usize
+    pub path: str
+    pub query: Option<str>
+    pub fragment: Option<str>
+}
+
+@derive(Clone, Debug, Eq)
+pub enum UrlTrouble {
+    Empty
+    ControlByte
+    NoHttpScheme
+    MalformedHost
+    EmptyHost
+    ZoneInHost
+    PercentInHost
+    NonAsciiHost
+    BadPort
+}
+
+pub fn read_url(text: str) -> Url
+    fails UrlTrouble
+{
+    let lead = text.len - trimmed_start(text).len
+    let url = trimmed(text)
+    let bytes = url.bytes()
+    if bytes.len == 0 { fail Empty }
+    for b in bytes { if b < 0x20 || b == 0x7f { fail ControlByte } }
+    let scheme = scheme_of(url) else { fail NoHttpScheme }
+    let from = scheme.len + 3
+    let end = find_any(bytes, from, b"/?#").or(bytes.len)
+    let authority = url[from..end]
+    if authority.contains(' ') || authority.contains('\\') { fail MalformedHost }
+    let login = authority.rfind('@')
+    let host_and_port = if login is Some(at) { authority[at + 1..] } else { authority }
+    let stop = host_end(host_and_port)?
+    let port: Option<str> = if stop < host_and_port.len { Some(host_and_port[stop + 1..]) } else { None }
+    if port is Some(digits) { if !is_port(digits) { fail BadPort } }
+    let rest = url[end..]
+    let (before, fragment) = match rest.split_once('#') {
+        Some((a, b)) => (a, Some(b))
+        None => (rest, None)
+    }
+    let (path, query) = match before.split_once('?') {
+        Some((a, b)) => (a, Some(b))
+        None => (before, None)
+    }
+    Url { scheme, has_login: login is Some(_), host: host_and_port[..stop], port, host_and_port, after_login: lead + end, path, query, fragment }
+}
+
+pub fn shown(url: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    put_shown(mut out, url, 0)
+    out
+}
+
+fn trimmed_start(text: str) -> str {
+    var from = 0usize
+    while from < text.len && BLANKS.bytes().contains(text[from]) { from += 1 }
+    text[from..]
+}
+
+fn trimmed_end(text: str) -> str {
+    var end = text.len
+    while end > 0 && BLANKS.bytes().contains(text[end - 1]) { end -= 1 }
+    text[..end]
+}
+
+fn scheme_of(url: str) -> Option<str> {
+    if starts_with_any_case(url, "https://") { return Some(url[..5]) }
+    if starts_with_any_case(url, "http://") { return Some(url[..4]) }
+    None
+}
+
+fn starts_with_any_case(text: str, start: str) -> bool {
+    text.len >= start.len && text.bytes()[..start.len].eq_ignore_case(start.bytes())
+}
+
+fn host_end(text: str) -> usize
+    fails UrlTrouble
+{
+    let bytes = text.bytes()
+    if bytes.len > 0 && bytes[0] == b'[' {
+        let close = find_from(bytes, 0, b']') else { fail MalformedHost }
+        if close == 1 { fail EmptyHost }
+        for b in bytes[1..close] {
+            if b == b'%' { fail ZoneInHost }
+            if !is_hex(b) && b != b':' && b != b'.' { fail MalformedHost }
+        }
+        let end = close + 1
+        if end < bytes.len && bytes[end] != b':' { fail MalformedHost }
+        return end
+    }
+    let end = find_from(bytes, 0, b':').or(bytes.len)
+    if end == 0 { fail EmptyHost }
+    for b in bytes[..end] {
+        if b == b'%' { fail PercentInHost }
+        if b > 0x7f { fail NonAsciiHost }
+        if !is_word(b) && b != b'-' && b != b'.' { fail MalformedHost }
+    }
+    end
+}
+
+fn is_port(digits: str) -> bool {
+    var value = 0u32
+    for b in digits.bytes() {
+        if !is_digit(b) { return false }
+        value = value * 10 + (b - b'0') as u32
+        if value > 65535 { return false }
+    }
+    true
+}
+
+fn put_shown(mut out: String, text: str, depth: usize)
+    needs Alloc
+{
+    let url = read_url(text) else { out.push_str(UNREADABLE); return }
+    out.push_str("{url.scheme}://")
+    if url.has_login { out.push_str("{HIDDEN}@") }
+    out.push_str(url.host)
+    if url.port is Some(port) { out.push_str(":{port}") }
+    let network_path = url.path.starts_with("//")
+    let nested = nested_start(url.path)
+    let own = url.path[..nested.or(url.path.len)]
+    let hidden = if depth == 0 && !network_path { None } else { secret_parameter(own) }
+    if network_path {
+        let login_after = text[url.after_login..].contains('@')
+        if login_after || hidden is Some(_) || !authority_shows(url.path, nested) {
+            out.push_str("/{HIDDEN}")
+            return
+        }
+    }
+    for (i, segment) in own[..hidden.or(own.len)].split('/').enumerate() {
+        if i > 0 { out.push('/') }
+        out.push_str(if has_secret_token(segment) { HIDDEN } else { segment })
+    }
+    if hidden is Some(_) { out.push_str(HIDDEN) } else if nested is Some(at) { put_nested(mut out, url.path[at..], depth) }
+    if url.query is Some(query) {
+        out.push('?')
+        put_pairs(mut out, query, url.fragment.or("").contains('@'), depth)
+    }
+    if url.fragment is Some(fragment) {
+        out.push('#')
+        put_pairs(mut out, fragment, false, depth)
+    }
+}
+
+fn authority_shows(path: str, nested: Option<usize>) -> bool {
+    let rest = path[2..]
+    let authority = rest[..rest.find('/').or(rest.len)]
+    if nested is Some(at) { if at < 2 + authority.len { return false } }
+    let end = host_end(authority) else { return false }
+    if end < authority.len && !is_port(authority[end + 1..]) { return false }
+    !has_secret_token(authority)
+}
+
+fn secret_parameter(path: str) -> Option<usize>
+    needs Alloc
+{
+    let bytes = path.bytes()
+    var key: Option<usize> = None
+    var name: Option<usize> = None
+    for (i, b) in bytes.iter().enumerate() {
+        match b {
+            b'/' => { key = None; name = None }
+            b';' => { key = Some(i + 1); name = None }
+            b'%' => if bytes.len >= i + 3 && bytes[i + 1] == b'3' && lower(bytes[i + 2]) == b'b' {
+                if name is None { name = key }
+                key = Some(i + 3)
+            }
+            b'=' => if key is Some(from) {
+                if is_credential_key(bytes[from.min(i)..i]) { return Some(i + 1) }
+                if name is Some(start) { if is_credential_key(bytes[start..i]) { return Some(i + 1) } }
+                key = Some(i + 1)
+                name = None
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn put_pairs(mut out: String, pairs: str, at_after: bool, depth: usize)
+    needs Alloc
+{
+    var scan = PairScan { last_at: pairs.rfind('@').or(0) }
+    var from = 0usize
+    loop {
+        let end = scan.segment_end(pairs, from, at_after)
+        put_segment(mut out, pairs[from..end], depth)
+        if end == pairs.len { return }
+        out.push('&')
+        from = end + 1
+    }
+}
+
+struct PairScan {
+    last_at: usize
+    authority_end: Option<usize> = None
+    at_sign: Option<usize> = None
+}
+
+impl PairScan {
+    fn next_authority_end(mut self, bytes: [u8], from: usize) -> usize {
+        if self.authority_end is Some(known) { if known >= from { return known } }
+        let found = find_any(bytes, from, b"/?#").or(bytes.len)
+        self.authority_end = Some(found)
+        found
+    }
+    fn next_at(mut self, bytes: [u8], from: usize) -> usize {
+        if self.at_sign is Some(known) { if known >= from { return known } }
+        let found = find_from(bytes, from, b'@').or(bytes.len)
+        self.at_sign = Some(found)
+        found
+    }
+    fn segment_end(mut self, pairs: str, from: usize, at_after: bool) -> usize {
+        let bytes = pairs.bytes()
+        var end = find_from(bytes, from, b'&') else { return bytes.len }
+        var search = from
+        loop {
+            if search >= end { return end }
+            let Some(found) = pairs[search..end].rfind("://") else { return end }
+            let scheme_end = search + found
+            let authority = scheme_end + 3
+            let authority_end = self.next_authority_end(bytes, authority)
+            if authority_end <= end { return end }
+            let at_sign = self.next_at(bytes, end)
+            let nested = from + scheme_start(pairs[from..scheme_end])
+            let login_after = at_sign < bytes.len || at_after
+            if !login_after && try read_url(pairs[nested..end]) is Ok(_) { return end }
+            let hides_whole = login_after && authority_end < bytes.len && try read_url(pairs[nested..authority_end + 1]) is Err(_)
+            if hides_whole && at_after { return bytes.len }
+            let login_end = if hides_whole { authority_end.max(self.last_at) } else if at_sign < bytes.len { authority_end.max(at_sign) } else { authority_end }
+            end = find_from(bytes, login_end, b'&') else { return bytes.len }
+            search = scheme_end + 1
+        }
+    }
+}
+
+fn put_segment(mut out: String, segment: str, depth: usize)
+    needs Alloc
+{
+    let nested = nested_start(segment)
+    let head = nested.or(segment.len)
+    if secret_value(segment, head) is Some(from) {
+        out.push_str(segment[..from])
+        out.push_str(HIDDEN)
+        return
+    }
+    out.push_str(segment[..head])
+    if nested is Some(from) { put_nested(mut out, segment[from..], depth) }
+}
+
+fn put_nested(mut out: String, nested: str, depth: usize)
+    needs Alloc
+{
+    if depth == MOST_DEPTH { out.push_str(HIDDEN); return }
+    let read = read_url(nested) else { out.push_str(HIDDEN); return }
+    if has_secret_token(read.host_and_port) { out.push_str(HIDDEN); return }
+    let url = trimmed_end(nested)
+    put_shown(mut out, url, depth + 1)
+    out.push_str(nested[url.len..])
+}
+
+fn nested_start(text: str) -> Option<usize> {
+    let at = text.find("://")?
+    Some(scheme_start(text[..at]))
+}
+
+fn scheme_start(text: str) -> usize {
+    var from = text.len
+    while from > 0 && is_word(text[from - 1]) { from -= 1 }
+    from
+}
+
+fn secret_value(segment: str, head: usize) -> Option<usize>
+    needs Alloc
+{
+    let bytes = segment.bytes()
+    let first = find_from(bytes, 0, b'=').or(bytes.len)
+    if has_secret_token(segment[..first]) { return Some(0) }
+    if first == bytes.len { return None }
+    if has_secret_token(segment[first + 1..]) { return Some((first + 1).min(head)) }
+    var key = 0usize
+    var equals = first
+    while equals < head {
+        if is_credential_key(bytes[key..equals]) { return Some(equals + 1) }
+        key = equals + 1
+        equals = find_from(bytes, key, b'=')?
+    }
+    None
+}
+
+const KEY_PARTS: [str; 5] = ["passwd", "signature", "authorization", "cookie", "credential"]
+
+fn is_credential_key(raw: [u8]) -> bool
+    needs Alloc
+{
+    var bytes: Vec<u8> = []
+    var at = 0usize
+    while at < raw.len {
+        if bytes.len == 256 { return true }
+        var b = raw[at]
+        at += 1
+        if b == b'%' && at + 1 < raw.len {
+            if hex_value(raw[at]) is Some(high) {
+                if hex_value(raw[at + 1]) is Some(low) {
+                    b = high * 16 + low
+                    at += 2
+                }
+            }
+        }
+        bytes.push(lower(b))
+    }
+    let key = str.from_utf8_lossy(bytes)
+    if is_secret_key(key) || is_secret_key(last_run(key, |b| is_word(b) || b == b'_')) { return true }
+    let word = last_run(key, is_word)
+    if word == "key" || word == "sig" { return true }
+    for part in KEY_PARTS { if key.contains(part) { return true } }
+    false
+}
+
+fn last_run(text: str, belongs: fn(u8) -> bool) -> str from text {
+    var end = text.len
+    while end > 0 && !belongs(text[end - 1]) { end -= 1 }
+    var from = end
+    while from > 0 && belongs(text[from - 1]) { from -= 1 }
+    text[from..end]
+}
+
+const CORPUS: [(str, [str]); 304] = [
+    ("user:pw_test_456@example.com/v1?cb=https://other.com", ["user:pw_test_456", "pw_test_456"]),
+    ("https:/example.com/v1?token=pw_test_456&next=https://other.com", ["pw_test_456"]),
+    ("user:pw_test_456://ss@example.com/v1", ["user:pw_test_456", "pw_test_456", "ss"]),
+    ("", []),
+    ("http://127.0.0.1:8080", []),
+    ("http://user:pw@127.0.0.1", ["user:pw"]),
+    ("http://user:pw@127.0.0.1:8080", ["user:pw"]),
+    ("user:pw@host?next=https://x", ["user:pw"]),
+    ("https:/example.com/v1?token=abc&next=https://other.com", ["token=abc"]),
+    ("http://127.0.0.1:8080/v1\u{d}\u{a}X-Injected: 1", []),
+    ("https://mcp.slack.com/mcp", []),
+    ("a:b://host", []),
+    ("user:pw@x://host", ["user:pw"]),
+    ("ftp://host", []),
+    ("https://host", []),
+    ("HTTP://Host/x", []),
+    ("https://user:pass?token=x@host/", ["pass", "token=x"]),
+    ("user:pass?sig=x@host/", ["pass", "sig=x"]),
+    ("https://example.com/docs?design=blue&sig=pw_test_456", ["pw_test_456"]),
+    ("https://example.com/@user/post", []),
+    ("user:pw_test_456PW?x=@host", ["pw_test_456PW"]),
+    ("https://user:pw@example.com/docs?token=abc&page=2", ["user:pw", "abc"]),
+    ("https://example.com:8080/a@b", []),
+    ("https://evil.com:443?x=a@good.com", []),
+    ("https://user:pw@host/?email=a@b.com", ["user:pw"]),
+    ("https://[::1]:8080/x", []),
+    ("https://host:/x", []),
+    ("mailto:me@example.com", ["me@"]),
+    ("localhost:8080/x", []),
+    ("https://user:pa:ss/x", ["pa:ss"]),
+    ("user:pa:ss/x", ["pa:ss"]),
+    ("https://user:pa]ss?x=1", ["pa]ss"]),
+    ("https://user:pa:ss]x", ["pa:ss]x"]),
+    ("user:pa]ss?x=1", ["pa]ss"]),
+    ("https://[::1]:abc/x", ["abc"]),
+    ("https://evil.test\\@example.com/spoof", ["evil.test"]),
+    ("https://agentclientprotocol.com:abc/x", ["abc"]),
+    ("https://agent\u{0}client.com/x", []),
+    ("file://srv/share/x", []),
+    ("javascript://agentclientprotocol.com/%0aalert(1)", []),
+    ("https://host:pass/x", ["pass"]),
+    ("https://host/p?a&b=1", []),
+    ("https://host/p?flag&token=pw_test_456", ["pw_test_456"]),
+    ("https://host/p?a=1#x&y", []),
+    ("https://host/p?token=pw_test_456#frag&x=1", ["pw_test_456"]),
+    ("https://host/p?a&b&c", []),
+    ("https://example.com/p?a&token=tok_test_123&b=1#x&y", ["tok_test_123"]),
+    ("https://user:tok_test_123@example.com/p", ["tok_test_123"]),
+    ("https://user:tok/test_123@example.com/p", ["tok", "test_123"]),
+    ("https://medium.com/@writer/post", []),
+    ("https://example.com:8443/p?email=a@b.example&token=tok_test_123", ["tok_test_123"]),
+    ("https://[::1]:8080/@writer?token=tok_test_123", ["tok_test_123"]),
+    ("https://user:p@ss@127.0.0.1/x?token=tok_test_123", ["p@ss", "tok_test_123"]),
+    ("https://user:tok?test_123@example.com/p", ["tok", "test_123"]),
+    ("https://user:tok#test_123@example.com/p", ["tok", "test_123"]),
+    ("https://:tok/test_123@example.com/p", ["tok", "test_123"]),
+    ("https://example.com:tok/p", ["tok"]),
+    ("user:tok_test_123@example.com/docs", ["tok_test_123"]),
+    ("https://user:tok_test_123@docs.example.org/p", ["tok_test_123"]),
+    ("https://example.com/p?a&token=<token>&b=1#x&y", ["<token>"]),
+    ("https://user:p@ss@example.com/docs?token=abc", ["p@ss", "abc"]),
+    ("user:pw_test_456@example.com/v1?cb=https://allowed.com", ["user:pw_test_456", "pw_test_456"]),
+    ("https://user:pass?token=x@host/?api_key=pw_test_456", ["pass", "token=x", "pw_test_456"]),
+    ("https://alice@corp.invalid:pw_test_456_B1?token=x@host/", ["alice", "pw_test_456_B1"]),
+    ("alice@corp.invalid:pw_test_456_B2?x=@host", ["alice", "pw_test_456_B2"]),
+    ("https://user:p@ss:pw_test_456_B3?x=@host/", ["pw_test_456_B3"]),
+    ("https://user:pw@host:pw_test_456_B4/x", ["user:pw", "pw_test_456_B4"]),
+    ("user@host:pw_test_456_B5/x", ["pw_test_456_B5"]),
+    ("https://user:pw@host:pw_test_456_T3/x", ["user:pw", "pw_test_456_T3"]),
+    ("https:/example.com/v1?token=pw_test_456", ["pw_test_456"]),
+    ("https://agentclientprotocol.com:pw_test_456_T1/x", ["pw_test_456_T1"]),
+    ("https://[user:pw_test_456_BR]foo?x=@host/", ["pw_test_456_BR"]),
+    ("https://example.com/p?a&b=1", []),
+    ("https:/noslash.invalid/p?a&b=1&sig=TUIpw_test_456#x&y", ["TUIpw_test_456"]),
+    ("?&", []),
+    ("?a&#x&y", []),
+    ("?#x&y", []),
+    ("?a&b=1", []),
+    ("?flag&token=pw_test_456", ["pw_test_456"]),
+    ("?a=1#x&y", []),
+    ("?sig=pw_test_456#frag&x=1", ["pw_test_456"]),
+    ("?&b=1", []),
+    ("?a&&b=1", []),
+    ("?a&", []),
+    ("user:pw_test_456_ALPHA@example.com/v1?cb=https://other.com", ["pw_test_456_ALPHA"]),
+    ("https:/example.com/v1?sig=pw_test_456_BETA&next=https://other.com", ["pw_test_456_BETA"]),
+    ("user:pw_test_456_GAMMA://ss@example.com/v1", ["pw_test_456_GAMMA"]),
+    ("https://user:pw_test_456_DELTA@example.com/docs?sig=pw_test_456_EPSILON&page=2", ["pw_test_456_DELTA", "pw_test_456_EPSILON"]),
+    ("https:/example.com/v1?token=pw_test_456_ZETA&next=https://other.com", ["pw_test_456_ZETA"]),
+    ("user:pw_test_456_GW1@example.com/v1?cb=https://other.com", ["pw_test_456_GW1"]),
+    ("Svn+SSH.v-2://user:pw_test_456_GW2@example.com/x?k=pw_test_456_GW3", ["pw_test_456_GW2", "pw_test_456_GW3"]),
+    ("://", []),
+    ("1http://user:pw_test_456_NUM@example.com/v1?sig=pw_test_456_NUM2&next=https://other.com", ["pw_test_456_NUM", "pw_test_456_NUM2"]),
+    ("a@b@c://user:pw_test_456_MULTI@example.com/v1?cb=https://other.com", ["pw_test_456_MULTI"]),
+    ("user:pw_test_456_HASH@example.com#frag?sig=pw_test_456_H2&next=https://other.com", ["pw_test_456_HASH", "pw_test_456_H2"]),
+    ("user:pw_test_456_UNI_😀\u{1b}[31m@example.com/v1?cb=https://other.com", ["pw_test_456_UNI"]),
+    ("héttp://user:pw_test_456_UTF8@example.com/v1?cb=https://other.com", ["pw_test_456_UTF8"]),
+    ("a://user:pw_test_456_ONE@example.com/x", ["pw_test_456_ONE"]),
+    ("a+b-c.9://user:pw_test_456_RFC@example.com/x", ["pw_test_456_RFC"]),
+    ("https:/example.com/v1?%73%69%67=pw_test_456_PCT&next=https://other.com", ["pw_test_456_PCT"]),
+    ("user:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAApw_test_456_HUGE@example.com/v1?cb=https://other.com", ["pw_test_456_HUGE", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]),
+    ("user:XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXpw_test_456_GW_HUGE\u{d}\u{a}\u{1b}[31m@example.com/v1?cb=https://other.com", ["pw_test_456_GW_HUGE"]),
+    ("user:pw_test_456_KILL@example.com/v1?cb=https://other.com", ["pw_test_456_KILL"]),
+    ("user:pw_test_456_TUI_1@example.com/v1?cb=https://other.com", ["pw_test_456_TUI_1"]),
+    ("user:pw_test_456_TUI_2://ss@example.com/v1", ["pw_test_456_TUI_2"]),
+    ("https:/example.com/v1?sig=pw_test_456_TUI_3&next=https://other.com", ["pw_test_456_TUI_3"]),
+    ("user:pw_test_456_TRACE_99\u{1b}[31m@example.com/v1?cb=https://other.com", ["pw_test_456_TRACE_99"]),
+    ("https://user:pw_test_456PW_ONE?token=x@host/", ["pw_test_456PW_ONE"]),
+    ("user:pw_test_456PW_TWO?sig=x@host/", ["pw_test_456PW_TWO"]),
+    ("https://user:pw_test_456PW_THREE?token=x@host/?api_key=pw_test_456_QUERY", ["pw_test_456PW_THREE", "pw_test_456_QUERY"]),
+    ("HTTP://Example.com/x", []),
+    ("https://example.com", []),
+    ("@", []),
+    ("https://@host", []),
+    ("https://user:pw_test_456_HUGE_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA?token=x@host/", ["pw_test_456_HUGE_"]),
+    ("https://user:pw_test_456_ANSI\u{1b}[31m?token=x@host/", ["pw_test_456_ANSI"]),
+    ("https://u:pw_test_456_HASH#frag@mid?token=x@host/?sig=pw_test_456_TAIL", ["pw_test_456_HASH", "pw_test_456_TAIL"]),
+    (" https://host", []),
+    ("http\u{a}://host", []),
+    ("javascript://host", []),
+    ("1http://host", []),
+    ("https://user:日本語pw_test_456_UNI?key=v@host/", ["pw_test_456_UNI"]),
+    ("http://user:pw_test_456_GW\u{d}\u{a}\u{1b}[31m?token=x@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example:8080/v1", ["pw_test_456_GW"]),
+    ("http://user:THREAT_pw_test_456_8A\\x1b[31m?token=THREAT_QUERY_8A@example.com:8080/v1", ["THREAT_pw_test_456_8A", "THREAT_QUERY_8A"]),
+    ("https://user:pw_test_456_P1?token=x@host/", ["pw_test_456_P1"]),
+    ("user:pw_test_456_P2?x=@host", ["pw_test_456_P2"]),
+    ("https://user:pa]pw_test_456_P3?x=1", ["pw_test_456_P3"]),
+    ("https://user:pa:pw_test_456_P4/x", ["pw_test_456_P4"]),
+    ("https://[::1]:pw_test_456_P5/x", ["pw_test_456_P5"]),
+    ("https://user:pw_test_456_P6@host/?email=a@b.com", ["pw_test_456_P6"]),
+    ("https://user:pässpw_test_456_E1?token=x@host/", ["pässpw_test_456_E1"]),
+    ("https://user:XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXpw_test_456_E2?token=x@host/", ["pw_test_456_E2"]),
+    ("https://user:pw\u{1b}[31mpw_test_456_E3?x=1", ["pw_test_456_E3"]),
+    ("https://user:pw_test_456_T2?token=x@host/", ["pw_test_456_T2"]),
+    ("https://user:pw_test_456_W1?token=x@host/", ["pw_test_456_W1"]),
+    ("https://alice@corp.invalid:pw_test_456_W2?token=x@host/", ["pw_test_456_W2"]),
+    ("user:pw_test_456_W3?x=@host", ["pw_test_456_W3"]),
+    ("https://user:ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZHOSTILE_BIG?token=x@host/", ["HOSTILE_BIG"]),
+    ("https://user:pw\u{0}\u{7}\u{1b}]8;;https://evil.test\u{7}HOSTILE_CTRL?x=1", ["HOSTILE_CTRL"]),
+    ("https://[[[[::::]]]]HOSTILE_BR?x=1", []),
+    ("https://[user:HOSTILE_OPEN?x=1", ["HOSTILE_OPEN"]),
+    ("https://üser:🔒HOSTILE_U8?token=s@host/", ["HOSTILE_U8"]),
+    (":", []),
+    (":HOSTILE_EMPTYU?x=1", ["HOSTILE_EMPTYU"]),
+    ("https://", []),
+    ("https://u::::::::::::::::::::::::::::::::::::::::HOSTILE_COL/x", ["HOSTILE_COL"]),
+    ("https://user:pw_test_456_CANCEL?token=x@host/", ["pw_test_456_CANCEL"]),
+    ("https://user:pw_test_456_KILL?token=x@host/", ["pw_test_456_KILL"]),
+    ("https://example.com/p?flag&token=TOPpw_test_4561", ["TOPpw_test_4561"]),
+    ("https://example.com/p?a=1#x&y", []),
+    ("https://example.com/p?sig=TOPpw_test_4562#frag&x=1", ["TOPpw_test_4562"]),
+    ("https://example.com/p?flag&sig=TOPpw_test_4563", ["TOPpw_test_4563"]),
+    ("https://example.com/p?a&b&c", []),
+    ("https://example.com/p?&flag&%74oken=TOPpw_test_4564&tail=#f&g=2", ["TOPpw_test_4564"]),
+    ("https://example.com/p?a&#x&y", []),
+    ("https://example.com/p?#x&y=1", []),
+    ("https://example.com/p?a&b=1&sig=CANCELpw_test_456#x&y", ["CANCELpw_test_456"]),
+    ("https://example.com/p?f0&f1&f2&f3&f4&f5&f6&f7&f8&f9&f10&f11&f12&f13&f14&f15&f16&f17&f18&f19&sig=HOSTILEpw_test_4561#frag&x=1", ["HOSTILEpw_test_4561"]),
+    ("https://example.com/p?&&&&&====&#&&&&====", []),
+    ("https://example.com/p?", []),
+    ("https://example.com/p?#&=", []),
+    ("https://example.com/p?a&b=1=2=3&sig=x=HOSTILEpw_test_4562#d=5&e=6#f&g", ["HOSTILEpw_test_4562"]),
+    ("https://example.com/p?日本語&clé=val&%73ig=HOSTILEpw_test_4563#é&z=1", ["HOSTILEpw_test_4563"]),
+    ("https://example.com/p?flag\u{1b}[31m&a\u{7}&sig=HOSTILEpw_test_4564#\u{1b}[2J&y=1", ["HOSTILEpw_test_4564"]),
+    ("https://example.com/p?flag&sig=KILLpw_test_456#x&y", ["KILLpw_test_456"]),
+    ("https:/example.com/p?a&b=1#x&y", []),
+    ("https://user:pa:ss/p?flag&sig=S1#x&y", ["pa:ss", "S1"]),
+    ("https://example.com/p#frag?a&b=1#tail&z=2", []),
+    ("not-a-url?a&b=1&sig=S2#x&y", ["S2"]),
+    ("a@b@c://d@e?token=pw_test_456#frag", ["pw_test_456"]),
+    ("https://example.com/docs?page=2", []),
+    ("https://user:pw@example.com/x", ["user:pw"]),
+    ("HTTPS://Example.com/", []),
+    ("https://[:pass]:x", ["x"]),
+    ("https://[::1:pass", ["pass"]),
+    ("https://user:pw@host/\u{d}\u{a}?x=1", ["user:pw"]),
+    ("?a#b&token=pw_test_456", []),
+    ("?a=1#x&y=2", []),
+    ("?flag&token=S", ["token=S"]),
+    ("?flag&api_key=S", ["api_key=S"]),
+    ("?a&b&password=S", ["password=S"]),
+    ("?&token=S#x", ["token=S"]),
+    ("?a#x&token=S", ["token=S"]),
+    ("?=", []),
+    ("?=x", []),
+    ("?a=1#token=pw_test_456", ["pw_test_456"]),
+    ("https://example.com/p?a&token=pw_test_456&b=1#x&y", ["pw_test_456"]),
+    ("http://127.0.0.1:<port>/p?a&token=tok_test_123&b=1#x&y", ["tok_test_123"]),
+    ("https://user:tok_test_123@127.0.0.1:<port>/p", ["tok_test_123"]),
+    ("https://example.com:8443/p?email=a@b.example", []),
+    ("https://example.com/docs/page", []),
+    ("https://example.com/p#access_token=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/tok_test_123/x", []),
+    ("https://example.com/p?a=tok_test_123&b=1", []),
+    ("https://user:pass?x@host/", ["pass"]),
+    ("https://user:pa/ss@127.0.0.1/x", ["pa/ss", "ss@"]),
+    ("https://user:pa#ss@host/", ["pa#ss"]),
+    ("https://user:p@ss@127.0.0.1/x?token=abc", ["p@ss", "abc"]),
+    ("https://user:pw_test_456@/docs", ["user:pw_test_456"]),
+    ("user:pw_test_456@agentclientprotocol.com/docs", ["user:pw_test_456"]),
+    ("user:tok_test_123?x=@host", ["tok_test_123"]),
+    ("https://host/p?flag&token=tok_test_123", ["tok_test_123"]),
+    ("https://host/p?token=tok_test_123#frag&x=1", ["tok_test_123"]),
+    ("https://host/p?&b=1", []),
+    ("https://host/p?a&&b=1", []),
+    ("https://host/p?a&", []),
+    ("https://host/p?&", []),
+    ("https://host/p?a&#x&y", []),
+    ("https://host/p?#x&y", []),
+    ("https://host/p?", []),
+    ("https://host/p?a=1=2&b==3", []),
+    ("https://host/p?token=tok_test_123=x&next=a=b", ["tok_test_123"]),
+    ("https://host/p?a=1#token=tok_test_123", ["tok_test_123"]),
+    ("https://host/p#access_token=tok_test_123&state=x", ["tok_test_123"]),
+    ("https://host/p#state=x&sig=tok_test_123", ["tok_test_123"]),
+    ("https://host/p#%74oken=tok_test_123", ["tok_test_123"]),
+    ("https://host/p?a=1#/callback?access_token=tok_test_123&state=x", ["tok_test_123"]),
+    ("https://host/p#id_token=tok_test_123?x=1", ["tok_test_123"]),
+    ("https://user:pw@host/p#token=tok_test_123", ["tok_test_123", "user:pw"]),
+    ("https:/host/p#token=tok_test_123", ["tok_test_123"]),
+    ("host/p#token=tok_test_123", ["tok_test_123"]),
+    ("https://host/p#/callback?sig=tok_test_123", ["tok_test_123"]),
+    ("https://host/p#/tokens?page=2", []),
+    ("https://host/p#section", []),
+    ("https://host/p#/route", []),
+    ("https://host/p#", []),
+    ("https://host/p?a=1#", []),
+    ("https://host/p#x&y", []),
+    ("https://host/p#a=1&b&", []),
+    ("https://user:pw@host/p?a&&token=tok_test_123&b=1=2#x&y", ["user:pw", "tok_test_123"]),
+    ("https://host/p?a=1#/callback?sig=tok_test_123&state=x", ["tok_test_123"]),
+    ("user:pa:ss@[::1]:x/p?#token=tok_test_123?", ["pa:ss", "tok_test_123"]),
+    ("https://example.com/p?flag&token=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?sig=tok_test_123#frag&x=1", ["tok_test_123"]),
+    ("https://example.com/p?a=1#sig=tok_test_123&state=x", ["tok_test_123"]),
+    ("https://example.com/p#a b", []),
+    ("https://example.com/p?a?sig=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p#/cb?sig=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?q=sk-tok_test_ABCDEFGH", ["tok_test_"]),
+    ("https://user:tok_test_P]@a-b.example:443/?v=sk-tok_test_ABCDEFGH##key=tok_test_V&", ["tok_test_"]),
+    ("https://example.com/p#/key=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?;sig=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?a%3Fsig=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?api-key=tok_test_123&x_key=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?my-sig=tok_test_123&X-Goog-Sig=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?next=https://other.example/cb?token=tok_test_123", ["tok_test_123"]),
+    ("https://example.com/p?ghp_", []),
+    ("https://example.com/p?ghp_=1", []),
+    ("https://example.com/p#sk-", []),
+    ("https://api.example.com/v1/ghp_/x", []),
+    ("https://hooks.example.com/services/sk-", []),
+    ("https://example.com/p?next=https://other.example/cb?sig=tok_test_123", ["tok_test_123"]),
+    ("https://8.8.8.8:/a b?v=1#&=#/cb?X-Amz-Signature=tok_test_V%40&flag", ["tok_test_"]),
+    ("https://example.com/p?next=https://user:tok_test_N1@other.com/x", ["tok_test_N1"]),
+    ("https://example.com/p#https://user:tok_test_N2@other.com/x", ["tok_test_N2"]),
+    ("https://example.com/p?cb=http://user:tok_test_N3@other.com/x", ["tok_test_N3"]),
+    ("https://example.com/p?next=HTTPS://user:tok_test_N4@other.com/x&q=zig", ["tok_test_N4"]),
+    ("https://example.com/p?next=https://other.com/cb?token=tok_test_N5", ["tok_test_N5"]),
+    ("https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", ["tok_test_N6"]),
+    ("https://example.com/v1?next=https://user:tok_test_WN1@other.com/x", ["tok_test_WN1"]),
+    ("https://example.com/r/https://user:tok_test_P1@other.com/x", ["tok_test_P1"]),
+    ("https://example.com/r/https://user:pw@host:tok_test_P5/x?q=zig", ["user:pw", "tok_test_P5"]),
+    ("https://example.com/p?a=https://a.com;token=tok_test_REG1", ["tok_test_REG1"]),
+    ("https://example.com/p?a=https://a.com/x;token=tok_test_REG2", ["tok_test_REG2"]),
+    ("https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", ["tok_test_ADV1"]),
+    ("https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", ["tok_test_ADV2"]),
+    ("https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", ["tok_test_ADV3"]),
+    ("https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", ["tok_test_ADV4"]),
+    ("https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", ["tok_test_ADV5"]),
+    ("https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", ["tok_test_ADV6"]),
+    ("https://a.com;b=https://user:tok_test_ADV7@b.com/y", ["tok_test_ADV7"]),
+    ("https://example.com/p#https://user:pw&tok_test_A3?@other.com/x", ["tok_test_A3"]),
+    ("https://example.com/p#https://o.com;token=tok_test_A6 &k=v@&xhttps://user:pw&tok_test_A7?@other.com/x", ["tok_test_A"]),
+    ("https://example.com/x;token=tok_test_TOP1", []),
+    ("https://a.com\}https://user:tok_test_BYP1@b.com/y", ["tok_test_BYP1"]),
+    ("https://example.com/p?a=https://a.com\}https://user:tok_test_BYP2@b.com/y", ["tok_test_BYP2"]),
+    ("https://example.com/p?a=https://a.com\"https://user:tok_test_BYP3@b.com/y", ["tok_test_BYP3"]),
+    ("https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", ["tok_test_BYP4"]),
+    ("https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", ["tok_test_BYP5"]),
+    ("https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", ["tok_test_BYP6"]),
+    ("http://https://user:tok_test_BYP7@b.com/y", ["tok_test_BYP7"]),
+    ("https://a.com-https://user:tok_test_BYP8@b.com/y", ["tok_test_BYP8"]),
+    ("https://[::1]://user:tok_test_BYP9@b.com/y", ["tok_test_BYP9"]),
+    ("https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", ["tok_test_BYP10"]),
+    ("https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", ["tok_test_BYP11"]),
+    ("https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", ["tok_test_BYP12"]),
+    ("https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", ["tok_test_BYP13"]),
+    ("https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", ["tok_test_BYP14"]),
+    ("https://a.com:443//user:tok_test_RP1@b.com/y", ["tok_test_RP1"]),
+    ("https://[::1]:443//user:tok_test_RP2@b.com/y", ["tok_test_RP2"]),
+    ("https://example.com/p?next=https://user:1234&tok_test_F3B#@other.com/x", ["tok_test_F3B"]),
+    ("https://example.com/p?next=http://a.comhttps://other.com%3Btoken=tok_test_RP5/&v=1", ["tok_test_RP5"]),
+    ("http://a.com-hTtP://other.com;token=tok_test_RP6", ["tok_test_RP6"]),
+    ("http://https://host:tok_test_RP7/x", ["tok_test_RP7"]),
+    ("http://https://other.com/x;token=tok_test_RP8", ["tok_test_RP8"]),
+    ("https://ttps://https://user:tok_test_RP9", ["tok_test_RP9"]),
+    ("https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", ["tok_test_LEAK1"]),
+    ("https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", ["tok_test_LEAK2"]),
+    ("https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", ["tok_test_LEAK3"]),
+    ("https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", ["tok_test_LEAK5"]),
+    ("https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", ["tok_test_LEAK6"]),
+    ("https://example.com/p#https://user:1234&a@/b&tok_test_LEAK7@other.com/x&q=zig", ["tok_test_LEAK7"]),
+    ("https://example.com/p?next=https://user:pw&tok_test_R1@other.com/x&token=tok_test_R2&e=me@y.com", ["tok_test_R1", "tok_test_R2"]),
+    ("https://example.com/p?next=https://user:pw&tok_test_R3[@other.com/x&%74oken=tok_test_R4#@other.com/x", ["tok_test_R3", "tok_test_R4"])
+]
+
+test "the addresses of earlier faults hide their secrets and stay the same when shown again" {
+    for (input, hidden) in CORPUS {
+        let once = shown(input)
+        for part in hidden { expect !once.contains(part) }
+        expect shown(once) == once || once.starts_with("[redacted")
+    }
+}
+
+test "an address for people shows no secret" {
+    expect shown("https://user:pw@example.com:8443/a?token=abc&page=2#sig=1") == "https://[redacted]@example.com:8443/a?token=[redacted]&page=2#sig=[redacted]"
+    expect shown("https://example.com/x?next=https://o.example/cb?token=abc") == "https://example.com/x?next=https://o.example/cb?token=[redacted]"
+    expect shown("https://example.com/x?db=postgres://u:p@h") == "https://example.com/x?db=[redacted]"
+    expect shown("https://bucket.example/f?X-Amz-Signature=ab&monkey=1") == "https://bucket.example/f?X-Amz-Signature=[redacted]&monkey=1"
+    expect shown("ftp://x") == "[redacted URL]"
+}

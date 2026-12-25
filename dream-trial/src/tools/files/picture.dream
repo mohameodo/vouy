@@ -1,0 +1,365 @@
+const LARGEST_ENCODED: usize = 5 * 1024 * 1024
+const LARGEST_SIDE: u32 = 8000
+const MOST_JPEG_SEGMENTS: usize = 4096
+const PNG_START: [u8] = b"\x89PNG\r\n\x1a\n"
+const PNG_END: [u8] = b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+
+pub enum Still {
+    AlreadyStill
+    FirstFrame(Vec<u8>)
+    Unreadable
+}
+
+pub fn largest_encoded() -> usize { LARGEST_ENCODED }
+
+pub fn largest_side() -> u32 { LARGEST_SIDE }
+
+fn cut(bytes: [u8], from: usize, count: usize) -> Option<[u8]> from bytes {
+    if from > bytes.len || count > bytes.len - from { return None }
+    Some(bytes[from..from + count])
+}
+
+fn has_at(bytes: [u8], from: usize, wanted: [u8]) -> bool {
+    cut(bytes, from, wanted.len) is Some(part) && part == wanted
+}
+
+fn little(bytes: [u8], from: usize, count: usize) -> Option<u32> {
+    let part = cut(bytes, from, count)?
+    var value = 0u32
+    for (i, b) in part.iter().enumerate() { value |= (b as u32) << (8 * i as u32) }
+    Some(value)
+}
+
+fn big(bytes: [u8], from: usize, count: usize) -> Option<u32> {
+    let part = cut(bytes, from, count)?
+    var value = 0u32
+    for b in part { value = value << 8 | b as u32 }
+    Some(value)
+}
+
+pub fn media_type(bytes: [u8]) -> Option<str> {
+    if has_at(bytes, 0, PNG_START) { return Some("image/png") }
+    if has_at(bytes, 0, b"\xff\xd8\xff") { return Some("image/jpeg") }
+    if has_at(bytes, 0, b"GIF87a") || has_at(bytes, 0, b"GIF89a") { return Some("image/gif") }
+    if has_at(bytes, 0, b"RIFF") && has_at(bytes, 8, b"WEBP") { return Some("image/webp") }
+    None
+}
+
+fn sides(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 { None } else { Some((width, height)) }
+}
+
+fn jpeg_sides(bytes: [u8]) -> Option<(u32, u32)> {
+    var at = 2usize
+    for _ in 0..MOST_JPEG_SEGMENTS {
+        let start = cut(bytes, at, 2)?
+        if start[0] != 0xff { return None }
+        let marker = start[1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0x01 || marker >= 0xd0 && marker <= 0xd8 { at += 2; continue }
+        if marker == 0xd9 || marker == 0xda { return None }
+        let length = big(bytes, at + 2, 2)?
+        if length < 2 { return None }
+        let is_frame = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc
+        if is_frame { return sides(big(bytes, at + 7, 2)?, big(bytes, at + 5, 2)?) }
+        at += 2 + length as usize
+    }
+    None
+}
+
+fn webp_sides(bytes: [u8]) -> Option<(u32, u32)> {
+    if has_at(bytes, 12, b"VP8 ") {
+        if !has_at(bytes, 23, b"\x9d\x01\x2a") { return None }
+        return sides(little(bytes, 26, 2)? & 0x3fff, little(bytes, 28, 2)? & 0x3fff)
+    }
+    if has_at(bytes, 12, b"VP8L") {
+        if !has_at(bytes, 20, b"\x2f") { return None }
+        let bits = little(bytes, 21, 4)?
+        return sides((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1)
+    }
+    if has_at(bytes, 12, b"VP8X") { return sides(little(bytes, 24, 3)? + 1, little(bytes, 27, 3)? + 1) }
+    None
+}
+
+pub fn dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    match media_type(bytes)? {
+        "image/png" => if has_at(bytes, 12, b"IHDR") { sides(big(bytes, 16, 4)?, big(bytes, 20, 4)?) } else { None }
+        "image/gif" => sides(little(bytes, 6, 2)?, little(bytes, 8, 2)?)
+        "image/jpeg" => jpeg_sides(bytes)
+        _ => webp_sides(bytes)
+    }
+}
+
+pub fn first_frame(bytes: [u8]) -> Still
+    needs Alloc
+{
+    match media_type(bytes).or("") {
+        "image/gif" => gif_frame(bytes)
+        "image/png" => png_frame(bytes)
+        "image/webp" => webp_frame(bytes)
+        _ => AlreadyStill
+    }
+}
+
+enum GifKind {
+    Extension
+    Application
+    Image
+    Trailer
+}
+
+struct GifBlock {
+    kind: GifKind
+    end: usize
+}
+
+fn gif_table(flags: u8) -> usize {
+    if flags & 0x80 == 0 { 0 } else { 3 * (1usize << ((flags & 7) as u32 + 1)) }
+}
+
+fn gif_data_end(bytes: [u8], from: usize) -> Option<usize> {
+    var at = from
+    loop {
+        let size = bytes.at(at)?
+        at += 1 + size as usize
+        if size == 0 { return Some(at) }
+    }
+}
+
+fn gif_block(bytes: [u8], at: usize) -> Option<GifBlock> {
+    let start = bytes.at(at)?
+    if start == 0x3b { return Some(GifBlock { kind: Trailer, end: at + 1 }) }
+    if start == 0x21 {
+        let label = bytes.at(at + 1)?
+        let end = gif_data_end(bytes, at + 2)?
+        return Some(GifBlock { kind: if label == 0xff { Application } else { Extension }, end })
+    }
+    if start != 0x2c { return None }
+    let flags = bytes.at(at + 9)?
+    let end = gif_data_end(bytes, at + 10 + gif_table(flags) + 1)?
+    Some(GifBlock { kind: Image, end })
+}
+
+fn gif_frame(bytes: [u8]) -> Still
+    needs Alloc
+{
+    let flags = bytes.at(10) else { return AlreadyStill }
+    let start = 13 + gif_table(flags)
+    if bytes.len < start { return AlreadyStill }
+    var out: Vec<u8> = []
+    out.extend(bytes[..start])
+    var at = start
+    var found = false
+    while at < bytes.len {
+        if found && bytes[at] == 0x2c {
+            out.push(0x3b)
+            return FirstFrame(move out)
+        }
+        let block = gif_block(bytes, at) else { return AlreadyStill }
+        match block.kind {
+            Trailer => return AlreadyStill
+            Application => {}
+            Extension => if !found { out.extend(bytes[at..block.end]) }
+            Image => {
+                out.extend(bytes[at..block.end])
+                found = true
+            }
+        }
+        at = block.end
+    }
+    AlreadyStill
+}
+
+fn png_chunk_end(bytes: [u8], at: usize) -> Option<usize> {
+    let length = big(bytes, at, 4)? as usize
+    cut(bytes, at, length + 12)?
+    Some(at + length + 12)
+}
+
+fn png_is_animated(bytes: [u8]) -> bool {
+    var at = 8usize
+    while png_chunk_end(bytes, at) is Some(end) {
+        if has_at(bytes, at + 4, b"acTL") { return true }
+        if has_at(bytes, at + 4, b"IDAT") || has_at(bytes, at + 4, b"IEND") { return false }
+        at = end
+    }
+    false
+}
+
+fn png_frame(bytes: [u8]) -> Still
+    needs Alloc
+{
+    if !png_is_animated(bytes) { return AlreadyStill }
+    var out: Vec<u8> = []
+    out.extend(PNG_START)
+    var at = 8usize
+    var seen = false
+    while cut(bytes, at + 4, 4) is Some(kind) {
+        let is_data = kind == b"IDAT"
+        if seen && !is_data {
+            out.extend(PNG_END)
+            return FirstFrame(move out)
+        }
+        if kind == b"IEND" { return Unreadable }
+        let end = png_chunk_end(bytes, at) else { return Unreadable }
+        seen = seen || is_data
+        if kind != b"acTL" && kind != b"fcTL" && kind != b"fdAT" { out.extend(bytes[at..end]) }
+        at = end
+    }
+    Unreadable
+}
+
+struct RiffChunk {
+    kind: [u8]
+    body: [u8]
+    end: usize
+}
+
+fn riff_chunk(bytes: [u8], at: usize) -> Option<RiffChunk> from bytes {
+    let kind = cut(bytes, at, 4)?
+    let size = little(bytes, at + 4, 4)? as usize
+    let body = cut(bytes, at + 8, size)?
+    let padded = at + 8 + size + size % 2
+    Some(RiffChunk { kind, body, end: if padded < bytes.len { padded } else { bytes.len } })
+}
+
+fn put_little(mut out: Vec<u8>, value: usize)
+    needs Alloc
+{
+    for i in 0..4u32 { out.push((value >> (8 * i) & 0xff) as u8) }
+}
+
+fn put_chunk(mut out: Vec<u8>, kind: [u8], body: [u8])
+    needs Alloc
+{
+    out.extend(kind)
+    put_little(mut out, body.len)
+    out.extend(body)
+    if body.len % 2 == 1 { out.push(0) }
+}
+
+fn webp_moving_frame(bytes: [u8]) -> Option<Option<[u8]>> from bytes {
+    var animated = false
+    var at = 12usize
+    while riff_chunk(bytes, at) is Some(chunk) {
+        if chunk.kind == b"VP8X" && chunk.body.at(0).or(0) & 2 != 0 { animated = true }
+        if chunk.kind == b"ANMF" { return Some(Some(chunk.body)) }
+        at = chunk.end
+    }
+    if animated { Some(None) } else { None }
+}
+
+fn webp_frame(bytes: [u8]) -> Still
+    needs Alloc
+{
+    let moving = webp_moving_frame(bytes) else { return AlreadyStill }
+    let frame = moving else { return Unreadable }
+    if frame.len < 16 { return Unreadable }
+    var alpha: Option<[u8]> = None
+    var at = 16usize
+    while riff_chunk(frame, at) is Some(chunk) {
+        if chunk.kind == b"ALPH" { alpha = Some(chunk.body) }
+        let lossless = chunk.kind == b"VP8L"
+        if lossless || chunk.kind == b"VP8 " {
+            var head: Vec<u8> = [if lossless || alpha is Some(_) { 0x10u8 } else { 0u8 }, 0, 0, 0]
+            head.extend(frame[6..12])
+            var inner: Vec<u8> = []
+            inner.extend(b"WEBP")
+            put_chunk(mut inner, b"VP8X", head)
+            if !lossless { if alpha is Some(body) { put_chunk(mut inner, b"ALPH", body) } }
+            put_chunk(mut inner, chunk.kind, chunk.body)
+            var out: Vec<u8> = []
+            out.extend(b"RIFF")
+            put_little(mut out, inner.len)
+            out.extend(inner)
+            return FirstFrame(move out)
+        }
+        at = chunk.end
+    }
+    Unreadable
+}
+
+fn joined(parts: [[u8]]) -> Vec<u8>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    for part in parts { out.extend(part) }
+    out
+}
+
+fn png_chunk(kind: [u8], body: [u8]) -> Vec<u8>
+    needs Alloc
+{
+    joined([[0u8, 0, 0, body.len as u8], kind, body, [0u8, 0, 0, 0]])
+}
+
+fn riff(kind: [u8], body: [u8]) -> Vec<u8>
+    needs Alloc
+{
+    var out: Vec<u8> = []
+    put_chunk(mut out, kind, body)
+    out
+}
+
+fn is_frame(still: Still, wanted: [u8]) -> bool {
+    match still {
+        FirstFrame(bytes) => bytes.as_slice() == wanted
+        _ => false
+    }
+}
+
+const GIF_SCREEN: [u8] = b"GIF89a\x01\x00\x01\x00\xf0\x00\x00\xff\x00\x00\x00\x00\xff"
+const GIF_LOOP: [u8] = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00"
+const GIF_DELAY: [u8] = b"\x21\xf9\x04\x04\x32\x00\x00\x00"
+const GIF_RED: [u8] = b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00"
+const GIF_BLUE: [u8] = b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00"
+
+test "an animated GIF gives its first frame" {
+    let moving = joined([GIF_SCREEN, GIF_LOOP, GIF_DELAY, GIF_RED, GIF_DELAY, GIF_BLUE, b"\x3b"])
+    let first = joined([GIF_SCREEN, GIF_DELAY, GIF_RED, b"\x3b"])
+    expect is_frame(first_frame(moving), first)
+    expect first_frame(first) is AlreadyStill
+    expect dimensions(moving) == Some((1, 1))
+}
+
+test "an animated PNG gives its default image" {
+    let header = png_chunk(b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x02\x08\x06\x00\x00\x00")
+    let data = png_chunk(b"IDAT", b"first")
+    let control = png_chunk(b"acTL", b"\x00\x00\x00\x02\x00\x00\x00\x00")
+    let moving = joined([PNG_START, header, control, png_chunk(b"fcTL", b"frame0"), data, png_chunk(b"fcTL", b"frame1"), png_chunk(b"fdAT", b"second"), PNG_END])
+    let first = joined([PNG_START, header, data, PNG_END])
+    expect is_frame(first_frame(moving), first)
+    expect first_frame(first) is AlreadyStill
+    expect dimensions(moving) == Some((1, 2))
+    expect first_frame(joined([PNG_START, header, control, data])) is Unreadable
+}
+
+test "an animated WebP gives its first frame" {
+    let place = b"\x00\x00\x00\x00\x00\x00\x02\x00\x00\x01\x00\x00\x64\x00\x00\x00"
+    let one = riff(b"ANMF", joined([place, riff(b"ALPH", b"alpha"), riff(b"VP8 ", b"lossy")]))
+    let two = riff(b"ANMF", joined([place, riff(b"VP8 ", b"other")]))
+    let body = joined([b"WEBP", riff(b"VP8X", b"\x12\x00\x00\x00\x02\x00\x00\x01\x00\x00"), riff(b"ANIM", b"\x00\x00\x00\x00\x00\x00"), one, two])
+    let still = joined([b"WEBP", riff(b"VP8X", b"\x10\x00\x00\x00\x02\x00\x00\x01\x00\x00"), riff(b"ALPH", b"alpha"), riff(b"VP8 ", b"lossy")])
+    expect is_frame(first_frame(riff(b"RIFF", body)), riff(b"RIFF", still))
+    expect dimensions(riff(b"RIFF", still)) == Some((3, 2))
+    expect first_frame(riff(b"RIFF", still)) is AlreadyStill
+}
+
+test "a JPEG is measured behind its other segments" {
+    let photo = joined([b"\xff\xd8\xff\xe0\x00\x04ab", b"\xff\xff\xc0\x00\x11\x08\x00\x07\x00\x09"])
+    expect dimensions(photo) == Some((9, 7))
+    expect dimensions(b"\xff\xd8\xff\xda\x00\x04ab") is None
+}
+
+test "made up bytes never stop the program"(kind: u8, rest: [u8]) {
+    let start: [u8] = match kind % 5 {
+        0 => PNG_START
+        1 => b"GIF89a"
+        2 => b"\xff\xd8\xff"
+        3 => b"RIFF\x00\x00\x00\x00WEBPVP8X"
+        _ => b"RIFF\x00\x00\x00\x00WEBPANMF"
+    }
+    let bytes = joined([start, rest])
+    first_frame(bytes)
+    dimensions(bytes)
+}

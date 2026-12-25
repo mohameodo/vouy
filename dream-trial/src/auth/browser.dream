@@ -1,0 +1,193 @@
+use auth.callback.{Landing, open_listener, serve_callback}
+use auth.encoding.{Found, form, new_proofkey, pair, query_value, random_text}
+use auth.fault.{AuthError, endpoint}
+use auth.subscription.{Plan, finish_sign_in}
+use auth.web.Web
+use std.net.Listener
+use std.os.{File, IoError}
+use std.task.Cancelled
+use std.time.{millis, seconds}
+
+const MOST_CODE: usize = 4096
+const CODEX_SCOPE: str = "openid profile email offline_access api.connectors.read api.connectors.invoke"
+const GROK_SCOPE: str = "openid profile email offline_access grok-cli:access api:access"
+const GROK_ORIGIN: str = "https://accounts.x.ai"
+
+fn without_end_slashes(url: str) -> str {
+    var end = url.len
+    while end > 0 && url.bytes()[end - 1] == b'/' { end -= 1 }
+    url[..end]
+}
+
+pub fn show_page(url: str)
+    needs Proc, Env, Alloc
+{
+    if Env.get("VOUY_NO_OPEN_BROWSER") is Some(_) { return }
+    for program in ["xdg-open", "open"] {
+        if try Proc.start([program, url], input: Nothing, out: Nothing, err: Nothing, group: Own) is Ok(child) {
+            Proc.leave(move child)
+            return
+        }
+    }
+}
+
+pub fn read_line_from(input: File, most: usize) -> Option<String>
+    needs Fs, Alloc
+    fails AuthError
+{
+    var held: Vec<u8> = []
+    loop {
+        if held.find(b'\n') is Some(end) { return line_of(held[..end], most)? }
+        if held.len > most { fail CodeTooLong }
+        let got = Fs.read_more(input, mut held) catch {
+            Cancelled => fail Stopped
+            _ => return None
+        }
+        if got == 0 { return if held.is_empty() { None } else { line_of(held, most)? } }
+    }
+}
+
+pub fn read_typed(most: usize) -> Option<String>
+    needs Fs, Alloc
+    fails AuthError
+{
+    let input = Fs.open("/dev/stdin") else { return None }
+    defer Fs.close(move input)
+    read_line_from(input, most)?
+}
+
+fn line_of(bytes: [u8], most: usize) -> Option<String>
+    needs Alloc
+    fails AuthError
+{
+    if bytes.len > most { fail CodeTooLong }
+    let text = str.from_utf8(bytes) else { return None }
+    Some(text.to_string())
+}
+
+pub fn wait_for_ever() -> never
+    needs Io
+    fails AuthError
+{
+    loop { Io.sleep(seconds(3600)) catch { _ => fail Stopped } }
+}
+
+fn full(found: Found) -> Option<String>
+    needs Alloc
+{
+    if found is Value(text) && !text.is_empty() { Some(text.clone()) } else { None }
+}
+
+pub fn read_target(plan: Plan, target: str, state: str) -> Landing
+    needs Alloc
+{
+    let prefix = match plan { Codex => "/auth/callback?", Grok => "/callback?" }
+    let query = target.strip_prefix(prefix) else { return Unrelated }
+    if target.contains("#") { return Unrelated }
+    let other = match plan { Codex => Landing.Unrelated, Grok => Landing.Failed(StateMismatch) }
+    if full(query_value(query, "error")) is Some(_) {
+        let sent = full(query_value(query, "state")) else { return Unrelated }
+        return if sent == state { Failed(Denied) } else { other }
+    }
+    let code = full(query_value(query, "code")) else { return Unrelated }
+    let sent = full(query_value(query, "state")) else { return Unrelated }
+    if sent == state { Code(move code) } else { other }
+}
+
+fn codex_page(redirect: str, challenge: str, state: str) -> String
+    needs Env, Alloc
+    fails AuthError
+{
+    let issuer = endpoint("VOUY_TEST_CHATGPT_ISSUER_URL", "https://auth.openai.com")?
+    let fields = [
+        pair("response_type", "code"), pair("client_id", Plan.Codex.client()), pair("redirect_uri", redirect), pair("scope", CODEX_SCOPE),
+        pair("code_challenge", challenge), pair("code_challenge_method", "S256"), pair("id_token_add_organizations", "true"),
+        pair("codex_cli_simplified_flow", "true"), pair("state", state), pair("originator", "vouy")
+    ]
+    "{without_end_slashes(issuer)}/oauth/authorize?{form(fields)}"
+}
+
+fn grok_page(redirect: str, challenge: str, state: str) -> String
+    needs Env, Alloc
+    fails AuthError
+{
+    let issuer = endpoint("VOUY_TEST_GROK_ISSUER_URL", "https://auth.x.ai")?
+    let fields = [
+        pair("response_type", "code"), pair("client_id", Plan.Grok.client()), pair("redirect_uri", redirect), pair("scope", GROK_SCOPE),
+        pair("code_challenge", challenge), pair("code_challenge_method", "S256"), pair("state", state), pair("referrer", "vouy")
+    ]
+    "{without_end_slashes(issuer)}/oauth2/authorize?{form(fields)}"
+}
+
+pub fn port_of(listener: Listener) -> u16
+    needs Net
+    fails AuthError
+{
+    let place = Net.listens_at(listener) catch { _ => fail NoListener }
+    place.port
+}
+
+pub fn sign_in(plan: Plan, folder: str)
+    needs Web, Env, Fs, Io, Clock, Proc, Net, Out, Alloc
+    fails AuthError
+{
+    let is_test = Env.get("VOUY_TEST_CHATGPT_ISSUER_URL") is Some(_)
+    let listener = open_listener(if plan == Codex && !is_test { [1455, 1457] } else { [0] })?
+    defer Net.unlisten(move listener)
+    let port = port_of(listener)?
+    let proof = new_proofkey()
+    let state = random_text(32)
+    let redirect: String = match plan { Codex => "http://localhost:{port}/auth/callback", Grok => "http://127.0.0.1:{port}/callback" }
+    let url = match plan {
+        Codex => codex_page(redirect, proof.challenge, state)?
+        Grok => grok_page(redirect, proof.challenge, state)?
+    }
+    Out.print("Open this URL to sign in with {plan.label()}:\n{url}\n\nWaiting for browser authorization...\n")
+    if plan == Grok { Out.print("Paste the code shown by xAI and press enter if the browser doesn't return.\n") }
+    let _ = Out.flush()
+    show_page(url)
+    let done = Io.within(seconds(300)) || {
+        match plan {
+            Codex => by_browser(plan, folder, listener, state, proof.verifier, redirect)?
+            Grok => Io.race(
+                || by_browser(plan, folder, listener, state, proof.verifier, redirect)?,
+                || by_hand(plan, folder, proof.verifier, redirect)?
+            )?
+        }
+    } catch {
+        AuthError.Stopped => fail Stopped
+        Cancelled.Cancelled => fail Stopped
+        e => fail e
+    }
+    if done is None { fail TimedOut }
+}
+
+fn by_browser(plan: Plan, folder: str, listener: Listener, state: str, verifier: str, redirect: str)
+    needs Web, Env, Fs, Io, Clock, Proc, Net, Alloc
+    fails AuthError
+{
+    let origin = match plan { Codex => "", Grok => GROK_ORIGIN }
+    serve_callback(listener, origin, |target| read_target(plan, target, state), |code| finish_sign_in(plan, folder, code, verifier, redirect)?)?
+}
+
+fn by_hand(plan: Plan, folder: str, verifier: str, redirect: str)
+    needs Web, Env, Fs, Io, Clock, Proc, Alloc
+    fails AuthError
+{
+    let line = read_typed(MOST_CODE)? else { wait_for_ever()? }
+    let code = line.trim()
+    if code.is_empty() { fail BadCallback }
+    finish_sign_in(plan, folder, code, verifier, redirect)?
+}
+
+test "a wrong state ends the Grok sign-in and is skipped for Codex" {
+    expect read_target(Codex, "/auth/callback?code=a&state=s", "s") == Code("a")
+    expect read_target(Codex, "/auth/callback?code=a&state=x", "s") == Unrelated
+    expect read_target(Codex, "/auth/callback?error=no&state=s", "s") == Failed(Denied)
+    expect read_target(Codex, "/auth/callback?error=no&state=x", "s") == Unrelated
+    expect read_target(Codex, "/callback?code=a&state=s", "s") == Unrelated
+    expect read_target(Codex, "/auth/callback?code=a&state=s#x", "s") == Unrelated
+    expect read_target(Grok, "/callback?code=a&state=x", "s") == Failed(StateMismatch)
+    expect read_target(Grok, "/callback?code=&state=s", "s") == Unrelated
+    expect read_target(Grok, "/callback?code=a%20b&state=s", "s") == Code("a b")
+}

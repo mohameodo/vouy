@@ -1,0 +1,24 @@
+vouy config
+
+Show and change vouy settings
+
+Usage:
+  vouy config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global|--workspace] [--show-origin] [--json]
+
+Commands:
+  list               List the values set in each settings file (default)
+  get <key>          Print the value vouy uses for a setting
+  set <key> <value>  Save a preference in ~/.vouy/settings.json
+  unset <key>        Remove a preference from ~/.vouy/settings.json
+  schema             Print the JSON Schema for ~/.vouy/settings.json
+
+Options:
+  --global       Only the profile's own settings
+  --workspace    Only this workspace's override in the profile (list and get)
+  --show-origin  Start each line with where the value is set
+  --json         Emit machine-readable JSON instead of text
+
+Values come from .vouy.json, ~/.vouy/settings.json, and this workspace's override in it. When a key repeats, the last line is the one vouy uses.
+Keys are dotted, such as status_line.context. A flag or an VOUY_* variable can override a value for one run; vouy status shows what a run uses.
+set and unset change plain preferences for every workspace, such as fast_mode, effort, theme, and status_line.context. Switches take true or false. Permission, model, provider, and account settings keep their own commands.
+schema prints a JSON Schema that editors use to complete and check ~/.vouy/settings.json, and --project prints the one for .vouy.json. A file whose "$schema" names https://vo.uy/schemas/settings.json or https://vo.uy/schemas/vouy.json gets the same check.

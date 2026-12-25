@@ -1,0 +1,71 @@
+use json.tree.{Tree, TreeError, read_tree}
+
+fn repeats(tree: Tree) -> bool
+    needs Alloc
+{
+    match tree {
+        Items(all) => {
+            for v in all { if repeats(v) { return true } }
+            false
+        }
+        Members(all) => {
+            var seen: Set<str> = Set.new()
+            for m in all {
+                if !seen.insert(m.name.as_str()) { return true }
+                if repeats(m.value) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn read_strict(text: str) -> Tree
+    needs Alloc
+    fails str
+{
+    let tree = read_tree(text) catch {
+        Bad { at } => fail (if at >= text.trim_end().len { "UnexpectedEndOfInput" } else { "SyntaxError" })
+        TooDeep => fail "SyntaxError"
+    }
+    if repeats(tree) { fail "DuplicateField" }
+    tree
+}
+
+pub fn read_strict_bytes(bytes: [u8]) -> Tree
+    needs Alloc
+    fails str
+{
+    let text = str.from_utf8(bytes) else { fail "SyntaxError" }
+    read_strict(text)?
+}
+
+pub fn nests_beyond(tree: Tree, levels: usize) -> bool {
+    match tree {
+        Items(all) => {
+            if levels == 0 { return true }
+            for v in all { if nests_beyond(v, levels - 1) { return true } }
+            false
+        }
+        Members(all) => {
+            if levels == 0 { return true }
+            for m in all { if nests_beyond(m.value, levels - 1) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+test "repeated keys, broken and cut text are told apart" {
+    expect try read_strict("\{\"a\":1,\"a\":2\}") is Err("DuplicateField")
+    expect try read_strict("\{\"a\":\{\"b\":1,\"b\":2\}\}") is Err("DuplicateField")
+    expect try read_strict("\{\"a\":") is Err("UnexpectedEndOfInput")
+    expect try read_strict("\{a\}") is Err("SyntaxError")
+    expect read_strict("\{\"a\":1,\"b\":[1]\}")?.is_object()
+}
+
+test "depth is counted" {
+    let t = read_strict("[[1]]")?
+    expect nests_beyond(t, 1)
+    expect !nests_beyond(t, 2)
+}

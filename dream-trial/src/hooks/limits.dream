@@ -1,0 +1,28 @@
+pub const DEFAULT_TIMEOUT_MS: u32 = 60_000
+pub const MAX_TIMEOUT_MS: u32 = 600_000
+pub const TEXT_CHARS: usize = 10_000
+pub const STOP_CONTINUATIONS_PER_TURN: u32 = 3
+pub const SUBAGENT_STOP_CONTINUATIONS: u32 = 3
+pub const STDOUT_BYTES: usize = 1048576
+pub const STDERR_BYTES: usize = 65536
+pub const HOOK_ID_BYTES: usize = 128
+pub const MATCHER_BYTES: usize = 1024
+pub const HOOKS_PER_FILE: usize = 256
+
+pub fn cut_chars(text: str, most: usize) -> (str, bool) {
+    if text.len <= most { return (text, false) }
+    var count = 0usize
+    for (at, _) in text.char_indices() {
+        if count == most { return (text[..at], true) }
+        count += 1
+    }
+    (text, false)
+}
+
+test "a cut keeps whole characters" {
+    expect cut_chars("abc", 3) == ("abc", false)
+    expect cut_chars("abcd", 3) == ("abc", true)
+    expect cut_chars("éééé", 2) == ("éé", true)
+    expect cut_chars("éé", 2) == ("éé", false)
+    expect cut_chars("", 0) == ("", false)
+}

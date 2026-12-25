@@ -1,0 +1,83 @@
+use auth.encoding.{Pair, pair}
+use http.{Call, ClientSettings, HttpError, fetch}
+use std.os.IoError
+use std.task.Cancelled
+use std.time.seconds
+
+const USER_AGENT: str = "vouy/0.0.20"
+
+@derive(Clone, Debug, Eq)
+pub struct WebRequest {
+    pub method: String
+    pub url: String
+    pub headers: Vec<Pair> = []
+    pub body: String = ""
+    pub limit: usize = 1048576
+}
+
+@derive(Clone, Debug, Eq)
+pub struct WebAnswer {
+    pub status: u16
+    pub body: String = ""
+    pub headers: Vec<Pair> = []
+}
+
+impl WebAnswer {
+    pub fn header(self, name: str) -> Option<str> from self {
+        for h in self.headers { if h.name.eq_ignore_case(name) { return Some(h.value.as_str()) } }
+        None
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum WebFault {
+    Late
+    Unreachable
+    Stopped
+    BadAnswer
+}
+
+pub service Web {
+    fn send(request: WebRequest) -> WebAnswer needs Alloc fails WebFault
+}
+
+pub struct RealWeb {
+    pub seconds: i64 = 15
+}
+
+fn fault_of(e: IoError) -> WebFault {
+    match e {
+        TimedOut => Late
+        Cancelled => Stopped
+        _ => Unreachable
+    }
+}
+
+impl Web for RealWeb {
+    fn send(self, request: WebRequest) -> WebAnswer
+        needs Net, Io, Alloc
+        fails WebFault
+    {
+        var headers: Vec<(str, str)> = []
+        for h in request.headers { headers.push((h.name.as_str(), h.value.as_str())) }
+        if !request.headers.iter().any(|h| h.name.eq_ignore_case("user-agent")) { headers.push(("user-agent", USER_AGENT)) }
+        var settings = ClientSettings { connect_time: seconds(self.seconds), time: seconds(self.seconds) }
+        settings.limits.body = request.limit as u64
+        let answer = Io.within(seconds(self.seconds)) || {
+            fetch(request.url, Call { method: request.method, headers, body: request.body.bytes() }, settings)?
+        } catch {
+            HttpError.TimedOut => fail Late
+            HttpError.Ended => fail Unreachable
+            HttpError.Malformed => fail BadAnswer
+            HttpError.TooLarge => fail BadAnswer
+            Cancelled.Cancelled => fail Stopped
+            IoError.TimedOut => fail Late
+            IoError.Cancelled => fail Stopped
+            _ => fail Unreachable
+        }
+        let got = answer else { fail Late }
+        var fields: Vec<Pair> = []
+        for (name, value) in got.headers() { fields.push(pair(name, value)) }
+        WebAnswer { status: got.status, body: String.from_utf8_lossy(got.body.clone()), headers: move fields }
+    }
+}

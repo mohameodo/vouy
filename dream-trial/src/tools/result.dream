@@ -1,0 +1,635 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, ToolPicture, done, refused}
+use json.tree.{Tree, quoted, read_tree}
+use std.checksum.{sha256, to_hex}
+use std.os.{IoError, MemFs}
+use tools.web.words.{is_digit, is_word, model_text, put_safe, scalar, text_as_tree, trimmed}
+
+pub const MOST_SHOWN: usize = 32 * 1024
+pub const MOST_UNSIZED_SHOWN: usize = 16 * 1024
+const MOST_STORED: usize = 8 * 1024 * 1024
+const MOST_REPLAY: usize = 256 * 1024 * 1024
+const MOST_LINE: usize = 1024 * 1024
+const MOST_READ: usize = 64 * 1024
+const USUAL_READ: usize = 8 * 1024
+const MOST_MATCHES: usize = 50
+
+pub service Records {
+    fn read_record(folder: str, file: str) -> Option<String>
+        needs Alloc
+    fn search_records(folder: str, phrases: [String]) -> Option<String>
+        needs Alloc
+}
+
+pub struct NoRecords {}
+
+impl Records for NoRecords {
+    fn read_record(self, folder: str, file: str) -> Option<String> { None }
+    fn search_records(self, folder: str, phrases: [String]) -> Option<String> { None }
+}
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "read_tool_result"
+        description: "Read more of a truncated tool result by its handle: pass query to find lines containing some text, or start_byte and byte_count for a byte range. To find earlier turns and tool calls after context compaction, pass search instead of a handle."
+        schema: r#"{"type":"object","properties":{"handle":{"type":"string","description":"From a truncated result, or a saved ID such as T12."},"query":{"type":"string","description":"Text to find in the handle's output."},"start_byte":{"type":"integer","description":"1-based."},"byte_count":{"type":"integer"},"search":{"type":"array","description":"Without a handle: up to three phrases to find in turns and tool calls saved by compaction.","maxItems":3,"items":{"type":"string"}}},"additionalProperties":false}"#
+        title: "Reading"
+        kind: "other"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need { Nothing }
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Records
+{
+    match try read_wish(arguments) {
+        Err(Refused(text)) => refused(text)
+        Ok(Search(phrases)) => {
+            if context.session_folder == "" { return refused("Nothing is saved: this session has no tool-result store.") }
+            match Records.search_records(context.session_folder, phrases) {
+                Some(found) => done(found)
+                None => refused("Searching saved turns, tool calls and earlier compactions failed: SearchUnavailable")
+            }
+        }
+        Ok(Pictures(handle)) => {
+            if context.session_folder == "" { return refused("No active session image store is available.") }
+            pictures_of(context.session_folder, handle)
+        }
+        Ok(PicturesInPart) => refused("Stored images are read as complete images. Use the handle without a query or byte offset.")
+        Ok(Part { handle, record, start, count, query }) => {
+            if context.session_folder == "" { return refused("No active session tool-result store is available.") }
+            match try part_of(context.session_folder, handle, record, start, count, query) {
+                Ok(text) => done(text)
+                Err(why) => refused(unread(handle, why))
+            }
+        }
+    }
+}
+
+enum Wish {
+    Search(Vec<String>)
+    Pictures(String)
+    PicturesInPart
+    Part { handle: String, record: bool, start: usize, count: usize, query: Option<String> }
+}
+
+enum WishTrouble { Refused(String) }
+
+const SEARCH_RULE: str = "read_tool_result field \"search\" must be 1 to 3 non-empty strings"
+
+fn read_wish(arguments: str) -> Wish
+    needs Alloc
+    fails WishTrouble
+{
+    var tree = read_tree(arguments) else { fail Refused("read_tool_result arguments must be valid JSON") }
+    if !tree.is_object() { fail Refused("read_tool_result arguments must be an object") }
+    if tree.get("request") is Some(inner) {
+        let object = if inner.is_object() { inner.clone() } else { text_as_tree(inner).or(Tree.Nothing) }
+        if !object.is_object() { fail Refused("read_tool_result field \"request\" must be an object") }
+        tree = move object
+    }
+    if tree.get("search") is Some(wanted) {
+        if tree.get("handle") is Some(handle) {
+            if !handle.is_nothing() {
+                fail Refused("read_tool_result: search finds saved turns and takes no handle; to find text in this handle's output, pass query instead")
+            }
+        }
+        var phrases: Vec<String> = []
+        if wanted.text() is Some(one) { phrases.push(one.to_string()) } else {
+            for item in wanted.items() {
+                let phrase = item.text() else { fail Refused(SEARCH_RULE.to_string()) }
+                phrases.push(phrase.to_string())
+            }
+        }
+        if phrases.len == 0 || phrases.len > 3 || phrases.iter().any(|p| trimmed(p).len == 0) { fail Refused(SEARCH_RULE.to_string()) }
+        return Search(move phrases)
+    }
+    let given = tree.get("handle") else { fail Refused("read_tool_result requires string field \"handle\"") }
+    let raw = given.text() else { fail Refused("read_tool_result field \"handle\" must be a string") }
+    let start = whole_from_one(tree, "start_byte")?.or(1)
+    let count = whole_from_one(tree, "byte_count")?.or(USUAL_READ).min(MOST_READ)
+    var query: Option<String> = None
+    if tree.get("query") is Some(value) {
+        let text = value.text() else { fail Refused("read_tool_result field \"query\" must be a string") }
+        if text.len > 0 { query = Some(text.to_string()) }
+    }
+    let handle = trimmed(raw)
+    if handle.len == 0 { fail Refused("read_tool_result field \"handle\" must not be empty") }
+    if record_file(handle) is Some(file) { return Part { handle: move file, record: true, start, count, move query } }
+    let is_picture = handle.starts_with("image-result-")
+    let named: String = if (is_picture || handle.starts_with("result-")) && !handle.contains('.') { "{handle}.txt" } else { handle.to_string() }
+    if is_picture { return if query is Some(_) || start != 1 { PicturesInPart } else { Pictures(move named) } }
+    Part { handle: move named, record: false, start, count, move query }
+}
+
+fn whole_from_one(tree: Tree, name: str) -> Option<usize>
+    needs Alloc
+    fails WishTrouble
+{
+    let value = tree.get(name) else { return None }
+    let n = value.whole().or(0)
+    if n < 1 { fail Refused("read_tool_result field \"{name}\" must be a positive integer") }
+    Some(n as usize)
+}
+
+pub fn record_file(id: str) -> Option<String>
+    needs Alloc
+{
+    if id.len < 2 || !b"tTmMlLpP".contains(id[0]) || !id.bytes()[1..].iter().all(is_digit) { return None }
+    let number = id[1..].to_u64()?
+    if number == 0 { return None }
+    Some("compacted-{id[..1].to_upper()}{number}.txt")
+}
+
+@derive(Debug)
+enum ReadTrouble {
+    InvalidHandle
+    InvalidQuery
+    ResultHandleNotFound
+    StreamTooLong
+    ImageArtifactChanged
+    InvalidImageArtifact
+    InvalidText
+    InvalidReplayFormat
+    Unreadable(IoError)
+}
+
+fn unread(handle: str, why: ReadTrouble) -> String
+    needs Alloc
+{
+    let start: String = "read_tool_result failed for handle {scalar(handle)}: "
+    match why {
+        ResultHandleNotFound => "{start}ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview."
+        Unreadable(e) => "{start}{e:?}"
+        _ => "{start}{why:?}"
+    }
+}
+
+fn part_of(folder: str, handle: str, record: bool, start: usize, count: usize, query: Option<String>) -> String
+    needs Alloc, Fs, Records
+    fails ReadTrouble
+{
+    if !is_handle(handle) { fail InvalidHandle }
+    if query is Some(text) { if trimmed(text).len == 0 { fail InvalidQuery } }
+    if handle.starts_with("vouy-command-replay-") {
+        let blocks = blocks_of(stored(folder, handle)?)?
+        return if query is Some(wanted) { matching_blocks(handle, blocks, trimmed(wanted)) } else { range_of_blocks(handle, blocks, start, count) }
+    }
+    let text = if record {
+        Records.read_record(folder, handle) else { fail ResultHandleNotFound }
+    } else {
+        String.from_utf8(stored(folder, handle)?) else { fail InvalidText }
+    }
+    if query is Some(wanted) { matches_in(handle, text, trimmed(wanted)) } else { range_of(handle, text, start, count) }
+}
+
+fn is_handle(handle: str) -> bool {
+    handle.len > 0 && handle.len <= 160 && !handle.contains("..")
+        && handle.bytes().iter().all(|b| is_word(b) || b == b'_' || b == b'-' || b == b'.')
+}
+
+fn blob_of(handle: str) -> Option<str> from handle {
+    let name = if handle.strip_prefix("result-") is Some(rest) { rest.strip_suffix(".txt")? } else if handle.strip_prefix("image-result-") is Some(rest) { rest.strip_suffix(".txt")? } else {
+        let rest = handle.strip_prefix("vouy-command-replay-")?.strip_suffix(".bin")?
+        rest.split_once('-')?.1
+    }
+    if name.len == 64 && name.bytes().iter().all(|b| is_digit(b) || (b >= b'a' && b <= b'f')) { Some(name) } else { None }
+}
+
+fn stored(folder: str, handle: str) -> Vec<u8>
+    needs Alloc, Fs
+    fails ReadTrouble
+{
+    let name = blob_of(handle) else { fail ResultHandleNotFound }
+    let path: String = "{folder}/blobs/{name}"
+    let info = Fs.info(path) catch {
+        NotFound => fail ResultHandleNotFound
+        e => fail Unreadable(e)
+    }
+    let most = if handle.ends_with(".bin") { MOST_REPLAY } else { MOST_STORED }
+    if info.size > most as u64 { fail StreamTooLong }
+    Fs.load(path) catch { e => fail Unreadable(e) }
+}
+
+fn blocks_of(file: [u8]) -> Vec<String>
+    needs Alloc
+    fails ReadTrouble
+{
+    if !file.starts_with(b"FXRPLY01") { fail InvalidReplayFormat }
+    var rest = file[8..]
+    var blocks: Vec<String> = []
+    var line: Vec<u8> = []
+    var stream = 0u8
+    while rest.len > 0 {
+        if rest.len < 9 || rest[0] > 1 { fail InvalidReplayFormat }
+        var len = 0u64
+        for i in 0..8 { len |= rest[i + 1] as u64 << (i as u32 * 8) }
+        if len == 0 || len > (rest.len - 9) as u64 { fail InvalidReplayFormat }
+        if rest[0] != stream && line.len > 0 {
+            blocks.push(block_of(stream, line))
+            line.clear()
+        }
+        stream = rest[0]
+        for b in rest[9..9 + len as usize] {
+            if line.len == MOST_LINE {
+                blocks.push(block_of(stream, line))
+                line.clear()
+            }
+            line.push(b)
+            if b == b'\n' {
+                blocks.push(block_of(stream, line))
+                line.clear()
+            }
+        }
+        rest = rest[9 + len as usize..]
+    }
+    if line.len > 0 { blocks.push(block_of(stream, line)) }
+    blocks
+}
+
+fn block_of(stream: u8, line: [u8]) -> String
+    needs Alloc
+{
+    let name = if stream == 0 { "stdout" } else { "stderr" }
+    var out: String = "[{name}]\n"
+    if str.from_utf8(line) is Some(text) { put_safe(mut out, text, false) } else {
+        var i = 0usize
+        while i < line.len {
+            var size = 1usize
+            while size <= 4 && i + size <= line.len && str.from_utf8(line[i..i + size]) is None { size += 1 }
+            if size > 4 || i + size > line.len {
+                out.push_str("\\x{line[i]:02x}")
+                i += 1
+            } else {
+                put_safe(mut out, str.from_utf8(line[i..i + size]).or(""), false)
+                i += size
+            }
+        }
+    }
+    out.push_str("\n[/{name}]\n")
+    out
+}
+
+fn range_of_blocks(handle: str, blocks: [String], start: usize, count: usize) -> String
+    needs Alloc
+{
+    let wanted = start - 1
+    var passed = 0usize
+    var from: Option<usize> = None
+    var is_closed = false
+    var page: String = ""
+    for block in blocks {
+        let end = passed + block.len
+        if !is_closed && end > wanted && page.len < count {
+            var first = wanted -| passed
+            while !block.is_boundary(first) { first += 1 }
+            if from is None { from = Some(passed + first) }
+            let raw = first + (block.len - first).min(count - page.len)
+            var last = raw
+            while !block.is_boundary(last) { last -= 1 }
+            if last > first { page.push_str(block[first..last]) }
+            if last < raw || page.len == count { is_closed = true }
+        }
+        passed = end
+    }
+    let at = from.or(wanted.min(passed))
+    "<command_output handle=\"{handle}\" start_byte=\"{at + 1}\" end_byte=\"{at + page.len}\" total_bytes=\"{passed}\">\n{page}</command_output>"
+}
+
+fn matching_blocks(handle: str, blocks: [String], wanted: str) -> String
+    needs Alloc
+{
+    var found: String = ""
+    var count = 0usize
+    for block in blocks {
+        if !block.contains(wanted) { continue }
+        found.push_str(first_part(block, MOST_READ - found.len))
+        count += 1
+        if count >= MOST_MATCHES || found.len >= MOST_READ { break }
+    }
+    if count == 0 { found.push_str("(no matches)\n") }
+    "<command_output_query handle=\"{handle}\">\nquery: {quoted(wanted)}\n{found}</command_output_query>"
+}
+
+fn range_of(handle: str, text: str, start: usize, count: usize) -> String
+    needs Alloc
+{
+    var from = (start - 1).min(text.len)
+    var end = text.len.min(from + count.min(MOST_READ))
+    while !text.is_boundary(from) { from += 1 }
+    while end > from && !text.is_boundary(end) { end -= 1 }
+    if end < from { end = from }
+    "<tool_result handle=\"{handle}\" start_byte=\"{from + 1}\" end_byte=\"{end}\" total_bytes=\"{text.len}\">\n{text[from..end]}\n</tool_result>"
+}
+
+fn matches_in(handle: str, text: str, wanted: str) -> String
+    needs Alloc
+{
+    var out: String = "<tool_result_query handle=\"{handle}\">\nquery: {quoted(wanted)}\n"
+    var count = 0usize
+    for (i, line) in text.split('\n').enumerate() {
+        if !line.contains(wanted) { continue }
+        out.push_str("{i + 1}|{line}\n")
+        count += 1
+        if count == MOST_MATCHES || out.len >= MOST_READ { break }
+    }
+    if count == 0 { out.push_str("(no matches)\n") }
+    out.push_str("</tool_result_query>")
+    out
+}
+
+fn pictures_of(folder: str, handle: str) -> ToolOutput
+    needs Alloc, Fs
+{
+    match try load_pictures(folder, handle) {
+        Ok(pictures) => ToolOutput {
+            text: "Stored tool images attached to this result. They are sent to the model with your next request when this model accepts image input; when they cannot be sent, that request notes why and what to do instead."
+            move pictures
+        }
+        Err(why) => refused(unread(handle, why))
+    }
+}
+
+fn load_pictures(folder: str, handle: str) -> Vec<ToolPicture>
+    needs Alloc, Fs
+    fails ReadTrouble
+{
+    if !is_handle(handle) { fail InvalidHandle }
+    let bytes = stored(folder, handle)?
+    if !handle.contains(to_hex(sha256(bytes))) { fail ImageArtifactChanged }
+    let text = str.from_utf8(bytes) else { fail InvalidImageArtifact }
+    let tree = read_tree(text) else { fail InvalidImageArtifact }
+    if !tree.is_list() { fail InvalidImageArtifact }
+    var pictures: Vec<ToolPicture> = []
+    for item in tree.items() {
+        let media_type = item.text_at("mimeType") else { fail InvalidImageArtifact }
+        let base64 = item.text_at("data") else { fail InvalidImageArtifact }
+        pictures.push(ToolPicture { media_type: media_type.to_string(), base64: base64.to_string() })
+    }
+    pictures
+}
+
+pub fn save_pictures(folder: str, pictures: [ToolPicture]) -> String
+    needs Alloc, Fs
+    fails SaveTrouble
+{
+    var text: String = "["
+    for (i, picture) in pictures.iter().enumerate() {
+        if i > 0 { text.push(',') }
+        text.push_str("\{\"type\":\"image\",\"mimeType\":{quoted(picture.media_type)},\"data\":{quoted(picture.base64)}\}")
+    }
+    text.push(']')
+    "image-{save(folder, text)?}"
+}
+
+@derive(Debug)
+pub enum SaveTrouble {
+    NoSession
+    ResultTooLarge
+    NotWritten(IoError)
+}
+
+impl Display for SaveTrouble {
+    fn fmt(self, mut out: Fmt) {
+        match self {
+            NotWritten(e) => out.write("{e:?}")
+            _ => out.write("{self:?}")
+        }
+    }
+}
+
+pub fn save(folder: str, text: str) -> String
+    needs Alloc, Fs
+    fails SaveTrouble
+{
+    "result-{save_blob(folder, text.bytes())?}.txt"
+}
+
+pub fn save_blob(folder: str, bytes: [u8]) -> String
+    needs Alloc, Fs
+    fails SaveTrouble
+{
+    if folder == "" { fail NoSession }
+    if bytes.len > MOST_STORED { fail ResultTooLarge }
+    put_blob(folder, bytes) catch { e => fail NotWritten(e) }
+}
+
+pub fn put_blob(folder: str, bytes: [u8]) -> String
+    needs Alloc, Fs
+    fails IoError
+{
+    let name = to_hex(sha256(bytes))
+    let path: String = "{folder}/blobs/{name}"
+    if try Fs.info(path) is Ok(info) { if info.size == bytes.len as u64 { return name } }
+    let home: String = "{folder}/blobs"
+    if !Fs.is_dir(home) {
+        Fs.create_dirs(home)?
+        keep_private(home, 0o700)?
+    }
+    Fs.replace(path, bytes)?
+    keep_private(path, 0o400)?
+    name
+}
+
+fn keep_private(path: str, mode: u32)
+    needs Fs
+    fails IoError
+{
+    Fs.set_mode(path, mode) catch {
+        NotSupported => {}
+        e => fail e
+    }
+}
+
+pub fn shorten(context: ToolContext, tool: str, text: str, most: usize = MOST_SHOWN) -> String
+    needs Alloc, Fs
+{
+    let plain = if model_text(text.bytes()) is Some(good) { good.to_string() } else { "binary or non-utf8 tool output omitted ({text.len} bytes)" }
+    let is_server_tool = tool.starts_with("mcp_")
+    let limit = if tool == "shell" || is_server_tool { most.min(MOST_UNSIZED_SHOWN) } else { most }
+    if plain.len <= limit { return plain }
+    if tool == "read_tool_result" { return cut_end(tool, plain, most) }
+    let handle = save(context.session_folder, plain) else { return cut(tool, plain, if is_server_tool { most } else { limit }) }
+    let start: String = "<tool_result_preview handle=\"{handle}\" stored_bytes=\"{plain.len}\">\n"
+    let end: String = "\n</tool_result_preview>\n<tool_result_handle>{handle}</tool_result_handle>\nFull result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query."
+    "{start}{head_and_tail(plain, limit -| (start.len + end.len))}{end}"
+}
+
+fn split_points(text: str, room: usize) -> (usize, usize) {
+    let tail = room / 2
+    var head = (room - tail).min(text.len)
+    while !text.is_boundary(head) { head -= 1 }
+    var from = (text.len - tail.min(text.len)).max(head)
+    while !text.is_boundary(from) { from += 1 }
+    (head, from)
+}
+
+fn first_part(text: str, most: usize) -> str {
+    var end = most.min(text.len)
+    while !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+pub fn head_and_tail(text: str, most: usize) -> String
+    needs Alloc
+{
+    if text.len <= most { return "{text}" }
+    let longest: String = "\n... [omitted {text.len} of {text.len} bytes] ...\n"
+    if most <= longest.len { return "{first_part(text, most)}" }
+    let (head, tail) = split_points(text, most - longest.len)
+    "{text[..head]}\n... [omitted {tail - head} of {text.len} bytes] ...\n{text[tail..]}"
+}
+
+fn cut_end(tool: str, text: str, most: usize) -> String
+    needs Alloc
+{
+    if text.len <= most { return "{text}" }
+    let marker: String = "\n... [tool result truncated for {tool}: original {text.len} bytes; cap is {most} bytes]\n"
+    "{first_part(text, most -| marker.len)}{marker}"
+}
+
+fn cut(tool: str, text: str, most: usize) -> String
+    needs Alloc
+{
+    if text.len <= most { return "{text}" }
+    let start: String = "\n... [tool result truncated for {tool}: "
+    let longest: String = "{start}omitted {text.len} bytes; original {text.len} bytes; cap is {most} bytes]\n"
+    if most <= longest.len { return cut_end(tool, text, most) }
+    let (head, tail) = split_points(text, most - longest.len)
+    "{text[..head]}{start}omitted {tail - head} bytes; original {text.len} bytes; cap is {most} bytes]\n{text[tail..]}"
+}
+
+fn sample_context() -> ToolContext
+    needs Alloc
+{
+    ToolContext { workspace: "/w", folder: "/w", home: "/h", data_folder: "/h/.vouy", session_folder: "/s", session_id: "s", call_id: "c" }
+}
+
+struct SomeRecords {}
+
+impl Records for SomeRecords {
+    fn read_record(self, folder: str, file: str) -> Option<String>
+        needs Alloc
+    {
+        if file == "compacted-T12.txt" { Some("saved call") } else { None }
+    }
+    fn search_records(self, folder: str, phrases: [String]) -> Option<String>
+        needs Alloc
+    {
+        Some("{phrases.len} phrases, first {phrases[0]}")
+    }
+}
+
+fn told(arguments: str) -> String
+    needs Alloc, Fs
+{
+    provide Records = SomeRecords {}
+    run(sample_context(), arguments).text
+}
+
+test "a long result is stored and read again" {
+    provide Fs = MemFs {}
+    Fs.create_dirs("/s")?
+    var text: String = ""
+    for i in 0..4000 { text.push_str("line {i} é\n") }
+    let shown = shorten(sample_context(), "read_file", text)
+    expect shown.len <= MOST_SHOWN && shown.len > MOST_SHOWN - 100
+    let handle: String = "result-{to_hex(sha256(text.bytes()))}.txt"
+    expect shown.starts_with("<tool_result_preview handle=\"{handle}\" stored_bytes=\"{text.len}\">\nline 0 é\n")
+    expect shown.contains("line 3999 é\n\n</tool_result_preview>\n<tool_result_handle>{handle}</tool_result_handle>\nFull result is stored outside session JSON.")
+    expect shown.contains("\n... [omitted ")
+    expect told("\{\"handle\":\"{handle}\",\"start_byte\":1,\"byte_count\":6\}")
+        == "<tool_result handle=\"{handle}\" start_byte=\"1\" end_byte=\"6\" total_bytes=\"{text.len}\">\nline 0\n</tool_result>"
+    expect told("\{\"handle\":\" {handle[..handle.len - 4]} \",\"query\":\"line 3998 \"\}")
+        == "<tool_result_query handle=\"{handle}\">\nquery: \"line 3998\"\n3999|line 3998 é\n</tool_result_query>"
+    expect told("\{\"handle\":\"{handle}\",\"query\":\"nowhere\"\}").ends_with("(no matches)\n</tool_result_query>")
+    expect told("\{\"handle\":\"{handle}\",\"query\":\"line\"\}").count("|line") == 50
+    expect shorten(sample_context(), "shell", text).len <= MOST_UNSIZED_SHOWN
+    expect shorten(sample_context(), "mcp_f_big", text).len <= MOST_UNSIZED_SHOWN
+    let again = shorten(sample_context(), "read_tool_result", text)
+    expect again.len <= MOST_SHOWN && again.ends_with("\n... [tool result truncated for read_tool_result: original {text.len} bytes; cap is 32768 bytes]\n")
+    expect shorten(sample_context(), "read_file", "short") == "short"
+}
+
+test "a range starts and ends at whole characters" {
+    expect range_of("h.txt", "abéécd", 4, 3) == "<tool_result handle=\"h.txt\" start_byte=\"5\" end_byte=\"6\" total_bytes=\"8\">\né\n</tool_result>"
+    expect range_of("h.txt", "abéécd", 1, 3) == "<tool_result handle=\"h.txt\" start_byte=\"1\" end_byte=\"2\" total_bytes=\"8\">\nab\n</tool_result>"
+    expect range_of("h.txt", "ab", 99, 3) == "<tool_result handle=\"h.txt\" start_byte=\"3\" end_byte=\"2\" total_bytes=\"2\">\n\n</tool_result>"
+}
+
+test "arguments that are not right are refused" {
+    provide Fs = MemFs {}
+    expect told("x") == "read_tool_result arguments must be valid JSON"
+    expect told("[]") == "read_tool_result arguments must be an object"
+    expect told("\{\}") == "read_tool_result requires string field \"handle\""
+    expect told(r#"{"handle":3}"#) == "read_tool_result field \"handle\" must be a string"
+    expect told(r#"{"handle":"  "}"#) == "read_tool_result field \"handle\" must not be empty"
+    expect told(r#"{"handle":"h.txt","start_byte":0}"#) == "read_tool_result field \"start_byte\" must be a positive integer"
+    expect told(r#"{"handle":"h.txt","byte_count":-1}"#) == "read_tool_result field \"byte_count\" must be a positive integer"
+    expect told(r#"{"handle":"h.txt","query":7}"#) == "read_tool_result field \"query\" must be a string"
+    expect told(r#"{"handle":"h.txt","search":["CHECKSUM"]}"#).contains("pass query")
+    for search in ["[]", "4", "[\"a\",\" \"]", "[\"a\",\"b\",\"c\",\"d\"]", "[1]"] { expect told("\{\"search\":{search}\}") == SEARCH_RULE }
+    expect told(r#"{"handle":"../../etc/passwd"}"#) == "read_tool_result failed for handle ../../etc/passwd: InvalidHandle"
+    expect told(r#"{"handle":"a<b"}"#) == "read_tool_result failed for handle a&lt;b: InvalidHandle"
+    expect told(r#"{"handle":"result-x","query":"  "}"#) == "read_tool_result failed for handle result-x.txt: InvalidQuery"
+    expect told(r#"{"handle":"result-x"}"#).starts_with("read_tool_result failed for handle result-x.txt: ResultHandleNotFound. No exact match")
+}
+
+test "a request may be wrapped or be JSON in a text" {
+    provide Fs = MemFs {}
+    expect told(r#"{"request":{"handle":"T12"}}"#).contains("saved call")
+    expect told(r#"{"request":"{\"handle\":\"t12\"}"}"#).contains("handle=\"compacted-T12.txt\"")
+    expect told(r#"{"handle":null,"search":["retry budget","b"]}"#) == "2 phrases, first retry budget"
+    expect told(r#"{"request":"{\"search\":\"one\"}"}"#) == "1 phrases, first one"
+    let deep: String = "{"\{\"a\":".repeat(300)}1{"\}".repeat(300)}"
+    for text in ["[1]", "x", "null", "", "\"\{\}\"", deep.as_str()] {
+        expect told("\{\"request\":{quoted(text)}\}") == "read_tool_result field \"request\" must be an object"
+    }
+    expect told(r#"{"handle":"M3"}"#).contains("compacted-M3.txt: ResultHandleNotFound")
+}
+
+test "saved command output is read by stream and line" {
+    provide Fs = MemFs {}
+    Fs.create_dirs("/s")?
+    var file = b"FXRPLY01".to_vec()
+    for (stream, bytes) in [(0u8, b"one\ntw"), (0u8, b"o \x1b[1m\xff\n"), (1u8, b"bad"), (0u8, b"end")] {
+        file.push(stream)
+        file.push(bytes.len as u8)
+        for _ in 0..7 { file.push(0) }
+        file.extend(bytes)
+    }
+    let handle: String = "vouy-command-replay-0123456789ab-{put_blob("/s", file)?}.bin"
+    let whole = "[stdout]\none\\x0a\n[/stdout]\n[stdout]\ntwo \\x1b[1m\\xff\\x0a\n[/stdout]\n[stderr]\nbad\n[/stderr]\n[stdout]\nend\n[/stdout]\n"
+    expect told("\{\"handle\":\"{handle}\"\}") == "<command_output handle=\"{handle}\" start_byte=\"1\" end_byte=\"{whole.len}\" total_bytes=\"{whole.len}\">\n{whole}</command_output>"
+    expect told("\{\"handle\":\"{handle}\",\"start_byte\":10,\"byte_count\":3\}") == "<command_output handle=\"{handle}\" start_byte=\"10\" end_byte=\"12\" total_bytes=\"{whole.len}\">\none</command_output>"
+    expect told("\{\"handle\":\"{handle}\",\"query\":\"bad\"\}") == "<command_output_query handle=\"{handle}\">\nquery: \"bad\"\n[stderr]\nbad\n[/stderr]\n</command_output_query>"
+    expect told("\{\"handle\":\"{handle}\",\"query\":\"none\"\}").contains("(no matches)\n")
+}
+
+test "stored pictures come back whole" {
+    provide Fs = MemFs {}
+    Fs.create_dirs("/s")?
+    let handle = save_pictures("/s", [ToolPicture { media_type: "image/png", base64: "QUJD" }])?
+    provide Records = NoRecords {}
+    let output = run(sample_context(), "\{\"handle\":\"{handle}\"\}")
+    expect !output.failed && output.pictures.len == 1 && output.pictures[0].base64 == "QUJD"
+    expect told("\{\"handle\":\"{handle}\",\"query\":\"x\"\}").starts_with("Stored images are read as complete images.")
+}
+
+test "without a store a long result is only cut" {
+    provide Fs = MemFs {}
+    var context = sample_context()
+    context.session_folder = ""
+    let shown = shorten(context, "read_file", "é".repeat(2000), 1024)
+    expect shown.len <= 1024 && shown.contains("[tool result truncated for read_file: omitted ") && shown.contains("original 4000 bytes; cap is 1024 bytes]")
+    provide Records = NoRecords {}
+    expect run(context, r#"{"handle":"result-x"}"#).text == "No active session tool-result store is available."
+    expect run(context, r#"{"search":"x"}"#).text == "Nothing is saved: this session has no tool-result store."
+}
+
+test "a preview never grows past its limit"(text: str, most: u8) {
+    let made = head_and_tail(text, most as usize)
+    expect made.len <= (most as usize).max(0)
+}

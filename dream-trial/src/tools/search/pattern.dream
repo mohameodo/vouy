@@ -1,0 +1,628 @@
+pub const MOST_PATTERN_BYTES: usize = 1024
+pub const MOST_INSTRUCTIONS: usize = 4096
+pub const MOST_GROUP_DEPTH: usize = 32
+
+@derive(Clone, Debug, Eq)
+pub enum ProblemKind {
+    InlineFlag
+    WordBoundary
+    CountedRepeat
+    Lookaround
+    BackReference
+    UnmatchedClose
+    UnclosedGroup
+    UnclosedClass
+    DanglingQuantifier
+    Unknown
+}
+
+@derive(Clone, Debug)
+pub struct Problem {
+    kind: ProblemKind
+    offset: usize
+    length: usize
+}
+
+pub enum PatternError {
+    Invalid(Problem)
+    TooLong
+}
+
+struct ByteSet {
+    words: [u64; 4] = [0u64; 4]
+}
+
+impl ByteSet {
+    @inline
+    fn has(self, byte: u8) -> bool { self.words[(byte >> 6) as usize] >> (byte & 63) as u32 & 1 == 1 }
+    fn add(mut self, byte: u8) {
+        let at = (byte >> 6) as usize
+        self.words[at] = self.words[at] | 1u64 << (byte & 63) as u32
+    }
+    fn add_range(mut self, low: u8, high: u8) { for byte in low..=high { self.add(byte) } }
+    fn merge(mut self, other: ByteSet) { for i in 0..4 { self.words[i] = self.words[i] | other.words[i] } }
+    fn flip(mut self) { for i in 0..4 { self.words[i] = ~self.words[i] } }
+}
+
+enum Repeat {
+    Star
+    Plus
+    Optional
+}
+
+enum Node {
+    Empty
+    Bytes(Vec<u8>)
+    Any
+    Class(ByteSet)
+    Start
+    End
+    Either(Vec<Node>)
+    Sequence(Vec<Node>)
+    Repeated(Vec<Node>, Repeat)
+}
+
+enum Item {
+    Byte(u8)
+    Set(ByteSet)
+}
+
+enum Step {
+    Byte(u8)
+    Any
+    Class(u32)
+    Split(u32, u32)
+    Jump(u32)
+    Match
+    Start
+    End
+}
+
+pub struct Regex {
+    steps: Vec<Step>
+    classes: Vec<ByteSet>
+    first: ByteSet
+    can_skip: bool
+}
+
+struct Parser {
+    pattern: [u8]
+    at: usize = 0
+    depth: usize = 0
+}
+
+fn is_digit(c: u8) -> bool { c >= b'0' && c <= b'9' }
+fn is_letter(c: u8) -> bool { c | 32 >= b'a' && c | 32 <= b'z' }
+
+fn bad(kind: ProblemKind, offset: usize, length: usize) -> PatternError {
+    PatternError.Invalid(Problem { kind: move kind, offset, length })
+}
+
+impl Parser {
+    fn peek(self) -> Option<u8> { self.look(0) }
+    fn look(self, ahead: usize) -> Option<u8> {
+        if self.at + ahead < self.pattern.len { Some(self.pattern[self.at + ahead]) } else { None }
+    }
+
+    fn either(mut self) -> Node
+        needs Alloc
+        fails PatternError
+    {
+        var branches: Vec<Node> = [self.sequence()?]
+        while self.peek() == Some(b'|') {
+            self.at += 1
+            branches.push(self.sequence()?)
+        }
+        if branches.len > 1 { return Node.Either(move branches) }
+        branches.pop() else { Node.Empty }
+    }
+
+    fn sequence(mut self) -> Node
+        needs Alloc
+        fails PatternError
+    {
+        var items: Vec<Node> = []
+        while self.peek() is Some(c) {
+            if c == b'|' || c == b')' { break }
+            items.push(self.repeated()?)
+        }
+        if items.len > 1 { return Node.Sequence(move items) }
+        items.pop() else { Node.Empty }
+    }
+
+    fn repeated(mut self) -> Node
+        needs Alloc
+        fails PatternError
+    {
+        let atom = self.atom()?
+        let next = self.peek() else { return move atom }
+        let kind = match next {
+            b'*' => Repeat.Star
+            b'+' => Repeat.Plus
+            b'?' => Repeat.Optional
+            _ => return move atom
+        }
+        self.at += 1
+        if self.peek() == Some(b'?') { self.at += 1 }
+        if self.peek() is Some(again) && (again == b'*' || again == b'+' || again == b'?') {
+            fail bad(DanglingQuantifier, self.at, 1)
+        }
+        Node.Repeated([move atom], move kind)
+    }
+
+    fn atom(mut self) -> Node
+        needs Alloc
+        fails PatternError
+    {
+        let c = self.peek() else { fail bad(Unknown, self.at, 0) }
+        match c {
+            b'.' => {
+                self.at += 1
+                Node.Any
+            }
+            b'^' => {
+                self.at += 1
+                Node.Start
+            }
+            b'$' => {
+                self.at += 1
+                Node.End
+            }
+            b'(' => self.group()?
+            b'[' => self.class()?
+            b'\\' => match self.escape(false)? {
+                Byte(b) => Node.Bytes([b])
+                Set(set) => Node.Class(set)
+            }
+            b'\{' => {
+                if counted_repeat(self.pattern[self.at..]) is Some(length) { fail bad(CountedRepeat, self.at, length) }
+                fail bad(Unknown, self.at, 1)
+            }
+            b'*' | b'+' | b'?' => fail bad(DanglingQuantifier, self.at, 1)
+            b')' => fail bad(UnmatchedClose, self.at, 1)
+            b'|' | b'\}' => fail bad(Unknown, self.at, 1)
+            _ => {
+                let length = character_length(self.pattern[self.at..])
+                let from = self.at
+                self.at += length
+                Node.Bytes(self.pattern[from..from + length].to_vec())
+            }
+        }
+    }
+
+    fn group(mut self) -> Node
+        needs Alloc
+        fails PatternError
+    {
+        let start = self.at
+        self.at += 1
+        if self.peek() == Some(b'?') {
+            let kind = self.look(1) else { fail bad(Unknown, start, self.pattern.len - start) }
+            match kind {
+                b':' => self.at += 2
+                b'=' | b'!' => fail bad(Lookaround, start, 3)
+                b'<' => {
+                    if self.look(2) is Some(third) && (third == b'=' || third == b'!') { fail bad(Lookaround, start, 4) }
+                    fail bad(Unknown, start, 3)
+                }
+                _ => fail bad(InlineFlag, start, inline_flag(self.pattern[start..]))
+            }
+        }
+        if self.depth >= MOST_GROUP_DEPTH { fail bad(Unknown, start, 1) }
+        self.depth += 1
+        let inner = self.either()?
+        self.depth -= 1
+        if self.peek() != Some(b')') { fail bad(UnclosedGroup, start, 1) }
+        self.at += 1
+        inner
+    }
+
+    fn escape(mut self, in_class: bool) -> Item
+        fails PatternError
+    {
+        let start = self.at
+        let c = self.look(1) else { fail bad(Unknown, start, 1) }
+        self.at += 2
+        var set = ByteSet {}
+        match c {
+            b'd' | b'D' => set.add_range(b'0', b'9')
+            b'w' | b'W' => {
+                set.add_range(b'0', b'9')
+                set.add_range(b'A', b'Z')
+                set.add_range(b'a', b'z')
+                set.add(b'_')
+            }
+            b's' | b'S' => {
+                set.add(b' ')
+                set.add_range(9, 13)
+            }
+            b'b' | b'B' => fail bad(if in_class { Unknown } else { WordBoundary }, start, 2)
+            _ => {
+                if c >= b'1' && c <= b'9' { fail bad(if in_class { Unknown } else { BackReference }, start, 2) }
+                if is_digit(c) || is_letter(c) { fail bad(Unknown, start, 2) }
+                return Item.Byte(c)
+            }
+        }
+        if c < b'a' { set.flip() }
+        Item.Set(set)
+    }
+
+    fn class(mut self) -> Node
+        fails PatternError
+    {
+        let start = self.at
+        self.at += 1
+        let negated = self.peek() == Some(b'^')
+        if negated { self.at += 1 }
+        var set = ByteSet {}
+        var first = true
+        loop {
+            let c = self.peek() else { fail bad(UnclosedClass, start, 1) }
+            if c == b']' && !first {
+                self.at += 1
+                break
+            }
+            first = false
+            match self.class_item()? {
+                Set(extra) => set.merge(extra)
+                Byte(low) => {
+                    if self.peek() == Some(b'-') && self.look(1) is Some(after) && after != b']' {
+                        self.at += 1
+                        match self.class_item()? {
+                            Byte(high) => {
+                                if low > high { fail bad(Unknown, start, 1) }
+                                set.add_range(low, high)
+                            }
+                            Set(_) => fail bad(Unknown, start, 1)
+                        }
+                    } else {
+                        set.add(low)
+                    }
+                }
+            }
+        }
+        if negated { set.flip() }
+        Node.Class(set)
+    }
+
+    fn class_item(mut self) -> Item
+        fails PatternError
+    {
+        let c = self.peek() else { fail bad(Unknown, self.at, 0) }
+        if c == b'\\' { return self.escape(true)? }
+        self.at += 1
+        Item.Byte(c)
+    }
+}
+
+fn character_length(text: [u8]) -> usize {
+    let first = text[0]
+    let length = if first < 0x80 { 1usize } else if first >= 0xf0 { 4 } else if first >= 0xe0 { 3 } else { 2 }
+    if length > 1 && length <= text.len && str.from_utf8(text[..length]) is Some(_) { length } else { 1 }
+}
+
+fn counted_repeat(text: [u8]) -> Option<usize> {
+    var i = 1
+    while i < text.len && is_digit(text[i]) { i += 1 }
+    if i == 1 || i >= text.len { return None }
+    if text[i] == b'\}' { return Some(i + 1) }
+    if text[i] != b',' { return None }
+    i += 1
+    while i < text.len && is_digit(text[i]) { i += 1 }
+    if i < text.len && text[i] == b'\}' { Some(i + 1) } else { None }
+}
+
+fn inline_flag(text: [u8]) -> usize {
+    for i in 2..min(text.len, 12) { if text[i] == b')' || text[i] == b':' { return i + 1 } }
+    min(text.len, 4)
+}
+
+struct Emitter {
+    steps: Vec<Step> = []
+    classes: Vec<ByteSet> = []
+}
+
+impl Emitter {
+    fn add(mut self, step: Step) -> usize
+        needs Alloc
+        fails PatternError
+    {
+        if self.steps.len >= MOST_INSTRUCTIONS { fail TooLong }
+        self.steps.push(step)
+        self.steps.len - 1
+    }
+
+    fn emit(mut self, node: Node)
+        needs Alloc
+        fails PatternError
+    {
+        match node {
+            Empty => {}
+            Bytes(bytes) => for b in bytes { self.add(Step.Byte(b))? }
+            Any => { self.add(Step.Any)? }
+            Class(set) => {
+                self.classes.push(set)
+                self.add(Step.Class((self.classes.len - 1) as u32))?
+            }
+            Start => { self.add(Step.Start)? }
+            End => { self.add(Step.End)? }
+            Sequence(items) => for item in items { self.emit(item)? }
+            Either(branches) => {
+                var jumps: Vec<usize> = []
+                for i in 0..branches.len - 1 {
+                    let split = self.add(Step.Split(0, 0))?
+                    self.emit(branches[i])?
+                    jumps.push(self.add(Step.Jump(0))?)
+                    self.steps[split] = Step.Split(split as u32 + 1, self.steps.len as u32)
+                }
+                self.emit(branches[branches.len - 1])?
+                for jump in jumps { self.steps[jump] = Step.Jump(self.steps.len as u32) }
+            }
+            Repeated(inner, kind) => match kind {
+                Star => {
+                    let split = self.add(Step.Split(0, 0))?
+                    self.emit(inner[0])?
+                    self.add(Step.Jump(split as u32))?
+                    self.steps[split] = Step.Split(split as u32 + 1, self.steps.len as u32)
+                }
+                Plus => {
+                    let body = self.steps.len as u32
+                    self.emit(inner[0])?
+                    let split = self.add(Step.Split(0, 0))?
+                    self.steps[split] = Step.Split(body, split as u32 + 1)
+                }
+                Optional => {
+                    let split = self.add(Step.Split(0, 0))?
+                    self.emit(inner[0])?
+                    self.steps[split] = Step.Split(split as u32 + 1, self.steps.len as u32)
+                }
+            }
+        }
+    }
+}
+
+pub fn compile(pattern: [u8]) -> Regex
+    needs Alloc
+    fails PatternError
+{
+    if pattern.len > MOST_PATTERN_BYTES { fail TooLong }
+    compile_any_length(pattern)?
+}
+
+fn compile_any_length(pattern: [u8]) -> Regex
+    needs Alloc
+    fails PatternError
+{
+    var parser = Parser { pattern }
+    let tree = parser.either()?
+    if parser.at != pattern.len {
+        fail bad(if pattern[parser.at] == b')' { UnmatchedClose } else { Unknown }, parser.at, 1)
+    }
+    var emitter = Emitter {}
+    emitter.emit(tree)?
+    emitter.add(Step.Match)?
+    let Emitter { steps, classes } = move emitter
+    var regex = Regex { steps: move steps, classes: move classes, first: ByteSet {}, can_skip: true }
+    find_first_bytes(mut regex)
+    regex
+}
+
+fn find_first_bytes(mut regex: Regex)
+    needs Alloc
+{
+    var seen: Vec<bool> = []
+    seen.resize(regex.steps.len, false)
+    var waiting: Vec<usize> = [0]
+    var first = ByteSet {}
+    var can_skip = true
+    while waiting.pop() is Some(at) {
+        if seen[at] { continue }
+        seen[at] = true
+        match regex.steps[at] {
+            Byte(b) => first.add(b)
+            Any => can_skip = false
+            Class(index) => first.merge(regex.classes[index as usize])
+            Split(a, b) => {
+                waiting.push(a as usize)
+                waiting.push(b as usize)
+            }
+            Jump(to) => waiting.push(to as usize)
+            Match | End => can_skip = false
+            Start => waiting.push(at + 1)
+        }
+    }
+    regex.first = first
+    regex.can_skip = can_skip
+}
+
+pub struct Matcher {
+    current: Vec<u32> = []
+    next: Vec<u32> = []
+    marks: Vec<u32> = []
+    waiting: Vec<u32> = []
+    round: u32 = 0
+}
+
+impl Matcher {
+    pub fn matches(mut self, regex: Regex, text: [u8]) -> bool
+        needs Alloc
+    {
+        if self.marks.len != regex.steps.len || self.round > u32.MAX / 2 {
+            self.marks.clear()
+            self.marks.resize(regex.steps.len, 0)
+            self.round = 0
+        }
+        self.current.clear()
+        self.round += 1
+        var at = 0
+        loop {
+            if self.current.len == 0 && regex.can_skip {
+                while at < text.len && !regex.first.has(text[at]) { at += 1 }
+                if at == text.len { return false }
+            }
+            if self.follow(regex, 0, at, text.len) { return true }
+            if at == text.len { return false }
+            let byte = text[at]
+            swap(mut self.current, mut self.next)
+            self.current.clear()
+            self.round = self.round +% 1
+            if self.round == 0 {
+                for i in 0..self.marks.len { self.marks[i] = 0 }
+                self.round = 1
+            }
+            for i in 0..self.next.len {
+                let step = self.next[i]
+                let takes = match regex.steps[step as usize] {
+                    Byte(wanted) => wanted == byte
+                    Any => true
+                    Class(index) => regex.classes[index as usize].has(byte)
+                    _ => false
+                }
+                if takes && self.follow(regex, step + 1, at + 1, text.len) { return true }
+            }
+            at += 1
+        }
+    }
+
+    fn follow(mut self, regex: Regex, start: u32, at: usize, end: usize) -> bool
+        needs Alloc
+    {
+        self.waiting.clear()
+        self.waiting.push(start)
+        while self.waiting.pop() is Some(step) {
+            if self.marks[step as usize] == self.round { continue }
+            self.marks[step as usize] = self.round
+            match regex.steps[step as usize] {
+                Jump(to) => self.waiting.push(to)
+                Split(a, b) => {
+                    self.waiting.push(b)
+                    self.waiting.push(a)
+                }
+                Start => if at == 0 { self.waiting.push(step + 1) }
+                End => if at == end { self.waiting.push(step + 1) }
+                Match => return true
+                _ => self.current.push(step)
+            }
+        }
+        false
+    }
+}
+
+fn found(pattern: str, text: [u8]) -> bool
+    needs Alloc
+    fails PatternError
+{
+    let regex = compile(pattern.bytes())?
+    var matcher = Matcher {}
+    matcher.matches(regex, text)
+}
+
+fn check(cases: [(str, str, bool)])
+    needs Alloc
+    fails PatternError
+{
+    for (pattern, text, wanted) in cases {
+        if found(pattern, text.bytes())? != wanted { panic("pattern {pattern} text {text} wanted {wanted}") }
+    }
+}
+
+test "literals, alternation and groups match anywhere" {
+    check([
+        ("", "", true), ("", "anything", true), ("abc", "xxabcxx", true), ("abc", "ab", false), ("abc", "", false),
+        ("a|b", "xbx", true), ("a|b", "xyz", false), ("cat|dog|bird", "my dog", true), ("cat|dog|bird", "fish", false),
+        ("(Edit|Write)$", "MultiEdit", true), ("(Edit|Write)$", "Editor", false), ("(?:Read|Grep)", "xReadx", true),
+        ("x(a|b)*y", "xy", true), ("x(a|b)*y", "xababy", true), ("x(a|b)*y", "xcy", false), ("a(b(c|d)e)f", "abdef", true),
+        ("a(b(c|d)e)f", "abgef", false), ("a|", "", true), ("|a", "x", true), ("|", "x", true)
+    ])?
+}
+
+test "anchors" {
+    check([
+        ("^mcp__", "mcp__a__b", true), ("^mcp__", "x_mcp__a", false), ("_file$", "edit_file", true),
+        ("_file$", "edit_file2", false), ("^exact$", "exact", true), ("^exact$", "exact2", false), ("^exact$", "0exact", false),
+        ("^exact$", "", false), ("^$", "", true), ("^$", "a", false), ("a^b", "ab", false), ("a$b", "ab", false),
+        ("^a|^b", "bx", true), ("^a|^b", "xa", false), ("x*$", "abc", true)
+    ])?
+}
+
+test "classes and escapes" {
+    check([
+        ("[a-c]x", "bx", true), ("[a-c]x", "dx", false), ("[^a]b", "cb", true), ("[^a]b", "ab", false), ("[^a]b", "b", false),
+        ("[]a]", "]", true), ("[^]a]", "b", true), ("[^]a]", "]", false), ("[a-]", "-", true), ("[-a]", "-", true),
+        ("\\d+", "abc123", true), ("\\d+", "abc", false), ("\\D+", "abc", true), ("\\D+", "123", false),
+        ("\\w\\s\\W\\S", "a !x", true), ("\\w\\s\\W\\S", "a bx", false), ("\\w\\s\\W\\S", "a ! ", false),
+        ("a\\.b", "a.b", true), ("a\\.b", "axb", false), ("a\\|b", "a|b", true), ("a\\(b\\)", "a(b)", true),
+        ("a\\\\b", "a\\b", true), ("a\\/b", "a/b", true), ("a\\\{2\\\}", "a\{2\}", true), ("a.b", "a\nb", true), ("a.b", "ab", false)
+    ])?
+}
+
+test "repetition" {
+    check([
+        ("colou?r", "color", true), ("colou?r", "colour", true), ("colou?r", "colouur", false), ("ab+c", "abbc", true),
+        ("ab+c", "ac", false), ("ab*c", "ac", true), ("ab*c", "adc", false), ("a*?b", "aab", true), ("a+?b", "b", false),
+        ("a??b", "b", true), ("^(ab)+$", "abab", true), ("^(ab)+$", "aba", false)
+    ])?
+}
+
+test "refused patterns" {
+    for pattern in [
+        "(", ")", "(a", "[a", "[]", "[^]", "*", "*a", "+a", "?a", "a|*", "a**", "a+*", "a???", "\\", "[z-a]", "[a-\\d]", "(?=a)",
+        "(?i)a", "\\b", "\\B", "\\n", "\\t", "\\1", "a\{2\}", "a\{", "\}", "[\\b]"
+    ] {
+        expect try compile(pattern.bytes()) is Err(Invalid(_))
+    }
+}
+
+test "limits of size and depth" {
+    let deep = "{"(".repeat(33)}a{")".repeat(33)}"
+    expect try compile(deep.bytes()) is Err(Invalid(_))
+    let fine = "{"(".repeat(32)}a{")".repeat(32)}"
+    expect found(fine, "a".bytes())?
+    let long = "a".repeat(1024)
+    expect found(long, long.bytes())?
+    expect try compile("a".repeat(1025).bytes()) is Err(TooLong)
+    expect found("|".repeat(1024), "x".bytes())?
+    expect try compile_any_length("|".repeat(2047).bytes()) is Ok(_)
+    expect try compile_any_length("|".repeat(2048).bytes()) is Err(TooLong)
+}
+
+test "characters of many bytes and broken bytes" {
+    check([
+        ("café", "my café", true), ("café", "my cafe", false), ("^日本語$", "日本語", true), ("^日本語$", "x日本語", false),
+        ("(café|naïve)", "naïve", true), ("^café?$", "caf", true), ("^café?$", "café", true), ("^é+$", "éé", true)
+    ])?
+    expect !found("^café?$", [b'c', b'a', b'f', 0xc3])?
+    expect !found("^é+$", [0xc3u8, 0xa9, 0xa9])?
+    expect found(".*", [0xffu8, 0xfe, 0xc3])?
+}
+
+test "hostile patterns stay linear" {
+    let many = "a".repeat(20_000)
+    for pattern in ["(a*)*b", "(a+)+b", "((a|a)+)+b"] { expect !found(pattern, many.bytes())? }
+    let trap = "{"a?".repeat(30)}{"a".repeat(30)}"
+    expect found(trap, many.bytes()[..30])? && !found(trap, many.bytes()[..29])?
+}
+
+test "a problem has its kind, place and length" {
+    for (pattern, kind, offset, piece) in [
+        ("(?i)error", InlineFlag, 0usize, "(?i)"), ("foo(?m)bar", InlineFlag, 3, "(?m)"),
+        ("^(STATE=(MERGED|CLOSED)\\b|CHECK_FAILED|ERROR:)", WordBoundary, 23, "\\b"), ("\\Bfoo", WordBoundary, 0, "\\B"),
+        ("^\\s*(10[1-9]|1[1-9][0-9]|[2-9][0-9]\{2\}|[1-9][0-9]\{3,\})\\s*$", CountedRepeat, 35, "\{2\}"),
+        ("[1-9][0-9]\{3,\}", CountedRepeat, 10, "\{3,\}"), ("a\{2,4\}", CountedRepeat, 1, "\{2,4\}"),
+        ("status=(?!200$)", Lookaround, 7, "(?!"), ("(?<=foo)bar", Lookaround, 0, "(?<="), ("(a)(b)\\9", BackReference, 6, "\\9"),
+        ("a)", UnmatchedClose, 1, ")"), ("foo(bar", UnclosedGroup, 3, "("), ("foo[a-z", UnclosedClass, 3, "["),
+        ("*a", DanglingQuantifier, 0, "*"), ("a**", DanglingQuantifier, 2, "*"), ("|+", DanglingQuantifier, 1, "+"),
+        ("[z-a]", Unknown, 0, "["), ("(?<name>a)", Unknown, 0, "(?<"), ("[\\b]", Unknown, 1, "\\b")
+    ] {
+        expect try compile(pattern.bytes()) is Err(Invalid(problem))
+        expect problem.kind == kind && problem.offset == offset
+        expect pattern[offset..offset + problem.length] == piece
+    }
+}
+
+test "any pattern and any text are safe"(pattern: [u8], text: [u8]) {
+    if try compile(pattern) is Ok(regex) {
+        var matcher = Matcher {}
+        matcher.matches(regex, text)
+    }
+}

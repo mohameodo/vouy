@@ -1,0 +1,64 @@
+const LADDER: [str] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultracode"]
+
+pub fn is_auto(name: str) -> bool {
+    name.eq_ignore_case("auto") || name.eq_ignore_case("adaptive") || name.eq_ignore_case("default")
+}
+
+pub fn parse_effort(text: str) -> Option<String>
+    needs Alloc
+{
+    if text.is_empty() || text.len > 64 { return None }
+    for b in text.bytes() {
+        if !(b.is_alnum() || b == b'-' || b == b'_' || b == b'.') { return None }
+    }
+    if is_auto(text) { return Some("auto".to_string()) }
+    Some(text.to_string())
+}
+
+pub fn effort_label(name: str) -> str { if name == "auto" { "default" } else { name } }
+
+fn rank(name: str) -> Option<usize> {
+    if name == "extra" { return Some(5) }
+    for (i, step) in LADDER.iter().enumerate() { if step == name { return Some(i) } }
+    None
+}
+
+pub fn effective_effort(asked: str, listed: [String]) -> String
+    needs Alloc
+{
+    if asked == "auto" { return asked.to_string() }
+    for name in listed { if name == asked { return asked.to_string() } }
+    let wanted = rank(asked) else { return "auto".to_string() }
+    var below: Option<(usize, str)> = None
+    var lowest: Option<(usize, str)> = None
+    for name in listed {
+        let here = rank(name) else { continue }
+        if here <= wanted {
+            if below is Some((best, _)) && best >= here { continue }
+            below = Some((here, name.as_str()))
+        }
+        if lowest is Some((best, _)) && best <= here { continue }
+        lowest = Some((here, name.as_str()))
+    }
+    if below is Some((_, name)) { return name.to_string() }
+    if lowest is Some((_, name)) { return name.to_string() }
+    "auto".to_string()
+}
+
+test "an effort name is checked and the words for no level become auto" {
+    expect parse_effort("Adaptive") == Some("auto".to_string())
+    expect parse_effort("xhigh") == Some("xhigh".to_string())
+    expect parse_effort("") is None && parse_effort("a b") is None
+}
+
+test "a level the model lacks becomes the nearest one below, else the lowest" {
+    let listed: Vec<String> = ["low".to_string(), "high".to_string()]
+    expect effective_effort("medium", listed) == "low"
+    expect effective_effort("max", listed) == "high"
+    expect effective_effort("minimal", listed) == "low"
+    expect effective_effort("strange", listed) == "auto"
+    expect effective_effort("high", listed) == "high"
+    expect effective_effort("auto", listed) == "auto"
+    let none: Vec<String> = []
+    expect effective_effort("high", none) == "auto"
+}

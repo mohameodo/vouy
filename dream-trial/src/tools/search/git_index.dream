@@ -1,0 +1,221 @@
+use tools.search.disk.{Read, read_bounded}
+
+const MOST_BYTES: usize = 128 * 1024 * 1024
+
+pub struct IndexEntry {
+    path: Vec<u8>
+    gitlink: bool
+}
+
+pub enum Index {
+    Missing
+    Entries(Vec<IndexEntry>)
+    Unavailable(String)
+}
+
+struct Cursor {
+    data: [u8]
+    at: usize = 0
+}
+
+impl Cursor {
+    fn left(self) -> usize { self.data.len -| self.at }
+    fn skip(mut self, count: usize) -> bool {
+        if count > self.left() { return false }
+        self.at += count
+        true
+    }
+    fn number(mut self, width: usize) -> Option<u32> {
+        if width > self.left() { return None }
+        var value = 0u32
+        for i in 0..width { value = value << 8 | self.data[self.at + i] as u32 }
+        self.at += width
+        Some(value)
+    }
+    fn varint(mut self) -> Option<usize> {
+        var byte = self.number(1)?
+        var value = (byte & 0x7f) as usize
+        while byte & 0x80 != 0 {
+            value = value +| 1
+            if value > usize.MAX >> 7 { return None }
+            byte = self.number(1)?
+            value = value << 7 | (byte & 0x7f) as usize
+        }
+        Some(value)
+    }
+    fn until_nul(self) -> Option<(usize, usize)> {
+        let from = self.at
+        let length = self.data[from..].find(0)?
+        Some((from, from + length))
+    }
+}
+
+fn refused(reason: str) -> Index
+    needs Alloc
+{
+    Index.Unavailable(reason.to_string())
+}
+
+pub fn read_index(path: str, long_hash: bool) -> Index
+    needs Alloc, Fs
+{
+    match read_bounded(path, MOST_BYTES, false) {
+        Content(bytes) => parse_index(bytes, long_hash)
+        Missing => Index.Missing
+        Unavailable(reason) => Index.Unavailable(reason.to_string())
+    }
+}
+
+pub fn parse_index(data: [u8], long_hash: bool) -> Index
+    needs Alloc
+{
+    let hash = if long_hash { 32usize } else { 20usize }
+    if data.len < 12 + hash { return refused("index_truncated") }
+    if !data.starts_with("DIRC".bytes()) { return refused("index_signature") }
+    var cursor = Cursor { data: data[..data.len - hash], at: 4 }
+    let version = cursor.number(4) else { return refused("index_truncated") }
+    if version < 2 || version > 4 { return refused("index_version") }
+    let count = cursor.number(4) else { return refused("index_truncated") }
+    if count as usize > cursor.left() / (44 + hash) { return refused("index_truncated") }
+    var entries: Vec<IndexEntry> = Vec.with_capacity(count as usize)
+    var previous: Vec<u8> = []
+    for _ in 0..count {
+        let start = cursor.at
+        if !cursor.skip(24) { return refused("index_truncated") }
+        let mode = cursor.number(4) else { return refused("index_truncated") }
+        if !cursor.skip(12 + hash) { return refused("index_truncated") }
+        let flags = cursor.number(2) else { return refused("index_truncated") }
+        if flags & 0x4000 != 0 {
+            if version < 3 { return refused("index_extended_flags") }
+            if !cursor.skip(2) { return refused("index_truncated") }
+        }
+        var path: Vec<u8> = []
+        if version == 4 {
+            let strip = cursor.varint() else { return refused("index_prefix") }
+            if strip > previous.len { return refused("index_prefix") }
+            path.extend(previous[..previous.len - strip])
+        }
+        let (from, to) = cursor.until_nul() else { return refused("index_truncated") }
+        path.extend(cursor.data[from..to])
+        if version == 4 {
+            cursor.at = to + 1
+        } else {
+            let size = (from - start + (to - from) + 8) & ~7usize
+            if size > cursor.data.len - start { return refused("index_truncated") }
+            cursor.at = start + size
+        }
+        if path.len == 0 { return refused("index_empty_path") }
+        let repeated = flags >> 12 & 3 != 0 && previous == path
+        previous = path.clone()
+        if repeated { continue }
+        entries.push(IndexEntry { path: move path, gitlink: mode & 0o170000 == 0o160000 })
+    }
+    while cursor.left() > 0 {
+        if cursor.left() < 8 { return refused("index_truncated") }
+        let name = cursor.data[cursor.at..cursor.at + 4]
+        cursor.at += 4
+        let size = cursor.number(4) else { return refused("index_truncated") }
+        if name[0] < b'A' || name[0] > b'Z' {
+            if name == "link".bytes() { return refused("index_split") }
+            if name == "sdir".bytes() { return refused("index_sparse") }
+            return refused("index_required_extension")
+        }
+        if !cursor.skip(size as usize) { return refused("index_truncated") }
+    }
+    Index.Entries(move entries)
+}
+
+fn put(mut out: Vec<u8>, value: u32, width: usize)
+    needs Alloc
+{
+    var left = width
+    while left > 0 {
+        left -= 1
+        out.push((value >> (left * 8) as u32 & 0xff) as u8)
+    }
+}
+
+pub fn build_index(version: u32, hash: usize, entries: [(str, u32, u32)], extensions: [u8]) -> Vec<u8>
+    needs Alloc
+{
+    var out = "DIRC".bytes().to_vec()
+    put(mut out, version, 4)
+    put(mut out, entries.len as u32, 4)
+    var previous = ""
+    for (path, mode, stage) in entries {
+        let start = out.len
+        for _ in 0..24 { out.push(0) }
+        put(mut out, mode, 4)
+        for _ in 0..12 + hash { out.push(0) }
+        put(mut out, stage << 12 | path.len as u32, 2)
+        if version == 4 {
+            var common = 0
+            while common < previous.len && common < path.len && previous.bytes()[common] == path.bytes()[common] { common += 1 }
+            out.push((previous.len - common) as u8)
+            out.extend(path.bytes()[common..])
+            out.push(0)
+        } else {
+            out.extend(path.bytes())
+            let size = (out.len - start + 8) & ~7usize
+            while out.len - start < size { out.push(0) }
+        }
+        previous = path
+    }
+    out.extend(extensions)
+    for _ in 0..hash { out.push(0xab) }
+    move out
+}
+
+fn shown(index: Index) -> String
+    needs Alloc
+{
+    match index {
+        Missing => "missing"
+        Unavailable(reason) => reason.to_string()
+        Entries(all) => {
+            var text: String = ""
+            for entry in all {
+                text.push_lossy(entry.path)
+                text.push_str(if entry.gitlink { "@ " } else { " " })
+            }
+            move text
+        }
+    }
+}
+
+const PLAIN: u32 = 0o100644
+
+test "versions 2 to 4 give the same paths" {
+    let entries = [("a.txt", PLAIN, 0u32), ("dir/b.txt", PLAIN, 0), ("dir/c", 0o160000, 0), ("dir/deep/er/file.zig", PLAIN, 0)]
+    for version in [2u32, 3, 4] {
+        for hash in [20usize, 32] {
+            let data = build_index(version, hash, entries, [])
+            expect shown(parse_index(data, hash == 32)) == "a.txt dir/b.txt dir/c@ dir/deep/er/file.zig "
+        }
+    }
+}
+
+test "an unmerged path appears once" {
+    let data = build_index(2, 20, [("x", PLAIN, 1u32), ("x", PLAIN, 2), ("x", PLAIN, 3), ("y", PLAIN, 0)], [])
+    expect shown(parse_index(data, false)) == "x y "
+}
+
+test "extensions and damage are told" {
+    let one = [("a", PLAIN, 0u32)]
+    expect shown(parse_index(build_index(2, 20, one, "TREE\0\0\0\x02ab".bytes()), false)) == "a "
+    expect shown(parse_index(build_index(2, 20, one, "link\0\0\0\0".bytes()), false)) == "index_split"
+    expect shown(parse_index(build_index(2, 20, one, "sdir\0\0\0\0".bytes()), false)) == "index_sparse"
+    expect shown(parse_index(build_index(2, 20, one, "zzzz\0\0\0\0".bytes()), false)) == "index_required_extension"
+    expect shown(parse_index(build_index(2, 20, one, "TREE\0\0\0\x09a".bytes()), false)) == "index_truncated"
+    expect shown(parse_index(build_index(5, 20, one, []), false)) == "index_version"
+    expect shown(parse_index("DIRC".bytes(), false)) == "index_truncated"
+}
+
+test "any cut of an index is safe" {
+    for version in [2u32, 4] {
+        let data = build_index(version, 20, [("a", PLAIN, 0u32), ("ab/cd", PLAIN, 0)], "TREE\0\0\0\x02ab".bytes())
+        for end in 0..data.len { shown(parse_index(data[..end], false)) }
+    }
+}
+
+test "any bytes are safe"(bytes: [u8]) { shown(parse_index(bytes, false)) }

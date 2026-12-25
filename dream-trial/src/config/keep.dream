@@ -1,0 +1,141 @@
+use std.task.{Cancelled, Channel}
+
+const ROOM: usize = 1048576
+const HEAD: usize = 16
+const FIRST: usize = 8
+
+pub struct Shelf {
+    room: Channel<Vec<u8>>
+    turn: Channel<bool>
+}
+
+pub fn new_shelf() -> Shelf
+    needs Alloc, Io
+{
+    let room: Channel<Vec<u8>> = Channel.new(1)
+    let turn: Channel<bool> = Channel.new(1)
+    let bytes: Vec<u8> = [0u8; 1].repeat(ROOM)
+    room.send(move bytes) else {}
+    turn.send(true) else {}
+    Shelf { move room, move turn }
+}
+
+fn number_at(bytes: [u8], at: usize, width: usize) -> u64 {
+    var out = 0u64
+    for i in 0..width { if at + i < bytes.len { out = (out << 8) | bytes[at + i] as u64 } }
+    out
+}
+
+fn put_number(mut bytes: [u8], at: usize, value: u64, width: usize) {
+    for i in 0..width { if at + i < bytes.len { bytes[at + i] = ((value >> ((width - 1 - i) as u32 * 8)) & 255) as u8 } }
+}
+
+fn put_bytes(mut bytes: [u8], at: usize, from: [u8]) {
+    for i in 0..from.len { if at + i < bytes.len { bytes[at + i] = from[i] } }
+}
+
+fn used(bytes: [u8]) -> usize { FIRST + (number_at(bytes, 0, FIRST) as usize) }
+
+struct Spot {
+    start: usize
+    text: usize
+    end: usize
+    since_ms: i64
+}
+
+fn find(bytes: [u8], name: str) -> Option<Spot> {
+    let last = used(bytes)
+    var at = FIRST
+    while at + HEAD <= last {
+        let name_size = number_at(bytes, at, 4) as usize
+        let text_size = number_at(bytes, at + 4, 4) as usize
+        let text = at + HEAD + name_size
+        let end = text + text_size
+        if end > last || end > bytes.len { return None }
+        if bytes[at + HEAD..text] == name.bytes() { return Some(Spot { start: at, text, end, since_ms: number_at(bytes, at + 8, 8) as i64 }) }
+        at = end
+    }
+    None
+}
+
+fn cut(mut bytes: [u8], name: str) {
+    let spot = find(bytes, name) else { return }
+    let size = spot.end - spot.start
+    let last = used(bytes)
+    for i in spot.end..last { bytes[i - size] = bytes[i] }
+    for i in last -| size..last { bytes[i] = 0 }
+    put_number(mut bytes, 0, (last -| size -| FIRST) as u64, FIRST)
+}
+
+impl Shelf {
+    pub fn put(self, name: str, text: str, since_ms: i64 = 0) -> bool
+        needs Io
+    {
+        var bytes = self.room.receive_now() else { return false }
+        cut(mut bytes, name)
+        let at = used(bytes)
+        let end = at + HEAD + name.len + text.len
+        let fits = since_ms >= 0 && end <= bytes.len
+        if fits {
+            put_number(mut bytes, at, name.len as u64, 4)
+            put_number(mut bytes, at + 4, text.len as u64, 4)
+            put_number(mut bytes, at + 8, since_ms as u64, 8)
+            put_bytes(mut bytes, at + HEAD, name.bytes())
+            put_bytes(mut bytes, at + HEAD + name.len, text.bytes())
+            put_number(mut bytes, 0, (end - FIRST) as u64, FIRST)
+        }
+        self.room.send(move bytes) else {}
+        fits
+    }
+
+    pub fn drop(self, name: str)
+        needs Io
+    {
+        var bytes = self.room.receive_now() else { return }
+        cut(mut bytes, name)
+        self.room.send(move bytes) else {}
+    }
+
+    pub fn get(self, name: str) -> Option<(String, i64)>
+        needs Alloc, Io
+    {
+        let bytes = self.room.receive_now() else { return None }
+        var out: Option<(String, i64)> = None
+        if find(bytes, name) is Some(spot) { out = Some((str.from_utf8_lossy(bytes[spot.text..spot.end]).to_string(), spot.since_ms)) }
+        self.room.send(move bytes) else {}
+        out
+    }
+
+    pub fn wait_turn(self)
+        needs Io
+        fails Cancelled
+    {
+        let _ = self.turn.receive()?
+    }
+
+    pub fn end_turn(self)
+        needs Io
+    {
+        self.turn.send(true) else {}
+    }
+}
+
+test "kept text outlives the arena it came from" {
+    let shelf = new_shelf()
+    {
+        provide Alloc = Arena.new(1024)
+        expect shelf.put("a", "one".to_string(), 5)
+        expect shelf.put("a", "two".to_string(), 6)
+        expect shelf.put("b", "three".to_string())
+        expect shelf.put("a", "again", 7)
+    }
+    expect shelf.get("a") == Some(("again", 7))
+    expect shelf.get("b") == Some(("three", 0))
+    shelf.drop("a")
+    expect shelf.get("a") is None
+    expect shelf.get("b") == Some(("three", 0))
+    expect !shelf.put("c", "x".repeat(ROOM))
+    shelf.wait_turn()?
+    shelf.end_turn()
+    shelf.wait_turn()?
+}

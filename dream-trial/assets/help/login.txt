@@ -1,0 +1,15 @@
+vouy login
+
+Sign in to Woozlit or a selected provider
+
+Usage:
+  vouy login [woozlit|google|codex|grok] [--api-key]
+
+Commands:
+  woozlit  Woozlit AI Gateway (the default when vouy can't ask in a terminal)
+  google   Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key
+  codex    ChatGPT subscription
+  grok     Grok subscription
+
+Options:
+  --api-key  Paste an AI Gateway or Gemini API key instead of signing in through the browser

@@ -1,0 +1,131 @@
+pub fn write_scalar(mut out: String, text: str)
+    needs Alloc
+{
+    for c in text.chars() {
+        let code = c as u32
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if code < 32 || code == 127 {
+            out.push_str("&#x{code:02x};")
+        } else if code == 0x85 || code == 0x2028 || code == 0x2029 {
+            out.push_str("&#x{code:x};")
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+pub fn scalar(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    write_scalar(mut out, text)
+    out
+}
+
+const CARRIED: [str; 3] = ["scoped-rules", "vouy-context-update", "vouy-skill-used"]
+
+fn opens_carried(bytes: [u8], at: usize) -> bool {
+    let start = if bytes.at(at + 1) == Some(b'/') { at + 2 } else { at + 1 }
+    for tag in CARRIED {
+        if bytes.len < start || bytes.len - start < tag.len { continue }
+        var same = true
+        for (i, wanted) in tag.bytes().iter().enumerate() {
+            let have = bytes[start + i]
+            let lower = if have >= b'A' && have <= b'Z' { have + 32 } else { have }
+            if lower != wanted {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+pub fn write_carried_escaped(mut out: String, text: str)
+    needs Alloc
+{
+    let bytes = text.bytes()
+    var copied = 0usize
+    for (at, byte) in bytes.iter().enumerate() {
+        if byte != b'<' || !opens_carried(bytes, at) { continue }
+        out.push_str(text[copied..at])
+        out.push_str("&lt;")
+        copied = at + 1
+    }
+    out.push_str(text[copied..])
+}
+
+pub fn escape_carried(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    write_carried_escaped(mut out, text)
+    out
+}
+
+pub fn head_of(text: str, most: usize) -> str {
+    var end = most.min(text.len)
+    while !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+pub fn tail_start(text: str, from: usize) -> usize {
+    var start = from.min(text.len)
+    while !text.is_boundary(start) { start += 1 }
+    start
+}
+
+pub fn is_edge(c: char) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+pub fn is_space(c: char) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+pub fn trimmed(text: str) -> str { text.trim_matches(is_edge) }
+
+pub fn path_inside(root: str, path: str) -> bool {
+    if root == path { return true }
+    if root.is_empty() { return false }
+    let rest = path.strip_prefix(root) else { return false }
+    root.ends_with("/") || rest.starts_with("/")
+}
+
+pub fn shown_path(workspace: str, path: str) -> str {
+    if workspace.len <= 1 || !workspace.starts_with("/") || !path_inside(workspace, path) { return path }
+    let rest = path.strip_prefix(workspace) else { return path }
+    let inner = rest.strip_prefix("/") else { rest }
+    if inner.is_empty() { "." } else { inner }
+}
+
+test "values cannot open a block" {
+    expect scalar("a&<>\"b") == "a&amp;&lt;&gt;&quot;b"
+    expect scalar("x\n\t") == "x&#x0a;&#x09;"
+    expect scalar("\u{85}\u{2028}é") == "&#x85;&#x2028;é"
+}
+
+test "carried tags are escaped in any case" {
+    expect escape_carried("a <Scoped-Rules x> </vouy-context-update> <b>") == "a &lt;Scoped-Rules x> &lt;/vouy-context-update> <b>"
+    expect escape_carried("<") == "<"
+    expect escape_carried("</") == "</"
+}
+
+test "paths inside the workspace are short" {
+    expect shown_path("/w/repo", "/w/repo/AGENTS.md") == "AGENTS.md"
+    expect shown_path("/w/repo/", "/w/repo/.vouy/skills") == ".vouy/skills"
+    expect shown_path("/w/repo", "/w/repo") == "."
+    expect shown_path("/w/repo/", "/w/repo/") == "."
+    expect shown_path("/w/repo", "/w/repo-evil/AGENTS.md") == "/w/repo-evil/AGENTS.md"
+    expect shown_path("/", "/etc/x") == "/etc/x"
+    expect shown_path("", "/w/repo/a") == "/w/repo/a"
+}
+
+test "cuts stop at whole characters"(text: str, at: usize) {
+    expect head_of(text, at).len <= text.len
+    expect tail_start(text, at) <= text.len
+}

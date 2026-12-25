@@ -1,0 +1,495 @@
+use hooks.answer.OnFailure
+use hooks.event.{EventName, MatchKind}
+use hooks.limits.{DEFAULT_TIMEOUT_MS, HOOKS_PER_FILE, HOOK_ID_BYTES, MATCHER_BYTES, MAX_TIMEOUT_MS}
+use hooks.matcher.{Matcher, MatcherError, compile}
+use hooks.shown.quote_word
+use hooks.strict.read_strict_bytes
+use json.tree.Tree
+use std.checksum.Sha256
+
+@derive(Clone, Debug, Eq)
+pub enum Layer { Profile, Workspace, Project, ClaudeUser, ClaudeProject }
+
+impl Layer {
+    pub fn name(self) -> str {
+        match self {
+            Profile => "profile"
+            Workspace => "workspace"
+            Project => "project"
+            ClaudeUser => "claude_user"
+            ClaudeProject => "claude_project"
+        }
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Command {
+    Shell(String)
+    Program(Vec<String>)
+}
+
+impl Command {
+    pub fn shown(self) -> String
+        needs Alloc
+    {
+        match self {
+            Shell(text) => text.clone()
+            Program(items) => {
+                var words: Vec<String> = []
+                for item in items { words.push(quote_word(item)) }
+                words.join(" ")
+            }
+        }
+    }
+}
+
+pub struct Hook {
+    pub id: String
+    pub event: EventName
+    pub matcher_text: String
+    pub matcher: Matcher
+    pub command: Command
+    pub timeout_ms: u32
+    pub on_failure: OnFailure
+    pub layer: Layer
+    pub hash: [u8; 32]
+    pub place: String
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Diagnostic {
+    pub place: String
+    pub message: String
+}
+
+pub struct HookFile {
+    pub hooks: Vec<Hook> = []
+    pub diagnostics: Vec<Diagnostic> = []
+    pub claude_settings: bool = false
+}
+
+pub struct ParseOptions {
+    pub layer: Layer
+    pub workspace: Option<String> = None
+    pub report_unknown_keys: bool = true
+}
+
+const HANDLER_KEYS: [str; 22] = [
+    "type", "command", "args", "timeout", "on_failure", "onFailure", "async", "id",
+    "asyncRewake", "statusMessage", "shell", "if", "once", "allowedEnvVars", "headers",
+    "url", "model", "prompt", "continueOnBlock", "server", "tool", "input"
+]
+
+const COMMAND_NEEDED: str = "command must be a non-empty string or a list of strings"
+
+struct Reading {
+    options: ParseOptions
+    file: HookFile = HookFile {}
+    capped: bool = false
+}
+
+pub fn hex(bytes: [u8]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for b in bytes { out.push_str("{b:02x}") }
+    out
+}
+
+pub fn default_id(hash: [u8; 32]) -> String
+    needs Alloc
+{
+    hex(hash[..6])
+}
+
+impl Hook {
+    pub fn has_default_id(self) -> bool
+        needs Alloc
+    {
+        self.id == default_id(self.hash)
+    }
+}
+
+fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len > HOOK_ID_BYTES { return false }
+    for b in id.bytes() {
+        let fine = b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'.' || b == b'_' || b == b'-'
+        if !fine { return false }
+    }
+    true
+}
+
+pub fn hash_of(event: EventName, matcher: str, command: Command, timeout_ms: u32, on_failure: OnFailure) -> [u8; 32]
+    needs Alloc
+{
+    var all = Sha256.new()
+    let zero = [0u8]
+    all.add(event.file_name().bytes())
+    all.add(zero)
+    all.add(matcher.bytes())
+    all.add(zero)
+    match command {
+        Shell(text) => {
+            all.add(b"shell\0")
+            all.add(text.bytes())
+            all.add(zero)
+        }
+        Program(items) => {
+            all.add(b"argv\0")
+            for item in items {
+                all.add(item.bytes())
+                all.add(zero)
+            }
+        }
+    }
+    all.add("{timeout_ms}".bytes())
+    all.add(zero)
+    all.add(if on_failure == Block { b"block" } else { b"proceed" })
+    all.finish()
+}
+
+pub fn parse_file(bytes: [u8], move options: ParseOptions) -> HookFile
+    needs Alloc
+{
+    let tree = read_strict_bytes(bytes) catch {
+        name => return HookFile { diagnostics: [Diagnostic { place: "", message: "not valid JSON: {name}" }] }
+    }
+    var reading = Reading { move options }
+    reading.top(tree)
+    let Reading { file, .. } = move reading
+    file
+}
+
+impl Reading {
+    fn report(mut self, place: str, message: str)
+        needs Alloc
+    {
+        self.file.diagnostics.push(Diagnostic { place: place.to_string(), message: message.to_string() })
+    }
+
+    fn unknown_key(mut self, place: str, key: str)
+        needs Alloc
+    {
+        if self.options.report_unknown_keys { self.report(place, "unknown key \"{key}\"") }
+    }
+
+    fn top(mut self, root: Tree)
+        needs Alloc
+    {
+        if !root.is_object() {
+            self.report("", "the file must hold a JSON object")
+            return
+        }
+        let layer = self.options.layer
+        if root.get("hooks") is Some(value) { self.events(value, layer, "hooks") }
+        if root.get("workspaces") is Some(value) { self.workspaces(value) }
+        if root.get("claude_settings") is Some(value) {
+            if layer == Profile {
+                if value.truth() is Some(on) {
+                    self.file.claude_settings = on
+                } else {
+                    self.report("claude_settings", "claude_settings must be true or false")
+                }
+            } else if self.options.report_unknown_keys {
+                self.report("claude_settings", "claude_settings is read only from the profile hook file")
+            }
+        }
+        for m in root.members() {
+            let key = m.name.as_str()
+            if key != "hooks" && key != "workspaces" && key != "claude_settings" && key != "$schema" { self.unknown_key(key, key) }
+        }
+    }
+
+    fn workspaces(mut self, value: Tree)
+        needs Alloc
+    {
+        if self.options.layer != Profile {
+            if self.options.report_unknown_keys { self.report("workspaces", "workspaces is read only from the profile hook file") }
+            return
+        }
+        if !value.is_object() {
+            self.report("workspaces", "workspaces must be an object")
+            return
+        }
+        let root = self.options.workspace.clone() else { return }
+        let entry = value.get(root) else { return }
+        if !entry.is_object() {
+            self.report("workspaces", "a workspace must be an object")
+            return
+        }
+        if entry.get("hooks") is Some(hooks) { self.events(hooks, Workspace, "workspaces[\"{root}\"].hooks") }
+        for m in entry.members() {
+            if m.name != "hooks" { self.unknown_key("workspaces[\"{root}\"].{m.name}", m.name) }
+        }
+    }
+
+    fn events(mut self, value: Tree, layer: Layer, prefix: str)
+        needs Alloc
+    {
+        if !value.is_object() {
+            self.report(prefix, "hooks must be an object")
+            return
+        }
+        for m in value.members() {
+            let place = "{prefix}.{m.name}"
+            let event = EventName.of(m.name) else {
+                self.report(place, "unknown event \"{m.name}\"")
+                continue
+            }
+            if !m.value.is_list() {
+                self.report(place, "{m.name} must be a list")
+                continue
+            }
+            for (i, group) in m.value.items().iter().enumerate() { self.group(group, event, layer, "{place}[{i}]") }
+        }
+    }
+
+    fn compiled(mut self, place: str, text: str) -> Option<Matcher>
+        needs Alloc
+    {
+        match try compile(text) {
+            Ok(m) => Some(move m)
+            Err(Invalid) => {
+                self.report(place, "matcher \"{text}\" is not valid")
+                None
+            }
+            Err(TooLong) => {
+                self.report(place, "matcher is longer than {MATCHER_BYTES} bytes")
+                None
+            }
+        }
+    }
+
+    fn group(mut self, value: Tree, event: EventName, layer: Layer, place: str)
+        needs Alloc
+    {
+        if !value.is_object() {
+            self.report(place, "a hook group must be an object")
+            return
+        }
+        var text: str = ""
+        if value.get("matcher") is Some(given) {
+            text = given.text() else {
+                self.report(place, "matcher must be a string")
+                return
+            }
+        }
+        if event.capabilities().matched == Never && !text.is_empty() && text != "*" {
+            self.report(place, "{event.file_name()} has no matcher; this matcher is ignored")
+            text = ""
+        }
+        if self.compiled(place, text) is None { return }
+        let handlers = value.get("hooks") else {
+            self.report(place, "a hook group needs a \"hooks\" list")
+            return
+        }
+        if !handlers.is_list() {
+            self.report(place, "a hook group needs a \"hooks\" list")
+            return
+        }
+        for m in value.members() {
+            if m.name != "matcher" && m.name != "hooks" { self.unknown_key("{place}.{m.name}", m.name) }
+        }
+        for (i, handler) in handlers.items().iter().enumerate() { self.handler(handler, event, layer, text, "{place}.hooks[{i}]") }
+    }
+
+    fn handler(mut self, value: Tree, event: EventName, layer: Layer, matcher_text: str, place: str)
+        needs Alloc
+    {
+        if self.file.hooks.len >= HOOKS_PER_FILE {
+            if !self.capped {
+                self.capped = true
+                self.report(place, "this file has more than {HOOKS_PER_FILE} hooks; vouy reads the first {HOOKS_PER_FILE}")
+            }
+            return
+        }
+        var notes: Vec<String> = []
+        let read = read_handler(value, mut notes)
+        for n in notes { self.report(place, n) }
+        let Handler { command, timeout_ms, on_failure, id } = move read catch {
+            why => {
+                self.report(place, why)
+                return
+            }
+        }
+        for m in value.members() {
+            if !HANDLER_KEYS.contains(m.name.as_str()) { self.unknown_key("{place}.{m.name}", m.name) }
+        }
+        let hash = hash_of(event, matcher_text, command, timeout_ms, on_failure)
+        let id = if move id is Some(given) { given } else { default_id(hash) }
+        if self.file.hooks.iter().any(|h| h.id == id) {
+            self.report(place, "id \"{id}\" is used twice; this hook is skipped")
+            return
+        }
+        let matcher = self.compiled(place, matcher_text) else { return }
+        self.file.hooks.push(Hook {
+            move id, event, matcher_text: matcher_text.to_string(), move matcher, move command, timeout_ms, on_failure, layer, hash, place: place.to_string()
+        })
+    }
+}
+
+struct Handler {
+    command: Command
+    timeout_ms: u32
+    on_failure: OnFailure
+    id: Option<String>
+}
+
+fn texts(list: Tree) -> Option<Vec<String>>
+    needs Alloc
+{
+    if !list.is_list() { return None }
+    var all: Vec<String> = []
+    for item in list.items() { all.push(item.text()?.to_string()) }
+    Some(move all)
+}
+
+fn read_handler(value: Tree, mut notes: Vec<String>) -> Result<Handler, String>
+    needs Alloc
+{
+    try read_handler_fields(value, mut notes)
+}
+
+fn read_handler_fields(value: Tree, mut notes: Vec<String>) -> Handler
+    needs Alloc
+    fails String
+{
+    if !value.is_object() { fail "a hook must be an object" }
+    let kind = value.text_at("type") else { fail "type must be \"command\"" }
+    if kind != "command" {
+        if kind == "http" || kind == "prompt" || kind == "agent" || kind == "mcp_tool" { fail "type \"{kind}\" is not supported yet" }
+        fail "type must be \"command\""
+    }
+    let given = value.get("command") else { fail COMMAND_NEEDED.to_string() }
+    var command: Command = Shell("")
+    if given.text() is Some(text) {
+        if text.is_empty() { fail COMMAND_NEEDED.to_string() }
+        command = Shell(text.to_string())
+    } else {
+        let items = texts(given) else { fail COMMAND_NEEDED.to_string() }
+        if items.is_empty() || items.iter().any(|i| i.is_empty()) { fail COMMAND_NEEDED.to_string() }
+        command = Program(move items)
+    }
+    if value.get("args") is Some(given) {
+        let more = texts(given) else { fail "args must be a list of strings" }
+        command = match command {
+            Program(_) => fail "args needs a command string"
+            Shell(text) => {
+                var items: Vec<String> = [text.clone()]
+                for m in more { items.push(m.clone()) }
+                Program(move items)
+            }
+        }
+    }
+    var timeout_ms = DEFAULT_TIMEOUT_MS
+    if value.get("timeout") is Some(given) {
+        let seconds = match given {
+            Number(text) => text.to_f64() else { 0.0 }
+            _ => 0.0
+        }
+        if !(seconds > 0.0) { fail "timeout must be a number of seconds above 0" }
+        let scaled = (seconds * 1000.0).round()
+        if scaled > MAX_TIMEOUT_MS as f64 {
+            timeout_ms = MAX_TIMEOUT_MS
+            notes.push("timeout is above {MAX_TIMEOUT_MS / 1000} seconds; vouy uses {MAX_TIMEOUT_MS / 1000}")
+        } else if scaled < 1.0 {
+            timeout_ms = 1
+        } else {
+            timeout_ms = scaled as u32
+        }
+    }
+    var on_failure: OnFailure = Go
+    var decided = false
+    for key in ["on_failure", "onFailure"] {
+        let raw = value.get(key) else { continue }
+        let now: OnFailure = match raw.text() {
+            Some("block") => Block
+            Some("continue") | Some("proceed") => Go
+            _ => fail "on_failure must be \"block\" or \"continue\""
+        }
+        if decided && now != on_failure { fail "on_failure and onFailure disagree" }
+        on_failure = now
+        decided = true
+    }
+    if value.truth_at("async") is Some(true) { notes.push("async hooks are not supported yet; this hook runs and vouy waits for it") }
+    var id: Option<String> = None
+    if value.get("id") is Some(raw) {
+        let text = raw.text() else { "" }
+        if !valid_id(text) { fail "id must be 1 to {HOOK_ID_BYTES} letters, digits, dots, dashes, or underscores" }
+        id = Some(text.to_string())
+    }
+    Handler { move command, timeout_ms, on_failure, move id }
+}
+
+fn profile(text: str) -> HookFile
+    needs Alloc
+{
+    parse_file(text.bytes(), ParseOptions { layer: Profile, workspace: Some("/w") })
+}
+
+fn one(handler: str) -> HookFile
+    needs Alloc
+{
+    profile("\{\"hooks\":\{\"PreToolUse\":[\{\"matcher\":\"shell\",\"hooks\":[{handler}]\}]\}\}")
+}
+
+fn told(file: HookFile) -> str {
+    if file.diagnostics.at(0) is Some(d) { d.message } else { "" }
+}
+
+test "a hook is read with its defaults" {
+    let file = one(r#"{"type":"command","command":"echo hi"}"#)
+    expect file.diagnostics.is_empty() && file.hooks.len == 1
+    let h = file.hooks[0]
+    expect h.command == Shell("echo hi") && h.timeout_ms == 60000 && h.on_failure == Go && h.matcher_text == "shell"
+    expect h.place == "hooks.PreToolUse[0].hooks[0]" && h.id.len == 12 && h.has_default_id()
+}
+
+test "lists, args, timeout, failure and id" {
+    let file = one(r#"{"type":"command","command":"p","args":["a b"],"timeout":1.5,"onFailure":"block","id":"x.1"}"#)
+    let h = file.hooks[0]
+    expect h.command == Program(["p".to_string(), "a b".to_string()]) && h.timeout_ms == 1500 && h.on_failure == Block && h.id == "x.1"
+    expect !h.has_default_id()
+    let long = one(r#"{"type":"command","command":["p"],"timeout":601}"#)
+    expect long.hooks[0].timeout_ms == 600000 && told(long) == "timeout is above 600 seconds; vouy uses 600"
+}
+
+test "each problem has its text and the rest loads" {
+    expect told(one(r#"{"type":"http","command":"x"}"#)) == "type \"http\" is not supported yet"
+    expect told(one(r#"{"command":"x"}"#)) == "type must be \"command\""
+    expect told(one(r#"{"type":"command","command":""}"#)) == COMMAND_NEEDED
+    expect told(one(r#"{"type":"command","command":["a"],"args":[]}"#)) == "args needs a command string"
+    expect told(one(r#"{"type":"command","command":"a","timeout":0}"#)) == "timeout must be a number of seconds above 0"
+    expect told(one(r#"{"type":"command","command":"a","on_failure":"block","onFailure":"continue"}"#)) == "on_failure and onFailure disagree"
+    expect told(one(r#"{"type":"command","command":"a","id":"a b"}"#)) == "id must be 1 to 128 letters, digits, dots, dashes, or underscores"
+    let odd = one(r#"{"type":"command","command":"a","extra":1}"#)
+    expect odd.hooks.len == 1 && odd.diagnostics[0].place == "hooks.PreToolUse[0].hooks[0].extra" && told(odd) == "unknown key \"extra\""
+    expect told(one(r#"{"type":"command","command":"a"},{"type":"command","command":"a"}"#)).ends_with("is used twice; this hook is skipped")
+}
+
+test "files that are wrong as a whole" {
+    expect told(profile("\{")) == "not valid JSON: UnexpectedEndOfInput"
+    expect told(profile("[]")) == "the file must hold a JSON object"
+    expect told(profile(r#"{"hooks":{"Nope":[]}}"#)) == "unknown event \"Nope\""
+    expect told(profile(r#"{"hooks":{"Stop":{}}}"#)) == "Stop must be a list"
+    let ignored = profile(r#"{"hooks":{"Stop":[{"matcher":"x","hooks":[{"type":"command","command":"a"}]}]}}"#)
+    expect told(ignored) == "Stop has no matcher; this matcher is ignored" && ignored.hooks[0].matcher_text == ""
+    expect told(profile(r#"{"hooks":{"PreToolUse":[{"matcher":"(","hooks":[]}]}}"#)) == "matcher \"(\" is not valid"
+}
+
+test "workspaces and claude_settings belong to the profile" {
+    let text = r#"{"claude_settings":true,"workspaces":{"/w":{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"a"}]}]}},"/other":{"hooks":3}}}"#
+    let file = profile(text)
+    expect file.claude_settings && file.hooks[0].layer == Workspace && file.diagnostics.is_empty()
+    let project = parse_file(text.bytes(), ParseOptions { layer: Project })
+    expect project.hooks.is_empty() && project.diagnostics.len == 2
+    let claude = parse_file(text.bytes(), ParseOptions { layer: ClaudeUser, report_unknown_keys: false })
+    expect claude.diagnostics.is_empty()
+}
+
+test "the hash follows what a hook does" {
+    let a = hash_of(PreToolUse, "shell", Shell("echo"), 60000, Go)
+    expect a == hash_of(PreToolUse, "shell", Shell("echo"), 60000, Go)
+    expect a != hash_of(PreToolUse, "shell", Program(["echo".to_string()]), 60000, Go)
+    expect a != hash_of(PreToolUse, "shell", Shell("echo"), 60000, Block)
+}

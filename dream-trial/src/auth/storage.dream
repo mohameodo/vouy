@@ -1,0 +1,321 @@
+use auth.encoding.base64_url
+use std.os.{File, FileKind, IoError}
+use std.path.join
+use std.rand.system_random
+use std.task.Cancelled
+use std.time.millis
+
+pub const REQUEST_MS: i64 = 15000
+pub const LOCK_SLACK_MS: i64 = 2000
+
+@derive(Clone, Debug, Eq)
+pub enum StoreFault {
+    Unavailable
+    Insecure
+    TooLarge
+    Busy
+    Stopped
+}
+
+impl Display for StoreFault {
+    fn fmt(self, mut out: Fmt) {
+        out.write(match self {
+            Unavailable => "the saved sign-in could not be read or written"
+            Insecure => "the saved sign-in can be read by others or is not a plain file"
+            TooLarge => "the saved sign-in is too large"
+            Busy => "another vouy is using the saved sign-in"
+            Stopped => "stopped"
+        })
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Removed {
+    Deleted
+    Missing
+    NotDurable
+}
+
+pub linear struct Hold {
+    file: File
+}
+
+fn kind_of(e: IoError) -> StoreFault {
+    if e is NotFound { return Unavailable }
+    if e is Cancelled { return Stopped }
+    Unavailable
+}
+
+pub fn has_folder(folder: str) -> bool
+    needs Fs
+    fails StoreFault
+{
+    let info = Fs.link_info(folder) catch {
+        NotFound => return false
+        _ => fail Unavailable
+    }
+    if info.kind != Directory { fail Unavailable }
+    true
+}
+
+pub fn open_folder(folder: str, create: bool) -> bool
+    needs Fs
+    fails StoreFault
+{
+    if !has_folder(folder)? {
+        if !create { return false }
+        Fs.create_dir(folder) catch {
+            AlreadyExists => {}
+            _ => fail Unavailable
+        }
+        if !has_folder(folder)? { fail Unavailable }
+    }
+    let info = Fs.link_info(folder) else { fail Unavailable }
+    if info.mode & 0o200 == 0 { fail Unavailable }
+    if info.mode & 0o777 != 0o700 { Fs.set_mode(folder, 0o700) else { fail Unavailable } }
+    true
+}
+
+fn read_opened(file: File, limit: usize) -> String
+    needs Fs, Alloc
+    fails StoreFault
+{
+    var bytes: Vec<u8> = []
+    loop {
+        let got = Fs.read_more(file, mut bytes, 16384) else { fail Unavailable }
+        if bytes.len > limit { fail TooLarge }
+        if got == 0 { break }
+    }
+    String.from_utf8(move bytes) else { fail Unavailable }
+}
+
+fn read_once(path: str, limit: usize) -> Option<Option<String>>
+    needs Fs, Alloc
+    fails StoreFault
+{
+    let seen = Fs.link_info(path) catch {
+        NotFound => return Some(None)
+        _ => fail Unavailable
+    }
+    if seen.kind != Regular || seen.mode & 0o077 != 0 { fail Insecure }
+    let file = Fs.open(path) catch {
+        NotFound => return None
+        _ => fail Unavailable
+    }
+    defer Fs.close(move file)
+    let info = Fs.info_of(file) else { fail Unavailable }
+    if info.links == 0 || !info.is_same_file(seen) { return None }
+    if info.kind != Regular || info.links != 1 || info.mode & 0o077 != 0 { fail Insecure }
+    Some(Some(read_opened(file, limit)?))
+}
+
+pub fn read_secret(folder: str, name: str, limit: usize) -> Option<String>
+    needs Fs, Alloc
+    fails StoreFault
+{
+    if !has_folder(folder)? { return None }
+    let path = join(folder, name)
+    for _ in 0..4 { if read_once(path, limit)? is Some(found) { return found } }
+    fail Unavailable
+}
+
+pub fn check_writable(folder: str, name: str)
+    needs Fs, Alloc
+    fails StoreFault
+{
+    open_folder(folder, true)?
+    let info = Fs.link_info(join(folder, name)) catch {
+        NotFound => return
+        _ => fail Unavailable
+    }
+    if info.kind != Regular || info.links != 1 || info.mode & 0o777 != 0o600 { fail Unavailable }
+}
+
+pub fn write_secret(folder: str, name: str, text: str)
+    needs Fs, Alloc
+    fails StoreFault
+{
+    let place = join(folder, name)
+    var letters = [0u8; 9]
+    system_random(mut letters)
+    let fresh = join(folder, ".{name}.{base64_url(letters)}.tmp")
+    let file = Fs.open_with(fresh, CreateNew, 0o600) else { fail Unavailable }
+    let written = {
+        defer Fs.close(move file)
+        try fill_file(file, text)
+    }
+    if written is Err(_) || (try Fs.rename(fresh, place)) is Err(_) {
+        Fs.remove(fresh) else {}
+        fail Unavailable
+    }
+    Fs.sync_folder(folder) else { fail Unavailable }
+}
+
+fn fill_file(file: File, text: str)
+    needs Fs
+    fails IoError
+{
+    Fs.set_mode_of(file, 0o600)?
+    Fs.write_all(file, text.bytes())?
+    Fs.sync(file)?
+}
+
+pub fn delete_secret(folder: str, name: str) -> Removed
+    needs Fs, Alloc
+    fails StoreFault
+{
+    Fs.remove(join(folder, name)) catch {
+        NotFound => return Missing
+        _ => fail Unavailable
+    }
+    Fs.sync_folder(folder) else { return NotDurable }
+    Deleted
+}
+
+fn now_ms() -> i64
+    needs Clock
+{
+    (Clock.now().nanos / 1000000) as i64
+}
+
+fn read_stamp(file: File) -> i64
+    needs Fs
+{
+    var bytes = [0u8; 8]
+    let got = Fs.read_from(file, 0, mut bytes) else { 0 }
+    if got < 8 { return 0 }
+    var value = 0u64
+    for i in 0..8 { value = value | (bytes[i] as u64) << (8 * i as u32) }
+    if value > i64.MAX as u64 { 0 } else { value as i64 }
+}
+
+fn has_waited(stamp: i64, started: i64, now: i64, wait_ms: i64) -> bool {
+    let from = if stamp > started && stamp <= now { stamp } else { started }
+    now -| from >= wait_ms
+}
+
+pub fn take_hold(folder: str, lock_name: str, wait_ms: i64 = REQUEST_MS + LOCK_SLACK_MS) -> Hold
+    needs Fs, Alloc, Io, Clock
+    fails StoreFault
+{
+    let path = join(folder, lock_name)
+    if try Fs.link_info(path) is Ok(info) { if info.kind != Regular || info.links != 1 { fail Unavailable } }
+    let file = open_lock(path)?
+    let started = now_ms()
+    let taken = try wait_for_lock(file, started, wait_ms)
+    if taken is Err(e) {
+        Fs.close(move file)
+        fail e
+    }
+    let hold = Hold { file: move file }
+    hold.restamp()
+    hold
+}
+
+fn open_lock(path: str) -> File
+    needs Fs
+    fails StoreFault
+{
+    for _ in 0..4 {
+        let made = Fs.open_with(path, CreateNew, 0o600) catch {
+            AlreadyExists => Fs.open(path, ReadWrite) else { continue }
+            _ => fail Unavailable
+        }
+        return made
+    }
+    fail Unavailable
+}
+
+fn wait_for_lock(file: File, started: i64, wait_ms: i64)
+    needs Fs, Io, Clock
+    fails StoreFault
+{
+    loop {
+        let got = Fs.try_lock(file) else { fail Unavailable }
+        if got { return }
+        if has_waited(read_stamp(file), started, now_ms(), wait_ms) { fail Busy }
+        Io.sleep(millis(10)) else { fail Stopped }
+    }
+}
+
+impl Hold {
+    pub fn restamp(self)
+        needs Fs, Clock
+    {
+        var bytes = [0u8; 8]
+        var value = now_ms() as u64
+        for i in 0..8 {
+            bytes[i] = (value & 255) as u8
+            value = value >> 8
+        }
+        let _ = try Fs.write_to(self.file, 0, bytes)
+    }
+
+    pub fn release(move self)
+        needs Fs
+    {
+        let Hold { file } = move self
+        Fs.unlock(file) else {}
+        Fs.close(move file)
+    }
+}
+
+test "a secret is written with mode 600 and comes back" {
+    Fs.with_temporary_dir(|home| {
+        let folder = join(home, ".vouy")
+        expect read_secret(folder, "a.json", 100)? is None
+        expect open_folder(folder, true)?
+        expect Fs.info(folder)?.mode & 0o777 == 0o700
+        write_secret(folder, "a.json", "one")?
+        write_secret(folder, "a.json", "two")?
+        expect Fs.info(join(folder, "a.json"))?.mode & 0o777 == 0o600
+        expect read_secret(folder, "a.json", 100)? == Some("two")
+        expect Fs.list(folder)?.len == 1
+        expect try read_secret(folder, "a.json", 2) is Err(TooLarge)
+        expect delete_secret(folder, "a.json")? == Deleted
+        expect delete_secret(folder, "a.json")? == Missing
+    })?
+}
+
+test "a file that others can read or a link is not trusted" {
+    Fs.with_temporary_dir(|folder| {
+        let path = join(folder, "a.json")
+        Fs.write_text(path, "x")?
+        Fs.set_mode(path, 0o640)?
+        expect try read_secret(folder, "a.json", 9) is Err(Insecure)
+        Fs.set_mode(path, 0o600)?
+        expect read_secret(folder, "a.json", 9)? == Some("x")
+        Fs.create_link(join(folder, "b.json"), path)?
+        expect try read_secret(folder, "b.json", 9) is Err(Insecure)
+        Fs.create_hard_link(join(folder, "c.json"), path)?
+        expect try read_secret(folder, "a.json", 9) is Err(Insecure)
+        expect try check_writable(folder, "a.json") is Err(Unavailable)
+    })?
+}
+
+fn is_refused(folder: str) -> bool
+    needs Fs, Alloc, Io, Clock
+{
+    let other = take_hold(folder, "a.lock", 60) catch { e => return e == Busy }
+    other.release()
+    false
+}
+
+test "a second holder waits and gives up" {
+    Fs.with_temporary_dir(|folder| {
+        {
+            let first = take_hold(folder, "a.lock")?
+            defer first.release()
+            expect Fs.info(join(folder, "a.lock"))?.mode & 0o777 == 0o600
+            expect is_refused(folder)
+        }
+        let third = take_hold(folder, "a.lock", 60)?
+        third.release()
+    })?
+}
+
+test "the wait counts from the newest stamp of the holder" {
+    expect !has_waited(0, 100, 150, 60) && has_waited(0, 100, 160, 60)
+    expect !has_waited(140, 100, 199, 60) && has_waited(140, 100, 200, 60)
+    expect has_waited(500, 100, 160, 60)
+}

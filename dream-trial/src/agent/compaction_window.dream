@@ -1,0 +1,356 @@
+use agent.estimate.text_tokens
+use core.conversation.{Item, ToolCall}
+
+pub const DEFAULT_PERCENT: u64 = 65
+pub const LEAST_PERCENT: u64 = 10
+pub const MOST_PERCENT: u64 = 80
+const AFTER_PERCENT: u64 = 20
+const KEPT_PERCENT: u64 = 40
+const MOST_KEPT_TURNS: usize = 4
+const MOST_POINT: u64 = 72000
+
+@derive(Clone, Debug)
+pub struct PastTurn {
+    pub user: String
+    pub items: Vec<Item> = []
+    pub answers: Vec<String> = []
+    pub handles: Vec<(String, String)> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Correction {
+    pub estimated: u64
+    pub measured: u64
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Size {
+    pub point: Option<u64> = None
+    pub usable: Option<u64> = None
+    pub request: Option<u64> = None
+    pub fixed: Option<u64> = None
+    pub correction: Option<Correction> = None
+    pub overflow: bool = false
+}
+
+pub fn percent_of(tokens: u64, percent: u64) -> u64 { (tokens / 100).checked_mul(percent).or(u64.MAX) +| tokens % 100 * percent / 100 }
+
+impl Size {
+    pub fn of(window: Option<u64>, output: Option<u64>, percent: u64) -> Size {
+        let whole = window else { return Size {} }
+        let usable = whole -| output.or(0)
+        let share = percent.max(LEAST_PERCENT).min(MOST_PERCENT)
+        Size { point: Some(percent_of(usable, share).min(MOST_POINT)), usable: Some(usable) }
+    }
+
+    fn estimate(self, tokens: u64) -> u64 {
+        let c = self.correction else { return tokens }
+        if c.estimated == 0 || c.measured == 0 || tokens == u64.MAX { return tokens }
+        let whole = (tokens / c.measured).checked_mul(c.estimated).or(u64.MAX)
+        let rest = (tokens % c.measured).checked_mul(c.estimated).or(u64.MAX) / c.measured
+        whole +| rest
+    }
+
+    pub fn notes_request_tokens(self) -> u64 {
+        var room = self.usable.or(u64.MAX)
+        if self.overflow && self.request is Some(rejected) { room = room.min(rejected / 4 * 3) }
+        self.estimate(room)
+    }
+
+    pub fn room_after_conversation(self) -> Option<u64> {
+        let usable = self.usable?
+        let conversation = self.request?
+        if self.overflow || conversation >= usable { return None }
+        Some(self.estimate(usable - conversation))
+    }
+
+    pub fn after_tokens(self) -> u64 {
+        let point = (if self.point is None { self.request } else { self.point }) else { return u64.MAX }
+        var after = point / 2
+        if self.usable is Some(usable) { after = after.min(percent_of(usable, AFTER_PERCENT)) }
+        if self.overflow && self.request is Some(rejected) { after = after.min(percent_of(rejected, AFTER_PERCENT)) }
+        after
+    }
+
+    fn conversation_tokens(self) -> u64 {
+        let after = self.after_tokens()
+        if after == u64.MAX { return after }
+        let fixed = self.fixed.or(after / 2)
+        self.estimate((after -| fixed).max(after / 4))
+    }
+
+    pub fn compacted_tokens(self, kept_used: u64) -> u64 {
+        let point = (if self.point is None { self.request } else { self.point }) else { return u64.MAX }
+        var most = point / 2
+        if self.overflow && self.request is Some(rejected) { most = most.min(rejected / 2) }
+        let fixed = self.fixed.or(most / 4)
+        self.estimate((most -| fixed).max(most / 4)) -| kept_used
+    }
+
+    pub fn due(self) -> bool {
+        let at = self.point else { return false }
+        let request = self.request else { return false }
+        request >= at
+    }
+
+    pub fn too_large(self) -> bool {
+        let request = self.request else { return self.overflow }
+        self.overflow || request > self.usable.or(u64.MAX)
+    }
+}
+
+@derive(Clone, Debug, Eq)
+pub struct Cut {
+    pub turns: usize
+    pub items: usize = 0
+}
+
+fn item_tokens(item: Item) -> u64 {
+    match item {
+        System { text } => text_tokens(text)
+        User { text, .. } => text_tokens(text)
+        Assistant { text, replay } => text_tokens(text) +| (if replay is Some(r) { text_tokens(r) } else { 0 })
+        Reasoning { replay, .. } => if replay is Some(r) { text_tokens(r) } else { 0 }
+        Call(call) => text_tokens(call.id) +| text_tokens(call.name) +| text_tokens(call.arguments) +| 8
+        Result { call_id, name, text, .. } => text_tokens(call_id) +| text_tokens(name) +| text_tokens(text) +| 8
+    }
+}
+
+pub fn step_starts(items: [Item]) -> Vec<usize>
+    needs Alloc
+{
+    var starts: Vec<usize> = []
+    var start = 0usize
+    var has_call = false
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Call(_) => { has_call = true }
+            Result { .. } => {
+                let more = i + 1 < items.len && items[i + 1] is Result { .. }
+                if !more {
+                    starts.push(start)
+                    start = i + 1
+                    has_call = false
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_call { starts.push(start) }
+    starts
+}
+
+struct Recent {
+    cut: Cut
+    tokens: u64
+}
+
+fn select_recent(turns: [PastTurn], target: u64, capacity: Option<u64>) -> Recent
+    needs Alloc
+{
+    var selected = Recent { cut: Cut { turns: turns.len }, tokens: 0 }
+    var total = 0u64
+    var any = false
+    var used = 0usize
+    var at = turns.len
+    while at > 0 {
+        if any && used >= MOST_KEPT_TURNS { break }
+        at -= 1
+        let turn = turns[at]
+        let starts = step_starts(turn.items)
+        var base = text_tokens(turn.user) +| 8
+        if starts.is_empty() {
+            for item in turn.items { base = base +| item_tokens(item) }
+            if capacity is Some(most) && !any && base >= most { break }
+            if any && (at == 0 || total +| base > target) { break }
+            total = total +| base
+            selected = Recent { cut: Cut { turns: at }, tokens: total }
+            any = true
+            used += 1
+            continue
+        }
+        var counted = false
+        var end = turn.items.len
+        var step = starts.len
+        while step > 0 {
+            step -= 1
+            var cost = base +| 8
+            for item in turn.items[starts[step]..end] { cost = cost +| item_tokens(item) }
+            if !any && cost > target { return selected }
+            if capacity is Some(most) && !any && cost >= most { return selected }
+            if any && ((at == 0 && step == 0) || total +| cost > target) { return selected }
+            total = total +| cost
+            selected = Recent { cut: Cut { turns: at, items: starts[step] }, tokens: total }
+            any = true
+            if !counted { used += 1 }
+            counted = true
+            end = starts[step]
+            base = 0
+        }
+    }
+    selected
+}
+
+pub struct Window {
+    pub older: Vec<PastTurn>
+    pub kept: Vec<PastTurn>
+    pub cut: Cut
+    pub kept_tokens: u64
+    pub kept_used: u64
+}
+
+impl Window {
+    pub fn splits_last_turn(self) -> bool { !self.older.is_empty() && self.cut.items > 0 }
+}
+
+fn part_of(turn: PastTurn, from: usize, to: usize) -> PastTurn
+    needs Alloc
+{
+    var items: Vec<Item> = []
+    for item in turn.items[from..to] { items.push(item.clone()) }
+    PastTurn { user: turn.user.clone(), move items, answers: turn.answers.clone(), handles: turn.handles.clone() }
+}
+
+fn cut_at(turns: [PastTurn], cut: Cut, kept_tokens: u64, kept_used: u64) -> Window
+    needs Alloc
+{
+    var older: Vec<PastTurn> = []
+    var kept: Vec<PastTurn> = []
+    for (i, turn) in turns.iter().enumerate() {
+        if i < cut.turns {
+            older.push(turn.clone())
+        } else if i == cut.turns && cut.items > 0 {
+            older.push(part_of(turn, 0, cut.items))
+            kept.push(part_of(turn, cut.items, turn.items.len))
+        } else {
+            kept.push(turn.clone())
+        }
+    }
+    Window { move older, move kept, cut, kept_tokens, kept_used }
+}
+
+pub fn split(turns: [PastTurn], last_running: bool, kept_tokens: u64, capacity: Option<u64>) -> Window
+    needs Alloc
+{
+    let recent = if kept_tokens == 0 { Recent { cut: Cut { turns: turns.len }, tokens: 0 } } else { select_recent(turns, kept_tokens, capacity) }
+    var cut = recent.cut.clone()
+    if last_running && turns.len > 0 && cut.turns >= turns.len {
+        cut = Cut { turns: turns.len - 1, items: turns[turns.len - 1].items.len }
+    }
+    cut_at(turns, cut, kept_tokens, recent.tokens)
+}
+
+pub struct NoRoom {}
+
+pub fn choose(turns: [PastTurn], last_running: bool, size: Size) -> Option<Window>
+    needs Alloc
+    fails NoRoom
+{
+    var kept = percent_of(size.conversation_tokens(), KEPT_PERCENT)
+    loop {
+        let window = split(turns, last_running, kept, size.usable)
+        if !window.older.is_empty() { return Some(move window) }
+        if !size.too_large() { return None }
+        if kept == 0 { fail NoRoom {} }
+        kept = 0
+    }
+}
+
+pub fn choose_everything(turns: [PastTurn], last_running: bool, size: Size) -> Option<Window>
+    needs Alloc
+{
+    let window = split(turns, last_running, 0, size.usable)
+    if window.older.is_empty() { None } else { Some(move window) }
+}
+
+fn plain(user: str, reply: str) -> PastTurn
+    needs Alloc
+{
+    PastTurn { user: user.to_string(), items: [Item.Assistant { text: reply.to_string(), replay: None }] }
+}
+
+fn worked(steps: usize, bytes: usize) -> PastTurn
+    needs Alloc
+{
+    var items: Vec<Item> = []
+    for i in 0..steps {
+        items.push(Item.Assistant { text: "step", replay: None })
+        items.push(Item.Call(ToolCall { id: "c{i}", name: "shell", arguments: "\{\}" }))
+        items.push(Item.Result { call_id: "c{i}", name: "shell", text: "x".repeat(bytes), failed: false, pictures: [] })
+    }
+    PastTurn { user: "go", move items }
+}
+
+test "the point to compact at follows the percent and stops at 72000" {
+    expect Size.of(Some(200000), Some(32000), 65).point? == 72000
+    expect Size.of(Some(100000), Some(20000), 65).point? == 52000
+    expect Size.of(Some(100000), None, 5).point? == 10000
+    expect Size.of(Some(100000), None, 99).point? == 72000
+    expect Size.of(None, None, 65).point is None
+    var size = Size.of(Some(100000), Some(20000), 65)
+    expect !size.due()
+    size.request = Some(52000)
+    expect size.due()
+    expect !size.too_large()
+    size.request = Some(80001)
+    expect size.too_large()
+}
+
+test "room after compaction, for the notes and after an overflow" {
+    var size = Size { point: Some(52000), usable: Some(80000), request: Some(60000) }
+    expect size.after_tokens() == 16000
+    expect size.room_after_conversation()? == 20000
+    expect size.notes_request_tokens() == 80000
+    expect size.compacted_tokens(0) == 19500
+    size.overflow = true
+    expect size.after_tokens() == 12000
+    expect size.room_after_conversation() is None
+    expect size.notes_request_tokens() == 45000
+    size.correction = Some(Correction { estimated: 1, measured: 2 })
+    expect size.notes_request_tokens() == 22500
+}
+
+test "recent turns stay and older ones go" {
+    var turns: Vec<PastTurn> = []
+    for i in 0..8 { turns.push(plain("question {i}", "answer {i}")) }
+    let window = split(turns, false, 1000, None)
+    expect window.cut == Cut { turns: 4 }
+    expect window.older.len == 4 && window.kept.len == 4
+    let small = split(turns, false, 30, None)
+    expect small.cut.turns == 6
+    expect split(turns, false, 0, None).kept.is_empty()
+}
+
+test "the first turn is never all that is kept beside others" {
+    let turns: Vec<PastTurn> = [plain("a", "b"), plain("c", "d")]
+    expect split(turns, false, 1000, None).cut.turns == 1
+}
+
+test "a long turn is cut between its steps" {
+    let turns: Vec<PastTurn> = [plain("a", "b"), worked(10, 400)]
+    let window = split(turns, true, 350, None)
+    expect window.cut == Cut { turns: 1, items: 24 }
+    expect window.splits_last_turn()
+    expect window.older[1].items.len == 24
+    expect window.kept[0].items.len == 6
+    expect window.kept[0].user == "go"
+}
+
+test "a running turn too large to keep is summarized through its last step" {
+    let turns: Vec<PastTurn> = [worked(2, 40000)]
+    let window = split(turns, true, 100, None)
+    expect window.cut == Cut { turns: 0, items: 6 }
+    expect window.kept.len == 1 && window.kept[0].items.is_empty()
+    let fresh: Vec<PastTurn> = [PastTurn { user: "hi" }]
+    expect split(fresh, true, 0, None).older.is_empty()
+}
+
+test "a request that must shrink keeps nothing, and fails when nothing is old" {
+    let turns: Vec<PastTurn> = [plain("a", "b")]
+    let size = Size { point: Some(100), usable: Some(100), request: Some(50) }
+    expect choose(turns, false, size)? is None
+    let full = Size { point: Some(100), usable: Some(100), request: Some(500) }
+    expect choose(turns, false, full)??.cut == Cut { turns: 1 }
+    let none: Vec<PastTurn> = [PastTurn { user: "hi" }]
+    expect try choose(none, true, full) is Err(_)
+}

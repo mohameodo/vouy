@@ -1,0 +1,87 @@
+use auth.web.{RealWeb, Web}
+use cli.arguments.{closest, shown}
+use cli.choose.Chooser
+use cli.desks.ProviderDesk
+use cli.login.{run_login, run_logout}
+use cli.saved.{run_session, run_sessions}
+use config.command.run_config
+use config.home.find_home
+use config.settings.load_settings
+use hooks.command.{HookSetup, NoServerTrust, ServerTrust, run_hook}
+use hooks.loader.HookHome
+use mcp.verbs.{McpSetup, run_mcp}
+use std.io.{CollectErr, CollectOut}
+
+const VERSION: str = "0.0.20"
+const HELP: str = file_text! { "assets/help/main.txt" }
+const KNOWN: [str] = ["--help", "--version", "ask", "acp", "sessions", "session", "login", "logout", "mcp", "hook", "config", "help"]
+const ELSEWHERE: [str] = ["pr", "issue", "provider", "models", "teams", "credits", "balance", "usage", "status", "doctor", "slack", "permissions", "workspace", "theme", "upgrade", "update", "completion", "mod"]
+
+pub fn run_command(arguments: [str], workspace: str) -> i32
+    needs Alloc, Web, Env, Fs, Io, Clock, Rand, Proc, Net, Out, Err, ServerTrust
+{
+    let name = arguments.first() else {
+        Err.println("vouy requires an interactive terminal (TTY).")
+        return 1
+    }
+    let rest = arguments[1..]
+    if name == "--version" || name == "-v" {
+        if rest.len > 0 { Err.println("usage: vouy --version"); return 2 }
+        Out.println(VERSION)
+        return 0
+    }
+    if name == "help" || name == "--help" || name == "-h" { Out.print(HELP); return 0 }
+    let home = find_home() catch {
+        problem => {
+            Err.println("vouy: {problem}")
+            return 1
+        }
+    }
+    match name {
+        "login" => {
+            provide ProviderDesk = Chooser { home: home.clone(), workspace: workspace.to_string() }
+            run_login(rest, home)
+        }
+        "logout" => run_logout(rest, home)
+        "session" => run_session(rest, home, workspace)
+        "sessions" => run_sessions(rest, home, workspace)
+        "hook" => {
+            let settings = try load_settings(home, workspace)
+            let enabled = if settings is Ok(found) { found.switch("experimental.hooks") } else { false }
+            let place = HookHome { enabled, home: home.home.clone(), root: home.root.clone(), workspace: workspace.to_string() }
+            match try run_hook(rest, HookSetup { home: Some(move place), agent_is_vouy: Env.get("AI_AGENT") == Some("vouy") }) {
+                Ok(status) => status
+                Err(_) => 130
+            }
+        }
+        "mcp" => run_mcp(rest, McpSetup { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string(), agent_is_vouy: Env.get("AI_AGENT") == Some("vouy") })
+        "config" => run_config(rest, home, workspace)
+        _ => {
+            for other in ELSEWHERE {
+                if other == name { Err.println("vouy {name}: this command is not in this engine yet"); return 1 }
+            }
+            if closest(name, KNOWN) is Some(near) {
+                Err.println("vouy: unknown command {shown(name)} (did you mean {near}?)")
+                return 2
+            }
+            Err.println("vouy requires an interactive terminal (TTY).")
+            1
+        }
+    }
+}
+
+test "version, help, moved and unknown commands" {
+    provide Web = RealWeb {}
+    provide ServerTrust = NoServerTrust {}
+    var said: String = ""
+    var told: String = ""
+    {
+        provide Out = CollectOut { into: mut said }
+        provide Err = CollectErr { into: mut told }
+        expect run_command(["--version"], "/") == 0
+        expect run_command(["--version", "x"], "/") == 2
+        expect run_command([], "/") == 1
+    }
+    expect said == "0.0.20\n"
+    expect told == "usage: vouy --version\nvouy requires an interactive terminal (TTY).\n"
+}

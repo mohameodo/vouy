@@ -1,0 +1,16 @@
+usage: vouy mcp COMMAND
+
+  list [--json]               configured servers; starts none
+  show NAME [--json]          connect to NAME: status, version, tools
+  add NAME URL                add an HTTP server
+  add NAME -- CMD [ARGS...]   add a stdio server
+  add slack                   add Slack's server
+  remove NAME                 remove a server and its login
+  login NAME                  sign in to an HTTP server
+  logout NAME                 sign out and delete the login
+  approve NAME | --all        approve project servers from .mcp.json
+  reject NAME                 reject a project server
+  call TOOL [JSON | -]        run an MCP tool from a command vouy runs
+  call list | search | help   find MCP tools and their arguments
+
+Run 'vouy mcp COMMAND -h' for a command's flags.

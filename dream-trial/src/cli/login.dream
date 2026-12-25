@@ -1,0 +1,361 @@
+use auth.access.{Login, has_login, send_kept}
+use auth.browser.{read_typed, sign_in}
+use auth.fake.{Asked, FakeWeb}
+use auth.fault.AuthError
+use auth.google.{sign_in_google, sign_out_google}
+use auth.keys.{GATEWAY_KEY, GEMINI_KEY, drop_key, save_key}
+use auth.revocations.{RETRY_LATER, dropped_notice, end_telling}
+use auth.subscription.{Plan, SignedOut, sign_out}
+use auth.web.Web
+use auth.woozlit.{sign_in_woozlit, sign_out_woozlit}
+use cli.arguments.{Flag, Item, Reader, asks_help, shown}
+use cli.desks.{DeskError, Missing, ProviderDesk}
+use config.home.Home
+use config.store.{Change, change_settings}
+
+const LOGIN_HELP: str = file_text! { "assets/help/login.txt" }
+const LOGOUT_HELP: str = file_text! { "assets/help/logout.txt" }
+const LOGIN_USAGE: str = "usage: vouy login [woozlit|google|codex|grok] [--api-key]"
+const LOGOUT_USAGE: str = "usage: vouy logout [woozlit|google|codex|grok] [--disconnect]"
+const CONNECTIONS: str = "https://myaccount.google.com/connections"
+const NO_SCOPE: str = "Google did not grant permission to run Gemini models on your Google AI Ultra plan."
+
+fn parse_login(name: str) -> Option<Login> {
+    if name.eq_ignore_case("woozlit") || name.eq_ignore_case("gateway") || name.eq_ignore_case("ai-gateway") { return Some(Woozlit) }
+    if name.eq_ignore_case("google") { return Some(Google) }
+    if name.eq_ignore_case("codex") { return Some(Codex) }
+    if name.eq_ignore_case("grok") { return Some(Grok) }
+    None
+}
+
+fn provider_of(login: Login) -> str {
+    match login {
+        Woozlit => "gateway"
+        Google => "google"
+        Codex => "codex"
+        Grok => "grok"
+    }
+}
+
+struct Asking {
+    login: Login = Woozlit
+    is_marked: bool = false
+}
+
+fn read_call(words: [str], command: str, mark: str, usage: str) -> Option<Asking>
+    needs Alloc, Err
+{
+    let flags = [Flag { name: mark }]
+    var reader = Reader { words, flags }
+    var asking = Asking {}
+    var is_named = false
+    while true {
+        match try reader.next() {
+            Ok(Some(Item.Option { .. })) => asking.is_marked = true
+            Ok(Some(Item.Word(word))) => {
+                let login = parse_login(word)
+                if is_named || login is None {
+                    Err.println(usage)
+                    return None
+                }
+                is_named = true
+                asking.login = login.or(Woozlit)
+            }
+            Ok(None) => break
+            Err(problem) => {
+                Err.println("vouy {command}: {problem}")
+                Err.println(usage)
+                return None
+            }
+        }
+    }
+    Some(asking)
+}
+
+fn retry_kept(login: Login, folder: str)
+    needs Alloc, Web, Env, Fs, Io, Clock, Proc, Err
+{
+    let claimed = send_kept(login, folder) else { return }
+    if claimed.dropped > 0 { Err.println("vouy: {dropped_notice(login.source(), claimed.dropped)}") }
+    end_telling(folder, login.source(), claimed.lease, true)
+}
+
+fn sign_in_failure(login: Login, why: AuthError) -> String
+    needs Alloc
+{
+    match why {
+        SaveUncertain | StoreUnavailable | SessionDamaged => login.advice(why)
+        NotConfigured => if login == Woozlit { "missing VOUY_OAUTH_CLIENT_ID; configure the vouy Woozlit App client id first" } else { "failed to sign in" }
+        Denied => "authorization denied"
+        TimedOut => "authorization expired; run vouy login again"
+        TeamsUnavailable => "Woozlit teams could not be loaded; the current credential is unchanged"
+        _ => "failed to sign in"
+    }
+}
+
+fn google_failure(why: AuthError) -> i32
+    needs Alloc, Err
+{
+    match why {
+        Stopped => return 130
+        Denied => Err.println("Sign-in was canceled.")
+        NotConfigured => Err.println("vouy login google: this build has no Google client secret, so it cannot sign in with Google. Use vouy login google --api-key.")
+        ScopeMissing => Err.println("{NO_SCOPE} Run vouy login google to try again.")
+        BadCallback => Err.println("vouy login google: paste the full callback URL from your browser (http://127.0.0.1:.../oauth2callback?...)")
+        StateMismatch => Err.println("vouy login google: sign-in state could not be verified")
+        TimedOut => Err.println("vouy login google: sign-in timed out; run vouy login google to try again")
+        _ => Err.println("vouy login: {sign_in_failure(Google, why)}")
+    }
+    1
+}
+
+fn can_ask() -> bool
+    needs Proc
+{
+    Proc.on_terminal(0) && Proc.on_terminal(2)
+}
+
+fn google_email(folder: str) -> String
+    needs Alloc, Web, Env, Fs, Io, Clock, Proc, Net, Out, Err
+    fails i32
+{
+    let first = match try sign_in_google(folder) {
+        Ok(email) => return email.clone()
+        Err(why) => why
+    }
+    if first != ScopeMissing { fail google_failure(first) }
+    Err.println(NO_SCOPE)
+    if !can_ask() {
+        Err.println("Run vouy login google to try again.")
+        fail 1
+    }
+    Err.print("Try again and grant it? [y/N] ")
+    
+    let answer = match try read_typed(16) {
+        Ok(Some(text)) => text.trim().to_lower()
+        _ => ""
+    }
+    if answer != "y" && answer != "yes" { fail 1 }
+    sign_in_google(folder, force_consent: true) catch { why => fail google_failure(why) }
+}
+
+fn set_echo(on: bool) -> bool
+    needs Proc, Alloc
+{
+    let child = Proc.start(["stty", if on { "echo" } else { "-echo" }], out: Nothing, err: Nothing) else { return false }
+    let ended = Proc.wait(move child) else { return false }
+    ended.is_good()
+}
+
+fn paste_key(login: Login, folder: str) -> i32
+    needs Alloc, Env, Fs, Proc, Out, Err, Io, Clock
+{
+    let command = if login == Google { "vouy login google" } else { "vouy login" }
+    if !can_ask() {
+        Err.println("{command}: an interactive terminal is required to paste an API key")
+        return 1
+    }
+    Err.print(if login == Google { "Paste Gemini API key (input hidden): " } else { "Paste AI Gateway API key (input hidden): " })
+    
+    if !set_echo(false) {
+        Err.println("\n{command}: API key was not saved")
+        return 1
+    }
+    let typed = try read_typed(8192)
+    let _ = set_echo(true)
+    Err.println("")
+    let name = if login == Google { GEMINI_KEY } else { GATEWAY_KEY }
+    let is_saved = if typed is Ok(Some(key)) { try save_key(folder, name, key) is Ok(_) } else { false }
+    if !is_saved {
+        Err.println("{command}: API key was not saved")
+        return 1
+    }
+    Out.println(if login == Google { "Saved Gemini API key to profile file." } else { "Saved API key to profile file." })
+    0
+}
+
+pub fn run_login(words: [str], home: Home) -> i32
+    needs Alloc, Web, Env, Fs, Io, Clock, Proc, Net, Out, Err, ProviderDesk
+{
+    if asks_help(words) { Out.print(LOGIN_HELP); return 0 }
+    let asking = read_call(words, "login", "--api-key", LOGIN_USAGE) else { return 2 }
+    let login = asking.login
+    let folder = home.root.as_str()
+    if asking.is_marked {
+        if login != Woozlit && login != Google {
+            Err.println("vouy login: --api-key works only with woozlit or google")
+            return 2
+        }
+        return paste_key(login, folder)
+    }
+    retry_kept(login, folder)
+    var email: String = ""
+    let done = match login {
+        Codex => try sign_in(Codex, folder)
+        Grok => try sign_in(Grok, folder)
+        Woozlit => try sign_in_woozlit(folder)
+        Google => match try google_email(folder) {
+            Ok(found) => { email = found.clone(); Ok(()) }
+            Err(status) => return status
+        }
+    }
+    if done is Err(why) {
+        if why == Stopped { return 130 }
+        Err.println("vouy login: {sign_in_failure(login, why)}")
+        return 1
+    }
+    let switched = match try ProviderDesk.choose_after_login(provider_of(login)) {
+        Ok(found) => found.clone()
+        Err(Failed { text }) => {
+            Err.println("vouy login: {text}")
+            return 1
+        }
+        Err(NotHere) => {
+            Err.println("vouy login: you are signed in, but this engine can't switch the provider yet; choose the provider and model in the settings")
+            None
+        }
+    }
+    retry_kept(login, folder)
+    match login {
+        Woozlit => {
+            Out.println("Signed in to Woozlit.")
+            Out.println("AI Gateway access may still require billing or API setup for the selected account.")
+        }
+        Codex => Out.println("Signed in with Codex.")
+        Grok => Out.println("Signed in with Grok.")
+        Google => {
+            Out.println("Google AI Ultra plan connected ({shown(email)}).")
+            Out.println("Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services")
+        }
+    }
+    if switched is Some(change) { Out.println("New chats now use {shown(change.name)} with {shown(change.model)}. To go back, run vouy provider {shown(change.before)}.") }
+    0
+}
+
+fn wait_line(login: Login, folder: str)
+    needs Alloc, Fs, Proc, Err
+{
+    if !Proc.on_terminal(2) || !has_login(login, folder) { return }
+    Err.println(match login {
+        Codex => "revoking the Codex login at OpenAI (up to 15 s)..."
+        Grok => "revoking the Grok login at xAI (up to 15 s)..."
+        Google => "disconnecting your Google Account (up to 15 s)..."
+        Woozlit => "revoking the vouy login at Woozlit (up to 45 s)..."
+    })
+}
+
+fn plan_logout(login: Login, plan: Plan, folder: str) -> i32
+    needs Alloc, Web, Env, Fs, Io, Clock, Proc, Out, Err
+{
+    wait_line(login, folder)
+    let name = login.label()
+    let outcome = sign_out(plan, folder) catch {
+        _ => {
+            Err.println("vouy logout: failed to durably remove saved {name} login")
+            return 1
+        }
+    }
+    if outcome.unconfirmed {
+        let later: String = if outcome.will_retry { "; {RETRY_LATER}" } else { "" }
+        Err.println("vouy logout: local {name} session removed, but remote revocation could not be confirmed{later}")
+    } else { retry_kept(login, folder) }
+    if !outcome.is_durable {
+        Err.println("vouy logout: failed to durably remove saved {name} login")
+        return 1
+    }
+    Out.println(if outcome.was_there { "Signed out of {name}." } else { "No {name} login session found." })
+    0
+}
+
+fn woozlit_logout(home: Home) -> i32
+    needs Alloc, Web, Env, Fs, Io, Clock, Proc, Rand, Out, Err
+{
+    let folder = home.root.as_str()
+    wait_line(Woozlit, folder)
+    let outcome = sign_out_woozlit(folder) catch {
+        _ => {
+            Err.println("vouy logout: failed to durably remove saved vouy login")
+            return 1
+        }
+    }
+    if outcome.is_durable {
+        if (try change_settings(home, [Change.Drop { path: "credential_source" }])) is Err(_) {
+            Err.println("vouy logout: signed out, but failed to clear the saved vouy login selection")
+            return 1
+        }
+        Out.println(if outcome.was_there { "Signed out of vouy." } else { "No vouy login session found." })
+    } else { Err.println("vouy logout: failed to durably remove saved vouy login") }
+    if outcome.unconfirmed {
+        let later: String = if outcome.will_retry { " {RETRY_LATER}." } else { "" }
+        Err.println("Warning: signed out locally, but the remote session could not be revoked.{later}")
+    } else { retry_kept(Woozlit, folder) }
+    if outcome.is_durable { 0 } else { 1 }
+}
+
+fn google_logout(folder: str, disconnect: bool) -> i32
+    needs Alloc, Web, Env, Fs, Io, Clock, Proc, Out, Err
+{
+    if disconnect { wait_line(Google, folder) }
+    let outcome = sign_out_google(folder, disconnect) catch {
+        _ => {
+            Err.println("vouy logout: failed to durably remove saved Google session")
+            return 1
+        }
+    }
+    let had_key = drop_key(folder, GEMINI_KEY) catch {
+        _ => {
+            Err.println("vouy logout: failed to durably remove saved Gemini API key")
+            return 1
+        }
+    }
+    if !outcome.is_durable {
+        Err.println("vouy logout: failed to durably remove saved Google session")
+        return 1
+    }
+    if disconnect && outcome.was_there {
+        if had_key { Out.println("Signed out of Google.") }
+        if outcome.unconfirmed {
+            let later: String = if outcome.will_retry { "; {RETRY_LATER}" } else { "" }
+            Err.println("vouy logout: local Google session removed, but remote revocation could not be confirmed{later}.")
+            Err.println("You can also remove vouy at {CONNECTIONS}.")
+        } else {
+            retry_kept(Google, folder)
+            Out.println("Disconnected your Google Account.")
+        }
+        return 0
+    }
+    retry_kept(Google, folder)
+    if !disconnect && outcome.was_there { Out.println("Signed out of Google AI Ultra plan on this device.") }
+    if had_key { Out.println("Signed out of Google.") }
+    if !outcome.was_there && !had_key { Out.println(if disconnect { "No Google Account session found." } else { "No Google API key found." }) }
+    0
+}
+
+pub fn run_logout(words: [str], home: Home) -> i32
+    needs Alloc, Web, Env, Fs, Io, Clock, Proc, Rand, Out, Err
+{
+    if asks_help(words) { Out.print(LOGOUT_HELP); return 0 }
+    let asking = read_call(words, "logout", "--disconnect", LOGOUT_USAGE) else { return 2 }
+    if asking.is_marked && asking.login != Google {
+        Err.println("vouy logout: --disconnect works only with google")
+        return 2
+    }
+    match asking.login {
+        Codex => plan_logout(Codex, Codex, home.root)
+        Grok => plan_logout(Grok, Grok, home.root)
+        Google => google_logout(home.root, asking.is_marked)
+        Woozlit => woozlit_logout(home)
+    }
+}
+
+test "sign-in names are the ones of the real engine" {
+    expect parse_login("CODEX") == Some(Codex) && parse_login("ai-gateway") == Some(Woozlit) && parse_login("Gateway") == Some(Woozlit)
+    expect parse_login("openai") is None && parse_login("") is None
+}
+
+test "failures say what to do" {
+    expect sign_in_failure(Codex, Denied) == "authorization denied"
+    expect sign_in_failure(Grok, TimedOut) == "authorization expired; run vouy login again"
+    expect sign_in_failure(Codex, NotAnswered) == "failed to sign in"
+    expect sign_in_failure(Codex, SaveUncertain).starts_with("Codex: Credential could not be saved")
+}

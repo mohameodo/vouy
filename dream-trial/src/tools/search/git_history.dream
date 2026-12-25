@@ -1,0 +1,167 @@
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use std.process.Environment
+use std.time.{Instant, seconds}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
+use tools.search.disk.{is_folder, parent_of}
+use tools.search.glob_files.{put, test_context}
+use tools.search.listing.last_part
+use tools.search.places.{real_root, shown_path, asked_entry}
+use tools.search.safe_git.prepare
+use tools.search.words.{each_line, put_clipped, scalar}
+
+const NAME: str = "git_history"
+const SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"File or folder in the workspace. Defaults to the workspace."},"start_line":{"type":"integer","description":"Blame a file from this line instead of listing commits."},"limit":{"type":"integer","description":"Commits (default 20), or lines to blame (default 40)."}},"additionalProperties":false}"#
+const MOST_COMMITS: usize = 200
+const MOST_LINES: usize = 400
+const MOST_LINE: usize = 240
+const MOST_OUTPUT: usize = 1024 * 1024
+const LIMIT_SECONDS: u64 = 20
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: NAME.to_string(),
+        description: "Show the commits that touched a file or folder, or who last changed given lines (blame).",
+        schema: SCHEMA.to_string(),
+        title: "Reading history of",
+        kind: "read"
+    }
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc
+{
+    Need.Nothing
+}
+
+struct Call {
+    path: String
+    start: Option<usize>
+    limit: Option<usize>
+}
+
+fn call_of(arguments: Arguments) -> Call
+    needs Alloc
+    fails BadArguments
+{
+    Call { path: arguments.path()?, start: arguments.count("start_line", 1)?, limit: arguments.count("limit", 1)? }
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Env, Io, Proc
+{
+    let read = read_arguments(NAME, arguments) catch { e => return refused(e.text) }
+    let call = call_of(read) catch { e => return refused(e.text) }
+    let root = real_root(context.workspace)
+    let whole = match asked_entry(root, call.path) {
+        At(path) => path
+        Refused(output) => return output
+    }
+    let shown = scalar(shown_path(root, whole))
+    let is_dir = is_folder(whole)
+    if is_dir && call.start is Some(_) { return refused("git_history: {shown} is a folder. start_line needs a file.") }
+    let folder = if is_dir { whole.as_str() } else { parent_of(whole).or("/") }
+    let target = if is_dir { "." } else { last_part(whole) }
+    let limit = seconds(LIMIT_SECONDS as i64)
+    let git = prepare(folder, context.home, limit) catch {
+        Missing => return refused("git_history: git is not installed in a standard location.")
+        TooOld => return refused("git_history: the installed git is too old.")
+        Late => return refused("git_history: git did not answer in time.")
+        Stopped => return refused("git_history was cancelled")
+        Unsafe => return refused("git_history: this repository's git config cannot be read safely. Use git in the shell instead.")
+    }
+    if git.git_dir is None { return refused("git_history: {shown} is not in a git repository.") }
+    var words: Vec<String> = []
+    if call.start is Some(start) {
+        for word in ["blame", "--no-textconv", "--date=short", "-L"] { words.push(word.to_string()) }
+        words.push("{start},+{min(call.limit.or(40), MOST_LINES)}")
+    } else {
+        for word in ["log", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--date=short", "--format=%h %ad %an: %s"] { words.push(word.to_string()) }
+        words.push("--max-count={min(call.limit.or(20), MOST_COMMITS)}")
+        if !is_dir { words.push("--follow") }
+    }
+    words.push("--")
+    words.push(target.to_string())
+    let blame = call.start is Some(_)
+    var command: Vec<str> = []
+    for word in words { command.push(word.as_str()) }
+    let output = git.read(command, limit, MOST_OUTPUT) catch {
+        Late => return refused("git_history: git took longer than {LIMIT_SECONDS} seconds on {shown}. Try a smaller limit or one file.")
+        Stopped | Cancelled => return refused("git_history was cancelled")
+        TooLarge => return refused("git_history: too much output for {shown}. Pass a smaller limit.")
+        BadExit => {
+            return refused(if blame {
+                "git_history: git cannot blame {shown}. It may not be committed yet, or start_line may be past its end."
+            } else {
+                "git_history: git has no history for {shown}. The repository may have no commits yet."
+            })
+        }
+        NotStarted(why) => return refused("git_history: git could not run ({why}).")
+    }
+    if output.len == 0 { return done("[git] no commits touched {shown}\n") }
+    let text = String.from_utf8_lossy(move output)
+    var out: String = "[git] {if blame { "blame of" } else { "commits to" }} {shown}\n"
+    for line in each_line(text) { put_clipped(mut out, line, MOST_LINE) }
+    done(out)
+}
+
+fn test_git(folder: str, words: [str])
+    needs Alloc, Proc
+    fails IoError
+{
+    var command: Vec<str> = ["/usr/bin/git", "-c", "user.name=Ada", "-c", "user.email=ada@example.com", "-c", "commit.gpgsign=false"]
+    for word in words { command.push(word) }
+    let done = Proc.run(command, folder: folder, environment: Only([("PATH", "/usr/bin:/bin"), ("HOME", folder), ("GIT_CONFIG_NOSYSTEM", "1")]))?
+    if !done.ending.is_good() { panic(done.err) }
+}
+
+fn said(root: str, arguments: str) -> String
+    needs Alloc, Fs, Env, Io, Proc
+{
+    let output = run(test_context(root), arguments)
+    if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+test "commits and blame are shown" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "a [1].txt", "one\ntwo\n")?
+        expect said(root, "\{\}") == "! git_history: . is not in a git repository."
+        test_git(root, ["init", "-q"])?
+        expect said(root, "\{\}") == "! git_history: git has no history for .. The repository may have no commits yet."
+        test_git(root, ["add", "-A"])?
+        test_git(root, ["commit", "-q", "-m", "first change"])?
+        put(root, "b.txt")?
+        test_git(root, ["add", "-A"])?
+        test_git(root, ["commit", "-q", "-m", "second change"])?
+        let log = said(root, r#"{"path":"a [1].txt"}"#)
+        expect log.starts_with("[git] commits to a [1].txt\n") && log.contains("Ada: first change") && !log.contains("second change")
+        let all = said(root, r#"{"limit":1}"#)
+        expect all.contains("second change") && !all.contains("first change")
+        let blame = said(root, r#"{"path":"a [1].txt","start_line":2,"limit":1}"#)
+        expect blame.contains("two") && !blame.contains("one")
+        expect said(root, r#"{"path":"b.txt","start_line":99}"#).contains("past its end")
+        expect said(root, r#"{"start_line":0}"#) == "! git_history field \"start_line\" must be at least 1"
+        expect said(root, r#"{"start_line":1}"#) == "! git_history: . is a folder. start_line needs a file."
+    })?
+}
+
+test "programs named by the repository do not run" {
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        put(root, "a.txt", "one\n")?
+        put(root, ".gitattributes", "* filter=evil diff=evil\n")?
+        test_git(root, ["init", "-q"])?
+        test_git(root, ["add", "-A"])?
+        test_git(root, ["commit", "-q", "-m", "first"])?
+        for (key, value) in [("filter.evil.clean", "touch ran"), ("diff.evil.textconv", "touch ran; cat"), ("diff.external", "touch ran"), ("core.fsmonitor", "touch ran"), ("core.pager", "touch ran")] {
+            test_git(root, ["config", key, value])?
+        }
+        expect said(root, r#"{"path":"a.txt"}"#).contains("first")
+        expect said(root, r#"{"path":"a.txt","start_line":1}"#).contains("one")
+        expect !Fs.exists("{root}/ran") && !Fs.exists("{root}/.git/ran")
+        test_git(root, ["config", "filter.a=b.clean", "x"])?
+        expect said(root, "\{\}").contains("cannot be read safely")
+    })?
+}
