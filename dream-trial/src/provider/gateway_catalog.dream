@@ -1,0 +1,341 @@
+use config.effort.{is_auto, parse_effort}
+use provider.catalog.ModelInfo
+use provider.codec_parts.{Node, read_json}
+
+const LINEUP: [str] = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]
+const FEATURED: [str] = ["anthropic/claude-fable", "openai/gpt", "xai/grok-build", "anthropic/claude-opus", "zai/glm", "deepseek/deepseek", "minimax/minimax"]
+const RANKED: [str] = ["anthropic/", "openai/", "google/", "xai/", "deepseek/", "meta/", "mistral/", "alibaba/"]
+const MOST_EFFORTS: usize = 16
+
+@derive(Clone, Debug)
+pub struct Entry {
+    pub info: ModelInfo
+    pub tools: bool = false
+    released: i64 = 0
+    fast_copy_of: Option<String> = None
+}
+
+fn holds(text: str, part: str) -> bool {
+    if part.len > text.len { return false }
+    for at in 0..text.len - part.len + 1 { if text.bytes()[at..at + part.len].eq_ignore_case(part.bytes()) { return true } }
+    false
+}
+
+fn has_word(text: str, word: str) -> bool {
+    if word.len > text.len { return false }
+    let bytes = text.bytes()
+    for at in 0..text.len - word.len + 1 {
+        let end = at + word.len
+        if !bytes[at..end].eq_ignore_case(word.bytes()) { continue }
+        if at > 0 && bytes[at - 1].is_alnum() { continue }
+        if end < bytes.len && bytes[end].is_alnum() { continue }
+        return true
+    }
+    false
+}
+
+fn has_major(text: str, family: str, least: u64) -> bool {
+    if family.len > text.len { return false }
+    let bytes = text.bytes()
+    for at in 0..text.len - family.len + 1 {
+        let from = at + family.len
+        if !bytes[at..from].eq_ignore_case(family.bytes()) { continue }
+        var major = 0u64
+        var end = from
+        while end < bytes.len && bytes[end] >= b'0' && bytes[end] <= b'9' {
+            major = (major.checked_mul(10) else { u64.MAX }) +| (bytes[end] - b'0') as u64
+            end += 1
+        }
+        if end > from && major <= 4294967295 && major >= least { return true }
+    }
+    false
+}
+
+pub fn lineup_place(id: str) -> usize {
+    let bare = id.strip_prefix("google/") else { id }
+    for (at, name) in LINEUP.iter().enumerate() { if name == bare { return at } }
+    LINEUP.len
+}
+
+fn maker_place(id: str) -> usize {
+    for (at, name) in RANKED.iter().enumerate() { if id.starts_with(name) { return at } }
+    RANKED.len
+}
+
+fn tier(id: str) -> usize {
+    if lineup_place(id) < LINEUP.len { return 0 }
+    if holds(id, "preview") || has_word(id, "beta") { return 4 }
+    if holds(id, "haiku") || has_word(id, "mini") || has_word(id, "lite") { return 3 }
+    if holds(id, "flash") { return 2 }
+    if holds(id, "opus") || holds(id, "sonnet") || has_major(id, "gpt-", 5) || has_word(id, "o1") { return 0 }
+    if has_word(id, "o3") || has_word(id, "o4") || has_word(id, "pro") || has_major(id, "grok-", 4) { return 0 }
+    1
+}
+
+fn full_order(a: Entry, b: Entry) -> Ordering {
+    if a.tools != b.tools { return if a.tools { Less } else { Greater } }
+    let (x, y) = (a.info.id.as_str(), b.info.id.as_str())
+    if tier(x) != tier(y) { return tier(x).cmp(tier(y)) }
+    if maker_place(x) != maker_place(y) { return maker_place(x).cmp(maker_place(y)) }
+    if lineup_place(x) != lineup_place(y) { return lineup_place(x).cmp(lineup_place(y)) }
+    if a.released != b.released { return b.released.cmp(a.released) }
+    x.cmp(y)
+}
+
+fn has_tag(entry: Node, tag: str) -> bool {
+    let tags = entry.get("tags") else { return false }
+    let List(items) = tags else { return false }
+    for item in items { if item.as_text() == Some(tag) { return true } }
+    false
+}
+
+fn efforts_of(entry: Node) -> Vec<String>
+    needs Alloc
+{
+    var found: Vec<String> = []
+    let options = entry.get("reasoning_options") else { return found }
+    let List(items) = options else { return found }
+    for item in items {
+        if item.text_of("type") != Some("effort") { continue }
+        let values = item.get("values") else { continue }
+        let List(names) = values else { continue }
+        for name in names {
+            if found.len >= MOST_EFFORTS { break }
+            let text = name.as_text() else { continue }
+            let effort = parse_effort(text) else { continue }
+            if !is_auto(effort) { found.push(move effort) }
+        }
+        break
+    }
+    found
+}
+
+fn has_fast(entry: Node) -> bool {
+    if entry.get("fast_options") is Some(List(options)) {
+        for option in options { if option.text_of("type") == Some("toggle") { return true } }
+    }
+    let pricing = entry.get("pricing") else { return false }
+    if pricing.get("fast") is Some(fast) && fast.is_object() { return true }
+    if !is_openai(entry) { return false }
+    let tiers = pricing.get("service_tiers") else { return false }
+    if tiers.get("priority") is Some(tier) { tier.is_object() } else { false }
+}
+
+fn is_openai(entry: Node) -> bool {
+    if entry.text_of("owned_by") is Some(owner) { owner.eq_ignore_case("openai") } else { false }
+}
+
+fn costs(tier: Node, name: str) -> bool {
+    let value = tier.get(name) else { return false }
+    let price = match value {
+        Text(text) => text.to_f64()
+        Number(digits) => digits.to_f64()
+        _ => None
+    }
+    if price is Some(amount) { amount > 0.0 && amount < 1.0e300 } else { false }
+}
+
+fn has_ultrafast(entry: Node) -> bool {
+    if !is_openai(entry) { return false }
+    let pricing = entry.get("pricing") else { return false }
+    let tiers = pricing.get("service_tiers") else { return false }
+    let tier = tiers.get("ultrafast") else { return false }
+    if !costs(tier, "input") || !costs(tier, "output") { return false }
+    pricing.get("input_cache_read") is None || costs(tier, "input_cache_read")
+}
+
+fn count_in(entry: Node, name: str) -> Option<u64> {
+    let count = entry.count_of(name)?
+    if count == 0 || count > 4294967295 { None } else { Some(count) }
+}
+
+fn read_entry(entry: Node) -> Option<Entry>
+    needs Alloc
+{
+    if entry.text_of("type") is Some(kind) && !kind.eq_ignore_case("language") && !kind.eq_ignore_case("router") && !kind.eq_ignore_case("virtual") { return None }
+    let id = entry.text_of("id")?
+    let copied = entry.text_of("fast_variant_of")
+    let released = if entry.get("released") is Some(value) { value.as_whole().or(0) } else { 0 }
+    Some(Entry {
+        info: ModelInfo {
+            id: id.to_string(),
+            efforts: efforts_of(entry),
+            fast: has_fast(entry),
+            ultrafast: has_ultrafast(entry),
+            vision: has_tag(entry, "vision"),
+            window: count_in(entry, "context_window"),
+            max_output: count_in(entry, "max_tokens")
+        },
+        tools: has_tag(entry, "tool-use"),
+        released,
+        fast_copy_of: if copied is Some(name) && !name.is_empty() && name != id { Some(name.to_string()) } else { None }
+    })
+}
+
+pub fn read_gateway(body: str) -> Option<Vec<Entry>>
+    needs Alloc
+{
+    let root = read_json(body) else { return None }
+    let data = root.get("data")?
+    let List(items) = data else { return None }
+    var found: Vec<Entry> = []
+    for item in items { if read_entry(item) is Some(entry) { found.push(move entry) } }
+    found.sort_by(|a, b| full_order(a, b))
+    Some(move found)
+}
+
+pub fn infos(entries: [Entry]) -> Vec<ModelInfo>
+    needs Alloc
+{
+    var all: Vec<ModelInfo> = []
+    for entry in entries { all.push(entry.info.clone()) }
+    all
+}
+
+fn is_candidate(entry: Entry) -> bool {
+    let id = entry.info.id.as_str()
+    if holds(id, "claude-sonnet") || entry.fast_copy_of is Some(_) { return false }
+    if id.starts_with("zai/glm-") && id.ends_with("-fast") { return false }
+    for word in ["mini", "nano", "oss", "safeguard"] { if has_word(id, word) { return false } }
+    true
+}
+
+fn family_of(id: str) -> str {
+    if id.starts_with("openai/gpt-") && holds(id, "-codex") { return "openai/gpt-codex" }
+    if id.starts_with("deepseek/deepseek-") { return "deepseek/deepseek" }
+    if id.starts_with("minimax/minimax-") { return "minimax/minimax" }
+    let slash = id.bytes().iter().position(|b| b == b'/') else { return id }
+    let bytes = id.bytes()
+    var at = slash + 1
+    while at + 1 < bytes.len {
+        if bytes[at] == b'-' && bytes[at + 1] >= b'0' && bytes[at + 1] <= b'9' { return id[..at] }
+        at += 1
+    }
+    id
+}
+
+fn maker_of(id: str) -> str { if id.split_once('/') is Some((maker, _)) { maker } else { id } }
+
+fn newer(a: Entry, b: Entry) -> bool {
+    if a.released != b.released { return a.released > b.released }
+    if a.info.id.len != b.info.id.len { return a.info.id.len < b.info.id.len }
+    a.info.id < b.info.id
+}
+
+fn quality(id: str) -> usize {
+    if id.ends_with("-pro") { return 0 }
+    if holds(id, "-thinking") || holds(id, "-reasoning") { return 1 }
+    if holds(id, "-flash") { 3 } else { 2 }
+}
+
+fn featured_newer(family: str, a: Entry, b: Entry) -> bool {
+    if a.released != b.released { return a.released > b.released }
+    if family == "deepseek/deepseek" && quality(a.info.id) != quality(b.info.id) { return quality(a.info.id) < quality(b.info.id) }
+    newer(a, b)
+}
+
+fn within_family(entry: Entry, all: [Entry]) -> bool {
+    let family = family_of(entry.info.id)
+    let most = match family { "openai/gpt" => 2, "openai/gpt-codex" => 1, _ => 3 }
+    var ahead = 0usize
+    for other in all { if is_candidate(other) && family_of(other.info.id) == family && newer(other, entry) { ahead += 1 } }
+    ahead < most
+}
+
+fn fits_maker(maker: str, entry: Entry, all: [Entry]) -> bool {
+    let family = family_of(entry.info.id)
+    match maker {
+        "anthropic" => family == "anthropic/claude-opus" && within_family(entry, all)
+        "openai" => (family == "openai/gpt" || family == "openai/gpt-codex") && within_family(entry, all)
+        _ => true
+    }
+}
+
+pub fn picker_order(all: [Entry]) -> Vec<ModelInfo>
+    needs Alloc
+{
+    var picked: Vec<usize> = []
+    for family in FEATURED {
+        var best: Option<usize> = None
+        for (at, entry) in all.iter().enumerate() {
+            if !is_candidate(entry) || family_of(entry.info.id) != family { continue }
+            if best is Some(old) && !featured_newer(family, entry, all[old]) { continue }
+            best = Some(at)
+        }
+        if best is Some(at) { picked.push(at) }
+    }
+    var makers: Vec<str> = []
+    for entry in all {
+        let maker = maker_of(entry.info.id)
+        if is_candidate(entry) && !makers.contains(maker) { makers.push(maker) }
+    }
+    makers.sort()
+    for maker in makers {
+        if maker == "google" {
+            for name in LINEUP {
+                for (at, entry) in all.iter().enumerate() { if entry.info.id.strip_prefix("google/") == Some(name) && is_candidate(entry) && !picked.contains(at) { picked.push(at) } }
+            }
+        }
+        let most = if maker == "anthropic" || maker == "openai" || maker == "google" { 3 } else { 2 }
+        loop {
+            if picked.iter().filter(|at| maker_of(all[at].info.id) == maker).count() >= most { break }
+            var best: Option<usize> = None
+            for (at, entry) in all.iter().enumerate() {
+                if !is_candidate(entry) || maker_of(entry.info.id) != maker || picked.contains(at) || !fits_maker(maker, entry, all) { continue }
+                if best is Some(old) && !newer(entry, all[old]) { continue }
+                best = Some(at)
+            }
+            let at = best else { break }
+            picked.push(at)
+        }
+    }
+    for at in 0..all.len { if !picked.contains(at) { picked.push(at) } }
+    var out: Vec<ModelInfo> = []
+    for at in picked { out.push(all[at].info.clone()) }
+    out
+}
+
+const SAMPLE: str = r#"{"data":[
+{"id":"openai/gpt-5.6-sol","type":"language","owned_by":"openai","released":300,"context_window":400000,"max_tokens":128000,"tags":["tool-use","vision"],"reasoning_options":[{"type":"effort","values":["auto","low","high"]}],"pricing":{"service_tiers":{"priority":{},"ultrafast":{"input":"6","output":9}}}},
+{"id":"openai/gpt-5.6-luna","released":300,"tags":["tool-use"]},
+{"id":"anthropic/claude-opus-5.5","released":400,"tags":["tool-use"],"fast_options":[{"type":"toggle"}]},
+{"id":"anthropic/claude-sonnet-5","released":350,"tags":["tool-use"]},
+{"id":"google/gemini-4-neon","released":380,"tags":["tool-use"]},
+{"id":"google/gemini-4-carbon","released":381,"tags":["tool-use"]},
+{"id":"xai/grok-4.5","released":200,"tags":["tool-use"],"pricing":{"fast":{"input":"1"}}},
+{"id":"alibaba/qwen-4","released":100,"tags":["tool-use"]},
+{"id":"openai/gpt-5-mini","released":90,"tags":["tool-use"]},
+{"id":"zai/glm-5.2","released":120,"tags":["tool-use"]},
+{"id":"zai/glm-5.2-fast","released":121,"fast_variant_of":"zai/glm-5.2","tags":["tool-use"]},
+{"id":"openai/text-embedding-9","type":"embedding"},
+{"id":7},5]}"#
+
+fn names(models: [ModelInfo]) -> String
+    needs Alloc
+{
+    var all: Vec<str> = []
+    for model in models { all.push(model.id.as_str()) }
+    all.join(" ")
+}
+
+test "the full order and the menu order are those of the real engine" {
+    let entries = read_gateway(SAMPLE).unwrap()
+    expect names(infos(entries)) == "anthropic/claude-opus-5.5 anthropic/claude-sonnet-5 openai/gpt-5.6-luna openai/gpt-5.6-sol google/gemini-4-neon google/gemini-4-carbon xai/grok-4.5 alibaba/qwen-4 zai/glm-5.2-fast zai/glm-5.2 openai/gpt-5-mini"
+    expect names(picker_order(entries)) == "openai/gpt-5.6-sol anthropic/claude-opus-5.5 zai/glm-5.2 alibaba/qwen-4 google/gemini-4-neon google/gemini-4-carbon openai/gpt-5.6-luna xai/grok-4.5 anthropic/claude-sonnet-5 zai/glm-5.2-fast openai/gpt-5-mini"
+}
+
+test "speeds, efforts and sizes are read" {
+    let models = infos(read_gateway(SAMPLE).unwrap())
+    let sol = models[3].clone()
+    expect sol.fast && sol.ultrafast && sol.vision && sol.efforts == ["low", "high"]
+    expect sol.window == Some(400000) && sol.max_output == Some(128000)
+    expect models[0].fast && !models[0].ultrafast && models[0].window is None
+    expect models[6].fast && !models[1].fast
+    expect read_gateway("[]") is None && read_gateway("nonsense") is None && read_gateway(r#"{"data":{}}"#) is None
+}
+
+test "words and versions are found as words" {
+    expect has_word("openai/GPT-5.4-MINI", "mini") && !has_word("minimax/minimax-m3", "mini")
+    expect has_major("openai/gpt-5.4", "gpt-", 5) && !has_major("openai/gpt-4o", "gpt-", 5)
+    expect family_of("anthropic/claude-opus-5.5") == "anthropic/claude-opus"
+}

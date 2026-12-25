@@ -1,7 +1,9 @@
+use core.wyhash.wyhash
 use core.toolkit.ToolFace
 use skills.catalog.{Catalog, Diagnostic, Skill, load}
-use skills.escape.{is_space, prefix_at, scalar, trim_space}
-use std.checksum.sha256
+use skills.escape.{is_space, prefix_at, scalar, trim_space, unscalar}
+use skills.loading.{Limit, bounded_encoding}
+use skills.rules.SkillRules
 
 pub const INTRO: str = "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\nWith toolbox, open a name to read a skill or see a tool's arguments, search for what you need, or run a tool. To use an MCP server, search it with its name as server, then run what you find.\nUse named skills and clearly matching skills before substantive work, and read a selected skill completely, including its required references. A listed server is not a reason to use MCP.\n"
 pub const MCP_HINT: str = "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: vouy mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends, also after the shell call returns.\n"
@@ -48,6 +50,7 @@ pub struct Limits {
 pub struct Bounded {
     pub menu: String
     pub shortened: bool = false
+    pub notices: Vec<String> = []
 }
 
 pub struct ShortLine {
@@ -120,7 +123,16 @@ pub fn limited_description(text: str) -> String
     "{trim_end_marks(text[..end])}..."
 }
 
-pub fn skill_entries(catalog: Catalog) -> Vec<Entry>
+fn cut_description(text: str, limit: Option<Limit>) -> String
+    needs Alloc
+{
+    let most = if limit is Some(set) { set.bytes } else { return limited_description(text) }
+    let encoded = scalar(text)
+    if encoded.len <= most { return text.to_string() }
+    unscalar(encoded[..bounded_encoding(encoded, most)])
+}
+
+pub fn skill_entries(catalog: Catalog, limit: Option<Limit> = None) -> Vec<Entry>
     needs Alloc
 {
     let skills = catalog.listed()
@@ -130,7 +142,7 @@ pub fn skill_entries(catalog: Catalog) -> Vec<Entry>
         out.push(Entry {
             kind: SkillEntry,
             name: skill.name.clone(),
-            description: limited_description(skill.description),
+            description: cut_description(skill.description, limit),
             open_as: if shared { Some(catalog.location_of(skill.path)) } else { None },
         })
     }
@@ -223,18 +235,30 @@ pub fn warning_marker(diagnostics: [Diagnostic]) -> String
     "<skill_discovery_warning skipped_candidate_count=\"{diagnostics.len - roots}\" incomplete_root_count=\"{roots}\" missing_from_incomplete_roots=\"{if roots > 0 { "unknown" } else { "0" }}\" />\n"
 }
 
-pub fn menu_message(catalog: Catalog, servers: [String], behind: [ToolFace], context_window: Option<u64>) -> Bounded
+pub fn menu_message(catalog: Catalog, servers: [String], behind: [ToolFace], context_window: Option<u64>, rules: SkillRules = SkillRules {}) -> Bounded
     needs Alloc
 {
-    let entries = all_entries(catalog, servers, behind)
-    let found = render_bounded(entries, Limits { max_bytes: list_budget(context_window) })
-    Bounded { menu: "{warning_marker(catalog.diagnostics)}{found.menu}", shortened: found.shortened }
+    let entries = all_entries(catalog, servers, behind, rules.description)
+    let most = if rules.menu is Some(set) { set.bytes } else { list_budget(context_window) }
+    let found = render_bounded(entries, Limits { max_bytes: most })
+    var notices: Vec<String> = []
+    if rules.description is Some(set) {
+        let count = catalog.listed().iter().filter(|skill| scalar(skill.description).len > set.bytes).count()
+        if count > 0 { notices.push("{count} skill description{if count == 1 { " was" } else { "s were" }} cut to the skill_description_bytes limit {set.source.phrase()}") }
+    }
+    if found.shortened {
+        let is_counted = rules.menu is None && context_window.or(0) == 0
+        let unit = if is_counted { "character" } else { "byte" }
+        let origin = if rules.menu is Some(set) { set.source.phrase() } else { "set by default" }
+        notices.push("The list of skills and tools for the model was cut to fit {most} {unit}{if most == 1 { "" } else { "s" }}, the skill_catalog_bytes limit {origin}")
+    }
+    Bounded { menu: "{warning_marker(catalog.diagnostics)}{found.menu}", shortened: found.shortened, move notices }
 }
 
-pub fn all_entries(catalog: Catalog, servers: [String], behind: [ToolFace]) -> Vec<Entry>
+pub fn all_entries(catalog: Catalog, servers: [String], behind: [ToolFace], limit: Option<Limit> = None) -> Vec<Entry>
     needs Alloc
 {
-    var entries = skill_entries(catalog)
+    var entries = skill_entries(catalog, limit)
     var more = server_entries(servers)
     entries.append(mut more)
     var tools = tool_entries(behind)
@@ -252,10 +276,7 @@ pub fn entries_hash(entries: [Entry]) -> u64
         bytes.extend(entry.name.bytes())
         bytes.push(0)
     }
-    let digest = sha256(bytes)
-    var value = 0u64
-    for i in 0..8 { value = (value << 8) | digest[i] as u64 }
-    value
+    wyhash(bytes)
 }
 
 pub fn change_note(entries: [Entry]) -> String

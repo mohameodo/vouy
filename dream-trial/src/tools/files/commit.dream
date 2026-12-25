@@ -1,5 +1,6 @@
 use core.toolkit.ToolContext
-use std.checksum.{sha256, to_hex}
+use core.digest.sha256
+use std.checksum.to_hex
 use std.os.{File, FileKind, Info, IoError}
 use std.path.join
 use text.diff.visible
@@ -15,7 +16,7 @@ const NOT_REGULAR: str = "file mutation preparation failed: target is not a regu
 const IDENTITY_CHANGED: str = "file mutation preparation failed: approved filesystem identity changed"
 const FILE_TOO_LARGE: str = "file mutation preparation failed: the file is larger than the 16 MiB limit for edit_file and write_file; make the change with a shell command instead"
 const TOTAL_TOO_LARGE: str = "file mutation preparation failed: the old and new file together are larger than the 32 MiB limit for edit_file and write_file; make the change with a shell command instead"
-const TARGET_MISMATCH: str = "file mutation preparation failed: approved target no longer matches the call"
+pub const TARGET_MISMATCH: str = "file mutation preparation failed: approved target no longer matches the call"
 const TRUST_FILE: str = "the hooks trust file changes only through vouy hook trust"
 
 @derive(Clone, Debug, Eq)
@@ -46,8 +47,8 @@ pub struct Prepared {
     pub is_edit: bool
     given: String
     root: String
-    info: Option<Info>
-    folders: Vec<Folder>
+    pub info: Option<Info>
+    pub folders: Vec<Folder>
 }
 
 fn refusal(text: str) -> BadCall

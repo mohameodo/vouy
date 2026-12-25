@@ -1,7 +1,8 @@
 use auth.web.{RealWeb, Web}
-use cli.arguments.{closest, shown}
+use cli.arguments.{asks_help, closest, shown}
 use cli.choose.Chooser
 use cli.desks.ProviderDesk
+use cli.health.{Seat, run_doctor, run_models, run_status, run_usage}
 use cli.login.{run_login, run_logout}
 use cli.saved.{run_session, run_sessions}
 use config.command.run_config
@@ -14,8 +15,14 @@ use std.io.{CollectErr, CollectOut}
 
 const VERSION: str = "0.0.20"
 const HELP: str = file_text! { "assets/help/main.txt" }
-const KNOWN: [str] = ["--help", "--version", "ask", "acp", "sessions", "session", "login", "logout", "mcp", "hook", "config", "help"]
-const ELSEWHERE: [str] = ["pr", "issue", "provider", "models", "teams", "credits", "balance", "usage", "status", "doctor", "slack", "permissions", "workspace", "theme", "upgrade", "update", "completion", "mod"]
+const NOT_HERE: str = "this command is not in this engine yet"
+const HELPS: [(str, str)] = [
+    ("acp", file_text! { "assets/help/acp.txt" }), ("hook", file_text! { "assets/help/hook.txt" }), ("config", file_text! { "assets/help/config.txt" }), ("status", file_text! { "assets/help/status.txt" }),
+    ("doctor", file_text! { "assets/help/doctor.txt" }), ("usage", file_text! { "assets/help/usage.txt" }), ("models", file_text! { "assets/help/models.txt" }), ("theme", file_text! { "assets/help/theme.txt" }),
+    ("workspace", file_text! { "assets/help/workspace.txt" }), ("provider", file_text! { "assets/help/provider.txt" }), ("upgrade", file_text! { "assets/help/upgrade.txt" })
+]
+pub const KNOWN: [str] = ["--help", "--version", "ask", "acp", "sessions", "session", "login", "logout", "mcp", "hook", "config", "status", "doctor", "usage", "models", "help"]
+pub const ELSEWHERE: [str] = ["pr", "issue", "provider", "teams", "credits", "balance", "slack", "permissions", "workspace", "theme", "upgrade", "update", "completion", "mod"]
 
 pub fn run_command(arguments: [str], workspace: str) -> i32
     needs Alloc, Web, Env, Fs, Io, Clock, Rand, Proc, Net, Out, Err, ServerTrust
@@ -31,6 +38,12 @@ pub fn run_command(arguments: [str], workspace: str) -> i32
         return 0
     }
     if name == "help" || name == "--help" || name == "-h" { Out.print(HELP); return 0 }
+    if asks_help(rest) { for (command, text) in HELPS { if command == name { Out.print(text); return 0 } } }
+    if name.trim().is_empty() { Err.println("vouy: the prompt is empty"); return 2 }
+    if rest.len > 0 && !KNOWN.contains(name) && !ELSEWHERE.contains(name) && !name.starts_with("-") {
+        Err.println("vouy: put the prompt in quotes: vouy \"{shown(arguments.join(" "))}\"")
+        return 2
+    }
     let home = find_home() catch {
         problem => {
             Err.println("vouy: {problem}")
@@ -56,9 +69,13 @@ pub fn run_command(arguments: [str], workspace: str) -> i32
         }
         "mcp" => run_mcp(rest, McpSetup { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string(), agent_is_vouy: Env.get("AI_AGENT") == Some("vouy") })
         "config" => run_config(rest, home, workspace)
+        "status" => run_status(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
+        "doctor" => run_doctor(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
+        "models" => run_models(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
+        "usage" => run_usage(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
         _ => {
             for other in ELSEWHERE {
-                if other == name { Err.println("vouy {name}: this command is not in this engine yet"); return 1 }
+                if other == name { Err.println("vouy {name}: {NOT_HERE}"); return 1 }
             }
             if closest(name, KNOWN) is Some(near) {
                 Err.println("vouy: unknown command {shown(name)} (did you mean {near}?)")

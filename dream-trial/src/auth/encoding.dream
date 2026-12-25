@@ -1,5 +1,6 @@
 use json.tree.{Tree, read_tree}
-use std.checksum.{from_base64, sha256, to_base64}
+use core.digest.sha256
+use std.checksum.{from_base64, to_base64}
 use std.rand.system_random
 
 @derive(Clone, Debug, Eq)

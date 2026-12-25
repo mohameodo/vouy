@@ -1,0 +1,700 @@
+use cli.arguments.{Flag, Item, Reader, closest, shown}
+use config.access.has_key
+use config.connections.Auth
+use config.home.Home
+use config.keys.{describe_unknown, unknown_part}
+use config.tree.read_tree
+use config.settings.{Origin, Settings, load_settings, no_model_message, plain_settings}
+use hooks.loader.{HookHome, load_hooks}
+use json.tree.quoted
+use mcp.config.load_files
+use provider.built_in.{Source, built_in, found_source, wanted_source}
+use provider.catalog.declared_models
+use provider.presets.{no_credential_text, preset}
+use session.catalog.list
+use session.replay.history_length
+use session.store.Store
+use skills.catalog.{Diagnostic, load}
+use std.path.{is_absolute, join, parent}
+
+const STATUS_USAGE: str = "usage: vouy status [--json]"
+const MODELS_USAGE: str = "usage: vouy models [ls] [--json]"
+const USAGE_USAGE: str = "usage: vouy usage [--period <today|7d|month>] [--json]"
+const DOCTOR_USAGE: str = "usage: vouy doctor <area...|--all> [--json] [--fix] [--deep]"
+const JSON_ONLY: [Flag] = [Flag { name: "--json" }]
+const USAGE_FLAGS: [Flag] = [Flag { name: "--period", takes_value: true }, Flag { name: "--json" }]
+const DOCTOR_FLAGS: [Flag] = [Flag { name: "--json" }, Flag { name: "--all" }, Flag { name: "--fix" }, Flag { name: "--deep" }]
+const MOST_CHECKED: usize = 64
+const ACP_COMMANDS: str = "[\{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"\},\{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"\}]"
+const MODES: str = "[\{\"id\":\"auto\",\"name\":\"Auto\",\"description\":\"Check actions with an automatic safety review instead of asking\"\},\{\"id\":\"ask\",\"name\":\"Ask\",\"description\":\"Request permission before making any changes\"\},\{\"id\":\"full-access\",\"name\":\"Full access\",\"description\":\"Run every action without vouy permission checks\"\}]"
+
+struct Area {
+    name: str
+    heading: str
+    summary: str
+    reaches: str
+    reach: str
+}
+
+const AREAS: [Area; 8] = [
+    Area { name: "install", heading: "Install", summary: "this vouy and any other vouy on PATH", reaches: "local", reach: "local" },
+    Area { name: "config", heading: "Config", summary: "settings, .vouy.json, env values, hooks", reaches: "local", reach: "local" },
+    Area { name: "auth", heading: "Auth and model", summary: "your credential, and the provider's model list", reaches: "network", reach: "network" },
+    Area { name: "mcp", heading: "MCP servers", summary: "MCP config, and each approved server's tools", reaches: "servers", reach: "starts servers" },
+    Area { name: "sessions", heading: "Sessions", summary: "your 64 newest saved sessions", reaches: "local", reach: "local" },
+    Area { name: "git", heading: "Git", summary: "git, and gh for vouy pr and vouy issue", reaches: "network", reach: "network" },
+    Area { name: "skills", heading: "Skills", summary: "skill files that do not load", reaches: "local", reach: "local" },
+    Area { name: "themes", heading: "Themes", summary: "theme files that do not load", reaches: "local", reach: "local" },
+]
+
+pub struct Seat {
+    pub home: Home
+    pub workspace: String
+    pub version: String
+}
+
+struct Start {
+    settings: Settings
+    trouble: Option<String> = None
+    model: String = ""
+    model_from: str = "default"
+    provider: String = ""
+    is_gateway: bool = true
+    endpoint: Option<String> = None
+    source: Option<Source> = None
+    ready: bool = false
+    help: Option<String> = None
+}
+
+struct Lines {
+    text: String = ""
+    json: String = ""
+}
+
+impl Lines {
+    fn put(mut self, key: str, value: str, in_text: bool = true, in_json: bool = true)
+        needs Alloc
+    {
+        if in_text { self.text.push_str("[status] {key}={shown(value)}\n") }
+        if in_json { self.json.push_str(",{quoted(key)}:{quoted(value)}") }
+    }
+    fn raw(mut self, key: str, value: str)
+        needs Alloc
+    {
+        self.text.push_str("[status] {key}={value}\n")
+        self.json.push_str(",{quoted(key)}:{value}")
+    }
+    fn only_json(mut self, key: str, value: str)
+        needs Alloc
+    {
+        self.json.push_str(",{quoted(key)}:{value}")
+    }
+}
+
+struct Servers {
+    count: usize = 0
+    issues: Vec<String> = []
+    text: String = ""
+    json: String = ""
+}
+
+fn wants_json(words: [str]) -> bool { words.iter().any(|word| word == "--json") }
+
+fn misused(name: str, usage: str, code: str, problem: str, as_json: bool) -> i32
+    needs Alloc, Out, Err
+{
+    if as_json {
+        Out.println("\{\"kind\":\"{name}\",\"error\":{quoted(if problem.is_empty() { "invalid arguments" } else { problem })},\"code\":\"{code}\"\}")
+        return 2
+    }
+    if !problem.is_empty() { Err.println("vouy {name}: {problem}") }
+    Err.println(usage)
+    2
+}
+
+fn plain_call(name: str, usage: str, words: [str]) -> Option<i32>
+    needs Alloc, Out, Err
+{
+    var reader = Reader { words, flags: JSON_ONLY }
+    while true {
+        let item = reader.next() catch { why => return Some(misused(name, usage, "InvalidLocalSurfaceArgs", why, wants_json(words))) }
+        match item {
+            None => return None
+            Some(Item.Word(_)) => return Some(misused(name, usage, "InvalidLocalSurfaceArgs", "", wants_json(words)))
+            _ => {}
+        }
+    }
+    None
+}
+
+fn starting(seat: Seat) -> Start
+    needs Alloc, Env, Fs
+{
+    let loaded = try load_settings(seat.home, seat.workspace)
+    var start = Start { settings: plain_settings() }
+    match loaded {
+        Ok(settings) => start.settings = settings.clone()
+        Err(why) => start.trouble = Some("{why}".to_string())
+    }
+    let settings = start.settings.clone()
+    start.provider = settings.provider.clone()
+    start.is_gateway = settings.provider == "gateway"
+    if settings.first_model() is Some(model) { start.model = move model }
+    let from_run = Env.get("VOUY_MODEL").or("").trim()
+    start.model_from = if !from_run.is_empty() { "VOUY_MODEL" } else if settings.origin("models.{settings.provider}") == Origin.Default { "default" } else { "settings" }
+    if settings.connection(settings.provider) is Some(connection) {
+        start.endpoint = Some(connection.base_url.clone())
+        start.ready = has_key(connection)
+        if !start.ready { start.help = Some(no_credential_text(settings.provider).to_string()) }
+    } else if built_in(settings.provider) is Some(one) {
+        start.source = found_source(one, seat.home.root, wanted_source(settings))
+        start.ready = start.source is Some(_)
+        if !start.ready { start.help = Some(no_credential_text(settings.provider).to_string()) }
+    }
+    start
+}
+
+fn source_name(start: Start) -> String
+    needs Alloc
+{
+    if preset(start.provider) is Some(one) { one.name.to_string() } else { start.provider.clone() }
+}
+
+fn auth_name(start: Start) -> str {
+    if !start.ready { return "missing" }
+    if start.source is Some(source) { source.label() } else { "configured provider" }
+}
+
+fn renews(start: Start) -> bool { if start.source is Some(source) { source.renews() } else { false } }
+
+fn read_servers(seat: Seat) -> Servers
+    needs Alloc, Env, Fs
+{
+    let all = load_files(seat.home.root, seat.workspace)
+    var out = Servers { count: all.servers.len, issues: all.notes.clone() }
+    var rows: Vec<String> = []
+    for one in all.servers {
+        let shared = one.source == "workspace" || one.source == "project"
+        let scope = if shared { "workspace" } else { "profile" }
+        let source = if shared { "workspace" } else { "profile" }
+        let transport = if one.command.is_empty() { "http" } else { "stdio" }
+        let admission = if one.admission.is_empty() { "not_applicable" } else { one.admission.as_str() }
+        out.text.push_str("[status] mcp_server={shown(one.name)} source={source} scope={scope} admission={admission} transport={transport} connection=not_checked authentication=not_checked\n")
+        let admitted: String = if one.admission.is_empty() { "null" } else { quoted(one.admission) }
+        rows.push("\{\"name\":{quoted(one.name)},\"source\":\"{source}\",\"scope\":\"{scope}\",\"admission\":{admitted},\"required\":{one.required},\"transport\":\"{transport}\",\"connection\":\"not_checked\",\"authentication\":\"not_checked\"\}")
+    }
+    var notes: Vec<String> = []
+    for note in out.issues {
+        out.text.push_str("[status] mcp_configuration_issue={shown(note)}\n")
+        notes.push(quoted(note))
+    }
+    out.json = "\{\"connection_check\":\"not_checked\",\"servers\":[{rows.join(",")}],\"configuration_issues\":[{notes.join(",")}],\"inspection_error\":null\}"
+    out
+}
+
+struct Hooks {
+    enabled: bool
+    count: usize = 0
+    trusted: usize = 0
+    waiting: usize = 0
+    changed: usize = 0
+    disabled: usize = 0
+    problems: Vec<String> = []
+    refused: bool = false
+}
+
+fn read_hooks(seat: Seat, enabled: bool) -> Hooks
+    needs Alloc, Fs
+{
+    var out = Hooks { enabled }
+    if !enabled { return out }
+    let all = load_hooks(HookHome { enabled, home: seat.home.home.clone(), root: seat.home.root.clone(), workspace: seat.workspace.clone() })
+    out.count = all.hooks.len
+    out.refused = all.trust_refused
+    for hook in all.hooks {
+        if hook.disabled { out.disabled += 1; continue }
+        match all.sources[hook.source].state {
+            Runs => out.trusted += 1
+            WaitsForTrust => out.waiting += 1
+            Changed => out.changed += 1
+        }
+    }
+    for one in all.problems { out.problems.push(if one.place.is_empty() { "{one.path}: {one.message}" } else { "{one.path} ({one.place}): {one.message}" }) }
+    out
+}
+
+fn hooks_line(hooks: Hooks) -> String
+    needs Alloc
+{
+    if !hooks.enabled { return "[status] hooks=off (experimental.hooks)\n" }
+    var out: String = "[status] hooks={hooks.count} ({hooks.trusted} trusted, {hooks.waiting} waiting for trust"
+    if hooks.changed > 0 { out.push_str(", {hooks.changed} changed") }
+    if hooks.disabled > 0 { out.push_str(", {hooks.disabled} disabled") }
+    if !hooks.problems.is_empty() { out.push_str(", {hooks.problems.len} problem{if hooks.problems.len == 1 { "" } else { "s" }}") }
+    if hooks.refused { out.push_str("; the trust file was refused") }
+    out.push_str(")\n")
+    out
+}
+
+fn mode_shown(mode: str) -> str { if mode == "full-access" { "full access" } else { mode } }
+
+fn tell_notes(settings: Settings)
+    needs Alloc, Err
+{
+    for note in settings.notes { Err.println("vouy: {note}") }
+}
+
+pub fn run_status(words: [str], seat: Seat) -> i32
+    needs Alloc, Env, Fs, Out, Err
+{
+    if plain_call("status", STATUS_USAGE, words) is Some(code) { return code }
+    let start = starting(seat)
+    if start.trouble is Some(why) {
+        if wants_json(words) { Out.println("\{\"kind\":\"status\",\"error\":{quoted(why)},\"code\":\"InvalidSettings\"\}") } else { Err.println("vouy status: {why}") }
+        return 1
+    }
+    let settings = start.settings.clone()
+    tell_notes(settings)
+    let servers = read_servers(seat)
+    let hooks = read_hooks(seat, settings.switch("experimental.hooks"))
+    var out = Lines {}
+    out.put("model", start.model)
+    out.put("model_origin", start.model_from)
+    out.put("effort", settings.effort)
+    if !start.is_gateway { out.put("model_source", source_name(start)) }
+    if start.endpoint is Some(url) { out.put("provider_endpoint", url) }
+    out.put("update_channel", "stable")
+    out.put("build_channel", "stable")
+    out.put("build_revision", "", false)
+    out.put("auth", auth_name(start))
+    if !start.is_gateway {
+        let connected: String = if start.ready { source_name(start) } else { "none" }
+        out.put("connected_providers", connected, true, false)
+        out.only_json("connected_providers", if start.ready { "[{quoted(start.provider)}]" } else { "[]" })
+    }
+    out.raw("auth_refreshable", if renews(start) { "true" } else { "false" })
+    if start.help is Some(help) { out.put("auth_help", help) }
+    out.put("permission_mode", mode_shown(settings.permission_mode), true, false)
+    out.only_json("permission_mode", quoted(settings.permission_mode))
+    out.only_json("mode", quoted(settings.permission_mode))
+    out.only_json("modes", MODES)
+    out.only_json("commands", ACP_COMMANDS)
+    out.put("workspace", seat.workspace)
+    out.text.push_str(hooks_line(hooks))
+    out.put("vouy_home", seat.home.root)
+    out.raw("history_turns", "0")
+    out.raw("session_permission_grants", "0")
+    out.raw("agent_step_limit", "{settings.max_agent_steps}")
+    out.raw("ultrafast_requested", if settings.ultrafast_mode { "true" } else { "false" })
+    out.only_json("mcp", servers.json)
+    out.only_json("hooks", "\{\"enabled\":{hooks.enabled},\"count\":{hooks.count},\"trusted\":{hooks.trusted},\"waiting\":{hooks.waiting},\"changed\":{hooks.changed},\"disabled\":{hooks.disabled},\"problems\":{hooks.problems.len},\"trust_refused\":{hooks.refused}\}")
+    if wants_json(words) { Out.println("\{\"kind\":\"status\"{out.json}\}") } else {
+        Out.print(out.text)
+        Out.print("[status] mcp_connection_check=not_checked\n[status] mcp_servers={servers.count} mcp_configuration_issues={servers.issues.len}\n{servers.text}")
+    }
+    0
+}
+
+pub fn run_models(all_words: [str], seat: Seat) -> i32
+    needs Alloc, Env, Fs, Out, Err
+{
+    let words = if all_words.first() == Some("ls") { all_words[1..] } else { all_words }
+    if plain_call("models", MODELS_USAGE, words) is Some(code) { return code }
+    let start = starting(seat)
+    if start.trouble is Some(why) { Err.println("vouy models: {why}"); return 1 }
+    tell_notes(start.settings)
+    let connection = start.settings.connection(start.provider) else {
+        Err.println("vouy models: this engine can not list the models of {source_name(start)} on the command line yet")
+        return 1
+    }
+    if connection.fetch_models {
+        Err.println("vouy models: this engine can not ask {start.provider} for its models on the command line yet")
+        return 1
+    }
+    var ids: Vec<String> = []
+    if !start.model.is_empty() { ids.push(start.model.clone()) }
+    for model in declared_models(connection) { if !ids.contains(model.id) { ids.push(model.id.clone()) } }
+    if wants_json(words) {
+        let names: Vec<String> = ids.iter().map(|id| quoted(id)).collect()
+        let rows: Vec<String> = ids.iter().map(|id| "\{\"id\":{quoted(id)},\"source\":{quoted(start.provider)}\}").collect()
+        Out.println("\{\"kind\":\"models\",\"count\":{ids.len},\"shown_count\":{ids.len},\"more_count\":0,\"private_models_hidden\":true,\"ids\":[{names.join(",")}],\"models\":[{rows.join(",")}]\}")
+        return 0
+    }
+    Out.println("[models] {ids.len} available")
+    for id in ids { Out.println(" - {shown(id)} \u{b7} {shown(start.provider)}") }
+    Out.println("[models] Models from settings and, with fetch_models, the server; explicit model IDs need no catalog.")
+    0
+}
+
+pub fn run_usage(words: [str], seat: Seat) -> i32
+    needs Alloc, Env, Fs, Out, Err
+{
+    var period = "month"
+    var reader = Reader { words, flags: USAGE_FLAGS }
+    while true {
+        let item = reader.next() catch { why => return misused("usage", USAGE_USAGE, "InvalidUsageArgs", why, wants_json(words)) }
+        match item {
+            None => break
+            Some(Item.Option { name: "--period", value }) => {
+                if value != "today" && value != "7d" && value != "month" { return misused("usage", USAGE_USAGE, "InvalidUsageArgs", "", wants_json(words)) }
+                period = value
+            }
+            Some(Item.Word(_)) => return misused("usage", USAGE_USAGE, "InvalidUsageArgs", "", wants_json(words))
+            _ => {}
+        }
+    }
+    let start = starting(seat)
+    if start.trouble is Some(why) { Err.println("vouy usage: {why}"); return 1 }
+    tell_notes(start.settings)
+    if start.ready && (start.is_gateway || start.provider == "codex" || start.provider == "grok") {
+        Err.println("vouy usage: this engine can not read the usage of {source_name(start)} yet")
+        return 1
+    }
+    let (reason, text) = if start.is_gateway { ("missing_credential", "Usage needs an AI Gateway sign-in: run vouy login or set an API key.") } else { ("unsupported_provider", "Usage isn't shown for this provider yet; it reads AI Gateway.") }
+    if wants_json(words) {
+        Out.println("\{\"kind\":\"usage\",\"schema_version\":2,\"source\":\"ai_gateway\",\"period\":\"{period}\",\"status\":\"unavailable\",\"reason\":\"{reason}\",\"fetched_at_ms\":null,\"budget\":null,\"totals\":\{\"total_tokens\":0,\"input_tokens\":0,\"output_tokens\":0,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"reasoning_tokens\":0,\"request_count\":0,\"spend\":0\},\"models\":[],\"codex\":null,\"grok\":null\}")
+    } else {
+        Out.println("Usage ({period}, UTC) from AI Gateway\n{text}\nSpend         $0.0000\nRequests      0\nTokens        0 (input 0 \u{b7} output 0 \u{b7} cache read 0 \u{b7} cache write 0 \u{b7} reasoning 0)")
+    }
+    1
+}
+
+@derive(Clone, Debug, Eq)
+enum Verdict { Fine, Warning, Failure }
+
+struct Check {
+    name: String
+    area: String
+    verdict: Verdict
+    detail: String
+    fix: String = ""
+}
+
+struct Report { checks: Vec<Check> = [] }
+
+impl Report {
+    fn fine(mut self, area: str, name: str, move detail: String)
+        needs Alloc
+    {
+        self.checks.push(Check { name: name.to_string(), area: area.to_string(), verdict: Fine, move detail })
+    }
+    fn warn(mut self, area: str, name: str, move detail: String, fix: str)
+        needs Alloc
+    {
+        self.checks.push(Check { name: name.to_string(), area: area.to_string(), verdict: Warning, move detail, fix: fix.to_string() })
+    }
+    fn bad(mut self, area: str, name: str, move detail: String, fix: str)
+        needs Alloc
+    {
+        self.checks.push(Check { name: name.to_string(), area: area.to_string(), verdict: Failure, move detail, fix: fix.to_string() })
+    }
+}
+
+fn steps_word(most: usize) -> String
+    needs Alloc
+{
+    if most == 0 { "no step limit" } else { "a limit of {most} step{if most == 1 { "" } else { "s" }}" }
+}
+
+fn check_install(mut report: Report, seat: Seat)
+    needs Alloc, Env, Fs
+{
+    report.fine("install", "workspace", "using workspace {seat.workspace}")
+    let own = Fs.real_path("/proc/self/exe") else {
+        report.warn("install", "install", "vouy {seat.version}; vouy could not find its own binary", "reinstall vouy from https://vo.uy, then run vouy doctor install again")
+        return
+    }
+    report.fine("install", "install", "vouy {seat.version} at {own} (stable channel)")
+    var seen: Vec<String> = [own.clone()]
+    for folder in Env.get("PATH").or("").split(":") {
+        if folder.is_empty() { continue }
+        let place = join(folder, "vouy")
+        let real = Fs.real_path(place) else { continue }
+        if seen.contains(real) { continue }
+        seen.push(move real)
+        report.warn("install", "install", "another vouy at {place} is on PATH; a shell may run it instead of this one", "remove the copy you do not use, so one vouy is on PATH")
+    }
+}
+
+fn unknown_keys(text: str) -> Vec<String>
+    needs Alloc
+{
+    let root = read_tree(text) else { return [] }
+    var out: Vec<String> = []
+    for entry in root.entries() {
+        if entry.key == "$schema" || entry.key == "workspaces" { continue }
+        if unknown_part(entry.key) is Some(part) { out.push(describe_unknown(part)); continue }
+        for child in entry.value.entries() { if unknown_part("{entry.key}.{child.key}") is Some(part) { out.push(describe_unknown(part)) } }
+    }
+    out
+}
+
+fn check_config(mut report: Report, seat: Seat, start: Start)
+    needs Alloc, Fs
+{
+    let file = seat.home.shown("~/.vouy/settings.json")
+    let again = "then run vouy doctor config again"
+    if start.trouble is Some(why) {
+        report.bad("config", "config", "failed to load config: {why}", "check that {file} and .vouy.json can be read, {again}")
+        report.warn("config", "hooks", "not checked: the settings could not be read, so whether hooks run is unknown", "fix {file}, {again}")
+        report.bad("config", "startup", "failed to resolve startup settings: {why}", "check that {file} and .vouy.json can be read, {again}")
+        return
+    }
+    let settings = start.settings
+    var used: Vec<String> = []
+    var present = false
+    for (path, name) in [(seat.home.path("settings.json"), file.clone()), (join(seat.workspace, ".vouy.json"), ".vouy.json".to_string())] {
+        if !Fs.exists(path) { continue }
+        present = true
+        let ignored: String = "{name} is ignored"
+        if !settings.notes.iter().any(|note| note.starts_with(ignored)) { used.push(name.clone()) }
+    }
+    if !present { report.fine("config", "config", "no config files; vouy uses its defaults and env overrides") } else if !used.is_empty() { report.fine("config", "config", "loaded config from {used.join(", ")}") }
+    if settings.refused is Some(why) { report.bad("config", "env", why.clone(), "fix or unset {why.split(" ").next().or("the variable")}, {again}") }
+    for note in settings.notes {
+        let name = if note.starts_with(".vouy.json") { ".vouy.json" } else { file.as_str() }
+        if note.contains(" is ignored: ") { report.bad("config", "config", note.clone(), "fix or remove {name}, {again}") } else { report.warn("config", "config", note.clone(), "fix or remove {name}, {again}") }
+    }
+    for (path, name) in [(seat.home.path("settings.json"), file.clone()), (join(seat.workspace, ".vouy.json"), ".vouy.json".to_string())] {
+        let text = Fs.load(path) else { continue }
+        for unknown in unknown_keys(str.from_utf8(text).or("")) { report.warn("config", "config", if unknown.find(" (did you mean") is Some(at) { "{unknown[..at]} in {name}{unknown[at..]}" } else { "{unknown} in {name}" }, "rename or remove that key in {name}") }
+    }
+    let hooks = read_hooks(seat, settings.switch("experimental.hooks"))
+    if !hooks.enabled { report.fine("config", "hooks", "experimental.hooks is off, so no hook runs") } else if hooks.refused || !hooks.problems.is_empty() {
+        var parts: Vec<String> = []
+        if hooks.refused { parts.push("the trust file was refused, so no hook runs") }
+        for one in hooks.problems { parts.push(one.clone()) }
+        report.warn("config", "hooks", parts.join("; "), "Run vouy hook list for details.")
+    } else if hooks.count == 0 { report.fine("config", "hooks", "no hooks for this workspace") } else {
+        let changed: String = if hooks.changed == 0 { "" } else { ", {hooks.changed} changed since trusted" }
+        report.fine("config", "hooks", "{hooks.count} hook{if hooks.count == 1 { "" } else { "s" }}: {hooks.trusted} trusted, {hooks.waiting} waiting for trust{changed}")
+    }
+    if start.model.is_empty() {
+        let fix: String = if start.provider == "codex" || start.provider == "grok" { "vouy provider {start.provider}" } else { "save a model under \"models\" in {file}" }
+        report.bad("config", "startup", no_model_message(start.provider), fix)
+        return
+    }
+    report.fine("config", "startup", "vouy starts with model {start.model}, permission mode {mode_shown(settings.permission_mode)}, and {steps_word(settings.max_agent_steps)}")
+}
+
+fn find_program(name: str) -> Option<String>
+    needs Alloc, Env, Fs
+{
+    if is_absolute(name) { return if Fs.exists(name) && !Fs.is_dir(name) { Some(name.to_string()) } else { None } }
+    for folder in Env.get("PATH").or("").split(":") {
+        if !is_absolute(folder) { continue }
+        let place = join(folder, name)
+        if Fs.exists(place) && !Fs.is_dir(place) { return Some(move place) }
+    }
+    None
+}
+
+fn check_auth(mut report: Report, seat: Seat, start: Start)
+    needs Alloc, Env, Fs
+{
+    let file = seat.home.shown("~/.vouy/settings.json")
+    if start.settings.connection(start.provider) is Some(connection) {
+        let id = connection.id.as_str()
+        match connection.auth {
+            Auth.Open => report.fine("auth", "auth", "connection {id} uses auth type none")
+            Auth.Bearer { variable } => if start.ready { report.fine("auth", "auth", "connection {id} uses auth type bearer ({variable})") } else {
+                report.bad("auth", "auth", "The configured provider credential is unavailable. Check the connection's auth in {file}; no other provider was selected.", "check the connection's auth in {file}")
+            }
+            Auth.Command { arguments } => {
+                let program = if arguments.is_empty() { "" } else { arguments[0].as_str() }
+                if find_program(program) is Some(found) {
+                    let how: String = if is_absolute(program) { "executable" } else { "resolved to {found}" }
+                    report.fine("auth", "auth", "connection {id} uses auth type command ({program}, {how})")
+                } else { report.bad("auth", "auth", "connection {id} uses auth type command ({program}, not found or not executable)", "check providers.{id}.auth.command in {file} or PATH") }
+            }
+        }
+        return
+    }
+    if start.help is Some(help) {
+        let fix = match start.provider.as_str() {
+            "codex" => "vouy login codex"
+            "grok" => "vouy login grok"
+            "google" => "set GEMINI_API_KEY"
+            _ => "vouy login"
+        }
+        report.bad("auth", "auth", help.clone(), fix)
+        return
+    }
+    report.warn("auth", "auth", "{auth_name(start)} is saved, but this engine does not ask the server about it here", "run vouy ask hi to try it")
+}
+
+fn check_sessions(mut report: Report, seat: Seat, deep: bool)
+    needs Alloc, Fs, Io, Clock
+{
+    let store = Store { root: seat.home.path("sessions/v2") }
+    report.fine("sessions", "state", "sessions ready")
+    let rows = list(store.root, None, 1000000, None).rows
+    var checked = 0usize
+    for row in rows {
+        if checked >= MOST_CHECKED && !deep { break }
+        checked += 1
+        if try history_length(store, row.id) is Err(_) {
+            report.warn("sessions", "session", "session {row.id} has a damaged log; `vouy session recover {row.id}` copies its good turns", "vouy session recover {row.id}")
+        }
+    }
+    if checked < rows.len { report.warn("sessions", "session", "session diagnostics truncated after {checked} session director{if checked == 1 { "y" } else { "ies" }} to keep doctor bounded", "run vouy session ID to check a session doctor did not reach") }
+    if rows.is_empty() { report.fine("sessions", "sessions", "no saved sessions yet") } else { report.fine("sessions", "sessions", "{rows.len} saved session(s); latest={rows[0].id}") }
+}
+
+fn check_git(mut report: Report, seat: Seat)
+    needs Alloc, Env, Fs
+{
+    var folder = seat.workspace.as_str()
+    var found = false
+    while true {
+        if Fs.exists(join(folder, ".git")) { found = true; break }
+        let Some(above) = parent(folder) else { break }
+        if above.is_empty() || above == folder { break }
+        folder = above
+    }
+    if !found { report.warn("git", "git", "this folder is not in a git repository; vouy pr and vouy issue need one", "run git init here, or run vouy in a repository"); return }
+    if find_program("git") is None { report.warn("git", "git", "git was not found where vouy looks for it, such as /usr/bin/git; vouy pr and vouy issue need it", "install git"); return }
+    report.fine("git", "git", "git is installed and this folder is in a repository")
+}
+
+fn skill_trouble(one: Diagnostic) -> (str, str) {
+    if one.whole_root { return ("could not be read, so some skills may be missing", "fix access to that folder") }
+    match one.cause {
+        BadMetadata(_) => ("was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter")
+        LinkUnavailable => ("was skipped: its link does not lead to a readable folder", "repair or remove the link")
+        Unreadable => ("was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md")
+        Oversized => ("was skipped: its frontmatter is too large", "shorten its name and description")
+    }
+}
+
+fn check_rest(mut report: Report, seat: Seat, areas: [str], servers: Servers, start: Start)
+    needs Alloc, Env, Fs
+{
+    if areas.contains("mcp") {
+        for note in servers.issues { report.bad("mcp", "mcp_config", note.clone(), if note.contains("mcp.json") && !note.contains(".vouy") { "fix .mcp.json, then run vouy doctor mcp again" } else { "fix ~/.vouy/mcp.json, then run vouy doctor mcp again" }) }
+        if servers.count == 0 && servers.issues.is_empty() { report.fine("mcp", "mcp_config", "no MCP server is configured") }
+        if servers.count > 0 { report.warn("mcp", "mcp_config", "{servers.count} server{if servers.count == 1 { " is" } else { "s are" }} configured, but this engine does not start servers from doctor", "run vouy mcp list to see each server") }
+    }
+    if areas.contains("skills") {
+        let found = load(seat.workspace, seat.home.home, seat.home.path("skills"), start.settings.words("skill_symlink_authorities"))
+        for one in found.diagnostics {
+            let (why, fix) = skill_trouble(one)
+            report.warn("skills", "skills", "{one.path} {why}", fix)
+        }
+        if found.diagnostics.is_empty() { report.fine("skills", "skills", "every skill file loads") }
+    }
+    if areas.contains("themes") {
+        let files = Fs.list(seat.home.path("themes")) else { [] }
+        if files.is_empty() { report.fine("themes", "themes", "every theme file loads") } else { report.warn("themes", "themes", "{files.len} theme file{if files.len == 1 { " is" } else { "s are" }} there, but this engine does not read themes yet", "open vouy with the other engine to check them") }
+    }
+}
+
+fn no_area(word: Option<str>, as_json: bool) -> i32
+    needs Alloc, Out, Err
+{
+    let names: Vec<str> = AREAS.iter().map(|area| area.name).collect()
+    let (code, plain): (str, String) = match word {
+        None => ("DoctorAreaMissing", "name what to check, or use --all")
+        Some(unknown) => ("DoctorAreaUnknown", "unknown area {if as_json { unknown.to_string() } else { shown(unknown) }}{if closest(unknown, names) is Some(near) { " (did you mean {near}?)" } else { "" }}")
+    }
+    if as_json {
+        let rows: Vec<String> = AREAS.iter().map(|area| "\{\"name\":\"{area.name}\",\"summary\":{quoted(area.summary)},\"reaches\":\"{area.reaches}\"\}").collect()
+        Out.println("\{\"kind\":\"doctor\",\"error\":{quoted(plain)},\"code\":\"{code}\",\"areas\":[{rows.join(",")}]\}")
+        return 2
+    }
+    Err.println("vouy doctor: {plain}\n")
+    for area in AREAS { Err.println("  {area.name}{" ".repeat(11usize -| area.name.len)}{area.summary}{" ".repeat(49usize -| area.summary.len)}{area.reach}") }
+    Err.println("\nExample: vouy doctor mcp sessions")
+    2
+}
+
+fn count_of(report: Report, verdict: Verdict) -> usize { report.checks.iter().filter(|one| one.verdict == verdict).count() }
+
+fn report_text(report: Report, seat: Seat, start: Start, servers: Servers) -> String
+    needs Alloc
+{
+    let via: String = if start.is_gateway { "" } else { " via {source_name(start)}" }
+    let most = start.settings.max_agent_steps
+    let limit: String = if most == 0 { "none" } else { "{most}" }
+    let issues: String = if servers.issues.is_empty() { "" } else { " \u{b7} {servers.issues.len} config issue{if servers.issues.len == 1 { "" } else { "s" }}" }
+    var out: String = "vouy doctor  vouy {seat.version}\n\n  Workspace    {shown(seat.workspace)}\n  Model        {shown(start.model)}{via}\n  Auth         {auth_name(start)}\n  Permissions  {mode_shown(start.settings.permission_mode)}\n  Step limit   {limit}\n  MCP          {servers.count} server{if servers.count == 1 { "" } else { "s" }}{issues}\n"
+    for area in AREAS {
+        var headed = false
+        for one in report.checks {
+            if one.area != area.name || one.name == "workspace" { continue }
+            if !headed { out.push_str("\n{area.heading}\n"); headed = true }
+            let mark = match one.verdict {
+                Fine => "\u{2713}"
+                Warning => "!"
+                Failure => "\u{2717}"
+            }
+            out.push_str("  {mark} {one.name}{" ".repeat((11usize -| one.name.len).max(1))}{shown(one.detail)}\n")
+            if !one.fix.is_empty() { out.push_str("               fix: {shown(one.fix)}\n") }
+        }
+    }
+    let warnings = count_of(report, Warning)
+    let failures = count_of(report, Failure)
+    out.push_str("\n{count_of(report, Fine)} ok \u{b7} {warnings} warning{if warnings == 1 { "" } else { "s" }} \u{b7} {failures} failure{if failures == 1 { "" } else { "s" }}\n")
+    out
+}
+
+fn report_json(report: Report, seat: Seat, start: Start, servers: Servers, areas: [str]) -> String
+    needs Alloc
+{
+    let source: String = if start.is_gateway { "" } else { ",\"model_source\":{quoted(source_name(start))}" }
+    let names: Vec<String> = areas.iter().map(|area| quoted(area)).collect()
+    let rows: Vec<String> = report.checks.iter().map(|one| {
+        let status = match one.verdict {
+            Fine => "ok"
+            Warning => "warn"
+            Failure => "fail"
+        }
+        let fix: String = if one.fix.is_empty() { "" } else { ",\"fix\":{quoted(one.fix)}" }
+        "\{\"name\":\"{one.name}\",\"area\":\"{one.area}\",\"status\":\"{status}\",\"detail\":{quoted(one.detail)}{fix}\}"
+    }).collect()
+    "\{\"kind\":\"doctor\",\"ok_count\":{count_of(report, Fine)},\"warn_count\":{count_of(report, Warning)},\"fail_count\":{count_of(report, Failure)},\"version\":{quoted(seat.version)},\"workspace\":{quoted(seat.workspace)},\"model\":{quoted(start.model)}{source},\"auth\":{quoted(auth_name(start))},\"auth_refreshable\":{renews(start)},\"permission_mode\":{quoted(start.settings.permission_mode)},\"agent_step_limit\":{start.settings.max_agent_steps},\"areas\":[{names.join(",")}],\"checks\":[{rows.join(",")}],\"mcp\":{servers.json}\}"
+}
+
+pub fn run_doctor(words: [str], seat: Seat) -> i32
+    needs Alloc, Env, Fs, Io, Clock, Out, Err
+{
+    let as_json = wants_json(words)
+    var asked: Vec<str> = []
+    var unknown: Option<str> = None
+    var all = false
+    var deep = false
+    var fix = false
+    var reader = Reader { words, flags: DOCTOR_FLAGS }
+    while true {
+        let item = reader.next() catch { why => return misused("doctor", DOCTOR_USAGE, "InvalidLocalSurfaceArgs", why, as_json) }
+        match item {
+            None => break
+            Some(Item.Word(word)) => if AREAS.iter().any(|area| area.name == word) { asked.push(word) } else if unknown is None { unknown = Some(word) }
+            Some(Item.Option { name, .. }) => {
+                if name == "--all" { all = true }
+                if name == "--deep" { deep = true }
+                if name == "--fix" { fix = true }
+            }
+        }
+    }
+    if unknown is Some(_) { return no_area(unknown, as_json) }
+    if fix || deep { asked.push("sessions") }
+    let areas: Vec<str> = AREAS.iter().map(|area| area.name).filter(|name| all || asked.contains(name)).collect()
+    if areas.is_empty() { return no_area(None, as_json) }
+    if fix {
+        let text = "removing old folders is not in this engine yet; leave out --fix to check only"
+        if as_json { Out.println("\{\"kind\":\"doctor\",\"error\":{quoted(text)},\"code\":\"Unsupported\"\}") } else { Err.println("vouy doctor: {text}") }
+        return 1
+    }
+    let start = starting(seat)
+    let servers = read_servers(seat)
+    var report = Report {}
+    if areas.contains("install") { check_install(mut report, seat) }
+    if areas.contains("config") { check_config(mut report, seat, start) }
+    if areas.contains("auth") { check_auth(mut report, seat, start) }
+    if areas.contains("sessions") { check_sessions(mut report, seat, deep) }
+    if areas.contains("git") { check_git(mut report, seat) }
+    check_rest(mut report, seat, areas, servers, start)
+    if as_json { Out.println(report_json(report, seat, start, servers, areas)) } else { Out.print(report_text(report, seat, start, servers)) }
+    if count_of(report, Failure) > 0 { 1 } else { 0 }
+}

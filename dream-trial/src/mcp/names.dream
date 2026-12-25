@@ -1,4 +1,5 @@
-use std.checksum.{sha256, to_hex}
+use core.digest.sha256
+use std.checksum.to_hex
 
 pub const MOST_NAME: usize = 64
 const HASHED_START: usize = 47

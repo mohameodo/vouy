@@ -22,6 +22,9 @@ pub struct ModelInfo {
     pub efforts: Vec<String> = []
     pub fast: bool = false
     pub ultrafast: bool = false
+    pub vision: bool = false
+    pub window: Option<u64> = None
+    pub max_output: Option<u64> = None
 }
 
 @derive(Clone, Debug, Eq)

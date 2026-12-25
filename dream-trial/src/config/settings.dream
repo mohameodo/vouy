@@ -695,6 +695,20 @@ pub fn load_settings(home: Home, workspace: str) -> Settings
     settings
 }
 
+pub fn override_settings(mut settings: Settings, values: [(String, Node)])
+    needs Alloc, Env
+{
+    if values.is_empty() { return }
+    for (path, value) in values {
+        if path.split_once(".") is Some((group, child)) { put_child(mut settings, group, child, value.clone(), Process) } else {
+            settings.merged.set(path, value.clone())
+            put_origin(mut settings, path, Process)
+        }
+    }
+    resolve(mut settings)
+    apply_environment(mut settings)
+}
+
 fn choose_provider(mut settings: Settings)
     needs Alloc, Env
     fails SettingsError
@@ -778,4 +792,10 @@ test "words of switches and limits" {
     expect settings.limit("skill_chunk_bytes") == 5
     expect settings.limit("skill_file_bytes") == 67108864
     expect settings.on_demand("shell")
+}
+
+test "values for one run win over the files" {
+    var settings = loaded(r#"{"max_agent_steps":7,"effort":"high"}"#)?
+    override_settings(mut settings, [("max_agent_steps", Whole(2)), ("status_line.context", Flag(true))])
+    expect settings.max_agent_steps == 2 && settings.effort == "high" && settings.switch("status_line.context")
 }

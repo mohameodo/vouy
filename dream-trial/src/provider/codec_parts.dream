@@ -1,5 +1,5 @@
 use core.conversation.{Item, ModelRequest, StreamEvent, ToolCall, ToolDefinition}
-use std.checksum.Sha256
+use core.digest.Sha256
 
 pub const MAX_JSON_DEPTH: usize = 64
 pub const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024
@@ -35,6 +35,10 @@ pub enum CodecError {
     ToolArgumentsTooLarge
     ResourceLimitExceeded
     InvalidEvent
+    InvalidGatewaySseEvent
+    MalformedGatewaySseEvent
+    InvalidGatewayHistory
+    UnfinishedSearch
     InvalidResponsesEvent
     MalformedMessagesEvent
     MalformedInteractionsEvent
@@ -69,7 +73,7 @@ impl Display for CodecError {
 impl CodecError {
     pub fn resend(self) -> bool {
         match self {
-            MalformedMessagesEvent | MalformedInteractionsEvent | MalformedResponsesEvent => true
+            MalformedMessagesEvent | MalformedInteractionsEvent | MalformedResponsesEvent | MalformedGatewaySseEvent => true
             IncompleteStream | ResponsesStreamIncomplete => true
             _ => false
         }
@@ -82,6 +86,12 @@ pub struct SettingField {
     pub value: String
 }
 
+@derive(Clone, Debug, Eq)
+pub enum BodyShape { Open, CodexPlan, GrokPlan }
+
+@derive(Clone, Debug, Eq)
+pub enum PromptCaching { Off, Auto, Prefix }
+
 @derive(Clone, Debug)
 pub struct CodecOptions {
     pub send_tool_choice: bool = false
@@ -90,6 +100,12 @@ pub struct CodecOptions {
     pub include_reasoning: bool = false
     pub reencrypts_reasoning: bool = false
     pub secrets: Vec<String> = []
+    pub shape: BodyShape = BodyShape.Open
+    pub level: Option<String> = None
+    pub fast: bool = false
+    pub ultrafast: bool = false
+    pub caching: PromptCaching = PromptCaching.Off
+    pub search_tool: Option<String> = None
 }
 
 @derive(Clone, Debug)

@@ -1,0 +1,47 @@
+use process.group.{TERMINATE, is_alive, signal_group, signal_process}
+use std.task.Cancelled
+use std.time.{Duration, millis, seconds}
+
+const LOOK: Duration = millis(700)
+const GRACE: Duration = seconds(3)
+
+struct Place { parent: u32, group: u32 }
+
+fn place_of(process: u32) -> Option<Place>
+    needs Alloc, Fs
+{
+    let line = Fs.read_text("/proc/{process}/stat") else { return None }
+    let (_, tail) = line.rsplit_once(')')?
+    let words: Vec<str> = tail.trim().split(' ').collect()
+    Some(Place { parent: words.at(1)?.to_u32()?, group: words.at(2)?.to_u32()? })
+}
+
+fn has_parent(own: u32, parent: u32, direct: bool) -> bool
+    needs Alloc, Fs
+{
+    if direct && place_of(own) is Some(place) { return place.parent == parent }
+    is_alive(parent)
+}
+
+pub fn end_with_parent()
+    needs Alloc, Env, Fs, Io, Proc
+    fails Cancelled
+{
+    let parent = (Env.get("VOUY_PARENT_PID") else { return }).to_u32() else { return }
+    if parent <= 1 || !is_alive(parent) { return }
+    let own = Proc.id()
+    let place = place_of(own)
+    let direct = place is Some(found) && found.parent == parent
+    while has_parent(own, parent, direct) { Io.sleep(LOOK)? }
+    if place is Some(found) && found.group == own { signal_group(own, TERMINATE) }
+    Io.sleep(GRACE)?
+    signal_process(own, TERMINATE)
+}
+
+test "a process knows its own parent" {
+    let own = Proc.id()
+    let place = place_of(own)?
+    expect has_parent(own, place.parent, true)
+    expect !has_parent(own, own, true)
+    expect place_of(0) is None
+}

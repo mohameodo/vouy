@@ -1,3 +1,7 @@
+use agents.profiles.allows_tool
+use permissions.decide.hidden
+use provider.built_in.BuiltIn
+use tools.web.search
 use acp.cell.Cell
 use acp.client.Client
 use acp.compacting.{Squeeze, squeezer}
@@ -18,9 +22,10 @@ use agent.hooking.{Chat, Hooks, TurnHooks, show, start_prompt}
 use hooks.event.{Scope, Surface}
 use hooks.loader.HookHome
 use hooks.moments.HookTurn
-use agent.model.{Bench, Book, Gate, Model, News, Outline, Reach, Room}
+use agent.model.{Bench, Book, Gate, Model, News, Outline, Reach, Room, UserWords}
 use agent.record_search.SearchedRecords
-use agent.route.{Keys, OnRoute, Route, ask_text}
+use agent.rule_stamp.stamped
+use agent.route.{Keys, OnRoute, Route, ask_text, settle}
 use agent.talk
 use agent.talk.{InTalk, Steer, Talk}
 use agent.title.{TitleGate, clean_title, local_title, recent_title_request, title_request, wants_model_title}
@@ -39,7 +44,9 @@ use skills.catalog
 use skills.commands
 use skills.commands.CommandHost
 use skills.mentions.explicit_section
+use skills.rules.SkillRules
 use skills.menu.{all_entries, change_note, entries_hash, menu_message}
+use session.replay.NoteSource
 use std.task.{Cancelled, Channel, Task}
 use std.time.{Time, seconds}
 use tools.registry.{Workshop, behind_faces}
@@ -57,16 +64,22 @@ pub enum Event {
     TooLong
     TurnOver(usize)
     Listed(usize)
+    BuiltListed
     InputOver
 }
 
 @derive(Clone)
 pub struct Facts { workspace: String, model: String, mode: Mode, home: String, root: String }
 
+const REPLACED_RULES: str = "The rules below replace the earlier copy from the same file.\n\n"
+
 pub struct Frame {
     pub ready: bool = false
     pub menu: String = ""
     pub hash: u64 = 0
+    pub menu_hash: u64 = 0
+    pub replaced: Vec<String> = []
+    pub sources: Vec<NoteSource> = []
     pub project: String = ""
     pub delivered: Vec<String> = []
     pub evaluated: Vec<String> = []
@@ -77,6 +90,7 @@ pub struct Frame {
     pub compactions: usize = 0
     pub runtime: RuntimeState = RuntimeState {}
     pub facts: Option<Facts> = None
+    pub skills: Option<Vec<String>> = None
 }
 
 impl Frame {
@@ -129,6 +143,7 @@ pub struct ChildPart {
     pub agent: String
     pub profile: Profile
     pub role: String
+    pub words: UserWords = UserWords {}
 }
 
 pub enum Work {
@@ -167,6 +182,8 @@ pub struct Job {
     pub work: Work
     pub served: String = ""
     pub child: Option<ChildPart> = None
+    pub folders: Vec<String> = []
+    pub skills: SkillRules = SkillRules {}
 }
 
 impl Job {
@@ -187,6 +204,7 @@ struct Plain {
     pictures: bool
     folder: String
     child: view Option<ChildPart>
+    search: bool = false
 }
 
 fn shown_mode(mode: Mode) -> context.PermissionMode {
@@ -229,6 +247,7 @@ impl Outline for Plain {
         needs Alloc, Io, Fs
     {
         var all: Vec<Item> = []
+        var marks: Vec<usize> = []
         if greeting {
             all = context.greeting_items()
         } else {
@@ -239,7 +258,12 @@ impl Outline for Plain {
                 if stable.is_empty() { stable.push(text.clone()) } else { stable[0] = text.clone() }
             }
             if self.child is Some(own) && !stable.is_empty() { stable[0] = "{system_prompt(own.profile, stable[0])}{own.role}" }
+            if self.search { stable.insert(min(1, stable.len), search.face().description) }
             if !self.start_context.is_empty() { stable.push(self.start_context.clone()) }
+            if !stable.is_empty() {
+                marks.push(if self.search { min(1, stable.len - 1) } else { 0 })
+                if marks[0] != stable.len - 1 { marks.push(stable.len - 1) }
+            }
             all = context.system_items(stable, frozen, context.effort_of(self.effort).guidance(), self.child is None)
         }
         for item in items {
@@ -254,7 +278,7 @@ impl Outline for Plain {
         var most = self.most
         if greeting && !(most is Some(limit) && limit < context.GREETING_MAX_TOKENS) { most = Some(context.GREETING_MAX_TOKENS) }
         let effort: Option<String> = if self.effort == "auto" || self.effort.is_empty() { None } else { Some(self.effort.to_string()) }
-        ModelRequest { model: self.model.to_string(), items: move all, move tools, move effort, max_output_tokens: most }
+        ModelRequest { model: self.model.to_string(), items: move all, move tools, move effort, max_output_tokens: most, cache_marks: move marks, search: self.search && !greeting }
     }
 }
 
@@ -349,26 +373,35 @@ impl News for Newsman {
         }
         let session: String = self.talk.look(|t| if t.session is Some(session) { session.id.clone() } else { "" })
         for notice in rules.notices { tell(session, "warning", notice) }
+        let sources = stamped(rules.delivered)
         self.frame.with(|mut f| {
+            let replaces = !rules.content.is_empty() && rules.delivered.iter().any(|one| f.replaced.contains(one))
+            let text: String = if replaces { "{REPLACED_RULES}{rules.content}" } else { rules.content.clone() }
+            f.sources = sources.clone()
+            f.replaced.retain(|one| !rules.delivered.contains(one))
             for one in rules.delivered { if !f.known().contains(one) { f.late.push(one.clone()) } }
             for one in rules.evaluated { if !f.passed.contains(one) { f.passed.push(one.clone()) } }
             f.remind.retain(|one| !rules.reminded.contains(one))
-            f.reach = Reach { held: held.clone(), rules: rules.content.clone(), reminder: rules.reminders.clone() }
+            f.reach = Reach { held: held.clone(), rules: text.clone(), reminder: rules.reminders.clone() }
         })
     }
     fn settle(self, rules: str, reminder: str)
         needs Alloc, Clock, Fs, Io
     {
+        let sources = self.frame.with(|mut f| replace(mut f.sources, []))
         self.talk.with(|mut t| {
-            for text in [rules, reminder] {
-                if text.is_empty() { continue }
-                talk.add_to_result(mut t, text)
-                talk.save_context_note(mut t, text)
+            if !rules.is_empty() {
+                talk.add_to_result(mut t, rules)
+                talk.save_context_note(mut t, rules, sources)
+            }
+            if !reminder.is_empty() {
+                talk.add_to_result(mut t, reminder)
+                talk.save_context_note(mut t, reminder)
             }
         })
     }
     fn news(self)
-        needs Alloc, Io, Runtime, Team
+        needs Alloc, Clock, Fs, Io, Runtime, Team
     {
         let facts = self.frame.look(|f| f.facts.clone()) else { return }
         let subagents: Option<String> = if self.talk.look(|t| if t.session is Some(session) { Some(session.id.clone()) } else { None }) is Some(id) { Team.note(id) } else { None }
@@ -376,7 +409,10 @@ impl News for Newsman {
         var own: Vec<String> = []
         for text in runtime { own.push(text.clone()) }
         let note = self.frame.with(|mut f| f.runtime.refresh(own)) else { return }
-        self.talk.with(|mut t| talk.add_to_result(mut t, note))
+        self.talk.with(|mut t| {
+            talk.add_to_result(mut t, note)
+            talk.save_context_note(mut t, note)
+        })
     }
 }
 
@@ -392,12 +428,6 @@ pub fn title_text(hall: Hall, text: str, pictures: bool) -> String
     let saved = hall.seat.talk.look(|t| if t.items.is_empty() { None } else if t.session is Some(session) { session.title() } else { None })
     let title: String = match saved { Some(own) => own.clone(), None => local_title(text, pictures) }
     updates.session_info(title, stamp(Clock.time()))
-}
-
-pub fn info_text(text: str, pictures: bool) -> String
-    needs Alloc, Clock
-{
-    updates.session_info(local_title(text, pictures), stamp(Clock.time()))
 }
 
 fn tell(session: str, tone: str, text: str)
@@ -421,10 +451,10 @@ fn prepare_bare(seat: Seat, job: Job)
 }
 
 fn prepare(seat: Seat, common: Common, job: Job, text: str)
-    needs Alloc, Io, Fs, Env, Clock, Client, Team
+    needs Alloc, Io, Fs, Env, Clock, Rand, Client, Team
     fails Cancelled
 {
-    let known = catalog.load(job.workspace, job.home, "{job.root}/skills")
+    let known = catalog.load(job.workspace, job.home, "{job.root}/skills", job.skills.links)
     var servers: Vec<String> = []
     let shelf = Shelf { hub: common.hub, session: job.served_by(), with_profile: job.profile, policy: seat.policy.look(|p| p.clone()) }
     for server in shelf.known()?.servers { servers.push(server.name.clone()) }
@@ -435,53 +465,82 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
     let fresh = !seat.frame.look(|f| f.ready)
     var notes: Vec<String> = []
     if fresh {
-        let menu = menu_message(known, servers, behind, job.route.window).menu.clone()
+        let kept = seat.talk.look(|t| t.menu.clone())
+        let menu: String = if kept is Some((text, _)) { text.clone() } else {
+            let made = menu_message(known, servers, behind, job.route.window, job.skills)
+            for notice in made.notices { tell(job.session, "info", notice) }
+            made.menu.clone()
+        }
+        let menu_hash = if kept is Some((_, own)) { own } else { hash }
+        let told = if kept is Some(_) { seat.talk.look(|t| t.menu_noted) } else { hash }
+        if kept is None { seat.talk.with(|mut t| {
+            t.menu = Some((menu.clone(), hash))
+            talk.keep_menu(mut t, menu, hash)
+        }) }
+        let (frozen, known_update) = seat.talk.look(|t| (t.runtime.clone(), t.runtime_update.clone()))
         provide RuleGate = WorkspaceOnly {}
         let rules = gather_rules(RuleQuery { workspace: job.workspace.clone(), home: Some(job.home.clone()), vouy_home: Some(job.root.clone()) })
         for notice in rules.notices { tell(job.session, "warning", notice) }
         seat.frame.with(|mut f| {
             f.ready = true
             f.menu = menu.clone()
-            f.hash = hash
+            f.skills = Some(known.skills.iter().map(|skill| skill.path.clone()).collect())
+            f.hash = told
+            f.menu_hash = menu_hash
+            if !frozen.is_empty() { f.runtime = RuntimeState { frozen: Some(frozen.clone()), known_update: known_update.clone() } }
             f.project = rules.content.clone()
             f.delivered = rules.delivered.clone()
             f.evaluated = rules.evaluated.clone()
         })
-    } else if seat.frame.look(|f| f.hash != hash) {
+    }
+    let compactions = seat.talk.look(|t| t.compactions)
+    if !fresh { seat.frame.with(|mut f| if f.compactions != compactions { f.hash = f.menu_hash }) }
+    if seat.frame.look(|f| f.hash != hash) {
         notes.push(change_note(entries))
         seat.frame.with(|mut f| f.hash = hash)
+        seat.talk.with(|mut t| talk.keep_noted(mut t, hash))
     }
     let runtime = context.runtime_messages(context.TurnFacts { workspace: job.workspace.clone(), model: job.model.clone(), permission: shown_mode(job.mode), interactive: job.child is None, subagents: if job.child is None { Team.note(job.session) } else { None } })
     if seat.frame.with(|mut f| f.runtime.refresh(runtime)) is Some(note) { notes.push(note.clone()) }
-    let compactions = seat.talk.look(|t| t.compactions)
+    if seat.talk.look(|t| t.runtime.is_empty()) {
+        let first: Vec<String> = seat.frame.look(|f| if f.runtime.frozen is Some(list) { list.clone() } else { [] })
+        seat.talk.with(|mut t| {
+            t.runtime = first.clone()
+            t.calls.runtime_context = first.clone()
+        })
+    }
+    let (standing, replaced) = seat.talk.look(|t| talk.standing_rules(t))
     seat.frame.with(|mut f| {
         f.facts = Some(Facts { workspace: job.workspace.clone(), model: job.model.clone(), mode: job.mode, home: job.home.clone(), root: job.root.clone() })
-        if f.compactions != compactions {
-            f.compactions = compactions
-            f.late.clear()
-        }
+        f.compactions = compactions
+        f.late = standing.clone()
+        f.replaced = replaced.clone()
         f.remind = f.late.clone()
         f.passed = f.evaluated.clone()
     })
-    if explicit_section(known, text) is Some(section) {
+    if explicit_section(known, text, job.skills.loads) is Some(section) {
         notes.push(section.text.clone())
         tell(job.session, "info", section.summary)
         tell(job.session, "warning", section.diagnostic)
         tell(job.session, "info", section.notice)
     }
-    if !notes.is_empty() { seat.talk.with(|mut t| talk.add_to_prompt(mut t, notes.join("\n\n"))) }
+    if !notes.is_empty() { seat.talk.with(|mut t| {
+        talk.add_to_prompt(mut t, notes.join("\n\n"))
+        for note in notes { talk.save_context_note(mut t, note) }
+    }) }
 }
 
-pub fn prompt_task(hall: Hall, number: usize, job: Job)
+pub fn prompt_task(hall: Hall, number: usize, mut job: Job)
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Pool, Team
     fails Cancelled
 {
     defer hall.events.send(TurnOver(number)) else {}
+    if job.route.built is Some(_) && !(job.work is Slash { .. }) { settle_job(mut job)? }
     match job.work {
         Slash { name, rest, options } => {
             provide Post = ToWire { wire: hall.wire }
             provide Client = ToApp { wire: hall.wire }
-            let known = catalog.load(job.workspace, job.home, "{job.root}/skills")
+            let known = catalog.load(job.workspace, job.home, "{job.root}/skills", job.skills.links)
             provide CommandHost = SlashHost { workspace: job.workspace, options }
             let text = commands.answer(name, rest, known.skills)
             Client.update(job.session, updates.agent_text("slash-{number}", text))
@@ -659,7 +718,32 @@ pub fn chat_hooks(seat: Seat, facts: ChatFacts) -> HookTurn
     }
 }
 
-pub fn drive(seat: Seat, common: Common, job: Job, turn: TurnJob) -> TurnEnd
+fn may_search(seat: Seat, job: Job) -> bool
+    needs Alloc, Io
+{
+    if job.route.built != Some(BuiltIn.Gateway) || job.bare { return false }
+    if job.child is Some(own) && !allows_tool(own.profile, "web_search", []) { return false }
+    !seat.policy.look(|p| hidden("web_search", None, p))
+}
+
+pub fn settle_job(mut job: Job)
+    needs Alloc, Keys, Env, Fs, Net
+    fails Cancelled
+{
+    settle(mut job.route, job.model)?
+    let window = job.route.window
+    if job.work is Turn(mut turn) { turn.window = window }
+}
+
+fn opening_skills(seat: Seat, job: Job) -> SkillRules
+    needs Alloc, Io
+{
+    var rules = job.skills.clone()
+    rules.known = seat.frame.look(|f| f.skills.clone())
+    rules
+}
+
+pub fn drive(seat: Seat, common: Common, job: Job, asked: TurnJob) -> TurnEnd
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
     fails Cancelled
 {
@@ -667,7 +751,9 @@ pub fn drive(seat: Seat, common: Common, job: Job, turn: TurnJob) -> TurnEnd
     let told = start_prompt(hooks, job.session, seat.chat, job.text, job.child is None, job.resumed)?
     if told.blocked is Some(_) { return Stopped { stop: Refusal, usage: TokenUsage {}, dropped: true } }
     if told.prompt is Some(text) { seat.talk.with(|mut t| talk.change_prompt(mut t, text)) }
-    if job.bare { prepare_bare(seat, job) } else if !turn.greeting { prepare(seat, common, job, job.text)? }
+    if job.bare { prepare_bare(seat, job) } else if !asked.greeting { prepare(seat, common, job, job.text)? }
+    var turn = TurnJob { session: asked.session.clone(), greeting: asked.greeting, most_steps: asked.most_steps, asks_served: asked.asks_served, window: asked.window, context: asked.context.clone() }
+    turn.context.skills = opening_skills(seat, job)
     provide Book = InTalk { talk: seat.talk, child: job.child is Some(_) }
     if told.context is Some(text) { Book.remark(text) }
     provide Records = SearchedRecords { talk: seat.talk }
@@ -676,9 +762,10 @@ pub fn drive(seat: Seat, common: Common, job: Job, turn: TurnJob) -> TurnEnd
     provide Hooks = TurnHooks { turn: move hooks, session: job.session }
     provide Grants = doorman_memory(seat.policy)
     let panel: Cell<ReviewBench> = Cell.of(ReviewBench {})
-    provide Reviews = review_panel(panel, job.route, job.model)
-    provide Gate = Doorman { session: job.session, workspace: job.workspace, home: job.home, guarded: job.guarded, host: job.host, agent: if job.child is Some(own) { own.agent.as_str() } else { "" } }
-    provide Outline = Plain { model: job.model, effort: job.effort, most: job.route.max_output, terminal: job.terminal, instructions: job.instructions, client: job.client, frame: seat.frame, system: job.system.clone(), bare: job.bare, start_context: seat.chat.look(|c| c.context.clone()), pictures: job.route.pictures, folder: turn.context.session_folder.clone(), child: job.child }
+    let judge = if job.route.connection.reviewer_model is Some(own) { own.as_str() } else { job.model.as_str() }
+    provide Reviews = review_panel(panel, job.route, judge, job.child)
+    provide Gate = Doorman { session: job.session, workspace: job.workspace, home: job.home, guarded: job.guarded, host: job.host, agent: if job.child is Some(own) { own.agent.as_str() } else { "" }, folders: job.folders, context: turn.context, has_person: job.surface != Surface.Ask }
+    provide Outline = Plain { model: job.model, effort: job.effort, most: job.route.max_output, terminal: job.terminal, instructions: job.instructions, client: job.client, frame: seat.frame, system: job.system.clone(), bare: job.bare, start_context: seat.chat.look(|c| c.context.clone()), pictures: job.route.pictures, folder: turn.context.session_folder.clone(), child: job.child, search: may_search(seat, job) }
     provide Runtime = Measured {}
     provide News = Newsman { frame: seat.frame, talk: seat.talk }
     provide Model = OnRoute { route: job.route, session: job.session }

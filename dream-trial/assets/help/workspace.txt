@@ -1,0 +1,17 @@
+vouy workspace
+
+Manage additional workspace directories
+
+Usage:
+  vouy workspace [list|add PATH|remove PATH|clear] [--json]
+
+Commands:
+  list         List the primary and additional directories (default)
+  add PATH     Persist an existing additional directory
+  remove PATH  Remove an additional directory
+  clear        Remove all additional directories
+
+Options:
+  --json  Emit machine-readable JSON instead of text
+
+Additional directories are stored for the current primary workspace.

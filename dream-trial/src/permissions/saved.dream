@@ -1,0 +1,276 @@
+use json.tree.Tree
+use core.digest.sha256
+use std.checksum.{from_base64, to_base64}
+use permissions.strict.strict_tree
+
+const OLD_MARK: str = "vouy-permission-state-v1"
+const COMMAND_MARK: str = "vouy-permission-state-v2"
+const FILE_MARK: str = "vouy-permission-state-file-v1"
+const MOST_RULES: usize = 1024
+const MOST_BYTES: usize = 4096
+pub const EMPTY_RULES: str = "\{\"schema_version\":2,\"next_generation\":1,\"rules\":[]\}"
+
+@derive(Clone, Debug, Eq)
+pub enum RuleKind {
+    Command
+    FileMutation
+    StructuredTool
+}
+
+@derive(Clone, Debug)
+pub struct SavedRule {
+    pub kind: RuleKind
+    pub key: Vec<u8>
+    pub allows: bool
+    id: u64 = 1
+    generation: u64 = 1
+}
+
+pub struct Damaged {}
+
+@derive(Clone, Debug, Eq)
+pub struct FileStamp {
+    pub path: String
+    pub kind: str
+    pub disposition: str
+    pub identity: Option<(u64, u64, str)>
+}
+
+fn add_field(mut key: Vec<u8>, value: [u8])
+    needs Alloc
+{
+    let size = value.len as u64
+    for i in 0..8 { key.push((size >> ((7 - i) * 8) as u32 & 255) as u8) }
+    key.extend(value)
+}
+
+fn add_number(mut key: Vec<u8>, value: u64)
+    needs Alloc
+{
+    var bytes: Vec<u8> = []
+    for i in 0..8 { bytes.push((value >> ((7 - i) * 8) as u32 & 255) as u8) }
+    add_field(mut key, bytes)
+}
+
+pub fn command_key(command: str, folder: str, mode: str, system: str = "linux") -> Vec<u8>
+    needs Alloc
+{
+    var key: Vec<u8> = []
+    for part in [COMMAND_MARK, command, folder, mode, system] { add_field(mut key, part.bytes()) }
+    key
+}
+
+pub fn tool_key(tool: str, arguments: str, targets: [(String, String)]) -> Vec<u8>
+    needs Alloc
+{
+    var key: Vec<u8> = []
+    for part in [OLD_MARK, tool, arguments] { add_field(mut key, part.bytes()) }
+    for (role, path) in targets {
+        add_field(mut key, role.bytes())
+        add_field(mut key, path.bytes())
+    }
+    key
+}
+
+pub fn file_key(tool: str, arguments: str, path: str, kind: str, before: Option<Vec<u8>>, after: [u8], targets: [FileStamp]) -> Vec<u8>
+    needs Alloc
+{
+    var key: Vec<u8> = []
+    add_field(mut key, FILE_MARK.bytes())
+    add_field(mut key, tool.bytes())
+    add_field(mut key, sha256(arguments.bytes()))
+    add_field(mut key, path.bytes())
+    add_field(mut key, kind.bytes())
+    if before is Some(old) {
+        add_field(mut key, "preimage-present".bytes())
+        add_field(mut key, sha256(old))
+    } else { add_field(mut key, "preimage-absent".bytes()) }
+    add_field(mut key, sha256(after))
+    for target in targets {
+        add_field(mut key, target.path.bytes())
+        add_field(mut key, target.kind.bytes())
+        add_field(mut key, target.disposition.bytes())
+        if target.identity is Some((device, inode, name)) {
+            add_number(mut key, device)
+            add_number(mut key, inode)
+            add_field(mut key, name.bytes())
+        } else { add_field(mut key, "identity-absent".bytes()) }
+    }
+    key
+}
+
+pub fn saved_answer(rules: [SavedRule], kind: RuleKind, key: [u8]) -> Option<bool> {
+    for rule in rules { if rule.kind == kind && rule.key == key { return Some(rule.allows) } }
+    None
+}
+
+fn has_only(tree: Tree, names: [str]) -> bool {
+    if !tree.is_object() || tree.members().len != names.len { return false }
+    for name in names { if tree.get(name) is None { return false } }
+    true
+}
+
+fn count_of(tree: Tree, name: str) -> u64
+    fails Damaged
+{
+    if tree.get(name) is Some(Number(text)) && text.to_u64() is Some(value) { return value }
+    fail Damaged {}
+}
+
+fn bytes_of(tree: Tree, name: str) -> Vec<u8>
+    needs Alloc
+    fails Damaged
+{
+    let value = tree.get(name) else { fail Damaged {} }
+    var bytes: Vec<u8> = []
+    if value.text() is Some(text) { bytes.extend(text.bytes()) } else {
+        if !has_only(value, ["encoding", "data"]) || value.text_at("encoding") != Some("base64") { fail Damaged {} }
+        let data = value.text_at("data") else { fail Damaged {} }
+        bytes = from_base64(data) else { fail Damaged {} }
+    }
+    if bytes.is_empty() || bytes.len > MOST_BYTES { fail Damaged {} }
+    bytes
+}
+
+fn next_field(key: [u8], at: usize) -> Option<(usize, usize)> {
+    if at > key.len || key.len - at < 8 { return None }
+    var size = 0u64
+    for b in key[at..at + 8] {
+        if size > 65535 { return None }
+        size = size << 8 | b as u64
+    }
+    let from = at + 8
+    if size > (key.len - from) as u64 { return None }
+    Some((from, from + size as usize))
+}
+
+fn renewed(rule: SavedRule) -> Option<SavedRule>
+    needs Alloc
+    fails Damaged
+{
+    var parts: Vec<(usize, usize)> = []
+    var at = 0usize
+    for _ in 0..7 {
+        let (from, end) = next_field(rule.key, at) else { fail Damaged {} }
+        parts.push((from, end))
+        at = end
+    }
+    if at != rule.key.len { fail Damaged {} }
+    var texts: Vec<str> = []
+    for (from, end) in parts { texts.push(str.from_utf8(rule.key[from..end]) else { fail Damaged {} }) }
+    if texts[0] != OLD_MARK || texts[1] == "" || texts[2] == "" || texts[5] == "" { fail Damaged {} }
+    if texts[3] != "foreground" && texts[3] != "background" { fail Damaged {} }
+    if rule.allows && texts[4] != "none" { return None }
+    Some(SavedRule { kind: Command, key: command_key(texts[1], texts[2], texts[3], texts[5]), allows: rule.allows, id: rule.id, generation: rule.generation })
+}
+
+pub fn read_saved(text: str) -> Vec<SavedRule>
+    needs Alloc
+    fails Damaged
+{
+    let tree = strict_tree(text) else { fail Damaged {} }
+    if !has_only(tree, ["schema_version", "next_generation", "rules"]) { fail Damaged {} }
+    let version = count_of(tree, "schema_version")?
+    let next = count_of(tree, "next_generation")?
+    if version != 1 && version != 2 || next == 0 { fail Damaged {} }
+    let list = tree.get("rules") else { fail Damaged {} }
+    if !list.is_list() || list.items().len > MOST_RULES { fail Damaged {} }
+    var all: Vec<SavedRule> = []
+    for item in list.items() {
+        if !has_only(item, ["id", "kind", "canonical", "display_identity", "decision", "generation"]) { fail Damaged {} }
+        let kind = match item.text_at("kind").or("") {
+            "command" => RuleKind.Command
+            "file_mutation" => RuleKind.FileMutation
+            "structured_tool" => RuleKind.StructuredTool
+            _ => fail Damaged {}
+        }
+        let allows = match item.text_at("decision").or("") {
+            "allow" => true
+            "deny" => false
+            _ => fail Damaged {}
+        }
+        let key = bytes_of(item, "canonical")?
+        let _ = bytes_of(item, "display_identity")?
+        let rule = SavedRule { move kind, move key, allows, id: count_of(item, "id")?, generation: count_of(item, "generation")? }
+        if rule.id == 0 || rule.generation == 0 || rule.id > rule.generation || rule.generation >= next { fail Damaged {} }
+        for old in all { if old.id == rule.id || old.kind == rule.kind && old.key == rule.key { fail Damaged {} } }
+        all.push(move rule)
+    }
+    if version == 2 { return all }
+    var fresh: Vec<SavedRule> = []
+    for rule in all {
+        let one = if rule.kind == RuleKind.Command { renewed(rule)? } else { Some(rule.clone()) }
+        let found = one else { continue }
+        if fresh.iter().position(|r| r.kind == found.kind && r.key == found.key) is Some(at) {
+            if !found.allows { fresh[at].allows = false }
+            continue
+        }
+        fresh.push(found.clone())
+    }
+    fresh
+}
+
+pub fn for_child(rules: [SavedRule]) -> Vec<SavedRule>
+    needs Alloc
+{
+    var all: Vec<SavedRule> = []
+    for rule in rules { if !rule.allows { all.push(rule.clone()) } }
+    all
+}
+
+fn row(id: u64, kind: str, key: [u8], decision: str, generation: u64) -> String
+    needs Alloc
+{
+    "\{\"id\":{id},\"kind\":\"{kind}\",\"canonical\":\{\"encoding\":\"base64\",\"data\":\"{to_base64(key)}\"\},\"display_identity\":\"x\",\"decision\":\"{decision}\",\"generation\":{generation}\}"
+}
+
+fn state(version: u64, next: u64, rows: [String]) -> String
+    needs Alloc
+{
+    "\{\"schema_version\":{version},\"next_generation\":{next},\"rules\":[{rows.join(",")}]\}"
+}
+
+test "saved rules are found by their exact key" {
+    let one = command_key("touch a", "/w", "foreground")
+    let two = tool_key("job", "\{\}", [("target".to_string(), "job".to_string())])
+    let rules = read_saved(state(2, 9, [row(1, "command", one, "allow", 1), row(2, "structured_tool", two, "deny", 8)]))?
+    expect saved_answer(rules, Command, one) == Some(true)
+    expect saved_answer(rules, StructuredTool, two) == Some(false)
+    expect saved_answer(rules, StructuredTool, one) is None
+    expect saved_answer(rules, Command, command_key("touch a", "/w", "tty")) is None
+    let handed = for_child(rules)
+    expect handed.len == 1 && !handed[0].allows
+    expect one[..9] == [0u8, 0, 0, 0, 0, 0, 0, 24, 118]
+}
+
+test "damaged saved rules are refused" {
+    let key = command_key("a", "/w", "foreground")
+    expect read_saved(EMPTY_RULES)?.is_empty()
+    for text in [
+        "", "[]", "\{\}", state(3, 1, []), state(2, 0, []), state(2, 9, [row(0, "command", key, "allow", 1)]), state(2, 9, [row(3, "command", key, "allow", 2)]),
+        state(2, 9, [row(1, "command", key, "allow", 9)]), state(2, 9, [row(1, "command", key, "maybe", 1)]), state(2, 9, [row(1, "other", key, "allow", 1)]),
+        state(2, 9, [row(1, "command", key, "allow", 1), row(2, "command", key, "deny", 2)]), state(2, 9, [row(1, "command", [], "allow", 1)]),
+        state(1, 9, [row(1, "command", key, "allow", 1)]), "\{\"schema_version\":2,\"next_generation\":1,\"rules\":[],\"more\":1\}"
+    ] { if try read_saved(text) is Ok(_) { expect text == "refused" } }
+}
+
+test "old command rules move to the new key and a deny wins" {
+    fn aged(backend: str) -> Vec<u8>
+        needs Alloc
+    {
+        var key: Vec<u8> = []
+        for part in [OLD_MARK, "touch a", "/w", "foreground", backend, "linux", "x"] { add_field(mut key, part.bytes()) }
+        key
+    }
+    let new = command_key("touch a", "/w", "foreground")
+    expect saved_answer(read_saved(state(1, 9, [row(1, "command", aged("none"), "allow", 1)]))?, Command, new) == Some(true)
+    expect read_saved(state(1, 9, [row(1, "command", aged("box"), "allow", 1)]))?.is_empty()
+    expect saved_answer(read_saved(state(1, 9, [row(1, "command", aged("none"), "allow", 1), row(2, "command", aged("box"), "deny", 2)]))?, Command, new) == Some(false)
+}
+
+test "a file rule holds the file, both texts and each folder" {
+    let stamp = FileStamp { path: "/w/a", kind: "target", disposition: "existing", identity: Some((1, 2, "file")) }
+    let key = file_key("write_file", "\{\}", "/w/a", "write", None, "x".bytes(), [stamp.clone()])
+    expect key != file_key("write_file", "\{\}", "/w/a", "write", None, "y".bytes(), [stamp.clone()])
+    expect key != file_key("write_file", "\{\}", "/w/a", "write", Some([]), "x".bytes(), [stamp.clone()])
+}

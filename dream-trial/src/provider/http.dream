@@ -45,6 +45,7 @@ pub struct Endpoint {
     pub connect_ms: i64 = 30000
     pub first_response_ms: i64 = 120000
     pub stall_ms: i64 = 600000
+    pub whole_ms: Option<i64> = None
     pub trust_problem: Option<String> = None
 }
 

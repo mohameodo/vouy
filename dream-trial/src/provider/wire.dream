@@ -4,6 +4,7 @@ use provider.chat
 use provider.chat.ChatCodec
 use provider.codec_parts.CodecOptions
 use provider.failure.{Codec, CodecTrouble, trouble, trouble_of}
+use provider.gateway
 use provider.gemini
 use provider.responses
 
@@ -13,6 +14,7 @@ pub enum WireFormat {
     Responses
     Messages
     Interactions
+    Gateway
 }
 
 pub fn request_path(format: WireFormat) -> str {
@@ -21,6 +23,7 @@ pub fn request_path(format: WireFormat) -> str {
         Responses => responses.PATH
         Messages => anthropic.PATH
         Interactions => gemini.PATH
+        Gateway => "/language-model"
     }
 }
 
@@ -37,6 +40,7 @@ enum Reading {
     ByResponses(responses.Reducer)
     ByMessages(anthropic.Reducer)
     ByInteractions(gemini.Reducer)
+    ByGateway(gateway.Reducer)
 }
 
 pub struct AnyCodec {
@@ -112,6 +116,11 @@ impl Codec for AnyCodec {
                 self.reading = ByInteractions(gemini.Reducer.start(self.request, self.options) catch { e => fail trouble_of(e) })
                 body
             }
+            Gateway => {
+                let body = gateway.request_body(self.request, self.options) catch { e => fail trouble_of(e) }
+                self.reading = ByGateway(gateway.Reducer.start(self.request, self.options) catch { e => fail trouble_of(e) })
+                body
+            }
         }
     }
 
@@ -131,6 +140,7 @@ impl Codec for AnyCodec {
                 events
             }
             ByInteractions(reducer) => reducer.accept(data) catch { e => fail trouble_of(e) }
+            ByGateway(reducer) => reducer.accept(data) catch { e => fail trouble_of(e) }
         }
     }
 
@@ -140,6 +150,7 @@ impl Codec for AnyCodec {
             ByResponses(reducer) => reducer.done()
             ByMessages(reducer) => reducer.done()
             ByInteractions(reducer) => reducer.done()
+            ByGateway(reducer) => reducer.done()
         }
     }
 
@@ -156,6 +167,7 @@ impl Codec for AnyCodec {
                 events
             }
             ByInteractions(reducer) => reducer.finish() catch { e => fail trouble_of(e) }
+            ByGateway(reducer) => reducer.finish() catch { e => fail trouble_of(e) }
         }
     }
 }

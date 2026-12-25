@@ -1,3 +1,5 @@
+use core.digest.Sha256
+use std.checksum.to_hex
 use std.json.Json
 
 fn span_tokens(bytes: u64) -> u64 { bytes / 4 + (if bytes % 4 == 0 { 0 } else { 1 }) }
@@ -68,6 +70,45 @@ pub fn measure_with_pictures(body: str, payloads: [str], identity: str) -> Reque
     estimator.consume(rest)
     let tokens = estimator.total()
     RequestCost { bytes: body.len as u64, text_tokens: tokens, tokens, pictures: identity.to_string() }
+}
+
+const PICTURE_PARTS: [(str, str, str); 3] = [
+    ("\{\"type\":\"image_url\",\"image_url\":\{\"url\":\"", "image_url", ""),
+    ("\{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"", "input_image", "auto"),
+    ("\{\"type\":\"input_image\",\"image_url\":\"", "input_image", ""),
+]
+
+fn put_sized(mut hash: Sha256, text: str) {
+    var size = [0u8; 8]
+    for i in 0..8usize { size[i] = ((text.len as u64 >> (8 * i as u32)) & 255) as u8 }
+    hash.add(size)
+    hash.add(text.bytes())
+}
+
+pub fn measure_body(body: str) -> RequestCost
+    needs Alloc
+{
+    var payloads: Vec<str> = []
+    var hash = Sha256.new()
+    for (opening, kind, detail) in PICTURE_PARTS {
+        var rest = body
+        while rest.split_once(opening) is Some((_, after)) {
+            let Some((payload, tail)) = after.split_once("\"") else { break }
+            for text in [kind, "", detail, payload] { put_sized(mut hash, text) }
+            payloads.push(payload)
+            rest = tail
+        }
+        if !payloads.is_empty() { break }
+    }
+    if payloads.is_empty() { return measure(body) }
+    measure_with_pictures(body, payloads, to_hex(hash.finish()))
+}
+
+test "the bytes of a picture do not count as text" {
+    let body = "\{\"messages\":[\{\"role\":\"user\",\"content\":[\{\"type\":\"image_url\",\"image_url\":\{\"url\":\"data:image/png;base64,{"A".repeat(4000)}\"\}\}]\}]\}"
+    let cost = measure_body(body)
+    expect cost.bytes == body.len as u64 && cost.text_tokens < 40 && cost.pictures.len == 64
+    expect measure_body("\{\"a\":\"\{\\\"type\\\"\"\}").pictures == ""
 }
 
 fn scaled(value: u64, times: u64, by: u64) -> u64 {

@@ -1,7 +1,7 @@
 use std.os.File
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use std.os.{FileKind, IoError}
-use tools.search.arguments.{Arguments, BadArguments, open_arguments}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
 use tools.search.disk.{Refusal, joined, read_regular}
 use tools.search.glob.{Glob, MOST_GLOB_BYTES, glob_of}
 use tools.search.glob_files.{MOST_ENTRIES, put, read_need, test_context}
@@ -38,6 +38,15 @@ pub fn need(context: ToolContext, arguments: str) -> Need
 {
     let call = decode(arguments) catch { _ => return Need.Nothing }
     read_need(context, call.path)
+}
+
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try decode(arguments) {
+        Ok(_) => None
+        Err(e) => Some(e.text.clone())
+    }
 }
 
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
@@ -222,7 +231,7 @@ fn decode(text: str) -> Call
     needs Alloc
     fails BadArguments
 {
-    call_of(open_arguments(NAME, SCHEMA, text, |a| try call_of(a) is Ok(_))?)?
+    call_of(read_arguments(NAME, text)?)?
 }
 
 fn search(context: ToolContext, text: str) -> ToolOutput

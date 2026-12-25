@@ -1,0 +1,65 @@
+use core.conversation.ToolCall
+use core.toolkit.ToolOutput
+use json.tree.read_tree
+use session.journal.SavedFile
+
+fn action_of(tool: str) -> str {
+    match tool {
+        "read_file" => "read"
+        "write_file" => "write"
+        "edit_file" => "edit"
+        "grep_files" | "glob_files" => "search"
+        _ => ""
+    }
+}
+
+fn shows_whole_file(text: str) -> bool {
+    let Some((_, content)) = text.split_once("\n<content>\n") else { return false }
+    let Some(lines) = content.strip_suffix("</content>") else { return false }
+    let last = lines.trim_end().lines().last().or("")
+    text.starts_with("<path>") && !last.starts_with("... [")
+}
+
+pub fn note_file(mut files: Vec<SavedFile>, call: ToolCall, output: ToolOutput)
+    needs Alloc
+{
+    let action = action_of(call.name)
+    if action.is_empty() { return }
+    let tree = read_tree(call.arguments) else { return }
+    if !tree.is_object() { return }
+    var path: String = ""
+    for name in ["path", "directory", "query"] {
+        if name != "path" && action != "search" { break }
+        if tree.text_at(name) is Some(given) && !given.is_empty() {
+            path = given.to_string()
+            break
+        }
+    }
+    if path.is_empty() {
+        if action != "search" { return }
+        path = "."
+    }
+    if !output.failed && (action == "write" || action == "edit") {
+        for mut file in mut files { if file.action == "read" && file.path == path { file.stale = true } }
+    }
+    files.push(SavedFile { move path, call_id: call.id.clone(), tool: call.name.clone(), action: action.to_string(), failed: output.failed, whole: action == "read" && !output.failed && shows_whole_file(output.text) })
+}
+
+fn use_of(name: str, arguments: str) -> ToolCall
+    needs Alloc
+{
+    ToolCall { id: "c", name: name.to_string(), arguments: arguments.to_string() }
+}
+
+test "files are noted with what was done to them" {
+    var files: Vec<SavedFile> = []
+    note_file(mut files, use_of("read_file", r#"{"path":"a"}"#), ToolOutput { text: "<path>a</path>\n<content>\n1\tx\n</content>" })
+    note_file(mut files, use_of("read_file", r#"{"path":"b"}"#), ToolOutput { text: "<path>b</path>\n<content>\n1\tx\n... [showing 1 of 2 lines; use start_line/line_count to read more.]\n</content>" })
+    note_file(mut files, use_of("grep_files", r#"{"pattern":"a"}"#), ToolOutput { text: "none" })
+    note_file(mut files, use_of("shell", r#"{"command":"a"}"#), ToolOutput { text: "none" })
+    expect files.len == 3 && files[0].whole && !files[1].whole && files[2].path == "."
+    note_file(mut files, use_of("edit_file", r#"{"path":"a"}"#), ToolOutput { text: "no", failed: true })
+    expect !files[0].stale
+    note_file(mut files, use_of("write_file", r#"{"path":"a"}"#), ToolOutput { text: "ok" })
+    expect files[0].stale && !files[1].stale && files[4].action == "write"
+}

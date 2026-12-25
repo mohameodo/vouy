@@ -1,0 +1,211 @@
+use agent.estimate.{RequestCost, calibrate, text_tokens}
+use agent.model.{CallNote, Retry}
+use core.conversation.TokenUsage
+use json.tree.read_tree
+use provider.retry.seed_at
+use session.files.StoreTrouble
+use session.journal
+use session.journal.{CallEnd, ModelCallRecord, RequestEstimate, Trial, TurnTimes}
+use session.recovery.RecoveryMark
+use session.store.Session
+
+@derive(Clone, Debug)
+pub struct Measure {
+    pub cost: RequestCost
+    pub input: u64
+    pub place: String = ""
+}
+
+@derive(Clone, Debug)
+pub struct CallLog {
+    pub mark: RecoveryMark = RecoveryMark {}
+    pub is_open: bool = false
+    pub is_ahead: bool = false
+    pub began_ms: u64 = 0
+    pub cost: Option<RequestCost> = None
+    pub measured: Option<Measure> = None
+    pub resent: Option<(u64, String)> = None
+    pub recovered: Option<Trial> = None
+    pub runtime_context: Vec<String> = []
+    pub own_input: u64 = 0
+    pub has_words: bool = false
+    pub output: u64 = 0
+    pub output_exact: bool = true
+    pub thinking_ms: u64 = 0
+}
+
+@derive(Clone, Debug)
+pub struct CallPlace {
+    pub provider: String
+    pub model: String
+    pub steps: u64
+    pub steered: u64
+    pub compactions: u64
+}
+
+pub fn now_ms() -> u64
+    needs Clock
+{
+    let now = Clock.time()
+    max(0, now.seconds * 1000 + (now.nanos / 1000000) as i64) as u64
+}
+
+fn reached_model(note: CallNote) -> bool {
+    if note.outcome == "cancelled" { return false }
+    if note.failure is Some(name) { !["ReadFailed", "ConnectionRefused", "Timeout", "StreamStalled"].contains(name.as_str()) } else { true }
+}
+
+impl CallLog {
+    pub fn begin_turn(mut self, text: str)
+        needs Alloc
+    {
+        self.mark = RecoveryMark {}
+        self.is_open = false
+        self.is_ahead = false
+        self.cost = None
+        self.resent = None
+        self.recovered = None
+        self.own_input = text_tokens(text)
+        self.has_words = !text.is_empty()
+        self.output = 0
+        self.output_exact = true
+        self.thinking_ms = 0
+    }
+    pub fn plan_next(mut self) -> String
+        needs Alloc, Clock
+    {
+        self.mark = RecoveryMark { seed: seed_at(now_ms() as i64) }
+        self.is_ahead = true
+        self.mark.encoded()
+    }
+    pub fn sending(mut self, mut session: Session, cost: RequestCost, seed: u32, place: str) -> u32
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        self.cost = Some(if self.measured is Some(before) && before.place == place { calibrate(cost, before.cost, before.input) } else { cost.clone() })
+        self.began_ms = now_ms()
+        self.resent = None
+        self.recovered = None
+        self.is_open = true
+        if self.is_ahead {
+            self.is_ahead = false
+            return self.mark.seed
+        }
+        self.mark = RecoveryMark { seed }
+        journal.note_sending(mut session, self.mark.encoded())?
+        seed
+    }
+    pub fn retry(mut self, mut session: Session, retry: Retry)
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        self.mark.step = retry.step
+        self.mark.offline_step = retry.offline_step
+        self.mark.elapsed_ms = now_ms() -| self.began_ms
+        match retry.trial.state.as_str() {
+            "waiting" => {
+                self.mark.failed(retry.trial.cause)
+                journal.note_waiting(mut session, self.mark.encoded(), retry.trial)?
+            }
+            "retrying" => {
+                self.mark.waiting = false
+                self.mark.attempt = retry.trial.attempt
+                self.resent = Some((retry.trial.attempt, retry.shown.clone()))
+                journal.note_resending(mut session, self.mark.encoded(), retry.trial, retry.shown)?
+            }
+            "recovered" => self.recovered = Some(retry.trial.clone())
+            _ => {}
+        }
+    }
+    fn estimate(self, compactions: u64) -> Option<RequestEstimate>
+        needs Alloc
+    {
+        let cost = self.cost.as_view()?
+        Some(RequestEstimate { bytes: cost.bytes, text_tokens: cost.text_tokens, tokens: cost.tokens, picture_hash: cost.pictures.clone(), compactions })
+    }
+    pub fn ended(mut self, mut session: Option<Session>, note: CallNote, place: CallPlace)
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        let answered = note.outcome == "completed"
+        self.thinking_ms += max(0, note.thinking_ms) as u64
+        if note.usage.output is Some(count) { self.output +|= count } else {
+            self.output +|= note.lost_tokens
+            self.output_exact = false
+        }
+        let tried = if answered && self.mark.attempt > 1 { Some(self.mark.attempt) } else { None }
+        let (resent_as_try, resent_cause) = match self.resent {
+            Some((number, cause)) => (Some(number), Some(cause.clone()))
+            None => (None, None)
+        }
+        let call = ModelCallRecord {
+            at_ms: max(0, note.started_ms) as u64,
+            elapsed_ms: max(0, note.elapsed_ms) as u64,
+            outcome: Some(note.outcome.clone()),
+            provider: place.provider.clone(),
+            model: place.model.clone(),
+            served_model: note.served_model.clone(),
+            generation: note.generation.clone(),
+            finish: note.finish.clone(),
+            failure: note.failure.clone(),
+            retry_after_s: note.retry_after_s,
+            recovered_on_try: tried,
+            move resent_as_try,
+            move resent_cause,
+            showed_text: note.shown,
+            input_tokens: note.usage.input,
+            output_tokens: note.usage.output,
+            after_steps: place.steps,
+            after_steering: place.steered,
+            estimate: if reached_model(note) { self.estimate(place.compactions) } else { None }
+        }
+        if answered && note.usage.input is Some(input) && input > 0 && self.cost is Some(cost) { self.measured = Some(Measure { cost: cost.clone(), input, place: "{place.provider}/{place.model}" }) }
+        self.resent = None
+        if answered { self.is_open = false }
+        let runtime = replace(mut self.runtime_context, [])
+        let recovered = replace(mut self.recovered, None)
+        if session is Some(mut log) {
+            journal.end_call(mut log, CallEnd { move call, usage: if answered { Some(note.usage.clone()) } else { None }, runtime_context: move runtime, answered, move recovered })?
+        }
+    }
+    pub fn times(self, began_ms: u64) -> TurnTimes
+        needs Clock
+    {
+        TurnTimes { started_ms: began_ms, ended_ms: now_ms(), thinking_ms: self.thinking_ms, input_tokens: self.own_input, output_tokens: self.output, input_exact: !self.has_words, output_exact: self.output_exact }
+    }
+}
+
+pub fn measure_in(log: str) -> Option<Measure>
+    needs Alloc
+{
+    var rest = log
+    while rest.rfind("\n") is Some(at) {
+        let line = rest[at + 1..]
+        rest = rest[..at]
+        if line.contains("\"kind\":\"compacted\"") { return None }
+        if !line.contains("\"type\":\"model_call\"") { continue }
+        let tree = read_tree(line) else { continue }
+        if tree.text_at("type") != Some("model_call") { continue }
+        let data = tree.get("data") else { continue }
+        if data.text_at("outcome") != Some("completed") || data.text_at("purpose") != Some("turn") { continue }
+        let finish = data.text_at("finish").or("")
+        if !["stop", "tool_calls", "other", "length"].contains(finish) { continue }
+        let input = data.whole_at("input_tokens") else { continue }
+        let saved = data.get("request_estimate")?
+        let bytes = saved.whole_at("serialized_bytes")?
+        let words = saved.whole_at("text_tokens")?
+        if input <= 0 || bytes < 0 || words < 0 { return None }
+        if saved.get("image_identity") is Some(hash) && !hash.is_nothing() { return None }
+        return Some(Measure { cost: RequestCost { bytes: bytes as u64, text_tokens: words as u64, tokens: words as u64 }, input: input as u64, place: "{data.text_at("provider").or("")}/{data.text_at("model").or("")}" })
+    }
+    None
+}
+
+test "the last answered request measures the next one" {
+    let call = r#"{"kind":"item","type":"model_call","data":{"outcome":"completed","purpose":"turn","finish":"stop","input_tokens":100,"request_estimate":{"serialized_bytes":2000,"text_tokens":500,"image_identity":null}}}"#
+    let bad = r#"{"kind":"item","type":"model_call","data":{"outcome":"failed","purpose":"turn"}}"#
+    let found = measure_in("first\n{call}\n{bad}\n")?
+    expect found.input == 100 && found.cost.bytes == 2000
+    expect calibrate(RequestCost { bytes: 4000, text_tokens: 900, tokens: 900 }, found.cost, found.input).tokens == 200
+    expect measure_in("first\n{call}\n\{\"kind\":\"compacted\"\}\n") is None
+}

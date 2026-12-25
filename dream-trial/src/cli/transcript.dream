@@ -1,0 +1,286 @@
+use agent.compaction.summary_text
+use cli.arguments.shown
+use json.tree.{Tree, quoted}
+use session.catalog.summary
+use session.files.StoreTrouble
+use session.files.corrupt
+use session.files.load_plain
+use session.log.load
+use session.replay.{SavedResult, Step, Steering, Turn, passage}
+use core.conversation.ToolCall
+use session.store.Store
+use std.path.join
+
+pub struct Transcript {
+    pub id: String
+    pub is_child: bool
+    pub workspace: String
+    pub created: u64
+    pub updated: u64
+    pub language: String
+    pub entries: Vec<Entry>
+}
+
+pub enum Entry {
+    Summary { text: String, removed: usize, count: usize }
+    Said(Turn)
+}
+
+pub fn read_transcript(store: Store, id: str) -> Transcript
+    needs Alloc, Fs
+    fails StoreTrouble
+{
+    if !store.exists(id) { fail StoreTrouble.NotFound }
+    let folder = store.folder(id)
+    let bytes = load_plain(join(folder, "log.jsonl"))?
+    let loaded = load(bytes) catch {
+        NewerVersion => fail StoreTrouble.NewerVersion
+        Damaged { why, .. } => fail corrupt(why)
+    }
+    let read = passage(folder, bytes, 0, loaded.good_end as usize, true)
+    if read.damaged { fail corrupt("the saved conversation is damaged") }
+    let row = summary(loaded, (0, 0), [0; 5])
+    var out = Transcript {
+        id: id.to_string(), is_child: loaded.identity.is_child, workspace: row.workspace.clone(), created: row.created, updated: row.updated,
+        language: row.language.clone().or("und"), entries: [],
+    }
+    var next = 0usize
+    for at in 0..read.turns.len + 1 {
+        while next < read.summaries.len && (read.summaries[next].0 <= at || at == read.turns.len) {
+            out.entries.push(Entry.Summary { text: read.summaries[next].1.clone(), removed: at, count: next + 1 })
+            next += 1
+        }
+        if at < read.turns.len { out.entries.push(Entry.Said(read.turns[at].clone())) }
+    }
+    out
+}
+
+fn shown_block(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for (i, line) in text.split("\n").enumerate() {
+        if i > 0 { out.push_str("\n") }
+        let is_last = i == text.count("\n")
+        let words = if !is_last && line.ends_with("\r") { line[..line.len - 1] } else { line }
+        for (n, part) in words.split("\t").enumerate() {
+            if n > 0 { out.push_str("\t") }
+            out.push_str(shown(part))
+        }
+    }
+    out
+}
+
+fn put_block(mut out: String, text: str)
+    needs Alloc
+{
+    if text.is_empty() { out.push_str("(empty)\n"); return }
+    out.push_str(shown_block(text))
+    if !out.ends_with("\n") { out.push_str("\n") }
+}
+
+fn has_execution(turn: Turn) -> bool { !turn.steps.is_empty() || !turn.files.is_empty() || !turn.steering.is_empty() || !turn.notes.is_empty() }
+
+fn state_word(result: SavedResult) -> str { if result.failed { "failure" } else { "success" } }
+
+fn put_execution(mut out: String, turn: Turn)
+    needs Alloc
+{
+    if !has_execution(turn) { return }
+    out.push_str("[execution]\n")
+    for step in turn.steps {
+        if step.text is Some(text) {
+            out.push_str("assistant:\n")
+            put_block(mut out, text)
+        }
+        for call in step.calls {
+            out.push_str("tool_call: {shown(call.id)} {shown(call.name)}\narguments:\n")
+            put_block(mut out, call.arguments)
+        }
+        for result in step.results {
+            out.push_str("tool_result: {shown(result.call_id)} {shown(result.name)} {state_word(result)}\noutput:\n")
+            put_block(mut out, result.text)
+        }
+    }
+    for file in turn.files { out.push_str("file: {file.text_at("action").or("read")} {file.text_at("status").or("success")} {shown(file.text_at("path").or(""))}\n") }
+}
+
+fn put_entry(mut out: String, entry: Entry)
+    needs Alloc
+{
+    match entry {
+        Summary { text, removed, count } => {
+            out.push_str("[compacted] removed_turns={removed} compactions={count}\n")
+            put_block(mut out, if text.starts_with("vouy-compactor-") { summary_text(text) } else { text.clone() })
+        }
+        Said(turn) => {
+            out.push_str("[user]\n")
+            put_block(mut out, turn.text)
+            if !turn.pictures.is_empty() {
+                out.push_str("[images] {turn.pictures.len}\n")
+                for picture in turn.pictures { out.push_str(" - {shown(picture.path)} ({shown(picture.media_type)})\n") }
+            }
+            put_execution(mut out, turn)
+            let whole = turn.ending == Completed
+            if whole || !turn.reply.is_empty() {
+                out.push_str("[assistant]\n")
+                put_block(mut out, turn.reply)
+            }
+            if whole { return }
+            out.push_str("[interrupted]\n")
+            if turn.open_call is Some(call) { out.push_str("tool_call_id: {shown(call.id)}\ntool_name: {shown(call.name)}\n") } else { out.push_str("tool: (none)\n") }
+        }
+    }
+}
+
+fn first_shown(all: usize, tail: Option<usize>) -> usize {
+    match tail {
+        Some(count) => all -| count
+        None => 0
+    }
+}
+
+pub fn transcript_text(all: Transcript, tail: Option<usize>, address: Option<str>) -> String
+    needs Alloc
+{
+    let first = first_shown(all.entries.len, tail)
+    var out: String = "[session] {shown(all.id)}\n"
+    if address is Some(name) { out.push_str("address: {shown(name)}\n") }
+    out.push_str("created_at_ms: {all.created}\nupdated_at_ms: {all.updated}\nlanguage: {shown(all.language)}\nhistory_len: {all.entries.len}\n")
+    if tail is Some(_) { out.push_str("first_turn: {first + 1}\n") }
+    if all.entries.is_empty() { out.push_str("\n(no history yet)\n") }
+    for at in first..all.entries.len {
+        out.push_str("\n[turn {at + 1}]\n")
+        put_entry(mut out, all.entries[at])
+    }
+    out
+}
+
+fn raw_or(tree: Option<Tree>, name: str, otherwise: str) -> String
+    needs Alloc
+{
+    if tree is Some(found) && found.get(name) is Some(value) { return value.compact() }
+    otherwise.to_string()
+}
+
+fn change_json(result: SavedResult) -> String
+    needs Alloc
+{
+    let Some(record) = result.record else { return "" }
+    let Some(change) = record.get("committed_file_presentation") else { return "" }
+    if !change.is_object() { return "" }
+    var life = raw_or(Some(change.clone()), "lifecycle_id", "null")
+    if life == "null" { life = raw_or(result.review.clone(), "lifecycle_id", "null") }
+    var out: String = ",\"committed_file_presentation\":\{"
+    for name in ["path", "kind", "lines", "additions", "deletions", "truncated", "previous_content", "after_content"] {
+        out.push_str("{quoted(name)}:{raw_or(Some(change.clone()), name, "null")},")
+    }
+    out.push_str("\"lifecycle_id\":{life},\"content_handle\":{raw_or(Some(change.clone()), "content_handle", "null")}")
+    if result.review is Some(review) && review.get("rows") is Some(rows) { out.push_str(",\"review_lines\":{rows.compact()}") }
+    out.push_str("\}")
+    out
+}
+
+fn result_json(result: SavedResult) -> String
+    needs Alloc
+{
+    var out: String = "\{\"tool_call_id\":{quoted(result.call_id)},\"tool_name\":{quoted(result.name)},\"status\":\"{state_word(result)}\",\"output\":{quoted(result.text)}"
+    let record = result.record.clone()
+    if record is Some(_) { out.push_str(",\"output_handle\":{raw_or(record, "artifact_ref", "null")},\"preview\":{raw_or(record, "preview", "null")}") }
+    let size: String = "{result.text.len}"
+    let is_cut = record is Some(saved) && saved.text_at("completeness").or("complete") != "complete"
+    out.push_str(",\"output_bytes\":{raw_or(record, "output_bytes", size)},\"stored_output_bytes\":{raw_or(record, "stored_bytes", size)},\"truncated\":{is_cut}")
+    out.push_str(",\"provider_native\":{raw_or(record, "provider_native", "false")},\"created_at_ms\":{result.at_ms},\"permission_feedback\":{raw_or(record, "permission_feedback", "[]")}")
+    out.push_str(change_json(result))
+    out.push_str("\}")
+    out
+}
+
+fn text_or_null(text: Option<String>) -> String
+    needs Alloc
+{
+    if text is Some(words) { quoted(words) } else { "null" }
+}
+
+fn step_json(step: Step) -> String
+    needs Alloc
+{
+    let calls: Vec<String> = step.calls.iter().map(|call| "\{\"id\":{quoted(call.id)},\"name\":{quoted(call.name)},\"arguments_json\":{quoted(call.arguments)},\"provider_result\":null\}").collect()
+    let results: Vec<String> = step.results.iter().map(|result| result_json(result)).collect()
+    "\{\"assistant\":{text_or_null(step.text)},\"tool_calls\":[{calls.join(",")}],\"tool_results\":[{results.join(",")}]\}"
+}
+
+fn steering_json(one: Steering) -> String
+    needs Alloc
+{
+    "\{\"text\":{quoted(one.text)},\"assistant_prefix\":{text_or_null(one.prefix)},\"after_tool_step_count\":{one.after_steps}\}"
+}
+
+fn execution_json(turn: Turn) -> String
+    needs Alloc
+{
+    let steps: Vec<String> = turn.steps.iter().map(|step| step_json(step)).collect()
+    let files: Vec<String> = turn.files.iter().map(|file| file.compact()).collect()
+    let steering: Vec<String> = turn.steering.iter().map(|one| steering_json(one)).collect()
+    "\{\"schema_version\":3,\"tool_steps\":[{steps.join(",")}],\"files\":[{files.join(",")}],\"steering\":[{steering.join(",")}]\}"
+}
+
+fn entry_json(entry: Entry) -> String
+    needs Alloc
+{
+    match entry {
+        Summary { text, removed, count } => "\{\"kind\":\"compacted_summary\",\"summary\":{quoted(text)},\"removed_turn_count\":{removed},\"compaction_count\":{count}\}"
+        Said(turn) => {
+            let pictures: Vec<String> = turn.pictures.iter().map(|one| "\{\"path\":{quoted(one.path)},\"media_type\":{quoted(one.media_type)}\}").collect()
+            let user: String = "\{\"text\":{quoted(turn.text)},\"images\":[{pictures.join(",")}]\}"
+            if turn.ending == Completed { return "\{\"kind\":\"assistant\",\"user\":{user},\"assistant\":{quoted(turn.reply)},\"execution\":{execution_json(turn)}\}" }
+            let reply: String = if turn.reply.is_empty() { "null" } else { quoted(turn.reply) }
+            let open: String = if turn.open_call is Some(call) { "\{\"id\":{quoted(call.id)},\"name\":{quoted(call.name)},\"arguments_json\":{quoted(call.arguments)}\}" } else { "null" }
+            let work: String = if has_execution(turn) { ",\"execution\":{execution_json(turn)}" } else { "" }
+            "\{\"kind\":\"interrupted\",\"user\":{user},\"assistant\":{reply},\"tool_call\":{open},\"completed_tool_names\":[]{work}\}"
+        }
+    }
+}
+
+pub fn transcript_json(all: Transcript, tail: Option<usize>, address: Option<str>) -> String
+    needs Alloc
+{
+    let first = first_shown(all.entries.len, tail)
+    var out: String = "\{\"kind\":\"session_detail\",\"id\":{quoted(all.id)}"
+    if address is Some(name) { out.push_str(",\"address\":{quoted(name)}") }
+    out.push_str(",\"created_at_ms\":{all.created},\"updated_at_ms\":{all.updated},\"history_len\":{all.entries.len}")
+    if tail is Some(_) { out.push_str(",\"first_turn\":{first + 1}") }
+    out.push_str(",\"conversation_language\":{quoted(all.language)},\"history\":[")
+    for at in first..all.entries.len {
+        if at > first { out.push_str(",") }
+        out.push_str(entry_json(all.entries[at]))
+    }
+    out.push_str("]\}")
+    out
+}
+
+fn sample(text: str, reply: str) -> Entry
+    needs Alloc
+{
+    Entry.Said(Turn { number: 1, text: text.to_string(), reply: reply.to_string() })
+}
+
+test "a tail keeps the numbers of the turns" {
+    let all = Transcript { id: "abc", is_child: false, workspace: "/w", created: 1, updated: 2, language: "und", entries: [sample("a", "b"), sample("c", ""), sample("e", "f")] }
+    let text = transcript_text(all, Some(2), None)
+    expect text.contains("history_len: 3\nfirst_turn: 2\n\n[turn 2]\n[user]\nc\n[assistant]\n(empty)\n\n[turn 3]\n") && !text.contains("[turn 1]")
+    expect transcript_json(all, Some(9), Some("abc/x")).starts_with("\{\"kind\":\"session_detail\",\"id\":\"abc\",\"address\":\"abc/x\",\"created_at_ms\":1,\"updated_at_ms\":2,\"history_len\":3,\"first_turn\":1,")
+}
+
+test "saved control bytes are shown as escapes and lines stay" {
+    expect shown_block("ask \u{1b}[2J\r\nline two\ttab\r") == "ask \\x1b[2J\nline two\ttab\\x0d"
+}
+
+test "an interrupted turn names the tool that was open" {
+    var turn = Turn { number: 1, text: "go", ending: Cancelled }
+    var out: String = ""
+    put_entry(mut out, Entry.Said(turn.clone()))
+    expect out == "[user]\ngo\n[interrupted]\ntool: (none)\n"
+    turn.open_call = Some(ToolCall { id: "c1", name: "shell", arguments: "\{\}" })
+    expect entry_json(Entry.Said(move turn)).contains("\"tool_call\":\{\"id\":\"c1\",\"name\":\"shell\",\"arguments_json\":\"\{\}\"\},\"completed_tool_names\":[]\}")
+}

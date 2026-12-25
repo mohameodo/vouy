@@ -1,0 +1,1139 @@
+use core.conversation.{FinishReason, Item, ModelRequest, Picture, StreamEvent, TokenUsage, ToolCall, ToolDefinition}
+use provider.codec_parts.{CodecError, CodecOptions, LiveCall, MAX_REPLAY_BYTES, Member, Node, PromptCaching, ReplyIds, WireIds}
+use provider.codec_parts.{as_str, end_call, masked, nests_too_deep, prefix_within, same_json, served_model}
+use provider.codec_parts.{check_request, check_tools, is_denied, is_json_object, node_text, parts_of, put_description, put_node, put_schema, put_text, read_json, said_replay, said_text}
+
+const AGENT: str = "vouy/0.0.20"
+const PICTURES_FOLLOW: str = "Attached image(s) from the tool result."
+
+enum Marker { Bare, Anthropic, OpenAi, Bedrock }
+
+impl Marker {
+    fn json(self) -> str {
+        match self {
+            Bare => ""
+            Anthropic => r#","providerOptions":{"anthropic":{"cacheControl":{"type":"ephemeral"}}}"#
+            OpenAi => r#","providerOptions":{"openai":{"promptCacheBreakpoint":{"mode":"explicit"}}}"#
+            Bedrock => r#","providerOptions":{"bedrock":{"cachePoint":{"type":"default"}}}"#
+        }
+    }
+}
+
+fn digits_of(text: str) -> str { text[..text.bytes().iter().position(|b| !b.is_digit()).or(text.len)] }
+
+fn takes_breakpoints(model: str) -> bool {
+    let version = model.strip_prefix("openai/gpt-") else { return false }
+    let first = digits_of(version)
+    let major = first.to_u64() else { return false }
+    if major != 5 { return major > 5 }
+    let rest = version[first.len..].strip_prefix(".") else { return false }
+    digits_of(rest).to_u64().or(0) >= 6
+}
+
+fn marker_for(model: str) -> Marker {
+    if model.starts_with("anthropic/") { return Anthropic }
+    if takes_breakpoints(model) { return OpenAi }
+    match model {
+        "amazon/nova-micro" | "amazon/nova-lite" | "amazon/nova-pro" | "amazon/nova-2-lite" => Bedrock
+        _ => Bare
+    }
+}
+
+struct Prompt {
+    out: String
+    first: bool = true
+}
+
+fn is_missing(item: Item) -> bool
+    needs Alloc
+{
+    item is Result { text, failed: true, .. } && is_denied(text)
+}
+
+impl Prompt {
+    fn open(mut self, role: str)
+        needs Alloc
+    {
+        if !self.first { self.out.push(',') }
+        self.first = false
+        self.out.push_str("\{\"role\":\"{role}\",\"content\":")
+    }
+
+    fn put_system(mut self, text: str, marker: str)
+        needs Alloc
+    {
+        self.open("system")
+        put_text(mut self.out, text)
+        self.out.push_str(marker)
+        self.out.push('\}')
+    }
+
+    fn put_words(mut self, text: str)
+        needs Alloc
+    {
+        self.out.push_str(r#"{"type":"text","text":"#)
+        put_text(mut self.out, text)
+        self.out.push('\}')
+    }
+
+    fn put_picture(mut self, picture: Picture)
+        needs Alloc
+    {
+        self.out.push_str(r#"{"type":"file","mediaType":"#)
+        put_text(mut self.out, picture.media_type)
+        self.out.push_str(r#","data":{"type":"data","data":"#)
+        put_text(mut self.out, picture.base64)
+        self.out.push_str("\}\}")
+    }
+
+    fn put_user(mut self, text: str, pictures: [Picture])
+        needs Alloc
+    {
+        self.open("user")
+        self.out.push('[')
+        if text.len > 0 { self.put_words(text) }
+        for (at, picture) in pictures.iter().enumerate() {
+            if at > 0 || text.len > 0 { self.out.push(',') }
+            self.put_picture(picture)
+        }
+        self.out.push_str("]\}")
+    }
+
+    fn put_call(mut self, call: ToolCall, ids: WireIds, metadata: Option<view Node>)
+        needs Alloc
+        fails CodecError
+    {
+        if !is_json_object(call.arguments) { fail InvalidToolArguments }
+        self.out.push_str(r#"{"type":"tool-call","toolCallId":"#)
+        put_text(mut self.out, ids.resolve(call.id))
+        self.out.push_str(r#","toolName":"#)
+        put_text(mut self.out, call.name)
+        self.out.push_str(r#","input":"#)
+        self.out.push_str(call.arguments)
+        self.put_metadata(metadata)?
+        self.out.push('\}')
+    }
+
+    fn put_metadata(mut self, metadata: Option<view Node>)
+        needs Alloc
+        fails CodecError
+    {
+        let value = metadata else { return }
+        if !holds_objects(value) { fail InvalidProviderState }
+        self.out.push_str(r#","providerOptions":"#)
+        put_node(mut self.out, value)
+    }
+
+    fn put_reply(mut self, items: [Item], ids: WireIds)
+        needs Alloc
+        fails CodecError
+    {
+        let text = said_text(items)
+        var calls: Vec<ToolCall> = []
+        for item in items { if item is Call(call) { calls.push(call.clone()) } }
+        let replay = said_replay(items)
+        if text.is_empty() && calls.is_empty() && replay is None { return }
+        self.open("assistant")
+        self.out.push('[')
+        if replay is Some(parts) { self.put_replay(parts, text, calls, ids)? } else {
+            if text.len > 0 { self.put_words(text) }
+            for (at, call) in calls.iter().enumerate() {
+                if at > 0 || text.len > 0 { self.out.push(',') }
+                self.put_call(call, ids, None)?
+            }
+        }
+        self.out.push_str("]\}")
+    }
+
+    fn put_replay(mut self, replay: str, text: str, calls: [ToolCall], ids: WireIds)
+        needs Alloc
+        fails CodecError
+    {
+        if replay.len > MAX_REPLAY_BYTES { fail ProviderStateTooLarge }
+        let node = read_json(replay) else { fail InvalidProviderState }
+        let List(entries) = node else { fail InvalidProviderState }
+        var seen: Vec<String> = []
+        var end = 0usize
+        var wrote = false
+        for entry in entries {
+            let kind = entry.text_of("type") else { fail InvalidProviderState }
+            if wrote { self.out.push(',') }
+            wrote = true
+            let metadata = entry.get("providerOptions")
+            match kind {
+                "reasoning" => {
+                    let thought = entry.text_of("text") else { fail InvalidProviderState }
+                    self.out.push_str(r#"{"type":"reasoning","text":"#)
+                    put_text(mut self.out, thought)
+                }
+                "text" => {
+                    let offset = entry.count_of("offset") else { fail InvalidProviderState }
+                    let length = entry.count_of("length") else { fail InvalidProviderState }
+                    let size = text.len as u64
+                    if offset > size || length > size - offset { fail InvalidProviderState }
+                    let from = offset as usize
+                    let to = from + length as usize
+                    if !text.is_boundary(from) || !text.is_boundary(to) { fail InvalidProviderState }
+                    if from != end && !(end > 0 && from > end && text[end..from] == "\n\n") { fail InvalidProviderState }
+                    end = to
+                    self.out.push_str(r#"{"type":"text","text":"#)
+                    put_text(mut self.out, text[from..to])
+                }
+                "custom" => {
+                    let name = entry.text_of("kind") else { fail InvalidProviderState }
+                    if metadata is None { fail InvalidProviderState }
+                    self.out.push_str(r#"{"type":"custom","kind":"#)
+                    put_text(mut self.out, name)
+                }
+                "tool-call" => {
+                    let id = entry.text_of("toolCallId") else { fail InvalidProviderState }
+                    let call = calls.iter().find(|c| c.id == id) else { fail InvalidProviderState }
+                    if seen.iter().any(|s| s == id) { fail InvalidProviderState }
+                    seen.push(id.to_string())
+                    self.put_call(call, ids, metadata)?
+                    continue
+                }
+                _ => fail InvalidProviderState
+            }
+            self.put_metadata(metadata)?
+            self.out.push('\}')
+        }
+        if end < text.len {
+            if wrote { self.out.push(',') }
+            wrote = true
+            self.put_words(text[end..])
+        }
+        for call in calls {
+            if seen.contains(call.id) { continue }
+            if wrote { self.out.push(',') }
+            wrote = true
+            self.put_call(call, ids, None)?
+        }
+    }
+
+    fn put_results(mut self, items: [Item], ids: WireIds)
+        needs Alloc
+    {
+        self.open("tool")
+        self.out.push('[')
+        for (at, item) in items.iter().enumerate() {
+            let Result { call_id, name, text, failed, pictures } = item else { continue }
+            if at > 0 { self.out.push(',') }
+            self.out.push_str(r#"{"type":"tool-result","toolCallId":"#)
+            put_text(mut self.out, ids.resolve(call_id))
+            self.out.push_str(r#","toolName":"#)
+            put_text(mut self.out, if name.is_empty() { "unknown" } else { name })
+            if is_missing(item) {
+                self.out.push_str(r#","output":{"type":"execution-denied","reason":"#)
+                put_text(mut self.out, text)
+            } else if !pictures.is_empty() {
+                self.out.push_str(r#","output":{"type":"content","value":["#)
+                let shown: String = if failed { "Tool error: {text}" } else { text.clone() }
+                self.put_words(shown)
+                self.out.push(']')
+            } else {
+                self.out.push_str(if failed { r#","output":{"type":"error-text","value":"# } else { r#","output":{"type":"text","value":"# })
+                put_text(mut self.out, text)
+            }
+            self.out.push_str("\}\}")
+        }
+        self.out.push_str("]\}")
+        var opened = false
+        for item in items {
+            let Result { pictures, .. } = item else { continue }
+            if is_missing(item) { continue }
+            for picture in pictures {
+                if !opened {
+                    self.open("user")
+                    self.out.push('[')
+                    self.put_words(PICTURES_FOLLOW)
+                    opened = true
+                }
+                self.out.push(',')
+                self.put_picture(picture)
+            }
+        }
+        if opened { self.out.push_str("]\}") }
+    }
+}
+
+pub fn holds_objects(node: Node) -> bool {
+    let Object(members) = node else { return false }
+    members.iter().all(|m| m.value.is_object())
+}
+
+fn put_prompt(mut prompt: Prompt, request: ModelRequest, options: CodecOptions)
+    needs Alloc
+    fails CodecError
+{
+    let ids = WireIds.of(request.items)?
+    let marker = if options.caching == PromptCaching.Off { Marker.Bare } else { marker_for(request.model) }
+    var leading: Vec<(usize, str)> = []
+    for (at, item) in request.items.iter().enumerate() {
+        let System { text } = item else { break }
+        leading.push((at, text.as_str()))
+    }
+    if request.model.starts_with("alibaba/") && !leading.is_empty() {
+        var words: Vec<str> = []
+        for (_, text) in leading { if !text.is_empty() { words.push(text) } }
+        prompt.put_system(words.join("\n\n"), "")
+    } else {
+        for (at, text) in leading {
+            let marked = if options.caching == PromptCaching.Prefix { at + 1 == leading.len } else { request.cache_marks.contains(at) }
+            prompt.put_system(text, if marked { marker.json() } else { "" })
+        }
+    }
+    let rest = request.items[leading.len..]
+    let parts = parts_of(rest)
+    var skip = 0usize
+    for (number, part) in parts.iter().enumerate() {
+        if number < skip { continue }
+        match part {
+            User(at) => {
+                let User { text, pictures } = rest[at] else { continue }
+                prompt.put_user(text, pictures)
+            }
+            Said { from, to } => prompt.put_reply(rest[from..to], ids)?
+            Outcome(at) => {
+                var end = number + 1
+                while end < parts.len && parts[end] is Outcome(_) { end += 1 }
+                skip = end
+                var group: Vec<Item> = []
+                for other in parts[number..end] { if other is Outcome(place) { group.push(rest[place].clone()) } }
+                prompt.put_results(group, ids)
+            }
+        }
+    }
+}
+
+fn put_tools(mut out: String, tools: [ToolDefinition], search_tool: Option<String>)
+    needs Alloc
+    fails CodecError
+{
+    out.push_str(r#","tools":["#)
+    var waiting: Option<str> = match search_tool { Some(json) => Some(json.as_str()), None => None }
+    var first = true
+    for tool in tools {
+        if tool.name == "read_tool_result" && waiting is Some(json) {
+            if !first { out.push(',') }
+            out.push_str(json)
+            waiting = None
+            first = false
+        }
+        if !first { out.push(',') }
+        first = false
+        out.push_str(r#"{"type":"function","name":"#)
+        put_text(mut out, tool.name)
+        out.push_str(r#","description":"#)
+        put_description(mut out, tool.description)
+        out.push_str(r#","inputSchema":"#)
+        put_schema(mut out, tool.schema)?
+        out.push('\}')
+    }
+    if waiting is Some(json) {
+        if !first { out.push(',') }
+        out.push_str(json)
+    }
+    out.push(']')
+}
+
+fn provider_options(request: ModelRequest, options: CodecOptions) -> String
+    needs Alloc
+{
+    var groups: Vec<String> = []
+    var gateway: Vec<str> = []
+    if options.fast && !options.ultrafast { gateway.push(r#""speed":"fast""#) }
+    if options.caching == PromptCaching.Auto { gateway.push(r#""caching":"auto""#) }
+    if options.ultrafast { gateway.push(r#""only":["openai"]"#) }
+    if !gateway.is_empty() { groups.push("\"gateway\":\{{gateway.join(",")}\}") }
+    var openai: Vec<str> = []
+    if options.ultrafast { openai.push(r#""serviceTier":"ultrafast""#) }
+    if options.caching == PromptCaching.Prefix && marker_for(request.model) is OpenAi { openai.push(r#""promptCacheOptions":{"mode":"explicit"}"#) }
+    if !openai.is_empty() { groups.push("\"openai\":\{{openai.join(",")}\}") }
+    if request.model.starts_with("xai/") { groups.push(r#""xai":{"parallelToolCalls":true}"#) }
+    if groups.is_empty() { "" } else { ",\"providerOptions\":\{{groups.join(",")}\}" }
+}
+
+pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
+    needs Alloc
+    fails CodecError
+{
+    check_request(request)?
+    check_tools(request.tools)?
+    var talked = false
+    for item in request.items {
+        if item is System { .. } { if talked { fail InvalidGatewayHistory } } else { talked = true }
+    }
+    var prompt = Prompt { out: r#"{"prompt":["# }
+    put_prompt(mut prompt, request, options)?
+    var out = move prompt.out
+    out.push(']')
+    put_tools(mut out, request.tools, options.search_tool)?
+    let choice = if request.required_tool is Some(_) { "required" } else if request.tools.is_empty() { "none" } else { "auto" }
+    out.push_str(",\"toolChoice\":\{\"type\":\"{choice}\"\}")
+    if request.max_output_tokens is Some(limit) { out.push_str(",\"maxOutputTokens\":{limit}") }
+    if options.level is Some(level) {
+        out.push_str(r#","reasoning":"#)
+        put_text(mut out, level)
+    }
+    out.push_str(provider_options(request, options))
+    if request.model == "zai/glm-5.2" { out.push_str(",\"headers\":\{\"user-agent\":\"{AGENT}\"\}") }
+    out.push('\}')
+    out
+}
+
+pub struct SplitReplay {
+    pub searches: Option<String> = None
+    pub rest: Option<String> = None
+}
+
+fn list_json(parts: [String]) -> Option<String>
+    needs Alloc
+{
+    if parts.is_empty() { None } else { Some("[{parts.join(",")}]") }
+}
+
+pub fn split_replay(replay: str, searches: [String]) -> SplitReplay
+    needs Alloc
+{
+    let node = read_json(replay) else { return SplitReplay {} }
+    let List(entries) = node else { return SplitReplay {} }
+    var before: Vec<String> = []
+    var after: Vec<String> = []
+    for entry in entries {
+        let kind = entry.text_of("type").or("")
+        let own = kind == "reasoning" || kind == "custom" || kind == "tool-call" && searches.iter().any(|id| entry.text_of("toolCallId") == Some(id.as_str()))
+        if own { before.push(node_text(entry)) }
+        if kind == "custom" || !own { after.push(node_text(entry)) }
+    }
+    SplitReplay { searches: list_json(before), rest: list_json(after) }
+}
+
+const MOST_CALLS: usize = 128
+const MOST_CONTENT: usize = 32 * 1024 * 1024
+const MOST_DETAIL: usize = 600
+
+@derive(Clone, Debug, Eq)
+enum Rank { Uncoded, Transient, TimedOut, RateLimited, Final, Filtered }
+
+impl Rank {
+    fn weight(self) -> u8 {
+        match self {
+            Uncoded => 0
+            Transient => 1
+            TimedOut => 2
+            RateLimited | Final | Filtered => 3
+        }
+    }
+}
+
+@derive(Clone, Debug)
+struct Trouble {
+    rank: Rank
+    detail: String
+}
+
+fn rank_of_code(code: str) -> Option<Rank> {
+    match code {
+        "server_error" | "internal_server_error" | "api_error" | "provider_error" | "provider_down" => Some(Transient)
+        "provider_unavailable" | "no_available_providers" | "service_unavailable" | "bad_gateway" => Some(Transient)
+        "overloaded" | "overloaded_error" | "timeout_error" | "gateway_timeout" | "gateway_stream_terminated" => Some(Transient)
+        "gateway_stream_timeout" => Some(TimedOut)
+        "rate_limit_exceeded" | "rate_limit_error" | "rate_limited" | "too_many_requests" => Some(RateLimited)
+        "invalid_request_error" | "invalid_prompt" | "context_length_exceeded" | "authentication_error" => Some(Final)
+        "permission_error" | "model_not_found" | "api_key_required" | "credit_card_required" => Some(Final)
+        "RestrictedProvidersError" | "no_providers_available" | "insufficient_quota" => Some(Final)
+        _ => None
+    }
+}
+
+fn rank_of_status(status: u64) -> Option<Rank> {
+    match status {
+        429 => Some(RateLimited)
+        408 | 500 | 502 | 503 | 504 | 529 => Some(Transient)
+        400..=599 => Some(Final)
+        _ => None
+    }
+}
+
+fn filled(node: Node, name: str) -> Option<str> from (node, name) {
+    let text = node.text_of(name)?
+    if text.trim().is_empty() { None } else { Some(text) }
+}
+
+fn inner_error(root: Node) -> Option<view Node> from root {
+    for name in ["error", "providerError"] {
+        if root.present(name) is Some(inner) { return Some(inner) }
+    }
+    None
+}
+
+fn code_in(node: Node) -> Option<str> from node {
+    if filled(node, "code") is Some(code) { return Some(code) }
+    let kind = filled(node, "type")?
+    if kind == "error" || kind == "AI_APICallError" { None } else { Some(kind) }
+}
+
+fn trouble_in(root: Node, secrets: [String]) -> Trouble
+    needs Alloc
+{
+    var sources: Vec<view Node> = [root]
+    if inner_error(root) is Some(inner) {
+        sources.push(inner)
+        if inner.get("error") is Some(deeper) { sources.push(deeper) }
+        if inner.get("param") is Some(deeper) { sources.push(deeper) }
+    }
+    var code: Option<str> = filled(root, "code")
+    var status: Option<u64> = None
+    var message: Option<str> = None
+    for (at, node) in sources.iter().enumerate() {
+        if code is None && at > 0 { code = code_in(node) }
+        if status is None { status = node.count_of("statusCode") }
+        if message is None {
+            for name in ["message", "detail", "details", "reason"] {
+                if message is None { message = filled(node, name) }
+            }
+            if message is None && at > 0 && node.as_text() is Some(text) && !text.trim().is_empty() { message = Some(text) }
+        }
+    }
+    let known = if code is Some(word) { rank_of_code(word) } else { None }
+    let by_status = if status is Some(number) { rank_of_status(number) } else { None }
+    var rank = Rank.Uncoded
+    if known is Some(found) { rank = found } else if by_status is Some(found) { rank = found } else if code is Some(_) || status is Some(_) { rank = Final }
+    let said = message.or("")
+    if code == Some("invalid_request_error") && said.contains("Output blocked by content filtering policy") && (status is None || status == Some(400)) { rank = Filtered }
+    let raw: String = if code is Some(word) && !said.is_empty() { "{word}: {said}" } else if code is Some(word) { word.to_string() } else if !said.is_empty() { "provider_error: {said}" } else { node_text(root) }
+    let safe = masked(raw, secrets)
+    Trouble { rank, detail: prefix_within(safe, MOST_DETAIL).to_string() }
+}
+
+fn merged(before: Node, next: Node) -> Node
+    needs Alloc
+{
+    let Object(old) = before else { return next.clone() }
+    let Object(new) = next else { return next.clone() }
+    var members = old.clone()
+    for member in new {
+        if members.iter().position(|m| m.name == member.name) is Some(at) {
+            members[at].value = merged(members[at].value, member.value)
+        } else {
+            members.push(member.clone())
+        }
+    }
+    Object(move members)
+}
+
+fn foreign_metadata(root: Node) -> Option<Node>
+    needs Alloc
+{
+    let Object(members) = root.present("providerMetadata")? else { return None }
+    var kept: Vec<Member> = []
+    for member in members { if member.name != "gateway" && member.value.is_object() { kept.push(member.clone()) } }
+    if kept.is_empty() { None } else { Some(Object(move kept)) }
+}
+
+fn is_message_item(root: Node) -> bool {
+    let Some(Object(members)) = root.present("providerMetadata") else { return false }
+    for member in members {
+        if member.name == "gateway" { continue }
+        for name in ["itemId", "phase"] { if member.value.text_of(name) is Some(text) && !text.is_empty() { return true } }
+    }
+    false
+}
+
+@derive(Clone, Debug, Eq)
+enum PieceKind { Thought, Words, Custom, Tool }
+
+struct Piece {
+    kind: PieceKind
+    id: String
+    text: String = ""
+    offset: usize = 0
+    length: usize = 0
+    call: usize = 0
+    ended: bool = false
+    metadata: Option<Node> = None
+}
+
+struct Search {
+    id: String
+    name: String
+    arguments: String
+    is_over: bool = false
+}
+
+pub struct Reducer {
+    model: String
+    secrets: Vec<String>
+    search_name: Option<String>
+    is_required: bool
+    asks_ultrafast: bool
+    ids: ReplyIds
+    calls: Vec<LiveCall> = []
+    searches: Vec<Search> = []
+    silent: Vec<LiveCall> = []
+    pieces: Vec<Piece> = []
+    keeps_replay: bool = false
+    text_len: usize = 0
+    received: usize = 0
+    open_is_message: bool = false
+    open_has_text: bool = false
+    last_was_message: bool = false
+    trouble: Option<Trouble> = None
+    served: Option<String> = None
+    generation: Option<String> = None
+    tier: Option<String> = None
+    usage: TokenUsage = TokenUsage {}
+    reason: Option<FinishReason> = None
+    is_failed: bool = false
+    is_done: bool = false
+}
+
+fn input_text(node: Option<view Node>) -> Option<String>
+    needs Alloc
+    fails CodecError
+{
+    let input = node else { return None }
+    match input {
+        Null => None
+        Text(text) => Some(if text.trim().is_empty() { "\{\}" } else { text.clone() })
+        Object(_) | List(_) => Some(node_text(input))
+        _ => fail InvalidGatewaySseEvent
+    }
+}
+
+impl Reducer {
+    pub fn start(request: ModelRequest, options: CodecOptions) -> Reducer
+        needs Alloc
+        fails CodecError
+    {
+        var search_name: Option<String> = None
+        if options.search_tool is Some(json) {
+            let node = read_json(json) else { fail InvalidToolSchema }
+            if node.text_of("name") is Some(name) { search_name = Some(name.to_string()) }
+        }
+        Reducer {
+            model: request.model.clone(),
+            secrets: options.secrets.clone(),
+            move search_name,
+            is_required: request.required_tool is Some(_),
+            asks_ultrafast: options.ultrafast,
+            ids: ReplyIds.after(request.items)?
+        }
+    }
+
+    pub fn done(self) -> bool { self.is_done }
+
+    pub fn accept(mut self, data: str) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        if self.is_done { fail StreamClosed }
+        var events: Vec<StreamEvent> = []
+        if data == "[DONE]" {
+            self.is_done = true
+            return events
+        }
+        self.received += data.len
+        if self.received > MOST_CONTENT { fail StreamTooLarge }
+        let root = read_json(data) catch {
+            Broken => fail MalformedGatewaySseEvent
+            _ => fail InvalidGatewaySseEvent
+        }
+        let kind = root.text_of("type") else { return events }
+        match kind {
+            "response-metadata" => {
+                if root.text_of("modelId") is Some(name) { self.served = served_model(self.model, Some(name)) }
+            }
+            "text-start" => {
+                self.open_is_message = is_message_item(root)
+                self.open_has_text = false
+                self.note(Words, root)?
+            }
+            "text-delta" => self.add_words(root, mut events)?
+            "text-end" => {
+                self.note(Words, root)?
+                self.close(Words, root)
+            }
+            "reasoning-start" => self.note(Thought, root)?
+            "reasoning-delta" => {
+                self.note(Thought, root)?
+                let text = root.text_of("delta").or("")
+                if text.is_empty() { return events }
+                if self.pieces.last() is Some(_) {
+                    let at = self.piece_at(Thought, root.text_of("id").or("")).or(0)
+                    self.pieces[at].text.push_str(text)
+                }
+                events.push(Reasoning(text.to_string()))
+            }
+            "reasoning-end" => {
+                self.note(Thought, root)?
+                self.close(Thought, root)
+            }
+            "custom" => {
+                self.pieces.push(Piece { kind: Custom, id: root.text_of("kind").or("").to_string(), ended: true, metadata: foreign_metadata(root) })
+                if root.text_of("kind") == Some("openai.compaction") { self.keeps_replay = true }
+            }
+            "tool-input-start" => self.open_input(root, mut events)?
+            "tool-input-delta" => self.extend_input(root, mut events)
+            "tool-input-end" => self.end_input(root)
+            "tool-call" => self.take_call(root, mut events)?
+            "tool-result" => self.take_result(root, mut events)?
+            "error" => self.take_trouble(trouble_in(root, self.secrets))
+            "finish" => self.take_finish(root)
+            _ => {}
+        }
+        events
+    }
+
+    fn take_trouble(mut self, move next: Trouble) {
+        if self.trouble is Some(old) && old.rank.weight() >= next.rank.weight() { return }
+        self.trouble = Some(move next)
+    }
+
+    fn piece_at(self, kind: PieceKind, id: str) -> Option<usize> {
+        self.pieces.iter().position(|p| p.kind == kind && p.id == id && !p.ended)
+    }
+
+    fn note(mut self, move kind: PieceKind, root: Node)
+        needs Alloc
+        fails CodecError
+    {
+        let id = root.text_of("id").or("")
+        let metadata = foreign_metadata(root)
+        if metadata is Some(_) || kind == Thought { self.keeps_replay = true }
+        let at = match self.piece_at(kind, id) {
+            Some(found) => found
+            None => {
+                let is_start = root.text_of("type").or("").ends_with("-start")
+                if !is_start && self.pieces.iter().any(|p| p.kind == kind && p.id == id) { fail InvalidProviderState }
+                self.pieces.push(Piece { kind: move kind, id: id.to_string(), offset: self.text_len })
+                self.pieces.len - 1
+            }
+        }
+        if metadata is Some(next) {
+            let joined = if self.pieces[at].metadata is Some(old) { merged(old, next) } else { next.clone() }
+            self.pieces[at].metadata = Some(move joined)
+        }
+    }
+
+    fn close(mut self, kind: PieceKind, root: Node) {
+        if self.piece_at(kind, root.text_of("id").or("")) is Some(at) { self.pieces[at].ended = true }
+    }
+
+    fn add_words(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        self.note(Words, root)?
+        let text = root.text_of("delta").or("")
+        if text.is_empty() { return }
+        let at = self.piece_at(Words, root.text_of("id").or("")).or(0)
+        if !self.open_has_text {
+            if self.open_is_message && self.last_was_message {
+                events.push(Text("\n\n"))
+                self.text_len += 2
+            }
+            self.open_has_text = true
+            self.last_was_message = self.open_is_message
+        }
+        if self.pieces[at].length == 0 { self.pieces[at].offset = self.text_len }
+        self.pieces[at].length += text.len
+        self.text_len += text.len
+        events.push(Text(text.to_string()))
+    }
+
+    fn is_search(self, name: str, root: Node) -> bool {
+        if root.get("providerExecuted") is Some(flag) && flag.as_flag() is Some(value) { return value }
+        self.search_name is Some(known) && known == name
+    }
+
+    fn open_input(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        let id = root.text_of("id") else { return }
+        let name = root.text_of("toolName").or("")
+        if self.calls.len + self.silent.len >= MOST_CALLS { fail ToolCallLimitExceeded }
+        if self.is_search(name, root) {
+            self.silent.push(LiveCall { id: id.to_string(), source: Some(id.to_string()), name: name.to_string() })
+            return
+        }
+        let own = self.ids.assign(Some(id))
+        events.push(CallStarted { index: self.calls.len as u64, id: own.clone(), name: name.to_string() })
+        self.calls.push(LiveCall { id: move own, source: Some(id.to_string()), name: name.to_string() })
+    }
+
+    fn extend_input(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+    {
+        let id = root.text_of("id") else { return }
+        let text = root.text_of("delta").or("")
+        if text.is_empty() { return }
+        if self.silent.iter().position(|c| !c.ended && c.source == Some(id.to_string())) is Some(at) {
+            self.silent[at].arguments.push_str(text)
+            return
+        }
+        if self.live_at(id) is Some(at) {
+            self.calls[at].arguments.push_str(text)
+            events.push(CallArguments { index: at as u64, text: text.to_string() })
+        }
+    }
+
+    fn end_input(mut self, root: Node)
+        needs Alloc
+    {
+        let id = root.text_of("id") else { return }
+        if self.silent.iter().position(|c| !c.ended && c.source == Some(id.to_string())) is Some(at) { self.silent[at].ended = true }
+    }
+
+    fn live_at(self, id: str) -> Option<usize> {
+        self.calls.iter().position(|c| !c.ended && c.source is Some(source) && source == id)
+    }
+
+    fn matching(self, id: str, name: str, arguments: Option<String>) -> Option<usize>
+        needs Alloc
+    {
+        if self.live_at(id) is Some(at) { return Some(at) }
+        let text = arguments.clone() else { return None }
+        var found: Option<usize> = None
+        for (at, call) in self.calls.iter().enumerate() {
+            if call.ended || call.name != name || !same_json(call.current(), text) { continue }
+            if found is Some(_) { return None }
+            found = Some(at)
+        }
+        found
+    }
+
+    fn take_call(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        let id = root.text_of("toolCallId").or("")
+        let name = root.text_of("toolName") else { fail InvalidGatewaySseEvent }
+        let given = input_text(root.get("input"))?
+        if given is Some(text) && nests_too_deep(text) { fail JsonTooDeep }
+        let metadata = foreign_metadata(root)
+        if metadata is Some(_) { self.keeps_replay = true }
+        if self.is_search(name, root) {
+            if id.is_empty() || self.searches.iter().any(|s| s.id == id) { fail InvalidGatewaySseEvent }
+            var arguments = given.clone()
+            if arguments is None {
+                if self.silent.iter().find(|c| c.source == Some(id.to_string())) is Some(call) { arguments = Some(call.current().to_string()) }
+            }
+            if self.searches.len >= MOST_CALLS { fail ToolCallLimitExceeded }
+            self.searches.push(Search { id: id.to_string(), name: name.to_string(), arguments: arguments else { "\{\}" } })
+            self.pieces.push(Piece { kind: Tool, id: id.to_string(), ended: true, move metadata })
+            events.push(SearchStarted { id: id.to_string(), name: name.to_string() })
+            return
+        }
+        let at = match self.matching(id, name, given) {
+            Some(found) => {
+                if self.calls[found].name != name { fail InvalidGatewaySseEvent }
+                if given is Some(text) && text != self.calls[found].arguments {
+                    let is_restart = !self.calls[found].arguments.is_empty()
+                    self.calls[found].arguments = text.clone()
+                    if is_restart { events.push(CallStarted { index: found as u64, id: self.calls[found].id.clone(), name: name.to_string() }) }
+                    events.push(CallArguments { index: found as u64, text: text.clone() })
+                }
+                found
+            }
+            None => {
+                if self.calls.len >= MOST_CALLS { fail ToolCallLimitExceeded }
+                let source: Option<str> = if id.is_empty() { None } else { Some(id) }
+                let own = self.ids.assign(source)
+                events.push(CallStarted { index: self.calls.len as u64, id: own.clone(), name: name.to_string() })
+                if given is Some(text) { events.push(CallArguments { index: self.calls.len as u64, text: text.clone() }) }
+                self.calls.push(LiveCall { id: move own, source: if id.is_empty() { None } else { Some(id.to_string()) }, name: name.to_string(), arguments: given else { "" } })
+                self.calls.len - 1
+            }
+        }
+        end_call(mut self.calls[at], at as u64, mut self.ids, mut events)
+        self.pieces.push(Piece { kind: Tool, id: self.calls[at].id.clone(), ended: true, move metadata })
+    }
+
+    fn take_result(mut self, root: Node, mut events: Vec<StreamEvent>)
+        needs Alloc
+        fails CodecError
+    {
+        let id = root.text_of("toolCallId").or("")
+        let at = self.searches.iter().position(|s| s.id == id) else { fail InvalidGatewaySseEvent }
+        if self.searches[at].is_over { fail InvalidGatewaySseEvent }
+        if root.get("preliminary") is Some(flag) {
+            let early = flag.as_flag() else { fail InvalidGatewaySseEvent }
+            if early { return }
+        }
+        let result = root.get("result") else { fail InvalidGatewaySseEvent }
+        self.searches[at].is_over = true
+        let search = self.searches[at]
+        events.push(Searched { id: search.id.clone(), name: search.name.clone(), arguments: search.arguments.clone(), result: node_text(result) })
+    }
+
+    fn take_finish(mut self, root: Node)
+        needs Alloc
+    {
+        self.is_done = true
+        if root.get("usage") is Some(usage) {
+            if usage.get("inputTokens") is Some(input) {
+                self.usage.input = input.count_of("total")
+                self.usage.cached_input = input.count_of("cacheRead")
+                self.usage.cache_write = input.count_of("cacheWrite")
+            }
+            if usage.get("outputTokens") is Some(output) {
+                self.usage.output = output.count_of("total")
+                self.usage.reasoning = output.count_of("reasoning")
+            }
+        }
+        if root.get("providerMetadata") is Some(all) && all.get("gateway") is Some(own) {
+            if own.text_of("generationId") is Some(id) && id.len <= 256 { self.generation = Some(id.to_string()) }
+            if own.text_of("serviceTier") is Some(tier) { self.tier = Some(tier.to_string()) }
+        }
+        let why = root.get("finishReason") else { return }
+        let word = if why.as_text() is Some(text) { text } else { why.text_of("unified").or("") }
+        let raw = why.text_of("raw").or("")
+        match word {
+            "stop" => self.reason = Some(Stop)
+            "length" => self.reason = Some(Length)
+            "content-filter" => self.reason = Some(ContentFilter)
+            "tool-calls" => self.reason = Some(ToolCalls)
+            "error" => self.is_failed = true
+            "other" => self.reason = Some(Other(if raw.is_empty() { "other" } else { raw.to_string() }))
+            _ => {}
+        }
+        if self.is_failed && raw.contains("timeout") { self.take_trouble(Trouble { rank: TimedOut, detail: "gateway_stream_timeout" }) }
+    }
+
+    fn replay(self) -> Option<String>
+        needs Alloc
+        fails CodecError
+    {
+        if !self.keeps_replay { return None }
+        var out: String = "["
+        for piece in self.pieces {
+            if piece.kind == Words && piece.length == 0 && piece.metadata is None { continue }
+            if piece.kind == Thought && !piece.ended && piece.metadata is Some(_) { fail InvalidProviderState }
+            if out.len > 1 { out.push(',') }
+            match piece.kind {
+                Thought => {
+                    out.push_str(r#"{"type":"reasoning","text":"#)
+                    put_text(mut out, piece.text)
+                }
+                Words => out.push_str("\{\"type\":\"text\",\"offset\":{piece.offset},\"length\":{piece.length}")
+                Custom => {
+                    out.push_str(r#"{"type":"custom","kind":"#)
+                    put_text(mut out, piece.id)
+                }
+                Tool => {
+                    out.push_str(r#"{"type":"tool-call","toolCallId":"#)
+                    put_text(mut out, piece.id)
+                }
+            }
+            if piece.metadata is Some(node) {
+                out.push_str(r#","providerOptions":"#)
+                put_node(mut out, node)
+            }
+            out.push('\}')
+        }
+        out.push(']')
+        if out.len > MAX_REPLAY_BYTES { fail ReplayTooLarge }
+        if out == "[]" { None } else { Some(move out) }
+    }
+
+    pub fn finish(mut self) -> Vec<StreamEvent>
+        needs Alloc
+        fails CodecError
+    {
+        self.is_done = true
+        var events: Vec<StreamEvent> = []
+        let reason = match self.reason.clone() {
+            Some(known) => known
+            None => {
+                let Some(trouble) = self.trouble.clone() else { fail IncompleteStream }
+                match trouble.rank {
+                    Uncoded => fail IncompleteStream
+                    Filtered => ContentFilter
+                    rank => {
+                        let code: Option<String> = match rank {
+                            RateLimited => Some("rate_limited")
+                            Final => None
+                            _ => Some("server_error")
+                        }
+                        events.push(Failed { move code, message: move trouble.detail, retryable: rank != Final })
+                        return events
+                    }
+                }
+            }
+        }
+        if self.searches.iter().any(|s| !s.is_over) { fail UnfinishedSearch }
+        let whole = self.calls.iter().any(|c| c.ended)
+        if reason is ToolCalls && !whole && self.searches.is_empty() { fail InconsistentFinishReason }
+        if self.is_required && reason is Stop && !whole { fail RequiredToolMissing }
+        if self.asks_ultrafast && self.tier != Some("ultrafast") { events.push(SpeedUnconfirmed) }
+        events.push(Served { model: self.served.clone(), generation: self.generation.clone() })
+        events.push(StreamEvent.Usage(self.usage.clone()))
+        let replay = match try self.replay() {
+            Ok(text) => text
+            Err(problem) => {
+                if !(reason is Length) { fail problem }
+                None
+            }
+        }
+        if replay is Some(text) { events.push(Replay(text.clone())) }
+        events.push(Finished(move reason))
+        events
+    }
+}
+
+fn plain(model: str, move items: Vec<Item>) -> ModelRequest
+    needs Alloc
+{
+    ModelRequest { model: model.to_string(), move items, tools: [] }
+}
+
+fn words(text: str) -> Item
+    needs Alloc
+{
+    User { text: text.to_string(), pictures: [] }
+}
+
+fn call(id: str, arguments: str) -> Item
+    needs Alloc
+{
+    Call(ToolCall { id: id.to_string(), name: "read_file", arguments: arguments.to_string() })
+}
+
+test "the plain bodies of titles and reviews" {
+    var title = plain("openai/gpt-5.6-luna", [System { text: "Name it." }, words("hi")])
+    title.max_output_tokens = Some(128)
+    expect request_body(title, CodecOptions {})? == r#"{"prompt":[{"role":"system","content":"Name it."},{"role":"user","content":[{"type":"text","text":"hi"}]}],"tools":[],"toolChoice":{"type":"none"},"maxOutputTokens":128}"#
+    title.tools.push(ToolDefinition { name: "decide", description: "Decide.", schema: "\{\"type\":\"object\"\}" })
+    title.required_tool = Some("decide")
+    let review = request_body(title, CodecOptions { caching: PromptCaching.Prefix })?
+    expect review.contains(r#""content":"Name it.","providerOptions":{"openai":{"promptCacheBreakpoint":{"mode":"explicit"}}}}"#)
+    expect review.ends_with(r#""toolChoice":{"type":"required"},"maxOutputTokens":128,"providerOptions":{"openai":{"promptCacheOptions":{"mode":"explicit"}}}}"#)
+}
+
+test "marks, speeds and the search tool" {
+    var request = plain("anthropic/claude-x", [System { text: "a" }, System { text: "b" }, System { text: "c" }, words("hi")])
+    request.cache_marks = [1]
+    request.tools = [ToolDefinition { name: "web_fetch", description: "f", schema: "\{\}" }, ToolDefinition { name: "read_tool_result", description: "r", schema: "\{\}" }]
+    let options = CodecOptions { caching: PromptCaching.Auto, fast: true, level: Some("high"), search_tool: Some("\{\"type\":\"provider\"\}") }
+    let body = request_body(request, options)?
+    expect body.contains(r#"{"role":"system","content":"a"},{"role":"system","content":"b","providerOptions":{"anthropic":{"cacheControl":{"type":"ephemeral"}}}},{"role":"system","content":"c"}"#)
+    expect body.contains(r#"},{"type":"provider"},{"type":"function","name":"read_tool_result""#)
+    expect body.ends_with(r#""toolChoice":{"type":"auto"},"reasoning":"high","providerOptions":{"gateway":{"speed":"fast","caching":"auto"}}}"#)
+    request.model = "openai/gpt-5.6-sol"
+    expect request_body(request, CodecOptions { caching: PromptCaching.Auto, ultrafast: true })?.ends_with(r#""providerOptions":{"gateway":{"caching":"auto","only":["openai"]},"openai":{"serviceTier":"ultrafast"}}}"#)
+    request.model = "alibaba/qwen-4"
+    expect request_body(request, options)?.starts_with(r#"{"prompt":[{"role":"system","content":"a\n\nb\n\nc"},{"role":"user""#)
+    request.model = "zai/glm-5.2"
+    expect request_body(request, CodecOptions {})?.ends_with(r#","headers":{"user-agent":"vouy/0.0.20"}}"#)
+    request.model = "xai/grok-4.5"
+    expect request_body(request, CodecOptions {})?.ends_with(r#","providerOptions":{"xai":{"parallelToolCalls":true}}}"#)
+    expect takes_breakpoints("openai/gpt-6-sol") && takes_breakpoints("openai/gpt-5.10") && !takes_breakpoints("openai/gpt-5-mini") && !takes_breakpoints("openai/gpt-5.5")
+}
+
+test "tool results stand together and their pictures follow" {
+    let dot = Picture { media_type: "image/png", base64: "aGk=" }
+    let body = request_body(plain("m/x", [
+        words("go"), call("a", "\{\"p\": 1\}"), call("b", "\{\}"),
+        Result { call_id: "a", name: "read_file", text: "one", failed: false, pictures: [move dot] },
+        Result { call_id: "b", name: "read_file", text: "two", failed: true, pictures: [] }
+    ]), CodecOptions {})?
+    expect body.contains(r#"{"role":"assistant","content":[{"type":"tool-call","toolCallId":"a","toolName":"read_file","input":{"p": 1}},{"type":"tool-call","toolCallId":"b","toolName":"read_file","input":{}}]}"#)
+    expect body.contains(r#"{"role":"tool","content":[{"type":"tool-result","toolCallId":"a","toolName":"read_file","output":{"type":"content","value":[{"type":"text","text":"one"}]}},{"type":"tool-result","toolCallId":"b","toolName":"read_file","output":{"type":"error-text","value":"two"}}]},{"role":"user","content":[{"type":"text","text":"Attached image(s) from the tool result."},{"type":"file","mediaType":"image/png","data":{"type":"data","data":"aGk="}}]}"#)
+}
+
+test "a saved reply goes back with its metadata" {
+    let state = r#"[{"type":"reasoning","text":"Think","providerOptions":{"anthropic":{"signature":"c2ln"}}},{"type":"text","offset":0,"length":3},{"type":"text","offset":5,"length":3},{"type":"tool-call","toolCallId":"a","providerOptions":{"vertex":{"t":"s"}}}]"#
+    let items: Vec<Item> = [words("go"), Assistant { text: "one\n\ntwo", replay: Some(state.to_string()) }, call("a", "\{\}"), Result { call_id: "a", name: "read_file", text: "x", failed: false, pictures: [] }]
+    let body = request_body(plain("m/x", items.clone()), CodecOptions {})?
+    expect body.contains(r#"[{"type":"reasoning","text":"Think","providerOptions":{"anthropic":{"signature":"c2ln"}}},{"type":"text","text":"one"},{"type":"text","text":"two"},{"type":"tool-call","toolCallId":"a","toolName":"read_file","input":{},"providerOptions":{"vertex":{"t":"s"}}}]"#)
+    for wrong in ["\{\}", r#"[{"type":"x"}]"#, r#"[{"type":"text","offset":9,"length":3}]"#, r#"[{"type":"tool-call","toolCallId":"z"}]"#, r#"[{"type":"custom","kind":"k"}]"#] {
+        let bad: Vec<Item> = [words("go"), Assistant { text: "one", replay: Some(wrong.to_string()) }]
+        expect try request_body(plain("m/x", move bad), CodecOptions {}) is Err(InvalidProviderState)
+    }
+    let split = split_replay(state, ["a"])
+    expect split.searches is Some(kept) && kept.contains("reasoning") && kept.contains("tool-call")
+    expect split.rest == Some(r#"[{"type":"text","offset":0,"length":3},{"type":"text","offset":5,"length":3}]"#)
+}
+
+fn played(move request: ModelRequest, move options: CodecOptions, lines: [str]) -> Vec<StreamEvent>
+    needs Alloc
+    fails CodecError
+{
+    var reducer = Reducer.start(request, options)?
+    var all: Vec<StreamEvent> = []
+    for line in lines { for event in reducer.accept(line)? { all.push(event.clone()) } }
+    for event in reducer.finish()? { all.push(event.clone()) }
+    all
+}
+
+const END: str = r#"{"type":"finish","finishReason":{"unified":"stop","raw":"end_turn"},"usage":{"inputTokens":{"total":9,"cacheRead":4,"cacheWrite":1},"outputTokens":{"total":3,"reasoning":2}},"providerMetadata":{"gateway":{"generationId":"gen_1"}}}"#
+
+fn heard(lines: [str]) -> Vec<StreamEvent>
+    needs Alloc
+    fails CodecError
+{
+    played(plain("m/x", [words("hi")]), CodecOptions { search_tool: Some("\{\"name\":\"exa_search\"\}"), secrets: ["sekret"] }, lines)?
+}
+
+test "text, thoughts and their state are read" {
+    let events = heard([
+        r#"{"type":"response-metadata","modelId":"m/y"}"#,
+        r#"{"type":"reasoning-start","id":"r"}"#, r#"{"type":"reasoning-delta","id":"r","delta":"Think"}"#,
+        r#"{"type":"reasoning-end","id":"r","providerMetadata":{"anthropic":{"signature":"s"},"gateway":{"x":1}}}"#,
+        r#"{"type":"text-start","id":"a","providerMetadata":{"openai":{"itemId":"i"}}}"#, r#"{"type":"text-delta","id":"a","delta":"one"}"#, r#"{"type":"text-end","id":"a"}"#,
+        r#"{"type":"text-start","id":"b","providerMetadata":{"openai":{"itemId":"j"}}}"#, r#"{"type":"text-delta","id":"b","delta":"two"}"#, r#"{"type":"text-end","id":"b"}"#,
+        END
+    ])?
+    var text: String = ""
+    for event in events { if event is Text(more) { text.push_str(more) } }
+    expect text == "one\n\ntwo"
+    expect events.iter().any(|e| e is Replay(state) && state == r#"[{"type":"reasoning","text":"Think","providerOptions":{"anthropic":{"signature":"s"}}},{"type":"text","offset":0,"length":3,"providerOptions":{"openai":{"itemId":"i"}}},{"type":"text","offset":5,"length":3,"providerOptions":{"openai":{"itemId":"j"}}}]"#)
+    expect events.iter().any(|e| e is Served { model: Some(name), generation: Some(id) } && name == "m/y" && id == "gen_1")
+    expect events.iter().any(|e| e is Usage(usage) && usage.input == Some(9) && usage.cached_input == Some(4) && usage.reasoning == Some(2))
+}
+
+test "calls are matched to their streamed input" {
+    let finish = r#"{"type":"finish","finishReason":{"unified":"tool-calls"}}"#
+    let events = heard([
+        r#"{"type":"tool-input-start","id":"p1","toolName":"read_file"}"#, r#"{"type":"tool-input-delta","id":"p1","delta":"{\"path\":\"a\"}"}"#, r#"{"type":"tool-input-end","id":"p1"}"#,
+        r#"{"type":"tool-call","toolCallId":"other","toolName":"read_file","input":{"path":"a"}}"#,
+        r#"{"type":"tool-call","toolCallId":"c2","toolName":"read_file","input":"{\"path\":\"b\"}"}"#, finish
+    ])?
+    var started = 0
+    for event in events { if event is CallEnded { .. } { started += 1 } }
+    expect started == 2
+    expect try heard([finish]) is Err(InconsistentFinishReason)
+    expect try heard([r#"{"type":"text-delta","id":"a","delta":"x"}"#]) is Err(IncompleteStream)
+    expect try heard(["\{nope"]) is Err(MalformedGatewaySseEvent)
+}
+
+test "a search that the gateway ran is one event" {
+    let call = r#"{"type":"tool-call","toolCallId":"srv_1","toolName":"exa_search","input":"{\"query\":\"x\"}"}"#
+    let result = r#"{"type":"tool-result","toolCallId":"srv_1","toolName":"exa_search","result":{"results":[]}}"#
+    let events = heard([call, result, END])?
+    expect events.iter().any(|e| e is SearchStarted { id, .. } && id == "srv_1")
+    expect events.iter().any(|e| e is Searched { name, arguments, result, .. } && name == "exa_search" && arguments == r#"{"query":"x"}"# && result == r#"{"results":[]}"#)
+    expect !events.iter().any(|e| e is CallStarted { .. })
+    expect try heard([call, END]) is Err(UnfinishedSearch)
+    expect try heard([result, END]) is Err(InvalidGatewaySseEvent)
+    expect try heard([call, result, result, END]) is Err(InvalidGatewaySseEvent)
+}
+
+test "the strongest error event decides" {
+    let failed = r#"{"type":"finish","finishReason":{"unified":"error"}}"#
+    let busy = r#"{"type":"error","error":{"type":"overloaded_error","message":"busy sekret"}}"#
+    let denied = r#"{"type":"error","error":{"code":"model_not_found","message":"no model"}}"#
+    expect heard([busy, failed])?[0] is Failed { code: Some(code), message, retryable: true } && code == "server_error" && message == "overloaded_error: busy ******"
+    expect heard([busy, denied, failed])?[0] is Failed { code: None, message, retryable: false } && message == "model_not_found: no model"
+    expect heard([r#"{"type":"error","error":{"message":"slow","statusCode":429}}"#, failed])?[0] is Failed { code: Some(code), .. } && code == "rate_limited"
+    expect heard([busy, END])?.iter().any(|e| e is Finished(Stop))
+    expect try heard([r#"{"type":"error","error":"odd"}"#, failed]) is Err(IncompleteStream)
+}
+
+test "an unconfirmed speed is told" {
+    let events = played(plain("openai/gpt-6-sol", [words("hi")]), CodecOptions { ultrafast: true }, [END])?
+    expect events[0] is SpeedUnconfirmed
+}

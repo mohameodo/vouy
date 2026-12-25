@@ -1,7 +1,19 @@
 use core.toolkit.{FileChange, Location, Need, ToolContext, ToolOutput, done, refused}
-use tools.files.arguments.{BadCall, Change, WriteCall}
-use tools.files.commit.{check_stamp, commit, is_noop, prepare, stamp_of}
-use tools.files.target.{asked_path, workspace_root, writable}
+use permissions.saved.{FileStamp, file_key}
+use std.os.{FileKind, Info}
+use std.path.is_absolute
+use tools.files.arguments.{BadCall, Change, WriteCall, edit_call, write_call}
+use tools.files.commit.{TARGET_MISMATCH, check_stamp, commit, find_target, is_noop, prepare, stamp_of}
+use tools.files.target.{Folder, asked_path, test_context, trimmed_path, workspace_root, writable}
+
+@derive(Clone, Debug)
+pub struct ShownChange {
+    pub path: String
+    pub shown: String
+    pub before: Option<String>
+    pub after: String
+    pub key: Vec<u8>
+}
 
 pub fn need_of(context: ToolContext, call: WriteCall) -> Need
     needs Alloc, Fs
@@ -41,4 +53,89 @@ pub fn change_file(context: ToolContext, call: WriteCall) -> ToolOutput
         output.changes.push(FileChange { path: p.path.clone(), move before, after: Some(str.from_utf8_lossy(p.after).to_string()) })
     }
     output
+}
+
+fn call_named(name: str, arguments: str) -> Option<WriteCall>
+    needs Alloc
+{
+    match name {
+        "write_file" => Some(write_call(arguments) else { return None })
+        "edit_file" => Some(edit_call(arguments) else { return None })
+        _ => None
+    }
+}
+
+fn identity_of(info: Option<Info>) -> Option<(u64, u64, str)> {
+    let found = info?
+    Some((found.device, found.inode, match found.kind {
+        Regular => "file"
+        Directory => "directory"
+        Link => "sym_link"
+        _ => "unknown"
+    }))
+}
+
+fn stamps_of(path: str, info: Option<Info>, folders: [Folder]) -> Vec<FileStamp>
+    needs Alloc
+{
+    var all: Vec<FileStamp> = [FileStamp { path: path.to_string(), kind: "target", disposition: "target_entry", identity: identity_of(info) }]
+    for n in 0..folders.len {
+        let folder = folders[folders.len - 1 - n]
+        if n > 0 && folder.info is Some(_) { continue }
+        all.push(FileStamp { path: folder.path.clone(), kind: "parent", disposition: if folder.info is Some(_) { "existing_parent" } else { "create_parent" }, identity: identity_of(folder.info) })
+    }
+    all
+}
+
+pub fn shown_change(context: ToolContext, name: str, arguments: str) -> Option<ShownChange>
+    needs Alloc, Fs
+{
+    let call = call_named(name, arguments)?
+    let p = prepare(context, call) else { return None }
+    let key = file_key(name, arguments, p.path, if p.is_edit { "edit" } else { "write" }, p.before, p.after, stamps_of(p.path, p.info, p.folders))
+    Some(ShownChange {
+        path: p.path.clone(),
+        shown: p.shown.clone(),
+        before: if p.before is Some(bytes) { Some(str.from_utf8_lossy(bytes).to_string()) } else { None },
+        after: str.from_utf8_lossy(p.after).to_string(),
+        move key
+    })
+}
+
+pub fn strayed(context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
+    needs Alloc, Fs
+{
+    let call = call_named(name, arguments)?
+    let given = trimmed_path(call.path)
+    if given.starts_with("~") || is_absolute(given) { return None }
+    let asked = asked_path(context, workspace_root(context), given) else { return None }
+    if !asked.external { return None }
+    let _ = find_target(context, call) else { return None }
+    Some(refused(TARGET_MISMATCH))
+}
+
+test "only a relative path that leaves the workspace strays" {
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        Fs.create_dirs(context.home)?
+        for path in ["../x", "sub/../../x"] { expect strayed(context, "write_file", "\{\"path\":\"{path}\",\"content\":\"a\"\}") is Some(output) && output.failed && output.text == TARGET_MISMATCH }
+        for path in ["x", "a/../x", "~/x", "{context.home}/x"] { expect strayed(context, "write_file", "\{\"path\":\"{path}\",\"content\":\"a\"\}") is None }
+        expect strayed(context, "edit_file", r#"{"path":"../none","old_string":"a","new_string":"b"}"#) is None
+        expect strayed(context, "read_file", r#"{"path":"../x"}"#) is None
+    })?
+}
+
+test "a change is shown with both texts" {
+    Fs.with_temporary_dir(|dir| {
+        let context = test_context(Fs.real_path(dir)?)
+        Fs.create_dirs(context.workspace)?
+        let first = shown_change(context, "write_file", r#"{"path":"n/a","content":"one\n"}"#)?
+        expect first.shown == "n/a" && first.before is None && first.after == "one\n" && first.path == "{context.workspace}/n/a"
+        Fs.write_text("{context.workspace}/b", "one\n")?
+        let second = shown_change(context, "edit_file", r#"{"path":"b","old_string":"one","new_string":"two"}"#)?
+        expect second.before == Some("one\n".to_string()) && second.after == "two\n" && second.key != first.key
+        expect shown_change(context, "edit_file", r#"{"path":"b","old_string":"none","new_string":"two"}"#) is None
+        Some(())
+    })??
 }

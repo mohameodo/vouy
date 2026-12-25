@@ -1,0 +1,14 @@
+vouy usage
+
+Show your provider's usage and spend
+
+Usage:
+  vouy usage [--period <today|7d|month>] [--json]
+
+Options:
+  --period <today|7d|month>  Select the period, in UTC days (default: month)
+  --json                     Emit machine-readable JSON instead of text
+
+With AI Gateway, reads its usage reports: with vouy login, your spend on the team and your budget; with an API key, that key's spend.
+With Codex, reads your ChatGPT plan's limits and activity; with Grok, your plan's allowance and credits.
+Finished days are cached under ~/.vouy and fetched at most once a day.

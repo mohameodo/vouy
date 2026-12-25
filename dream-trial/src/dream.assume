@@ -1,3 +1,4 @@
+core.digest.mix_blocks: agreed()
 mcp.post.Hub.boxes: aligned(self.at)
 mcp.post.Hub.boxes: ready(int_to_ptr(self.at), 1)
 mcp.post.Parcel.free: inside(int_to_ptr(self.at), self.len)

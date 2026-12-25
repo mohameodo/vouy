@@ -1,0 +1,385 @@
+use agents.request.valid_agent
+use cli.arguments.shown
+use json.tree.{Tree, quoted, read_tree}
+use process.screen.width_of
+use session.catalog.{Row, list}
+use session.files.load_plain
+use session.fold.{Child, State}
+use session.log.load
+use session.store.{Store, is_closed}
+use std.calendar.Zone
+use std.path.join
+use std.time.Time
+
+pub const MOST_PAGE: usize = 100
+const MOST_ROWS: usize = 1000000
+const MOST_DEPTH: usize = 4
+const WEEK_MS: u64 = 604800000
+const UNTITLED: str = "Untitled session"
+
+pub struct Place {
+    pub updated: i64
+    pub id: String
+}
+
+pub struct SavedPage {
+    pub rows: Vec<Row>
+    pub next: Option<String> = None
+}
+
+pub fn read_place(text: str) -> Option<Place>
+    needs Alloc
+{
+    if text.len > 300 { return None }
+    let rest = text.strip_prefix("v1:")?
+    let (time, id) = rest.split_once(":")?
+    if id.is_empty() || id.len > 255 || id.contains(":") || id.contains("/") || id.starts_with(".") { return None }
+    let updated = time.to_i64()?
+    if "{updated}" != time { return None }
+    Some(Place { updated, id: id.to_string() })
+}
+
+pub fn saved_page(store: Store, workspace: Option<str>, limit: usize, after: Option<Place>) -> SavedPage
+    needs Alloc, Fs, Io, Clock
+{
+    var rows = list(store.root, workspace, MOST_ROWS, None).rows.clone_all()
+    if after is Some(place) { rows.retain(|row| (row.updated as i64) < place.updated || row.updated as i64 == place.updated && row.id < place.id) }
+    rows.sort_by(|a, b| b.updated.cmp(a.updated).then(b.id.cmp(a.id)))
+    if rows.len <= limit { return SavedPage { move rows } }
+    rows.truncate(limit)
+    let next: Option<String> = if rows.last() is Some(row) { Some("v1:{row.updated}:{row.id}".to_string()) } else { None }
+    SavedPage { move rows, move next }
+}
+
+pub fn newest(store: Store, workspace: str) -> Option<Row>
+    needs Alloc, Fs, Io, Clock
+{
+    let page = saved_page(store, Some(workspace), 1, None)
+    if page.rows.is_empty() { None } else { Some(page.rows[0].clone()) }
+}
+
+pub fn row_fields(row: Row) -> String
+    needs Alloc
+{
+    let title: str = if row.title is Some(title) { title } else { UNTITLED }
+    let language: str = if row.language is Some(language) { language } else { "und" }
+    let origin: str = if row.origin is Some(origin) { origin } else { row.workspace }
+    "\"id\":{quoted(row.id)},\"title\":{quoted(title)},\"preview\":null,\"workspace_root\":{quoted(row.workspace)},\"origin_workspace_root\":{quoted(origin)},\"created_at_ms\":{row.created},\"updated_at_ms\":{row.updated},\"history_len\":{row.turns},\"conversation_language\":{quoted(language)}"
+}
+
+pub fn page_json(page: SavedPage) -> String
+    needs Alloc
+{
+    let rows: Vec<String> = page.rows.iter().map(|row| "\{{row_fields(row)}\}").collect()
+    let more: String = if page.next is Some(next) { ",\"has_more\":true,\"next_cursor\":{quoted(next)}" } else { "" }
+    "\{\"kind\":\"sessions\",\"count\":{rows.len}{more},\"sessions\":[{rows.join(",")}]\}"
+}
+
+fn width(text: str) -> usize {
+    var total = 0usize
+    for c in text.chars() { total += width_of(c) }
+    total
+}
+
+struct Column {
+    head: str
+    right: bool = false
+}
+
+struct Line {
+    cells: Vec<String>
+    gap_before: bool = false
+}
+
+fn put_line(mut out: String, columns: [Column], widths: [usize], cells: [String])
+    needs Alloc
+{
+    var last = 0usize
+    for (i, cell) in cells.iter().enumerate() { if !cell.is_empty() { last = i } }
+    for i in 0..last + 1 {
+        if i > 0 { out.push_str("  ") }
+        let pad: String = " ".repeat(widths[i] -| width(cells[i]))
+        if columns[i].right { out.push_str(pad) }
+        out.push_str(cells[i])
+        if !columns[i].right && i != last { out.push_str(pad) }
+    }
+    out.push_str("\n")
+}
+
+fn put_table(mut out: String, columns: [Column], lines: [Line])
+    needs Alloc
+{
+    var widths: Vec<usize> = columns.iter().map(|column| width(column.head)).collect()
+    for line in lines { for (i, cell) in line.cells.iter().enumerate() { widths[i] = widths[i].max(width(cell)) } }
+    let heads: Vec<String> = columns.iter().map(|column| column.head.to_string()).collect()
+    put_line(mut out, columns, widths, heads)
+    for line in lines {
+        if line.gap_before { out.push_str("\n") }
+        put_line(mut out, columns, widths, line.cells)
+    }
+}
+
+fn hint(label: str, command: str) -> String
+    needs Alloc
+{
+    "{label}{" ".repeat(18usize -| label.len)}{command}\n"
+}
+
+fn age(updated: u64, now: u64, zone: Zone) -> String
+    needs Alloc
+{
+    let past = now -| updated
+    if past >= WEEK_MS {
+        let day = Time { seconds: (updated / 1000) as i64, nanos: 0 }.moment(zone)
+        return "{day.year:04}-{day.month:02}-{day.day:02}"
+    }
+    if past < 60000 { "just now" } else if past < 3600000 { "{past / 60000}m ago" } else if past < 86400000 { "{past / 3600000}h ago" } else { "{past / 86400000}d ago" }
+}
+
+fn folder_shown(folder: str, home: str) -> String
+    needs Alloc
+{
+    if !home.is_empty() && folder.starts_with(home) {
+        let rest = folder[home.len..]
+        if rest.is_empty() { return "~" }
+        if rest.starts_with("/") { return shown("~{rest}") }
+    }
+    shown(folder)
+}
+
+fn plural(count: usize) -> str { if count == 1 { "" } else { "s" } }
+
+pub fn page_text(page: SavedPage, all: bool, now: u64, home: str, zone: Zone) -> String
+    needs Alloc
+{
+    let place = if all { "in all workspaces" } else { "in this workspace" }
+    if page.rows.is_empty() { return "No saved sessions {place}.\n" }
+    let count: String = "{page.rows.len} saved session{plural(page.rows.len)} {place}"
+    var out: String = if page.next is Some(_) { "Newest {count}\n\n" } else { "{count}, newest first\n\n" }
+    var columns: Vec<Column> = [Column { head: "TITLE" }, Column { head: "TURNS", right: true }, Column { head: "UPDATED" }, Column { head: "SESSION ID" }]
+    if all { columns.push(Column { head: "WORKSPACE" }) }
+    var lines: Vec<Line> = []
+    for row in page.rows {
+        var cells: Vec<String> = [shown(if row.title is Some(title) { title } else { UNTITLED }), "{row.turns}", age(row.updated, now, zone), shown(row.id)]
+        if all { cells.push(folder_shown(row.workspace, home)) }
+        lines.push(Line { move cells })
+    }
+    put_table(mut out, columns, lines)
+    out.push_str("\n")
+    if page.next is Some(next) { out.push_str(hint("More", "vouy sessions {if all { "--all " } else { "" }}--cursor {next}")) }
+    out.push_str(hint("Read a session", "vouy session <session id> --tail 5"))
+    out.push_str(hint("Running now", "vouy sessions --live"))
+    out
+}
+
+@derive(Clone, Debug, Eq)
+pub enum LiveState { Working, Unknown, Idle }
+
+impl LiveState {
+    fn name(self) -> str {
+        match self {
+            Working => "working"
+            Unknown => "unknown"
+            Idle => "idle"
+        }
+    }
+    fn rank(self) -> u8 {
+        match self {
+            Working => 0
+            Unknown => 1
+            Idle => 2
+        }
+    }
+}
+
+@derive(Clone, Debug)
+pub struct LiveAgent {
+    pub name: String
+    pub address: String
+    pub id: String
+    pub working: bool
+    pub depth: usize
+    pub parent: Option<usize>
+}
+
+pub struct LiveSession {
+    pub row: Row
+    pub model: Option<String>
+    pub state: LiveState
+    pub agents: Vec<LiveAgent>
+    pub pid: Option<u32>
+}
+
+pub fn state_of(store: Store, id: str) -> Option<State>
+    needs Alloc, Fs
+{
+    let bytes = load_plain(join(store.folder(id), "log.jsonl")) else { return None }
+    match try load(bytes) {
+        Ok(loaded) => Some(loaded.state.clone())
+        Err(_) => None
+    }
+}
+
+pub fn agent_name(child: Child) -> Option<String>
+    needs Alloc
+{
+    let raw = child.spawn_data.clone().or("")
+    let tree = read_tree(raw) else { return None }
+    let name = tree.text_at("agent")?
+    if valid_agent(name) { Some(name.to_string()) } else { None }
+}
+
+fn put_agents(store: Store, children: [Child], address: str, parent: Option<usize>, depth: usize, mut out: Vec<LiveAgent>)
+    needs Alloc, Fs
+{
+    for child in children {
+        if is_closed(child) { continue }
+        let Some(name) = agent_name(child) else { continue }
+        if children.iter().any(|other| other.seq > child.seq && !is_closed(other) && agent_name(other) == Some(name.clone())) { continue }
+        let place = out.len
+        let own: String = "{address}/{name}"
+        out.push(LiveAgent { move name, address: own.clone(), id: child.id.clone(), working: child.open, depth, parent })
+        if depth < MOST_DEPTH && state_of(store, child.id) is Some(state) { put_agents(store, state.children, own, Some(place), depth + 1, mut out) }
+    }
+}
+
+pub fn live_sessions(store: Store, workspace: Option<str>) -> Vec<LiveSession>
+    needs Alloc, Fs, Io, Clock
+{
+    var all: Vec<LiveSession> = []
+    for row in list(store.root, workspace, MOST_ROWS, None).rows {
+        let Some(holder) = store.held_by(row.id) else { continue }
+        var live = LiveSession { row: row.clone(), model: None, state: Unknown, agents: [], pid: holder.pid }
+        if state_of(store, row.id) is Some(state) {
+            live.state = if state.open_turn is Some(_) { Working } else { Idle }
+            if state.setting("prefs") is Some(prefs) && try read_tree(prefs) is Ok(tree) && tree.text_at("model") is Some(model) { live.model = Some(model.to_string()) }
+            put_agents(store, state.children, row.id, None, 1, mut live.agents)
+        }
+        all.push(move live)
+    }
+    all
+}
+
+fn agents_json(agents: [LiveAgent], parent: Option<usize>) -> String
+    needs Alloc
+{
+    var all: Vec<String> = []
+    for (at, one) in agents.iter().enumerate() {
+        if one.parent != parent { continue }
+        let state = if one.working { "working" } else { "idle" }
+        all.push("\{\"name\":{quoted(one.name)},\"address\":{quoted(one.address)},\"id\":{quoted(one.id)},\"state\":\"{state}\",\"agents\":{agents_json(agents, Some(at))}\}")
+    }
+    "[{all.join(",")}]"
+}
+
+pub fn live_json(sessions: [LiveSession]) -> String
+    needs Alloc
+{
+    var all: Vec<String> = []
+    for one in sessions {
+        let title: str = if one.row.title is Some(title) { title } else { UNTITLED }
+        let model: String = if one.model is Some(model) { quoted(model) } else { "null" }
+        let pid: String = if one.pid is Some(pid) { "{pid}" } else { "null" }
+        all.push("\{\"id\":{quoted(one.row.id)},\"title\":{quoted(title)},\"workspace_root\":{quoted(one.row.workspace)},\"saved_model\":{model},\"state\":\"{one.state.name()}\",\"pid\":{pid},\"created_at_ms\":{one.row.created},\"updated_at_ms\":{one.row.updated},\"agents\":{agents_json(one.agents, None)}\}")
+    }
+    "\{\"kind\":\"live_sessions\",\"count\":{sessions.len},\"sessions\":[{all.join(",")}]\}"
+}
+
+fn put_agent_lines(agents: [LiveAgent], parent: Option<usize>, indent: str, columns: usize, mut lines: Vec<Line>)
+    needs Alloc
+{
+    let places: Vec<usize> = (0..agents.len).filter(|at| agents[at].parent == parent).collect()
+    for (i, at) in places.iter().enumerate() {
+        let is_last = i + 1 == places.len
+        var cells: Vec<String> = ["{indent}{if is_last { "\u{2514}\u{2500} " } else { "\u{251c}\u{2500} " }}{agents[at].name}", if agents[at].working { "working" } else { "idle" }]
+        while cells.len < columns { cells.push("") }
+        lines.push(Line { move cells })
+        put_agent_lines(agents, Some(at), "{indent}{if is_last { "   " } else { "\u{2502}  " }}", columns, mut lines)
+    }
+}
+
+fn common_model(sessions: [LiveSession], order: [usize]) -> Option<String>
+    needs Alloc
+{
+    var best: Option<String> = None
+    var most = 0usize
+    for at in order {
+        let Some(model) = sessions[at].model else { continue }
+        let count = sessions.iter().filter(|one| one.model == Some(model.clone())).count()
+        if count > most {
+            best = Some(model.clone())
+            most = count
+        }
+    }
+    best
+}
+
+pub fn live_text(sessions: [LiveSession], all: bool, now: u64, home: str, zone: Zone) -> String
+    needs Alloc
+{
+    if sessions.is_empty() { return if all { "No live sessions.\n" } else { "No live sessions in this workspace.\n" } }
+    var order: Vec<usize> = (0..sessions.len).collect()
+    order.sort_by(|a, b| sessions[a].state.rank().cmp(sessions[b].state.rank()).then(sessions[b].row.updated.cmp(sessions[a].row.updated)))
+    let common = common_model(sessions, order)
+    let others = sessions.iter().any(|one| one.model is Some(_) && one.model != common)
+    var out: String = "{sessions.len} live session{plural(sessions.len)}{if all { " in all workspaces" } else { "" }}"
+    for state in [LiveState.Working, LiveState.Idle, LiveState.Unknown] {
+        let count = sessions.iter().filter(|one| one.state == state).count()
+        if count > 0 { out.push_str("  \u{b7}  {count} {state.name()}") }
+    }
+    out.push_str("\n")
+    if common is Some(model) { out.push_str("Model {shown(model)}{if others { ", unless the MODEL column names another" } else { "" }}\n") }
+    out.push_str("\n")
+    var columns: Vec<Column> = [Column { head: "TITLE" }, Column { head: "STATUS" }, Column { head: "UPDATED" }, Column { head: "SESSION ID" }]
+    if all { columns.push(Column { head: "WORKSPACE" }) }
+    if others { columns.push(Column { head: "MODEL" }) }
+    var lines: Vec<Line> = []
+    var before: Option<bool> = None
+    for at in order {
+        let one = sessions[at]
+        var cells: Vec<String> = [shown(if one.row.title is Some(title) { title } else { UNTITLED }), one.state.name().to_string(), age(one.row.updated, now, zone), shown(one.row.id)]
+        if all { cells.push(folder_shown(one.row.workspace, home)) }
+        if others { cells.push(if one.model is Some(model) && one.model != common { shown(model) } else { "" }) }
+        let working = one.state == Working
+        lines.push(Line { move cells, gap_before: before is Some(was) && was != working })
+        before = Some(working)
+        put_agent_lines(one.agents, None, "", columns.len, mut lines)
+    }
+    put_table(mut out, columns, lines)
+    out.push_str("\n")
+    out.push_str(hint("Read a session", "vouy session <session id> --tail 5"))
+    out.push_str(hint("Read a subagent", "vouy session <session id>/<name> --tail 5"))
+    out.push_str(hint("Every field", if all { "vouy sessions --live --all --json" } else { "vouy sessions --live --json" }))
+    out
+}
+
+fn sample(id: str, title: str, updated: u64) -> Row
+    needs Alloc
+{
+    Row { id: id.to_string(), host: "app", workspace: "/home/x/w", title: Some(title.to_string()), updated, turns: 3 }
+}
+
+test "a cursor must be exactly as it was written" {
+    expect read_place("v1:12:abc") is Some(place) && place.updated == 12 && place.id == "abc"
+    for bad in ["", "x", "v1:12", "v1:012:abc", "v1:+1:abc", "v1:1:a:b", "v1:1:", "v2:1:abc", "v1:1:../x"] { expect read_place(bad) is None }
+}
+
+test "the list is a table with the newest first" {
+    let now = 1800000000000u64
+    let page = SavedPage { rows: [sample("a1", "Fix \u{1b}it", now - 90000), sample("b2", "\u{4f60}\u{597d}", now - 700000000)], next: Some("v1:5:b2") }
+    expect page_text(page, true, now, "/home/x", Zone.utc()) == "Newest 2 saved sessions in all workspaces\n\nTITLE       TURNS  UPDATED     SESSION ID  WORKSPACE\nFix \\x1bit      3  1m ago      a1          ~/w\n\u{4f60}\u{597d}            3  2027-01-07  b2          ~/w\n\nMore              vouy sessions --all --cursor v1:5:b2\nRead a session    vouy session <session id> --tail 5\nRunning now       vouy sessions --live\n"
+}
+
+test "live sessions are told with their agents as a tree" {
+    let now = 1800000000000u64
+    let agents: Vec<LiveAgent> = [
+        LiveAgent { name: "lead", address: "a1/lead", id: "l1", working: false, depth: 1, parent: None },
+        LiveAgent { name: "helper", address: "a1/lead/helper", id: "h1", working: true, depth: 2, parent: Some(0) },
+        LiveAgent { name: "last", address: "a1/last", id: "x1", working: false, depth: 1, parent: None },
+    ]
+    let all: Vec<LiveSession> = [LiveSession { row: sample("a1", "Work", now), model: Some("m"), state: Working, move agents, pid: Some(4) }]
+    let text = live_text(all, false, now, "", Zone.utc())
+    expect text.contains("1 live session  \u{b7}  1 working\nModel m\n\nTITLE")
+    expect text.contains("\u{251c}\u{2500} lead") && text.contains("\u{2502}  \u{2514}\u{2500} helper  working\n") && text.contains("\u{2514}\u{2500} last")
+    expect live_json(all).contains("\"agents\":[\{\"name\":\"lead\",\"address\":\"a1/lead\",\"id\":\"l1\",\"state\":\"idle\",\"agents\":[\{\"name\":\"helper\"")
+}

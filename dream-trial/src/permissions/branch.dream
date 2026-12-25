@@ -1,0 +1,43 @@
+use permissions.lexer.{Token, is_control_operator, is_redirect, tokens}
+
+const MOST_BRANCH: usize = 255
+
+fn is_literal(raw: str) -> bool {
+    var single = false
+    var double = false
+    var escaped = false
+    for b in raw.bytes() {
+        if escaped { escaped = false; continue }
+        if b == b'\\' && !single { escaped = true; continue }
+        if b == b'\'' && !double { single = !single; continue }
+        if b == b'"' && !single { double = !double; continue }
+        if single { continue }
+        if b == b'$' || b == b'`' { return false }
+        if !double && (b == b'*' || b == b'?' || b == b'[' || b == b'~') { return false }
+    }
+    !escaped && !single && !double
+}
+
+pub fn pushed_branch(command: str) -> Option<String>
+    needs Alloc
+{
+    if command.contains("\n") || command.contains("`") || command.contains("$(") { return None }
+    let words = tokens(command) else { return None }
+    if words.len < 4 || words[0].value != "git" || words[1].value != "push" { return None }
+    for word in words {
+        if word.raw.starts_with("#") { return None }
+        if !word.quoted && (is_redirect(word.value) || is_control_operator(word.value)) { return None }
+    }
+    let last = words[words.len - 1]
+    if last.value == "" || last.value.len > MOST_BRANCH || last.value.starts_with("-") || last.value == "HEAD" || !is_literal(last.raw) { return None }
+    Some(last.value.clone())
+}
+
+test "only a plain push names its branch" {
+    expect pushed_branch("git push origin main") == Some("main".to_string())
+    expect pushed_branch("git push -u origin 'feature/x'") == Some("feature/x".to_string())
+    for command in ["git push origin", "git push", "git pull origin main", "git push origin HEAD", "git push origin -f", "git push origin $b", "git push origin main; ls", "git push origin main && ls",
+        "git push origin main > x", "git push origin main # note", "git push origin ma*n", "git push origin \"$(x)\" main", "(git push origin main)", "git push\norigin x main"] {
+        if pushed_branch(command) is Some(_) { expect command == "names no branch" }
+    }
+}

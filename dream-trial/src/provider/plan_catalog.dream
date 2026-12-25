@@ -1,0 +1,233 @@
+use config.effort.{is_auto, parse_effort}
+use provider.catalog.ModelInfo
+use provider.codec_parts.{Node, read_json}
+use provider.gateway_catalog.lineup_place
+
+pub const CODEX_REVIEWER: str = "gpt-5.6-luna"
+pub const GOOGLE_DEFAULT: str = "gemini-4-hydrogen"
+pub const GOOGLE_SMALL: str = "gemini-3.5-flash-lite"
+const GOOGLE_SMALL_NAME: str = "gemini-flash-lite-latest"
+const GOOGLE_WINDOW: u64 = 1048576
+const GOOGLE_OUTPUT: u64 = 65536
+const MOST_MODELS: usize = 128
+const MOST_LISTED: usize = 512
+const MOST_ID: usize = 512
+const MOST_EFFORTS: usize = 16
+const MOST_WORDS: usize = 32
+const MOST_COUNT: u64 = 4294967295
+const NOT_CHAT: [str] = ["-tts", "-image", "nano-banana", "lyria", "transcribe", "embedding", "-live", "native-audio", "computer-use", "robotics", "deep-research", "antigravity", "genie"]
+
+fn is_id(id: str) -> bool { !id.is_empty() && id.len <= MOST_ID && !id.bytes().iter().any(|b| b <= 32 || b == 127) }
+
+fn filled(node: Node, name: str) -> Option<str> {
+    let text = node.text_of(name)?
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn names_word(node: Node, name: str, wanted: str) -> Option<bool> {
+    let value = node.get(name) else { return Some(false) }
+    let List(items) = value else { return None }
+    if items.len > MOST_WORDS { return None }
+    var found = false
+    for item in items { if item.as_text()? == wanted { found = true } }
+    Some(found)
+}
+
+fn level_names(value: Node, key: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    let List(items) = value else { return None }
+    if items.len > MOST_EFFORTS { return None }
+    var found: Vec<String> = []
+    for item in items { found.push(parse_effort(filled(item, key)?)?) }
+    Some(move found)
+}
+
+fn model_list(body: str, name: str, most: usize) -> Option<Vec<Node>>
+    needs Alloc
+{
+    let root = read_json(body) else { return None }
+    let List(items) = root.get(name)? else { return None }
+    if items.len > most { return None }
+    for item in items { if !item.is_object() { return None } }
+    Some(items.clone())
+}
+
+fn window_of(entry: Node) -> Option<Option<u64>> {
+    if entry.present("context_window") is None { return Some(None) }
+    let count = entry.count_of("context_window")?
+    if count > MOST_COUNT { return None }
+    Some(if count == 0 { None } else { Some(count) })
+}
+
+pub fn read_codex(body: str) -> Option<Vec<ModelInfo>>
+    needs Alloc
+{
+    var found: Vec<ModelInfo> = []
+    for entry in model_list(body, "models", MOST_MODELS)? {
+        let visibility = filled(entry, "visibility")?
+        let supported = entry.get("supported_in_api")?.as_flag()?
+        if !supported || visibility != "list" { continue }
+        let id = filled(entry, "slug")?
+        if !is_id(id) { return None }
+        let efforts: Vec<String> = if entry.get("supported_reasoning_levels") is Some(levels) { level_names(levels, "effort")? } else { [] }
+        found.push(ModelInfo {
+            id: id.to_string(),
+            move efforts,
+            fast: names_word(entry, "additional_speed_tiers", "fast")?,
+            vision: names_word(entry, "input_modalities", "image")?,
+            window: window_of(entry)?
+        })
+    }
+    if !found.iter().any(|m| m.id == CODEX_REVIEWER) { return None }
+    Some(move found)
+}
+
+fn sees(modalities: str) -> Vec<(String, bool)>
+    needs Alloc
+{
+    var found: Vec<(String, bool)> = []
+    let entries = model_list(modalities, "models", MOST_MODELS) else { return [] }
+    for entry in entries {
+        let id = filled(entry, "id") else { return [] }
+        if !is_id(id) { return [] }
+        let picture = names_word(entry, "input_modalities", "image") else { return [] }
+        found.push((id.to_string(), picture))
+    }
+    found
+}
+
+pub fn read_grok(body: str, modalities: str) -> Option<Vec<ModelInfo>>
+    needs Alloc
+{
+    let known = sees(modalities)
+    var found: Vec<ModelInfo> = []
+    for entry in model_list(body, "data", MOST_MODELS)? {
+        if filled(entry, "api_backend")? != "responses" { continue }
+        let id = filled(entry, "model")?
+        if !is_id(id) { return None }
+        let efforts = level_names(entry.get("reasoning_efforts")?, "value")?
+        for (at, effort) in efforts.iter().enumerate() { if is_auto(effort) || efforts[..at].contains(effort) { return None } }
+        if entry.get("supports_reasoning_effort")?.as_flag()? == efforts.is_empty() { return None }
+        let window = window_of(entry)??
+        var most: Option<u64> = None
+        if entry.present("max_completion_tokens") is Some(_) {
+            let count = entry.count_of("max_completion_tokens")?
+            if count > MOST_COUNT { return None }
+            if count > 0 { most = Some(count) }
+        }
+        found.push(ModelInfo { id: id.to_string(), move efforts, fast: true, vision: known.iter().any(|k| k.0 == id && k.1), window: Some(window), max_output: most })
+    }
+    Some(move found)
+}
+
+pub struct GooglePage {
+    pub models: Vec<Node>
+    pub next: String
+}
+
+pub fn read_google_page(body: str) -> Option<GooglePage>
+    needs Alloc
+{
+    let root = read_json(body) else { return None }
+    if !root.is_object() { return None }
+    var models: Vec<Node> = []
+    if root.get("models") is Some(value) {
+        let List(items) = value else { return None }
+        for item in items {
+            if item.text_of("name") is None { return None }
+            models.push(item.clone())
+        }
+    }
+    let next = if root.present("nextPageToken") is Some(token) { token.as_text()? } else { "" }
+    Some(GooglePage { move models, next: next.to_string() })
+}
+
+fn google_levels(id: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    match id {
+        "gemini-4-hydrogen" | "gemini-4-neon" => Some(["low", "medium", "high", "xhigh"])
+        "gemini-4-carbon" => Some(["low", "medium", "high"])
+        _ => if id == GOOGLE_SMALL || id == GOOGLE_SMALL_NAME { Some(["minimal", "low", "medium", "high"]) } else { None }
+    }
+}
+
+fn google_model(id: str) -> ModelInfo
+    needs Alloc
+{
+    let levels = google_levels(id)
+    ModelInfo { id: id.to_string(), vision: levels is Some(_), efforts: levels.or([]), window: Some(GOOGLE_WINDOW), max_output: Some(GOOGLE_OUTPUT) }
+}
+
+pub fn google_table() -> Vec<ModelInfo>
+    needs Alloc
+{
+    [google_model(GOOGLE_DEFAULT), google_model("gemini-4-neon"), google_model("gemini-4-carbon"), google_model(GOOGLE_SMALL)]
+}
+
+fn google_place(id: str) -> usize { if id == GOOGLE_DEFAULT { 0 } else { 1 + lineup_place(id) } }
+
+fn chats(entry: Node, id: str) -> bool {
+    if id.starts_with("gemini-2.5-") { return false }
+    for part in NOT_CHAT { if id.contains(part) { return false } }
+    let methods = entry.get("supportedGenerationMethods") else { return false }
+    let List(items) = methods else { return false }
+    items.iter().any(|m| m.as_text() == Some("generateContent"))
+}
+
+fn limit_of(entry: Node, name: str, usual: u64) -> u64 {
+    let count = entry.count_of(name).or(0)
+    if count == 0 { usual } else { min(count, MOST_COUNT) }
+}
+
+pub fn google_models(listed: [Node]) -> Option<Vec<ModelInfo>>
+    needs Alloc
+{
+    if listed.len > MOST_LISTED { return None }
+    var found: Vec<ModelInfo> = []
+    for entry in listed {
+        let name = entry.text_of("name") else { continue }
+        let id = name.strip_prefix("models/") else { continue }
+        if id.is_empty() || id.len > MOST_ID || id.bytes().iter().any(|b| !(b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'.' || b == b'_')) { continue }
+        if !chats(entry, id) || found.iter().any(|m| m.id == id) { continue }
+        var model = google_model(id)
+        if google_levels(id) is None {
+            model.window = Some(limit_of(entry, "inputTokenLimit", GOOGLE_WINDOW))
+            model.max_output = Some(limit_of(entry, "outputTokenLimit", GOOGLE_OUTPUT))
+        }
+        found.push(move model)
+    }
+    if found.is_empty() { return None }
+    found.sort_by(|a, b| google_place(a.id).cmp(google_place(b.id)))
+    Some(move found)
+}
+
+const LUNA: str = r#"{"slug":"gpt-5.6-luna","visibility":"list","supported_in_api":true,"supported_reasoning_levels":[{"effort":"low"}]}"#
+
+test "the Codex list keeps shown models and is strict" {
+    let good = read_codex("\{\"models\":[{LUNA},\{\"slug\":\"gpt-6-sol\",\"visibility\":\"list\",\"supported_in_api\":true,\"supported_reasoning_levels\":[\{\"effort\":\"low\"\},\{\"effort\":\"xhigh\"\}],\"additional_speed_tiers\":[\"fast\"],\"input_modalities\":[\"text\",\"image\"],\"context_window\":272000\},\{\"slug\":\"gone\",\"visibility\":\"hide\",\"supported_in_api\":true\}]\}").unwrap()
+    expect good.len == 2 && good[1].id == "gpt-6-sol" && good[1].fast && good[1].vision && good[1].window == Some(272000)
+    expect good[1].efforts == ["low", "xhigh"] && !good[0].fast && good[0].window is None
+    for wrong in ["", "[]", "\{\"models\":[]\}", "\{\"models\":[{LUNA},5]\}", "\{\"models\":[{LUNA},\{\"slug\":\"x\"\}]\}", "\{\"models\":[{LUNA},\{\"slug\":\"a b\",\"visibility\":\"list\",\"supported_in_api\":true\}]\}"] { expect read_codex(wrong) is None }
+}
+
+test "the Grok list keeps the responses models" {
+    let body = r#"{"data":[{"model":"grok-4.7","api_backend":"responses","supports_reasoning_effort":true,"reasoning_efforts":[{"value":"low"},{"value":"high"}],"context_window":500000,"max_completion_tokens":30000},{"model":"grok-4.5","api_backend":"responses","supports_reasoning_effort":false,"reasoning_efforts":[],"context_window":256000},{"model":"c","api_backend":"chat"}]}"#
+    let good = read_grok(body, r#"{"models":[{"id":"grok-4.7","input_modalities":["text","image"]}]}"#).unwrap()
+    expect good.len == 2 && good[0].vision && !good[1].vision && good[0].fast && good[0].max_output == Some(30000) && good[1].max_output is None
+    expect !read_grok(body, "broken").unwrap()[0].vision
+    expect read_grok(body.replace("true", "false"), "") is None
+    expect read_grok(body.replace("500000", "0"), "") is None
+    expect read_grok(r#"{"models":[]}"#, "") is None
+}
+
+test "the Google list leads with the lineup and drops what cannot chat" {
+    let page = read_google_page(r#"{"models":[{"name":"models/gemini-3.5-flash-lite","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-carbon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-4-neon","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-9-new","supportedGenerationMethods":["generateContent"],"inputTokenLimit":5000},{"name":"models/gemini-4-neon-tts","supportedGenerationMethods":["generateContent"]},{"name":"models/gemini-2.5-pro","supportedGenerationMethods":["generateContent"]},{"name":"models/e","supportedGenerationMethods":["embedContent"]}],"nextPageToken":"n"}"#).unwrap()
+    expect page.next == "n"
+    let models = google_models(page.models).unwrap()
+    expect models.len == 4 && models[0].id == "gemini-4-neon" && models[1].id == "gemini-4-carbon" && models[2].id == GOOGLE_SMALL && models[3].id == "gemini-9-new"
+    expect models[3].window == Some(5000) && !models[3].vision && models[3].efforts.is_empty() && models[0].efforts.len == 4
+    expect google_table()[0].id == GOOGLE_DEFAULT && google_table().len == 4
+    expect google_models([]) is None && read_google_page("[]") is None
+}

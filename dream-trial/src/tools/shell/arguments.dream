@@ -1,4 +1,5 @@
 use json.tree.{Member, Tree, quoted, read_tree}
+use tools.files.repair.{Contract, contract_of, repair_with, slot, whole_text}
 
 pub const MOST_COMMAND_BYTES: usize = 65536
 pub const MOST_TYPED_BYTES: usize = 65536
@@ -105,7 +106,7 @@ fn is_empty(value: Tree) -> bool {
 }
 
 fn says_nothing(value: view Tree?) -> bool {
-    if value is Some(v) { is_absent(v) || is_empty(v) } else { true }
+    if value is Some(v) { is_absent(v) || is_empty(v) || v.text().or("").trim().eq_ignore_case("none") } else { true }
 }
 
 fn take_away(mut all: Vec<Member>, name: str) {
@@ -142,7 +143,7 @@ fn mend_folder(mut all: Vec<Member>) -> bool
     for name in FOLDER_NAMES {
         let value = find(all, name) else { continue }
         let text = if value.text() is Some(t) { t.to_string() } else { "".to_string() }
-        if is_blank(text) || is_absent(value) {
+        if is_blank(text) {
             if says_nothing(Some(value)) { take_away(mut all, name); return true }
             return false
         }
@@ -223,12 +224,11 @@ fn mend_command_in_action(mut all: Vec<Member>) -> bool
     true
 }
 
-fn infer_action(mut all: Vec<Member>)
-    needs Alloc
-{
-    if find(all, "action") is Some(_) { return }
+fn inferred_action(all: [Member]) -> str? {
+    if find(all, "action") is Some(_) { return None }
     for skips_empty in [false, true] {
-        var fitting: Vec<str> = []
+        var found: str? = None
+        var count = 0usize
         for name in ["run", "interact", "stop"] {
             let action = action_named(name) else { continue }
             let needed = if action is Run { "command" } else { "session_id" }
@@ -240,26 +240,65 @@ fn infer_action(mut all: Vec<Member>)
                 if skips_empty && FIELDS[1..].contains(m.name.as_str()) && is_empty(m.value) { continue }
                 fits = false
             }
-            if fits { fitting.push(name) }
+            if fits {
+                found = Some(name)
+                count += 1
+            }
         }
-        if fitting.len > 1 { return }
-        if fitting.len == 1 {
-            let name = fitting[0]
-            put(mut all, "action", Text(name.to_string()))
-            return
-        }
+        if count > 0 { return if count == 1 { found } else { None } }
     }
+    None
 }
 
-fn mend(mut all: Vec<Member>)
+fn with_action(arguments: str) -> String
     needs Alloc
 {
-    infer_action(mut all)
-    for _ in 0..4 {
-        if !(mend_folder(mut all) || mend_words(mut all) || mend_action(mut all) || mend_command_in_action(mut all)) {
-            return
-        }
+    let tree = read_tree(arguments) else { return arguments.to_string() }
+    let Members(given) = move tree else { return arguments.to_string() }
+    var all = move given
+    var changed = false
+    if all.len == 1 && all[0].name == "request" {
+        var inner = all[0].value.clone()
+        if inner.text() is Some(text) { inner = read_tree(text) else { return arguments.to_string() } }
+        let Members(held) = move inner else { return arguments.to_string() }
+        all = move held
+        changed = true
     }
+    if inferred_action(all) is Some(name) {
+        var whole: Vec<Member> = [Member { name: "action", value: Text(name.to_string()) }]
+        for m in all { whole.push(m.clone()) }
+        all = move whole
+        changed = true
+    }
+    if !changed { return arguments.to_string() }
+    for mut m in mut all {
+        if m.value is Number(n) && whole_text(n) is Some(digits) { m.value = Number(digits.to_string()) }
+    }
+    Tree.Members(move all).compact()
+}
+
+fn not_taken(all: [Member]) -> Vec<String>
+    needs Alloc
+{
+    let action = action_named(text_in(all, "action").or("")) else { return [] }
+    var kept = all.clone_all()
+    drop_unsaid(mut kept)
+    drop_empty_outside(mut kept, action)
+    kept.iter().filter(|m| !takes(action, m.name)).map(|m| m.name.clone()).collect()
+}
+
+pub fn mend_call(schema: str, arguments: str, login: str) -> String
+    needs Alloc
+{
+    let text = with_action(arguments)
+    let contract = contract_of(schema) else { return text }
+    let accepts = |t: Tree| {
+        let line = t.compact()
+        try read_call(line, login) is Ok(_)
+    }
+    let own = |mut all: Vec<Member>| mend_folder(mut all) || mend_words(mut all) || mend_action(mut all) || mend_command_in_action(mut all)
+    if repair_with(contract, text, accepts, |all: [Member]| not_taken(all), own) is Some(tree) { return tree.compact() }
+    text
 }
 
 fn drop_unsaid(mut all: Vec<Member>) {
@@ -498,44 +537,94 @@ pub fn read_call(arguments: str, login: str) -> ShellCall
     let tree = read_tree(arguments) else { fail Refused { text: correct(arguments, login) } }
     let Members(given) = move tree else { fail Refused { text: correct(arguments, login) } }
     var all = move given
-    mend(mut all)
-    let Members(first) = Tree.Members(all.clone()) else { fail Refused { text: correct(arguments, login) } }
-    let mended = Tree.Members(move first).compact()
-    let action = action_named(text_in(all, "action").or("")) else { fail Refused { text: correct(mended, login) } }
+    let action = action_named(text_in(all, "action").or("")) else { fail Refused { text: correct(arguments, login) } }
     drop_unsaid(mut all)
     drop_empty_outside(mut all, action)
     drop_login_shell(mut all, action, login)
     var problems: Vec<String> = []
     let (_, is_clean) = missing_and_strange(all, action, mut problems)
-    if !is_clean { fail Refused { text: correct(mended, login) } }
+    if !is_clean { fail Refused { text: correct(arguments, login) } }
     if text_in(all, "shell") is Some(t) {
-        let inner = read_tree(t) else { fail Refused { text: correct(mended, login) } }
+        let inner = read_tree(t) else { fail Refused { text: correct(arguments, login) } }
         put(mut all, "shell", move inner)
     }
-    for m in all { if !fits_type(m.name, m.value) { fail Refused { text: correct(mended, login) } } }
+    for m in all { if !fits_type(m.name, m.value) { fail Refused { text: correct(arguments, login) } } }
     let call = call_of(all, action)
-    if problem_of(call, true) is Some(_) { fail Refused { text: correct(mended, login) } }
+    if problem_of(call, true) is Some(_) { fail Refused { text: correct(arguments, login) } }
     move call
+}
+
+const SCHEMA: str = file_text! { "src/tools/shell/schema.json" }
+
+fn taken(arguments: str, login: str) -> ShellCall
+    needs Alloc
+    fails Refused
+{
+    let text = mend_call(SCHEMA, arguments, login)
+    read_call(text, login)?
+}
+
+fn refusal_as_sent(arguments: str) -> String
+    needs Alloc
+{
+    match try read_call(arguments, "/bin/bash") {
+        Ok(_) => "accepted"
+        Err(e) => e.text.clone()
+    }
 }
 
 fn refusal(arguments: str) -> String
     needs Alloc
 {
-    match try read_call(arguments, "/bin/bash") {
+    match try taken(arguments, "/bin/bash") {
         Ok(_) => "accepted".to_string()
         Err(e) => e.text.clone()
     }
 }
 
 test "a call without an action or with the command elsewhere is run" {
-    let plain = read_call("\{\"command\":\"ls\"\}", "")?
+    let plain = taken("\{\"command\":\"ls\"\}", "")?
     expect plain.action is Run && plain.command == "ls" && plain.wait == 30000
-    let inside = read_call("\{\"action\":\"cd src && make\"\}", "")?
+    let inside = taken("\{\"action\":\"cd src && make\"\}", "")?
     expect inside.command == "cd src && make"
-    let words = read_call("\{\"command\":[\"bash\",\"-lc\",\"make test\"],\"workdir\":\"sub\"\}", "")?
+    let words = taken("\{\"action\":\"run\",\"command\":[\"bash\",\"-lc\",\"make test\"],\"workdir\":\"sub\"\}", "")?
     expect words.command == "make test" && words.cwd == Some("sub".to_string())
-    let joined = read_call("\{\"action\":\"execute\",\"command\":[\"git\",\"status\"]\}", "")?
+    let joined = taken("\{\"action\":\"execute\",\"command\":[\"git\",\"status\"]\}", "")?
     expect joined.command == "git status"
+}
+
+fn shown(arguments: str) -> String
+    needs Alloc
+{
+    let text = mend_call(SCHEMA, arguments, "")
+    if try read_call(text, "") is Ok(_) { text } else { "refused" }
+}
+
+test "a call is mended to what is run and shown" {
+    let cases = [
+        (r#"{"action": "cd /w && which uv"}"#, r#"{"action":"run","command":"cd /w && which uv"}"#),
+        (r#"{"action":"git status","session_id":"none","chars":""}"#, r#"{"action":"run","chars":"","command":"git status"}"#),
+        (r#"{"action": "run", "command": "ls"}"#, r#"{"action": "run", "command": "ls"}"#),
+        (r#"{"action":"execute"}"#, "refused"),
+        (r#"{"action":"cd src && make","session_id":"shell-1"}"#, "refused"),
+        (r#"{"action":"cd src && make","command":"make"}"#, "refused"),
+        (r#"{"command":"ls -la"}"#, r#"{"action":"run","command":"ls -la"}"#),
+        (r#"{"action":null,"command":"ls"}"#, r#"{"command":"ls","action":"run"}"#),
+        (r#"{"action":"execute","command":"ls"}"#, r#"{"command":"ls","action":"run"}"#),
+        (r#"{"action":"run","command":["bash","-lc","make test && ls"]}"#, r#"{"action":"run","command":"make test && ls"}"#),
+        (r#"{"action":"run","command":["echo","a b"]}"#, "refused"),
+        (r#"{"command":"ls","session_id":"shell-1"}"#, "refused"),
+        (r#"{"chars":"y"}"#, "refused"),
+        (r#"{"command":"ls","note":1}"#, "refused"),
+        (r#"{"action":"run","command":"ls","description":"List files"}"#, r#"{"action":"run","command":"ls"}"#),
+        (r#"{"action":"run","command":"ls","working_directory":"/tmp"}"#, r#"{"action":"run","command":"ls","cwd":"/tmp"}"#),
+        (r#"{"action":"run","command":"ls","cwd":"/a","workdir":"/b"}"#, "refused"),
+        (r#"{"command":"ls","session_id":"none","action":"run","force":false,"chars":""}"#, r#"{"command":"ls","action":"run","force":false,"chars":""}"#),
+        (r#"{"session_id":"shell-1","force":true}"#, r#"{"action":"stop","session_id":"shell-1","force":true}"#),
+        (r#"{"session_id":"shell-1"}"#, "refused"),
+        (r#"{"request":"{\"command\":\"ls\"}"}"#, r#"{"action":"run","command":"ls"}"#),
+    ]
+    for (given, wanted) in cases { expect shown(given) == wanted }
 }
 
 test "a misspelled action stays refused" {
@@ -543,7 +632,7 @@ test "a misspelled action stays refused" {
 }
 
 test "empty and null fields that an action does not take are dropped" {
-    let call = read_call("\{\"action\":\"interact\",\"session_id\":\"shell-1\",\"command\":\"\",\"tty\":false,\"cwd\":null,\"chars\":\"null\"\}", "")?
+    let call = taken("\{\"action\":\"interact\",\"session_id\":\"shell-1\",\"command\":\"\",\"tty\":false,\"cwd\":null,\"chars\":\"null\"\}", "")?
     expect call.action is Interact && call.session == "shell-1" && call.chars == "" && call.wait == 5000
 }
 
@@ -554,27 +643,27 @@ test "wrong fields get the wording of the engine" {
 }
 
 test "a number in quotes is taken as in the engine" {
-    let call = read_call("\{\"action\":\"run\",\"command\":\"pwd\",\"yield_time_ms\":\"50\"\}", "")?
+    let call = taken("\{\"action\":\"run\",\"command\":\"pwd\",\"yield_time_ms\":\"50\"\}", "")?
     expect call.wait == 50
     let text = refusal("\{\"action\":\"run\",\"command\":\"pwd\",\"yield_time_ms\":\"soon\"\}")
     expect text.ends_with("\"problems\":[\"yield_time_ms must be an integer.\"]\}\}")
 }
 
 test "a request wrapper gets the call to send instead" {
-    let text = refusal("\{\"request\":\{\"action\":\"run\",\"command\":\"pwd\",\"timeout_ms\":\"9\"\}\}")
+    let text = refusal_as_sent("\{\"request\":\{\"action\":\"run\",\"command\":\"pwd\",\"timeout_ms\":\"9\"\}\}")
     expect text.contains("Put the action fields at the top level; shell takes no request wrapper.")
     expect text.ends_with("\"instruction\":\"Call shell once using retry_with exactly.\",\"retry_with\":\{\"action\":\"run\",\"command\":\"pwd\",\"timeout_ms\":9\}\}\}")
 }
 
 test "the login shell on a plain run is dropped and another one is refused" {
-    let call = read_call("\{\"action\":\"run\",\"command\":\"ls\",\"shell\":\{\"kind\":\"executable\",\"path\":\"/bin/bash\"\}\}", "/bin/bash")?
+    let call = taken("\{\"action\":\"run\",\"command\":\"ls\",\"shell\":\{\"kind\":\"executable\",\"path\":\"/bin/bash\"\}\}", "/bin/bash")?
     expect call.shell is None
     expect refusal("\{\"action\":\"run\",\"command\":\"ls\",\"shell\":\{\"kind\":\"executable\",\"path\":\"/bin/zsh\"\}\}").contains("shell applies only with tty=true")
 }
 
 test "limits are kept" {
     expect refusal("\{\"action\":\"run\",\"command\":\"ls\",\"timeout_ms\":0\}").contains("timeout_ms must be at least 1")
-    expect read_call("\{\"action\":\"run\",\"command\":\"ls\",\"yield_time_ms\":999999\}", "")?.wait == 300000
+    expect taken("\{\"action\":\"run\",\"command\":\"ls\",\"yield_time_ms\":999999\}", "")?.wait == 300000
     expect refusal("\{\"action\":\"run\",\"command\":\"\"\}").contains("command must contain 1-65536 bytes.")
     expect refusal("[1]").contains("one bounded object")
     expect refusal("nope").contains("must be a JSON object")

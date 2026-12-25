@@ -1,166 +1,335 @@
-use cli.arguments.{Flag, Item, Reader, asks_help, has_flag, shown}
-use config.home.Home
+use agents.request.valid_agent
+use cli.arguments.{Flag, Item, Reader, asks_help, shown}
+use cli.listing.{agent_name, live_json, live_sessions, live_text, newest, page_json, page_text, read_place, row_fields, saved_page, state_of, Place, MOST_PAGE}
+use cli.transcript.{read_transcript, transcript_json, transcript_text}
+use config.home.{Home, home_from}
 use json.tree.quoted
-use session.catalog.{Row, list}
-use session.files.StoreTrouble
-use session.store.{Host, Store}
+use session.replay.history_length
+use session.files.{StoreTrouble, now_ms, valid_id}
+use session.store.{Host, Store, is_closed}
+use std.calendar.Zone
 use std.io.{CollectErr, CollectOut}
-use config.home.home_from
+use std.path.join
 
 const HELP: str = file_text! { "assets/help/session.txt" }
+const LIST_HELP: str = file_text! { "assets/help/sessions.txt" }
 const USAGE: str = "usage: vouy session <last|current|id|id/agent>|--id <id> [--tail <1-1000>] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]"
+const RESUME_USAGE: str = "usage: vouy session resume [last|<id>|<folder>] | -r, --resume [last|<id>|<folder>] | --continue | -c"
+const LIST_USAGE: str = "usage: vouy sessions [ls] [--all] [--limit <1-100>] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]"
 const FLAGS: [Flag] = [Flag { name: "--id", takes_value: true }, Flag { name: "--tail", takes_value: true }, Flag { name: "--json" }]
-const FORK_FLAGS: [Flag] = [Flag { name: "--id", takes_value: true }, Flag { name: "--json" }]
-const NOT_HERE: str = "showing a saved session is not in this engine yet"
+const LIST_FLAGS: [Flag] = [Flag { name: "--live" }, Flag { name: "--all" }, Flag { name: "--limit", takes_value: true }, Flag { name: "--cursor", takes_value: true }, Flag { name: "--json" }]
+const CONVERT_FLAGS: [Flag] = [Flag { name: "--json" }]
+const MOST_TAIL: usize = 1000
+const MOST_AGENTS: usize = 4
+const OUTSIDE: str = "VOUY_SESSION_ID is not set, so this command does not run in an vouy session; use vouy session last or vouy session <id>"
+const NO_BOUNDARY: str = "no exact trustworthy recovery boundary was found; the source was left unchanged"
 
 struct Trouble {
     code: str
     text: String
 }
 
+fn no_sessions() -> Trouble
+    needs Alloc
+{
+    Trouble { code: "NoSavedSessions", text: "no saved sessions for this workspace" }
+}
+
 fn trouble(why: StoreTrouble, id: str) -> Trouble
     needs Alloc
 {
     match why {
-        NotFound => Trouble { code: "SessionNotFound", text: "record not found" }
-        Busy { .. } => Trouble { code: "SessionBusy", text: "session is busy" }
-        Corrupt { why: reason } => Trouble { code: "InvalidSessionFormat", text: "session {id} can't be read: {reason}; run `vouy doctor sessions`" }
+        NotFound | IsChild => if valid_id(id) { Trouble { code: "SessionNotFound", text: "record not found" } } else { Trouble { code: "InvalidSessionId", text: "invalid session id" } }
+        Busy { .. } => Trouble { code: "SessionBusy", text: "session is busy or the filesystem cannot provide the required lock" }
+        Corrupt { .. } => Trouble { code: "InvalidSessionFormat", text: "session {id} is corrupt; run `vouy session recover {id}`" }
         NewerVersion => Trouble { code: "UnsupportedSessionSchema", text: "session {id} uses an unsupported session version" }
-        other => Trouble { code: "SessionFailed", text: "{other}" }
+        NothingToRecover => Trouble { code: "SessionRecoveryBoundaryInvalid", text: NO_BOUNDARY.to_string() }
+        TooLarge | Refused { .. } | Failed { .. } | Cancelled => Trouble { code: "SessionStoreUnavailable", text: "durable session store is unavailable" }
     }
 }
 
 fn refuse(problem: Trouble, as_json: bool) -> i32
     needs Alloc, Out, Err
 {
-    if as_json {
-        Out.println("\{\"kind\":\"session\",\"error\":{quoted(problem.text)},\"code\":{quoted(problem.code)}\}")
-    } else { Err.println("vouy session: {shown(problem.text)}") }
+    if as_json { Out.println("\{\"kind\":\"session\",\"error\":{quoted(problem.text)},\"code\":{quoted(problem.code)}\}") } else { Err.println("vouy session: {shown(problem.text)}") }
     1
 }
 
+struct Form {
+    command: str
+    usage: str
+    code: str
+}
+
+fn misused(form: Form, problem: str, as_json: bool) -> i32
+    needs Alloc, Out, Err
+{
+    if as_json {
+        Out.println("\{\"kind\":{quoted(form.command)},\"error\":{quoted(if problem.is_empty() { "invalid arguments" } else { problem })},\"code\":\"{form.code}\"\}")
+        return 2
+    }
+    if !problem.is_empty() { Err.println("vouy {form.command}: {problem}") }
+    Err.println(form.usage)
+    2
+}
+
+fn wants_json(words: [str]) -> bool {
+    for word in words {
+        if word == "--" { return false }
+        if word == "--json" { return true }
+    }
+    false
+}
+
 struct Asked {
-    id: String = ""
+    target: String = ""
+    is_exact: bool = false
+    tail: Option<usize> = None
     as_json: bool = false
 }
 
-fn read_asked(words: [str], flags: [Flag]) -> Option<Asked>
-    needs Alloc, Err
+fn whole_number(text: str, most: usize) -> Option<usize> {
+    if text.is_empty() || text.bytes()[0] == b'+' { return None }
+    let count = text.to_usize()?
+    if count == 0 || count > most { None } else { Some(count) }
+}
+
+fn read_asked(words: [str]) -> Asked
+    needs Alloc
+    fails String
 {
-    var reader = Reader { words, flags, dashes_are_words: true }
+    var reader = Reader { words, flags: FLAGS, dashes_are_words: true }
     var asked = Asked {}
-    while true {
-        let item = reader.next() catch {
-            problem => {
-                Err.println("vouy session: {problem}")
-                Err.println(USAGE)
-                return None
+    var word: Option<str> = None
+    var id: Option<str> = None
+    while reader.next()? is Some(item) {
+        match item {
+            Item.Word(found) => {
+                if word is Some(_) { fail "" }
+                word = Some(found)
+            }
+            Item.Option { name, value } => if name == "--id" { id = Some(value) } else if name == "--json" { asked.as_json = true } else {
+                let Some(count) = whole_number(value, MOST_TAIL) else { fail "--tail takes a whole number from 1 to {MOST_TAIL}, not {shown(value)}" }
+                asked.tail = Some(count)
             }
         }
-        let Some(found) = item else { break }
-        let id = match found {
-            Item.Word(word) => word
-            Item.Option { name: "--id", value } => value
-            Item.Option { name: "--json", .. } => { asked.as_json = true; continue }
-            Item.Option { .. } => continue
-        }
-        if !asked.id.is_empty() || id.is_empty() {
-            Err.println(USAGE)
-            return None
-        }
-        asked.id = id.to_string()
     }
-    if asked.id.is_empty() {
-        Err.println(USAGE)
-        return None
-    }
-    Some(move asked)
-}
-
-fn find_row(store: Store, workspace: Option<str>, id: str) -> Option<Row>
-    needs Alloc, Fs, Io, Clock
-{
-    let page = list(store.root, workspace, 1000, None)
-    for row in page.rows { if row.id == id { return Some(row.clone()) } }
-    None
-}
-
-fn newest(store: Store, workspace: str) -> Option<String>
-    needs Alloc, Fs, Io, Clock
-{
-    let page = list(store.root, Some(workspace), 1, None)
-    if page.rows.is_empty() { None } else { Some(page.rows[0].id.clone()) }
+    if word is Some(_) && id is Some(_) { fail "" }
+    let raw = id.or(word.or(""))
+    asked.target = raw.trim().to_string()
+    asked.is_exact = id is Some(_)
+    if asked.target.is_empty() { fail "" }
+    asked
 }
 
 fn fork(words: [str], store: Store, workspace: str) -> i32
     needs Alloc, Fs, Io, Clock, Rand, Out, Err
 {
-    let asked = read_asked(words, FORK_FLAGS) else { return 2 }
-    let source: String = if asked.id == "last" && !has_flag(words, FORK_FLAGS, "--id", true) {
-        newest(store, workspace) else {
-            return refuse(Trouble { code: "NoSavedSessions", text: "no saved sessions for this workspace" }, asked.as_json)
-        }
-    } else { asked.id.clone() }
-    let made = store.fork(source, None, Host.Ask) catch { why => return refuse(trouble(why, source), asked.as_json) }
-    let row = find_row(store, None, made)
-    let turns = if row is Some(found) { found.turns } else { 0 }
+    let form = Form { command: "session", usage: USAGE, code: "InvalidSessionForkArgs" }
+    let asked = read_asked(words) catch { why => return misused(form, why, wants_json(words)) }
+    if asked.tail is Some(_) { return misused(form, "", asked.as_json) }
+    let source: String = if asked.target == "last" && !asked.is_exact {
+        let Some(row) = newest(store, workspace) else { return refuse(no_sessions(), asked.as_json) }
+        row.id.clone()
+    } else { asked.target.clone() }
+    let made = store.fork_whole(source, None, Host.Ask) catch { why => return refuse(trouble(why, source), asked.as_json) }
+    let turns = history_length(store, made.id) catch { why => return refuse(trouble(why, made.id), asked.as_json) }
     if asked.as_json {
-        let folder: String = if row is Some(found) { found.workspace.clone() } else { workspace.to_string() }
-        Out.println("\{\"kind\":\"session_fork\",\"source_id\":{quoted(source)},\"fork_id\":{quoted(made)},\"workspace_root\":{quoted(folder)},\"history_turns\":{turns},\"copied_agents\":0,\"files_complete\":true\}")
-    } else { Out.println("[session fork] copied {source} to {made}\nhistory_turns: {turns}\nresume: vouy --resume {made}") }
+        Out.println("\{\"kind\":\"session_fork\",\"source_id\":{quoted(source)},\"fork_id\":{quoted(made.id)},\"workspace_root\":{quoted(made.workspace)},\"history_turns\":{turns},\"copied_agents\":{made.copied_agents},\"files_complete\":{made.files_complete}\}")
+        return 0
+    }
+    Out.println("[session fork] copied {shown(source)} to {made.id}\nhistory_turns: {turns}")
+    if made.copied_agents > 0 { Out.println("copied_agents: {made.copied_agents}") }
+    if !made.files_complete { Out.println("warning: some side files could not be copied") }
+    Out.println("resume: vouy --resume {made.id}")
+    0
+}
+
+fn recover(words: [str], store: Store) -> i32
+    needs Alloc, Fs, Io, Clock, Rand, Out, Err
+{
+    let form = Form { command: "session", usage: USAGE, code: "InvalidSessionRecoveryArgs" }
+    let asked = read_asked(words) catch { why => return misused(form, why, wants_json(words)) }
+    if asked.tail is Some(_) { return misused(form, "", asked.as_json) }
+    let source = asked.target
+    let made = store.recover(source, Host.Ask) catch { why => return refuse(trouble(why, source), asked.as_json) }
+    let turns = history_length(store, made) catch { why => return refuse(trouble(why, made), asked.as_json) }
+    if asked.as_json {
+        Out.println("\{\"kind\":\"session_recovery\",\"source_id\":{quoted(source)},\"recovered_id\":{quoted(made)},\"status\":\"recovered\",\"history_turns\":{turns},\"permission_rules_dropped\":false\}")
+    } else { Out.println("[session recovery] copied {shown(source)} to {made}\nhistory_turns: {turns}\nresume: vouy --resume {made}") }
+    0
+}
+
+fn find_agent(store: Store, target: str) -> String
+    needs Alloc, Fs
+    fails Trouble
+{
+    let parts: Vec<str> = target.split("/").collect()
+    let root = parts[0]
+    if !valid_id(root) { fail Trouble { code: "InvalidSessionId", text: "invalid session id" } }
+    for name in parts[1..] {
+        if name.is_empty() { fail Trouble { code: "InvalidAgentAddress", text: "{target} has an empty agent name" } }
+        if !valid_agent(name) {
+            fail Trouble { code: "InvalidAgentAddress", text: "{name} is not an agent name; agent names are lowercase letters, digits, \"_\", and \"-\", start with a letter or digit, and are at most 64 bytes" }
+        }
+    }
+    if parts.len > MOST_AGENTS + 1 { fail Trouble { code: "InvalidAgentAddress", text: "{target} goes more than {MOST_AGENTS} agents deep" } }
+    if !store.exists(root) { fail Trouble { code: "SessionNotFound", text: "record not found" } }
+    var at: String = root.to_string()
+    var place: String = root.to_string()
+    for name in parts[1..] {
+        let Some(state) = state_of(store, at) else { fail Trouble { code: "InvalidSessionFormat", text: "session {target} is corrupt; run `vouy session recover {target}`" } }
+        var found: Option<String> = None
+        var newest_line = 0u64
+        var names: Vec<String> = []
+        for child in state.children {
+            let Some(known) = agent_name(child) else { continue }
+            if known == name && child.seq >= newest_line {
+                found = Some(child.id.clone())
+                newest_line = child.seq
+            }
+            if !is_closed(child) && !names.contains(known) { names.push(move known) }
+        }
+        let Some(id) = found else {
+            let others: String = if names.is_empty() { "it has no agents" } else { "its agents: {names.join(", ")}" }
+            fail Trouble { code: "AgentNotFound", text: "session {place} has no agent named {name}; {others}" }
+        }
+        at = id.clone()
+        place = "{place}/{name}"
+    }
+    at
+}
+
+fn show(store: Store, target: str, asked: Asked) -> i32
+    needs Alloc, Fs, Out, Err
+{
+    let is_agent = target.contains("/")
+    let id = if is_agent { find_agent(store, target) catch { problem => return refuse(problem, asked.as_json) } } else { target.to_string() }
+    let all = read_transcript(store, id) catch { why => return refuse(trouble(why, target), asked.as_json) }
+    if all.is_child && !is_agent { return refuse(trouble(NotFound, id), asked.as_json) }
+    let address = if is_agent { Some(target) } else { None }
+    if asked.as_json { Out.println(transcript_json(all, asked.tail, address)) } else { Out.print(transcript_text(all, asked.tail, address)) }
     0
 }
 
 pub fn run_session(words: [str], home: Home, workspace: str) -> i32
-    needs Alloc, Fs, Io, Clock, Rand, Proc, Out, Err
+    needs Alloc, Env, Fs, Io, Clock, Rand, Proc, Out, Err
 {
     if asks_help(words) { Out.print(HELP); return 0 }
     let store = Store { root: home.path("sessions/v2"), pid: Proc.id() }
     if words.first() is Some(verb) {
         if verb == "fork" { return fork(words[1..], store, workspace) }
-        if verb == "resume" || verb == "recover" {
-            Err.println("vouy session: {verb} is not in this engine yet")
+        if verb == "recover" { return recover(words[1..], store) }
+        if verb == "resume" {
+            if words.len > 2 { return misused(Form { command: "session", usage: RESUME_USAGE, code: "InvalidResumeArgs" }, "", false) }
+            Err.println("vouy requires an interactive terminal (TTY).")
             return 1
         }
     }
-    let asked = read_asked(words, FLAGS) else { return 2 }
-    let id: String = if asked.id == "last" {
-        newest(store, workspace) else {
-            return refuse(Trouble { code: "NoSavedSessions", text: "no saved sessions for this workspace" }, asked.as_json)
-        }
-    } else { asked.id.clone() }
-    if !store.exists(id) { return refuse(trouble(NotFound, id), asked.as_json) }
-    refuse(Trouble { code: "NotInThisEngine", text: NOT_HERE.to_string() }, asked.as_json)
-}
-
-fn row_json(row: Row) -> String
-    needs Alloc
-{
-    let title: String = if row.title is Some(title) { quoted(title) } else { "null" }
-    let language: String = if row.language is Some(language) { quoted(language) } else { "null" }
-    let origin: str = if row.origin is Some(origin) { origin } else { row.workspace }
-    "\{\"id\":{quoted(row.id)},\"title\":{title},\"preview\":null,\"workspace_root\":{quoted(row.workspace)},\"origin_workspace_root\":{quoted(origin)},\"created_at_ms\":{row.created},\"updated_at_ms\":{row.updated},\"history_len\":{row.turns},\"conversation_language\":{language}\}"
-}
-
-pub fn run_sessions(words: [str], home: Home, workspace: str) -> i32
-    needs Alloc, Fs, Io, Clock, Proc, Out, Err
-{
-    if words.len > 1 || words.len == 1 && words[0] != "--json" {
-        Err.println("vouy sessions: this engine knows only --json here")
-        return 2
+    let form = Form { command: "session", usage: USAGE, code: "InvalidSessionDetailArgs" }
+    let asked = read_asked(words) catch { why => return misused(form, why, wants_json(words)) }
+    if asked.is_exact || asked.target != "last" && asked.target != "current" { return show(store, asked.target, asked) }
+    if asked.target == "current" {
+        let id = Env.get("VOUY_SESSION_ID").or("")
+        if id.is_empty() { return refuse(Trouble { code: "NotInVouySession", text: OUTSIDE.to_string() }, asked.as_json) }
+        if !valid_id(id) { return refuse(trouble(NotFound, id), asked.as_json) }
+        let agent = Env.get("VOUY_AGENT").or("")
+        return show(store, if agent.is_empty() { id.to_string() } else { "{id}/{agent}" }, asked)
     }
-    let page = list(home.path("sessions/v2"), Some(workspace), 50, None)
-    if words.len == 1 {
-        var rows: String = ""
-        for row in page.rows {
-            if !rows.is_empty() { rows.push_str(",") }
-            rows.push_str(row_json(row))
+    let Some(row) = newest(store, workspace) else { return refuse(no_sessions(), asked.as_json) }
+    if asked.tail is Some(_) { return show(store, row.id, asked) }
+    let all = read_transcript(store, row.id) catch { why => return refuse(trouble(why, row.id), asked.as_json) }
+    if asked.as_json { Out.println("\{\"kind\":\"session_summary\",{row_fields(row)}\}") } else {
+        Out.println("[session] {shown(row.id)}\ncreated_at_ms: {row.created}\nupdated_at_ms: {row.updated}\nlanguage: {shown(all.language)}\nhistory_len: {row.turns}")
+    }
+    0
+}
+
+struct ListAsked {
+    live: bool = false
+    all: bool = false
+    limit: usize = MOST_PAGE
+    place: Option<Place> = None
+    paging: str = ""
+    as_json: bool = false
+}
+
+fn read_list(words: [str]) -> ListAsked
+    needs Alloc
+    fails String
+{
+    var reader = Reader { words, flags: LIST_FLAGS }
+    var asked = ListAsked {}
+    while reader.next()? is Some(item) {
+        let Item.Option { name, value } = item else { fail "" }
+        match name {
+            "--live" => asked.live = true
+            "--all" => asked.all = true
+            "--json" => asked.as_json = true
+            "--limit" => {
+                asked.limit = whole_number(value, MOST_PAGE) else { fail "--limit takes a whole number from 1 to {MOST_PAGE}, not {shown(value)}" }
+                if asked.paging.is_empty() { asked.paging = "--limit" }
+            }
+            _ => {
+                asked.place = read_place(value)
+                if asked.place is None { fail "" }
+                if asked.paging.is_empty() { asked.paging = "--cursor" }
+            }
         }
-        Out.println("\{\"kind\":\"sessions\",\"count\":{page.rows.len},\"sessions\":[{rows}]\}")
+    }
+    asked
+}
+
+fn older_sessions(home: Home) -> usize
+    needs Alloc, Fs
+{
+    let entries = Fs.list(home.path("sessions")) else { return 0 }
+    var count = 0usize
+    for entry in entries {
+        if entry != "v2" && Fs.exists(join(home.path("sessions"), join(entry, "events.jsonl"))) { count += 1 }
+    }
+    count
+}
+
+fn convert(words: [str], home: Home) -> i32
+    needs Alloc, Fs, Out, Err
+{
+    var reader = Reader { words, flags: CONVERT_FLAGS }
+    while true {
+        let item = reader.next() catch { why => return misused(LIST_FORM, why, wants_json(words)) }
+        let Some(found) = item else { break }
+        if found is Item.Word(_) { return misused(LIST_FORM, "", wants_json(words)) }
+    }
+    let older = older_sessions(home)
+    if older > 0 {
+        let text: String = "{older} session{if older == 1 { "" } else { "s" }} of an older version can not be converted by this engine; nothing was changed"
+        if wants_json(words) { Out.println("\{\"kind\":\"sessions\",\"error\":{quoted(text)},\"code\":\"SessionConvertUnsupported\"\}") } else { Err.println("vouy sessions: {text}") }
+        return 1
+    }
+    if wants_json(words) { Out.println("\{\"kind\":\"sessions_convert\",\"converted\":0,\"busy\":0,\"unreadable\":0,\"skipped\":[],\"left_out\":[],\"kept\":[]\}") } else { Out.println("converted 0, busy 0, unreadable 0") }
+    0
+}
+
+const LIST_FORM: Form = Form { command: "sessions", usage: LIST_USAGE, code: "InvalidLocalSurfaceArgs" }
+
+pub fn run_sessions(all_words: [str], home: Home, workspace: str) -> i32
+    needs Alloc, Env, Fs, Io, Clock, Proc, Out, Err
+{
+    if asks_help(all_words) { Out.print(LIST_HELP); return 0 }
+    if all_words.first() == Some("convert") { return convert(all_words[1..], home) }
+    let words = if all_words.first() == Some("ls") { all_words[1..] } else { all_words }
+    let asked = read_list(words) catch { why => return misused(LIST_FORM, why, wants_json(words)) }
+    let store = Store { root: home.path("sessions/v2"), pid: Proc.id() }
+    let scope = if asked.all { None } else { Some(workspace) }
+    let user = Env.get("HOME").or("")
+    if asked.live {
+        if !asked.paging.is_empty() { return misused(LIST_FORM, "--live lists every live session, so it takes no {asked.paging}", asked.as_json) }
+        let found = live_sessions(store, scope)
+        if asked.as_json { Out.println(live_json(found)) } else { Out.print(live_text(found, asked.all, now_ms(), user, Zone.local())) }
         return 0
     }
-    if page.rows.is_empty() { Out.println("No saved sessions in this workspace.") }
-    for row in page.rows { Out.println("{row.id}  {shown(if row.title is Some(title) { title } else { "Untitled" })}") }
+    let page = saved_page(store, scope, asked.limit, asked.place)
+    if asked.as_json { Out.println(page_json(page)) } else { Out.print(page_text(page, asked.all, now_ms(), user, Zone.local())) }
     0
 }
 
@@ -171,11 +340,22 @@ test "a missing session is told in the asked form" {
         provide Out = CollectOut { into: mut said }
         provide Err = CollectErr { into: mut told }
         let home = home_from(folder, "")?
-        expect run_session(["fork", "nope", "--json"], home, folder) != 0
-        expect run_session(["fork", "nope"], home, folder) != 0
+        expect run_session(["fork", "nope", "--json"], home, folder) == 1
+        expect run_session(["recover", "nope"], home, folder) == 1
         expect run_session(["resume", "x"], home, folder) == 1
+        expect run_session(["last"], home, folder) == 1
+        expect run_session(["nope/helper"], home, folder) == 1
         expect run_sessions(["--json"], home, folder) == 0
-        expect said.contains("\{\"kind\":\"sessions\",\"count\":0,\"sessions\":[]\}")
-        expect told.contains("this engine")
+        expect run_sessions(["convert"], home, folder) == 0
+        expect run_sessions(["--live", "--limit", "3"], home, folder) == 2
+        expect said.contains("\"code\":\"SessionNotFound\"") && said.contains("\{\"kind\":\"sessions\",\"count\":0,\"sessions\":[]\}")
+        expect told.contains("requires an interactive terminal") && told.contains("no saved sessions for this workspace") && told.contains("takes no --limit")
     })?
+}
+
+test "a tail is a whole number in its range" {
+    expect read_asked(["x", "--tail", "7"])?.tail == Some(7)
+    for bad in ["0", "1001", "x", "+3", "-1"] { expect try read_asked(["x", "--tail", bad]) is Err(_) }
+    expect try read_asked(["x", "--id", "y"]) is Err(_)
+    expect read_asked(["--id", "last"])?.is_exact
 }

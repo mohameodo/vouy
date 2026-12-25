@@ -7,8 +7,9 @@ use permissions.paths.{drafts, is_absent, is_folder, is_guarded, is_inside, is_s
 use permissions.planner.{hardened, plan}
 use permissions.reversible.is_reversible
 use permissions.rules.{Action, Grant, Mode, Rule, domain_of, granted, hides, path_grants, rule, rule_among, rule_for, server_hides, server_rule}
+use permissions.saved.{RuleKind, SavedRule, command_key, saved_answer, tool_key}
 use permissions.strict.strict_tree
-use std.checksum.sha256
+use core.digest.sha256
 use std.os.FakeEnv
 use std.path.{is_absolute, parent}
 
@@ -33,6 +34,8 @@ pub struct Case {
     pub folders: Vec<String> = []
     pub hook: HookWish = HookWish.Silent
     pub names_clear: bool = false
+    pub terminal_name: Option<String> = None
+    pub file_key: Option<Vec<u8>> = None
 }
 
 @derive(Clone, Debug)
@@ -41,6 +44,7 @@ pub struct Policy {
     pub rules: Vec<Rule> = []
     pub grants: Vec<Grant> = []
     pub can_ask: bool = false
+    pub saved: Vec<SavedRule> = []
 }
 
 @derive(Clone, Debug, Eq)
@@ -90,11 +94,57 @@ fn kept(grants: [Grant]) -> Vec<Grant>
     all
 }
 
-fn settled(case: Case, policy: Policy, told: Told, grants: [Grant]) -> Option<Verdict>
+enum Kept {
+    Nothing
+    Allowed
+    Denied
+    Asked
+}
+
+fn kept_for_server(case: Case, policy: Policy, name: str) -> Kept
     needs Alloc
 {
+    var found = Kept.Nothing
+    for one in [case.tool.as_str(), name] {
+        let key = tool_key(one, case.arguments, [("target".to_string(), one.to_string())])
+        match saved_answer(policy.saved, RuleKind.StructuredTool, key) {
+            Some(false) => return Denied
+            Some(true) => if one == case.tool { found = Allowed } else if found is Nothing { found = Asked }
+            None => {}
+        }
+    }
+    found
+}
+
+fn kept_answer(case: Case, policy: Policy, target: str) -> Kept
+    needs Alloc, Fs
+{
+    if policy.saved.is_empty() { return Nothing }
+    if server_name(case) is Some(name) { return kept_for_server(case, policy, name) }
+    let answer = match case.need {
+        RunCommand { command, folder } => {
+            let place = resolved(folder).or(folder.clone())
+            let key = if case.terminal_name is Some(name) { command_key(name, place, "tty") } else { command_key(command, place, "foreground") }
+            saved_answer(policy.saved, RuleKind.Command, key)
+        }
+        WriteFile { path: _ } => if case.file_key is Some(key) { saved_answer(policy.saved, RuleKind.FileMutation, key) } else { None }
+        _ => saved_answer(policy.saved, RuleKind.StructuredTool, tool_key(case.tool, case.arguments, [("target".to_string(), target.to_string())]))
+    }
+    match answer {
+        Some(true) => Allowed
+        Some(false) => Denied
+        None => Nothing
+    }
+}
+
+fn settled(case: Case, policy: Policy, told: Told, grants: [Grant], target: str) -> Option<Verdict>
+    needs Alloc, Fs
+{
     if told.denied { return Some(no(Policy)) }
-    if told.asked || case.hook == HookWish.Ask { return Some(asking(policy, kept(grants))) }
+    let kept_one = kept_answer(case, policy, target)
+    if kept_one is Denied { return Some(no(Policy)) }
+    if kept_one is Allowed && case.hook != HookWish.Ask { return Some(yes()) }
+    if told.asked || kept_one is Asked || case.hook == HookWish.Ask { return Some(asking(policy, kept(grants))) }
     if !told.open || case.hook == HookWish.Allow { return Some(yes()) }
     None
 }
@@ -143,7 +193,7 @@ fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdi
     let has_grant = plain && granted(policy.grants, "shell", command)
     told.hear(rule_for(policy.rules, "shell", command), has_grant)
     if case.tool != "shell" && rule_for(policy.rules, case.tool, command) is Some(action) && action != Action.Allow { told.hear(Some(action), has_grant) }
-    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if settled(case, policy, told, grants, command) is Some(verdict) { return verdict }
     if plain && !case.background && is_absolute(folder) {
         let git: Option<SafeGit> = if command.contains("git") { match try safe_git(folder, case.home) {
             Ok(safe) => Some(move safe)
@@ -171,7 +221,7 @@ fn judge_read(case: Case, policy: Policy, path: str) -> Verdict
     let inside = is_inside(root, full)
     let folder = if inside { root.as_str() } else if is_folder(full) { full.as_str() } else { parent(full) else { full.as_str() } }
     let grants = path_grants(case.tool, inside, folder)
-    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if settled(case, policy, told, grants, full) is Some(verdict) { return verdict }
     by_level(case, policy, move grants)
 }
 
@@ -187,7 +237,7 @@ fn judge_write(case: Case, policy: Policy, path: str) -> Verdict
     let inside = is_inside(root, full)
     let folder = if inside { root.as_str() } else { all[all.len - 1].as_str() }
     let grants = path_grants(case.tool, inside, folder)
-    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if settled(case, policy, told, grants, full) is Some(verdict) { return verdict }
     if policy.mode != Mode.Auto { return asking(policy, move grants) }
     var reachable = inside || is_absent(full)
     for f in case.folders { if resolved(f) is Some(more) && is_inside(more, full) { reachable = true } }
@@ -196,24 +246,24 @@ fn judge_write(case: Case, policy: Policy, path: str) -> Verdict
 }
 
 fn judge_fetch(case: Case, policy: Policy, url: str) -> Verdict
-    needs Alloc
+    needs Alloc, Fs
 {
     let domain = domain_of(url) else { return no(Unreadable) }
     let grants = one("web_fetch", domain)
     var told = Told {}
     told.hear(rule_for(policy.rules, "web_fetch", domain), granted(policy.grants, "web_fetch", domain))
-    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if settled(case, policy, told, grants, domain) is Some(verdict) { return verdict }
     by_level(case, policy, move grants)
 }
 
 fn judge_server(case: Case, policy: Policy, name: str) -> Verdict
-    needs Alloc
+    needs Alloc, Fs
 {
     let grants = one(case.tool, name)
     var told = Told {}
     let has_grant = policy.grants.contains(grants[0])
     told.hear(server_rule(policy.rules, case.tool, name), has_grant)
-    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if settled(case, policy, told, grants, name) is Some(verdict) { return verdict }
     if policy.mode == Mode.Auto { Verdict.Review { move grants } } else { asking(policy, move grants) }
 }
 
@@ -226,7 +276,7 @@ fn digest(text: str) -> String
 }
 
 fn judge_named(case: Case, policy: Policy) -> Verdict
-    needs Alloc
+    needs Alloc, Fs
 {
     let target: String = if case.level == Level.Review { "{case.tool}#{digest(case.arguments)}" } else { case.tool.clone() }
     let grants = one(case.tool, target)
@@ -239,12 +289,12 @@ fn judge_named(case: Case, policy: Policy) -> Verdict
         if named == "mcp_select_tool" && server_hides(policy.rules, detail, detail) { return no(Policy) }
         if rule_for(policy.rules, named, detail) is Some(more) && more != Action.Allow { told.hear(Some(more), has_grant) }
     }
-    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if settled(case, policy, told, grants, target) is Some(verdict) { return verdict }
     by_level(case, policy, move grants)
 }
 
 fn judge_terminal(case: Case, policy: Policy) -> Verdict
-    needs Alloc
+    needs Alloc, Fs
 {
     let tree = strict_tree(case.arguments) else { return no(Unreadable) }
     let action = tree.text_at("action") else { return no(Unreadable) }
@@ -253,7 +303,7 @@ fn judge_terminal(case: Case, policy: Policy) -> Verdict
     var told = Told {}
     let has_grant = policy.grants.contains(grants[0])
     told.hear(rule_for(policy.rules, "terminal", "shell"), has_grant)
-    if settled(case, policy, told, grants) is Some(verdict) { return verdict }
+    if settled(case, policy, told, grants, "shell") is Some(verdict) { return verdict }
     if policy.mode != Mode.Auto { return asking(policy, move grants) }
     let typed = tree.get("chars")
     let looks = action == "interact" && (typed is None || typed is Some(t) && (t.is_nothing() || t.text() == Some("")))
@@ -280,6 +330,17 @@ pub fn decide(case: Case, policy: Policy) -> Verdict
         Named { tool: _, detail: _ } => judge_named(case, policy)
         Nothing => if case.tool == "shell" || case.tool == "monitor" { judge_terminal(case, policy) } else { judge_named(case, policy) }
     }
+}
+
+pub fn is_waved_through(case: Case, policy: Policy) -> bool
+    needs Alloc, Fs, Env
+{
+    if policy.mode == Mode.Full { return decide(case, policy) is Allow { .. } }
+    var strict = policy.clone()
+    strict.mode = Mode.Ask
+    strict.can_ask = true
+    strict.saved = []
+    decide(case, strict) is Allow { .. }
 }
 
 pub fn with_command(arguments: str, command: str) -> Option<String>
@@ -313,6 +374,54 @@ fn policy_of(mode: Mode, rows: [(str, str, Action)]) -> Policy
     var rules: Vec<Rule> = []
     for (permission, pattern, action) in rows { rules.push(rule(permission, pattern, action)) }
     Policy { mode: mode.clone(), move rules, can_ask: true }
+}
+
+test "saved rules stand between the denied rules and the asked ones" {
+    provide Env = FakeEnv { entries: [] }
+    fn policy_with(mode: Mode, rows: [(str, str, Action)], key: Vec<u8>, kind: RuleKind, allows: bool) -> Policy
+        needs Alloc
+    {
+        var policy = policy_of(mode, rows)
+        policy.saved.push(SavedRule { kind: kind.clone(), key: key.clone(), allows })
+        policy
+    }
+    let make = run_case("make x")
+    let key = command_key("make x", "/none/w", "foreground")
+    expect decide(make, policy_with(Ask, [], key, RuleKind.Command, true)) == yes()
+    expect decide(make, policy_with(Ask, [("bash", "make *", Ask)], key, RuleKind.Command, true)) == yes()
+    expect decide(make, policy_with(Ask, [("bash", "make *", Deny)], key, RuleKind.Command, true)) == no(Policy)
+    expect decide(make, policy_with(Ask, [("bash", "make *", Allow)], key, RuleKind.Command, false)) == no(Policy)
+    expect decide(make, policy_with(Full, [], key, RuleKind.Command, false)) == yes()
+    expect decide(run_case("ls"), policy_with(Auto, [], command_key("ls", "/none/w", "foreground"), RuleKind.Command, false)) == no(Policy)
+    var hooked = make.clone()
+    hooked.hook = HookWish.Ask
+    expect decide(hooked, policy_with(Ask, [], key, RuleKind.Command, true)) is Ask { .. }
+    var typed = make.clone()
+    typed.terminal_name = Some("tty name")
+    expect decide(typed, policy_with(Ask, [], key, RuleKind.Command, true)) is Ask { .. }
+    expect decide(typed, policy_with(Ask, [], command_key("tty name", "/none/w", "tty"), RuleKind.Command, true)) == yes()
+    var tool = call("mcp_a_b", Need.Named { tool: "mcp_a_b", detail: "\{\}" }, Review, "\{\}")
+    tool.name = Some("mcp_a_b_long")
+    let short = tool_key("mcp_a_b", "\{\}", [("target".to_string(), "mcp_a_b".to_string())])
+    let long = tool_key("mcp_a_b_long", "\{\}", [("target".to_string(), "mcp_a_b_long".to_string())])
+    expect decide(tool, policy_with(Auto, [], short, RuleKind.StructuredTool, true)) == yes()
+    expect decide(tool, policy_with(Auto, [], long, RuleKind.StructuredTool, true)) is Ask { .. }
+    expect decide(tool, policy_with(Auto, [], long, RuleKind.StructuredTool, false)) == no(Policy)
+}
+
+test "a write is waved through by full access, a rule or a grant" {
+    provide Env = FakeEnv { entries: [] }
+    let write = call("write_file", Need.WriteFile { path: "/none/w/a" }, Review, "\{\}")
+    expect !is_waved_through(write, policy_of(Auto, [])) && decide(write, policy_of(Auto, [])) == yes()
+    expect is_waved_through(write, policy_of(Full, [])) && is_waved_through(write, policy_of(Auto, [("edit", "*", Allow), ("edit", "/**", Allow)]))
+    var policy = policy_of(Ask, [])
+    Fs.with_temporary_dir(|made| {
+        let root = Fs.real_path(made)?
+        policy.grants = path_grants("write_file", true, root)
+        var inside = call("write_file", Need.WriteFile { path: "{root}/a" }, Review, "\{\}")
+        inside.workspace = root.clone()
+        expect is_waved_through(inside, policy) && !is_waved_through(write, policy)
+    })?
 }
 
 test "commands in each mode" {

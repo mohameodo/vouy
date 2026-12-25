@@ -167,7 +167,7 @@ fn apply_line(mut index: Index, line: [u8]) -> bool
     true
 }
 
-fn under_lock<T, E>(root: str, body: once fn() -> T fails E) -> Option<T>
+fn under_lock<T, E>(root: str, tries: u32, body: once fn() -> T fails E) -> Option<T>
     needs Alloc, Fs, Io
     fails E, IoError
 {
@@ -179,7 +179,7 @@ fn under_lock<T, E>(root: str, body: once fn() -> T fails E) -> Option<T>
             Err(e) => fail e
         }
     }
-    let Some(lock) = take_lock(path, LOCK_TRIES, LOCK_PAUSE_MS)? else { return None }
+    let Some(lock) = take_lock(path, tries, LOCK_PAUSE_MS)? else { return None }
     defer free_lock(lock, false)
     Some(body()?)
 }
@@ -215,11 +215,11 @@ fn append_now(path: str, line: str) -> u64
     end + line.len as u64
 }
 
-pub fn append(root: str, line: str)
+pub fn append(root: str, line: str, tries: u32 = LOCK_TRIES) -> bool
     needs Alloc, Fs, Io
 {
     let path = join(root, "index.jsonl")
-    let _ = try under_lock(root, || {
+    let done = try under_lock(root, tries, || {
         let size = append_now(path, line)?
         if size > COMPACT_OVER {
             let index = read_index(Fs.load(path)?)
@@ -227,6 +227,7 @@ pub fn append(root: str, line: str)
             if size >= text.len as u64 * 2 { replace_index(root, text)? }
         }
     })
+    !(done is Ok(None))
 }
 
 fn whole_text(index: Index) -> String
@@ -305,7 +306,7 @@ pub fn list(root: str, workspace: Option<str>, limit: usize, after: Option<Curso
         Err(_) => return Listing { rows: [], next: None }
     }
     if index.damaged {
-        let _ = try under_lock(root, || {
+        let _ = try under_lock(root, LOCK_TRIES, || {
             let again = read_index(Fs.load(path)?)
             if again.damaged { replace_index(root, whole_text(again))? }
         })
@@ -370,7 +371,7 @@ pub fn rebuild(root: str)
         }
         if try fresh_row(root, entry.name, opened) is Ok(row) { index.rows.insert(entry.name.clone(), move row) }
     }
-    let _ = try under_lock(root, || replace_index(root, whole_text(index))?)
+    let _ = try under_lock(root, LOCK_TRIES, || replace_index(root, whole_text(index))?)
     sweep(join(root, ".trash"))
     sweep(join(root, ".tmp"))
 }

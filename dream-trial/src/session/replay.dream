@@ -6,7 +6,8 @@ use session.journal.{begin_turn, CallRecord, Compaction, drop_turn, finish_turn,
 use session.lines.{Fields, fields_of}
 use session.log.{Entry, entry_at, load, Loaded}
 use session.store.{Host, is_hash, Session, Store}
-use std.checksum.{sha256, to_base64, to_hex}
+use core.digest.sha256
+use std.checksum.{to_base64, to_hex}
 use std.path.join
 use std.task.TaskIo
 
@@ -39,6 +40,8 @@ pub struct SavedReplay {
 pub struct SavedPicture {
     pub id: u64
     pub picture: Option<Picture>
+    pub path: String = ""
+    pub media_type: String = ""
 }
 
 @derive(Clone, Debug)
@@ -51,6 +54,8 @@ pub struct SavedResult {
     pub picture_handle: Option<String> = None
     pub at_ms: u64 = 0
     pub shown: String
+    pub record: Option<Tree> = None
+    pub review: Option<Tree> = None
 }
 
 @derive(Clone, Debug)
@@ -68,10 +73,17 @@ pub struct Steering {
     pub after_steps: usize = 0
 }
 
+@derive(Clone, Debug, Eq)
+pub struct NoteSource {
+    pub path: String
+    pub stamp: u64
+}
+
 @derive(Clone, Debug)
 pub struct Note {
     pub text: String
     pub after_steps: usize = 0
+    pub sources: Vec<NoteSource> = []
 }
 
 @derive(Clone, Debug, Eq)
@@ -94,11 +106,13 @@ pub struct Turn {
     pub notes: Vec<Note> = []
     pub runtime_context: Vec<String> = []
     pub toolbox_menu: Option<(String, u64)> = None
+    pub toolbox_noted: Option<(u64, u64)> = None
     pub open_call: Option<ToolCall> = None
     pub reply: String = ""
     pub replay: Option<SavedReplay> = None
     pub ending: TurnEnding = TurnEnding.Completed
     pub read_files: Vec<String> = []
+    pub files: Vec<Tree> = []
 }
 
 @derive(Clone, Debug)
@@ -125,6 +139,7 @@ pub struct Passage {
     pub turns: Vec<Turn>
     pub damaged: bool
     pub start: Option<Start>
+    pub summaries: Vec<(usize, String)> = []
 }
 
 fn text_at(tree: Tree, name: str) -> String
@@ -222,7 +237,19 @@ fn pictures_of(folder: str, tree: Tree) -> Vec<SavedPicture>
             Some(data) => Some(Picture { move media_type, base64: data.clone() })
             None => None
         }
-        all.push(SavedPicture { id: count_at(one, "id"), move picture })
+        all.push(SavedPicture { id: count_at(one, "id"), move picture, path: text_at(one, "path"), media_type: text_at(one, "media_type") })
+    }
+    all
+}
+
+fn sources_of(data: Tree) -> Vec<NoteSource>
+    needs Alloc
+{
+    var all: Vec<NoteSource> = []
+    let Some(list) = data.get("sources") else { return all }
+    for one in list.items() {
+        let path = text_at(one, "path")
+        if !path.is_empty() { all.push(NoteSource { move path, stamp: count_at(one, "stamp") }) }
     }
     all
 }
@@ -242,12 +269,13 @@ struct Builder {
     extends: bool = false
     superseded: bool = false
     start: Option<Start> = None
+    keeps_records: bool = false
 }
 
-fn new_builder(number: u64) -> Builder
+fn new_builder(number: u64, keeps_records: bool = false) -> Builder
     needs Alloc
 {
-    Builder { turn: Turn { number } }
+    Builder { turn: Turn { number }, keeps_records }
 }
 
 impl Builder {
@@ -295,6 +323,7 @@ impl Builder {
             "context_note" => true
             "runtime_context" => true
             "toolbox_menu" => true
+            "toolbox_noted" => true
             "author" => true
             "turn_continued" => true
             "superseded" => true
@@ -302,8 +331,9 @@ impl Builder {
             "interruption" => true
             _ => false
         }
+        if kind == "file_review" && self.keeps_records && item_data(folder, fields) is Some(review) { self.note_review(review) }
         if !known { return true }
-        let Some(data) = item_data(folder, fields) else { return kind == "author" || kind == "toolbox_menu" || kind == "runtime_context" }
+        let Some(data) = item_data(folder, fields) else { return kind == "author" || kind == "toolbox_menu" || kind == "toolbox_noted" || kind == "runtime_context" }
         match kind {
             "user" => {
                 self.begun = true
@@ -328,7 +358,9 @@ impl Builder {
                 self.calls.push(move call)
             }
             "tool_result" => {
-                let Some(result) = result_of(folder, data) else { return false }
+                let Some(found) = result_of(folder, data) else { return false }
+                var result = move found
+                if self.keeps_records { result.record = Some(data.clone()) }
                 self.seen.insert(result.call_id.clone())
                 self.results.push(move result)
                 if self.results.len >= self.calls.len { self.finish_step() }
@@ -340,7 +372,7 @@ impl Builder {
             }
             "context_note" => {
                 if self.replay is Some(_) { self.finish_step() }
-                self.turn.notes.push(Note { text: text_at(data, "text"), after_steps: self.turn.steps.len })
+                self.turn.notes.push(Note { text: text_at(data, "text"), after_steps: self.turn.steps.len, sources: sources_of(data) })
             }
             "runtime_context" => {
                 self.turn.runtime_context.clear()
@@ -351,6 +383,10 @@ impl Builder {
             "toolbox_menu" => {
                 let hash = if fields.raw("data") is Some(raw) { hash_at(raw) } else { 0 }
                 self.turn.toolbox_menu = Some((text_at(data, "text"), hash))
+            }
+            "toolbox_noted" => {
+                let hash = if fields.raw("data") is Some(raw) { hash_at(raw) } else { 0 }
+                self.turn.toolbox_noted = Some((hash, max(0, data.whole_at("compaction_count").or(0)) as u64))
             }
             "author" => self.turn.author = Some(data.compact())
             "turn_continued" => {
@@ -385,11 +421,26 @@ impl Builder {
         }
         true
     }
+    fn note_review(mut self, data: Tree)
+        needs Alloc
+    {
+        let call = data.text_at("call_id").or("")
+        for mut result in mut self.results {
+            if result.call_id == call {
+                result.review = Some(data.clone())
+                return
+            }
+        }
+        for mut step in mut self.turn.steps {
+            for mut result in mut step.results { if result.call_id == call { result.review = Some(data.clone()) } }
+        }
+    }
     fn note_files(mut self, data: Tree)
         needs Alloc
     {
         let Some(list) = data.get("files") else { return }
         for one in list.items() {
+            if self.keeps_records { self.turn.files.push(one.clone()) }
             if one.text_at("path") is Some(path) && one.text_at("status") != Some("failure") { self.turn.read_files.push(path.to_string()) }
         }
     }
@@ -429,7 +480,9 @@ fn joined(move earlier: Turn, move later: Turn) -> Turn
         turn.notes.push(move moved)
     }
     for path in later.read_files { turn.read_files.push(path.clone()) }
+    for file in later.files { turn.files.push(file.clone()) }
     if turn.runtime_context.is_empty() { turn.runtime_context = later.runtime_context.clone() }
+    if later.toolbox_noted is Some(_) { turn.toolbox_noted = later.toolbox_noted }
     if turn.toolbox_menu is None { turn.toolbox_menu = later.toolbox_menu.clone() }
     turn.reply = later.reply.clone()
     turn.replay = later.replay.clone()
@@ -438,11 +491,11 @@ fn joined(move earlier: Turn, move later: Turn) -> Turn
     turn
 }
 
-pub fn passage(folder: str, bytes: [u8], from: usize, stop: usize) -> Passage
+pub fn passage(folder: str, bytes: [u8], from: usize, stop: usize, keeps_records: bool = false) -> Passage
     needs Alloc, Fs
 {
     var out = Passage { turns: [], damaged: false, start: None }
-    var builder = new_builder(0)
+    var builder = new_builder(0, keeps_records)
     var held: Option<Turn> = None
     var at = from
     loop {
@@ -460,7 +513,7 @@ pub fn passage(folder: str, bytes: [u8], from: usize, stop: usize) -> Passage
         match line.kind {
             "turn_started" => {
                 let number = if fields_of(line.body) is Some(fields) { fields.number("turn").or(0) } else { 0 }
-                builder = new_builder(number)
+                builder = new_builder(number, keeps_records)
             }
             "item" => {
                 let Some(fields) = fields_of(line.body) else {
@@ -476,7 +529,7 @@ pub fn passage(folder: str, bytes: [u8], from: usize, stop: usize) -> Passage
             }
             "turn_committed" => {
                 if builder.begun && builder.ended { settle(mut out, mut held, move builder, false) }
-                builder = new_builder(0)
+                builder = new_builder(0, keeps_records)
             }
             "turn_interrupted" => {
                 let reason = if fields_of(line.body) is Some(fields) { fields.text("reason").or("") } else { "" }
@@ -487,7 +540,10 @@ pub fn passage(folder: str, bytes: [u8], from: usize, stop: usize) -> Passage
                     if !said { builder.stop(reason) }
                     settle(mut out, mut held, move builder, !said && (reason == "crash" || reason == "closed"))
                 }
-                builder = new_builder(0)
+                builder = new_builder(0, keeps_records)
+            }
+            "compacted" => {
+                if keeps_records && fields_of(line.body) is Some(fields) && item_data(folder, fields) is Some(data) { out.summaries.push((out.turns.len + (if held is Some(_) { 1 } else { 0 }), text_at(data, "summary"))) }
             }
             _ => {}
         }
@@ -575,9 +631,18 @@ fn trim(mut turn: Turn, steps: usize, steering: usize)
     var notes: Vec<Note> = []
     for note in turn.notes {
         if note.after_steps < gone { continue }
-        notes.push(Note { text: note.text.clone(), after_steps: note.after_steps - gone })
+        notes.push(Note { text: note.text.clone(), after_steps: note.after_steps - gone, sources: note.sources.clone() })
     }
     turn.notes = move notes
+}
+
+pub fn history_length(store: Store, id: str) -> usize
+    needs Alloc, Fs
+    fails StoreTrouble
+{
+    let folder = store.folder(id)
+    let history = history_of(folder, load_plain(join(folder, "log.jsonl"))?)?
+    history.turns.len + (if history.summary is Some(_) { 1 } else { 0 })
 }
 
 pub fn restore(session: Session) -> History

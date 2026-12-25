@@ -5,7 +5,7 @@ use hooks.matcher.{Matcher, MatcherError, compile}
 use hooks.shown.quote_word
 use hooks.strict.read_strict_bytes
 use json.tree.Tree
-use std.checksum.Sha256
+use core.digest.Sha256
 
 @derive(Clone, Debug, Eq)
 pub enum Layer { Profile, Workspace, Project, ClaudeUser, ClaudeProject }

@@ -3,9 +3,10 @@ use core.conversation.{Picture, TokenUsage, ToolCall}
 use core.toolkit.FileChange
 use session.files.{refused, StoreTrouble}
 use session.fold.{Reason, Record}
+use session.language.language_of
 use session.lines.{Fields, members_of, quoted, text_of}
 use session.store.{Host, is_hash, Session, Store}
-use std.checksum.{from_base64, to_base64}
+use std.checksum.{from_base64, from_hex, to_base64}
 use std.os.IoError
 use std.task.TaskIo
 use text.diff.{preview, Preview, PreviewRow}
@@ -63,6 +64,35 @@ pub struct ModelCallRecord {
     pub output_tokens: Option<u64> = None
     pub after_steps: u64 = 0
     pub after_steering: u64 = 0
+    pub resent_as_try: Option<u64> = None
+    pub resent_cause: Option<String> = None
+    pub estimate: Option<RequestEstimate> = None
+}
+
+@derive(Clone, Debug)
+pub struct RequestEstimate {
+    pub bytes: u64
+    pub text_tokens: u64
+    pub tokens: u64
+    pub picture_hash: String = ""
+    pub compactions: u64 = 0
+}
+
+@derive(Clone, Debug)
+pub struct Trial {
+    pub state: String
+    pub attempt: u64
+    pub cause: String
+    pub message: Option<String> = None
+}
+
+@derive(Clone, Debug)
+pub struct CallEnd {
+    pub call: ModelCallRecord
+    pub usage: Option<TokenUsage> = None
+    pub runtime_context: Vec<String> = []
+    pub answered: bool = false
+    pub recovered: Option<Trial> = None
 }
 
 @derive(Clone, Debug)
@@ -162,7 +192,9 @@ fn assistant_data(reply: Reply) -> String
 fn call_data(call: ToolCall) -> String
     needs Alloc
 {
-    "\{\"call_id\":{quoted(call.id)},\"tool_name\":{quoted(call.name)},\"arguments_json\":{quoted(call.arguments)},\"argument_integrity\":\"valid\",\"provisional_id\":null,\"provider_result\":null,\"final_identity\":\"valid\",\"provenance\":\"vouy_local\"\}"
+    let result: String = if call.provider_result is Some(text) { quoted(text) } else { "null" }
+    let origin = if call.provider_result is Some(_) { "provider_executed" } else { "vouy_local" }
+    "\{\"call_id\":{quoted(call.id)},\"tool_name\":{quoted(call.name)},\"arguments_json\":{quoted(call.arguments)},\"argument_integrity\":\"valid\",\"provisional_id\":null,\"provider_result\":{result},\"final_identity\":\"valid\",\"provenance\":\"{origin}\"\}"
 }
 
 fn row_json(row: PreviewRow) -> String
@@ -252,26 +284,115 @@ pub fn begin_turn(mut session: Session, opening: Opening) -> u64
     if opening.toolbox_menu is Some((text, hash)) {
         records.push(item(mut session, "toolbox_menu", "\{\"text\":{quoted(text)},\"entries_hash\":{hash}\}")?)
     }
-    if !opening.runtime_context.is_empty() {
-        let texts: Vec<String> = opening.runtime_context.iter().map(|text| quoted(text)).collect()
-        records.push(item(mut session, "runtime_context", "\{\"messages\":[{texts.join(",")}]\}")?)
-    }
+    if !opening.runtime_context.is_empty() { records.push(runtime_item(mut session, opening.runtime_context)?) }
     session.write(records)?
     session.state.last_turn
+}
+
+fn runtime_item(mut session: Session, messages: [String]) -> Record
+    needs Alloc, Fs, Rand
+    fails StoreTrouble
+{
+    let texts: Vec<String> = messages.iter().map(|text| quoted(text)).collect()
+    item(mut session, "runtime_context", "\{\"messages\":[{texts.join(",")}]\}")?
+}
+
+pub fn save_menu(mut session: Session, text: str, hash: u64)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    session.write([item(mut session, "toolbox_menu", "\{\"text\":{quoted(text)},\"entries_hash\":{hash}\}")?])?
+}
+
+pub fn save_noted(mut session: Session, hash: u64, compactions: u64)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    session.write([item(mut session, "toolbox_noted", "\{\"entries_hash\":{hash},\"compaction_count\":{compactions}\}")?])?
+}
+
+fn recovery_item(mut session: Session, record: Option<str>) -> Record
+    needs Alloc, Fs, Rand
+    fails StoreTrouble
+{
+    let shown: String = if record is Some(hex) { quoted(hex) } else { "null" }
+    item(mut session, "recovery", "\{\"record\":{shown}\}")?
+}
+
+fn trial_item(mut session: Session, trial: Trial) -> Record
+    needs Alloc, Fs, Rand
+    fails StoreTrouble
+{
+    let message: String = if trial.message is Some(text) { ",\"message\":{quoted(text)}" } else { "" }
+    item(mut session, "model_recovery", "\{\"state\":{quoted(trial.state)},\"attempt\":{trial.attempt},\"cause\":{quoted(trial.cause)}{message}\}")?
+}
+
+pub fn note_sending(mut session: Session, mark: str)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    session.write([recovery_item(mut session, Some(mark))?])?
+}
+
+pub fn note_waiting(mut session: Session, mark: str, trial: Trial)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    session.write([recovery_item(mut session, Some(mark))?, trial_item(mut session, trial)?])?
+}
+
+pub fn note_resending(mut session: Session, mark: str, trial: Trial, cause: str)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    let resend: String = "\{\"try\":{trial.attempt},\"cause\":{quoted(cause)}\}"
+    session.write([trial_item(mut session, trial)?, recovery_item(mut session, Some(mark))?, item(mut session, "own_resend", resend)?])?
+}
+
+pub fn end_call(mut session: Session, end: CallEnd)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    var records: Vec<Record> = []
+    if end.usage is Some(usage) && usage_after(session, usage) is Some(total) { records.push(Record.Set { key: "usage", value: move total }) }
+    if !end.runtime_context.is_empty() { records.push(runtime_item(mut session, end.runtime_context)?) }
+    records.push(call_item(mut session, end.call)?)
+    if end.answered { records.push(recovery_item(mut session, None)?) }
+    if end.recovered is Some(trial) { records.push(trial_item(mut session, trial)?) }
+    session.write(records)?
+}
+
+fn estimate_json(estimate: Option<RequestEstimate>) -> String
+    needs Alloc
+{
+    let Some(e) = estimate else { return "null" }
+    var identity: String = "null"
+    if from_hex(e.picture_hash) is Some(bytes) && !bytes.is_empty() {
+        let numbers: Vec<String> = bytes.iter().map(|byte| "{byte}").collect()
+        identity = "[{numbers.join(",")}]"
+    }
+    "\{\"serialized_bytes\":{e.bytes},\"text_tokens\":{e.text_tokens},\"estimated_input_tokens\":{e.tokens},\"image_identity\":{identity},\"compaction_count\":{e.compactions}\}"
 }
 
 pub fn note_model_call(mut session: Session, record: ModelCallRecord)
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
 {
+    session.write([call_item(mut session, record)?])?
+}
+
+fn call_item(mut session: Session, record: ModelCallRecord) -> Record
+    needs Alloc, Fs, Rand
+    fails StoreTrouble
+{
     var data: String = "\{\"at_ms\":{record.at_ms},\"elapsed_ms\":{record.elapsed_ms},\"purpose\":{text_or(record.purpose, "turn")},\"outcome\":{text_or(record.outcome, "completed")}"
     data.push_str(",\"provider\":{quoted(record.provider)},\"model\":{quoted(record.model)},\"served_by\":null,\"served_model\":{text_or_null(record.served_model)}")
     data.push_str(",\"generation_id\":{text_or_null(record.generation)},\"finish\":{text_or_null(record.finish)},\"failure\":{text_or_null(record.failure)}")
     data.push_str(",\"retry_after_s\":{number_or_null(record.retry_after_s)},\"next_try\":{number_or_null(record.next_try)},\"retry_cause\":{text_or_null(record.retry_cause)}")
-    data.push_str(",\"recovered_on_try\":{number_or_null(record.recovered_on_try)},\"resent_as_try\":null,\"resent_cause\":null,\"showed_text\":{record.showed_text}")
+    data.push_str(",\"recovered_on_try\":{number_or_null(record.recovered_on_try)},\"resent_as_try\":{number_or_null(record.resent_as_try)},\"resent_cause\":{text_or_null(record.resent_cause)},\"showed_text\":{record.showed_text}")
     data.push_str(",\"input_tokens\":{number_or_null(record.input_tokens)},\"output_tokens\":{number_or_null(record.output_tokens)}")
-    data.push_str(",\"after_tool_step_count\":{record.after_steps},\"after_steering_count\":{record.after_steering},\"request_estimate\":null\}")
-    session.write([item(mut session, "model_call", data)?])?
+    data.push_str(",\"after_tool_step_count\":{record.after_steps},\"after_steering_count\":{record.after_steering},\"request_estimate\":{estimate_json(record.estimate)}\}")
+    item(mut session, "model_call", data)?
 }
 
 pub fn note_running(mut session: Session, reply: Reply, calls: [ToolCall])
@@ -284,18 +405,23 @@ pub fn note_running(mut session: Session, reply: Reply, calls: [ToolCall])
     session.write(records)?
 }
 
-pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord])
+pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord], next: Option<str> = None, open: Option<ToolCall> = None)
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
 {
     var records: Vec<Record> = []
+    var results: Vec<Stored> = []
+    for done in calls {
+        results.push(store_result(mut session, done.text)?)
+        if done.picture_handle is Some(handle) && handle_hash(handle) is Some(hash) { session.note_blob(hash) }
+    }
+    if next is Some(mark) { records.push(recovery_item(mut session, Some(mark))?) }
     if !reply.text.is_empty() || reply.replay is Some(_) { records.push(item(mut session, "assistant", assistant_data(reply))?) }
     for done in calls { records.push(item(mut session, "tool_call", call_data(done.call))?) }
-    for done in calls {
-        let stored = store_result(mut session, done.text)?
+    for (at, done) in calls.iter().enumerate() {
+        let stored = results[at]
         let changed = shown_change(done)
         let feedback: Vec<String> = done.feedback.iter().map(|text| quoted(text)).collect()
-        if done.picture_handle is Some(handle) && handle_hash(handle) is Some(hash) { session.note_blob(hash) }
         var data: String = "\{\"call_id\":{quoted(done.call.id)},\"tool_name\":{quoted(done.call.name)},\"status\":\"{if done.failed { "failure" } else { "success" }}\""
         data.push_str(",\"artifact_ref\":\"result-{stored.hash}.txt\",\"tool_image_handle\":{text_or_null(done.picture_handle)}")
         data.push_str(",\"output_bytes\":{stored.bytes},\"stored_bytes\":{stored.bytes},\"completeness\":\"{if stored.complete { "complete" } else { "partial" }}\"")
@@ -309,6 +435,7 @@ pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord])
             records.push(item(mut session, "file_review", review)?)
         }
     }
+    if open is Some(call) { records.push(item(mut session, "tool_call", call_data(call))?) }
     session.write(records)?
 }
 
@@ -368,14 +495,16 @@ fn times_json(times: Option<TurnTimes>) -> String
     "\{\"started_at_ms\":{t.started_ms},\"completed_at_ms\":{t.ended_ms},\"thinking_duration_ms\":{t.thinking_ms},\"turn_duration_ms\":{t.ended_ms -| t.started_ms},\"token_progress\":\{\"input_tokens\":{t.input_tokens},\"output_tokens\":{t.output_tokens},\"input_exact\":{t.input_exact},\"output_exact\":{t.output_exact}\}\}"
 }
 
-pub fn finish_turn(mut session: Session, reply: Reply, files: [SavedFile], times: Option<TurnTimes>)
+pub fn finish_turn(mut session: Session, reply: Reply, files: [SavedFile], times: Option<TurnTimes>, answered: bool = true)
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
 {
     let ended: String = "\{\"files\":{files_json(files)},\"turn_summary\":{times_json(times)}\}"
-    let last = item(mut session, "assistant", assistant_data(reply))?
-    let end = item(mut session, "turn_end", ended)?
-    session.write([move last, move end, Record.Committed])?
+    var records: Vec<Record> = []
+    if answered { records.push(item(mut session, "assistant", assistant_data(reply))?) }
+    records.push(item(mut session, "turn_end", ended)?)
+    records.push(Record.Committed)
+    session.write(records)?
 }
 
 pub fn interrupt_turn(mut session: Session, failed: bool, partial: str, files: [SavedFile], times: Option<TurnTimes>)
@@ -419,6 +548,16 @@ pub fn set_language(mut session: Session, language: str)
     session.set("language", quoted(language))?
 }
 
+pub fn name_after_turn(mut session: Session, prompt: str, pictures: bool)
+    needs Alloc, Fs, Io, Clock
+    fails StoreTrouble
+{
+    let before: String = if session.setting("language") is Some(raw) { text_of(raw).or("und") } else { "und" }
+    let language = language_of(prompt, before)
+    if language != before { set_language(mut session, language)? }
+    set_title_from_prompt(mut session, prompt, pictures)?
+}
+
 pub fn set_title_from_prompt(mut session: Session, prompt: str, pictures: bool)
     needs Alloc, Fs, Io, Clock
     fails StoreTrouble
@@ -432,8 +571,14 @@ pub fn add_usage(mut session: Session, more: TokenUsage)
     needs Alloc, Fs, Io, Clock
     fails StoreTrouble
 {
+    if usage_after(session, more) is Some(total) { session.set("usage", total)? }
+}
+
+fn usage_after(session: Session, more: TokenUsage) -> Option<String>
+    needs Alloc
+{
     let parts = [("input_tokens", more.input), ("output_tokens", more.output), ("cache_read_tokens", more.cached_input), ("cache_write_tokens", more.cache_write), ("reasoning_tokens", more.reasoning)]
-    if !parts.iter().any(|part| part.1 is Some(_)) { return }
+    if !parts.iter().any(|part| part.1 is Some(_)) { return None }
     var out: String = "\{"
     {
         let before = members_of(session.setting("usage").or("\{\}"))
@@ -446,7 +591,7 @@ pub fn add_usage(mut session: Session, more: TokenUsage)
         }
     }
     out.push('}')
-    session.set("usage", out)?
+    Some(move out)
 }
 
 fn sample() -> (Store, Session)
@@ -486,6 +631,36 @@ test "a turn has the items of the real engine in its order" {
     }
     expect kinds.join(" ") == "user model_call assistant_running tool_running assistant tool_call tool_result file_review assistant turn_end"
     expect text.contains("\"rows\":[\{\"kind\":\"addition\",\"old_line\":null,\"new_line\":1,\"text\":\"hello\"\}]")
+    session.close()?
+}
+
+test "a request leaves the records of the real engine" {
+    provide Io = TaskIo.new()
+    var (store, session) = sample()?
+    defer clean(store)
+    let _ = begin_turn(mut session, Opening { text: "Read it now" })?
+    save_menu(mut session, "menu", 7)?
+    note_sending(mut session, "01")?
+    let estimate = RequestEstimate { bytes: 9, text_tokens: 3, tokens: 2, picture_hash: "ff07", compactions: 1 }
+    let failed = ModelCallRecord { at_ms: 1, provider: "fake", model: "m", outcome: Some("failed"), failure: Some("server_error"), estimate: Some(move estimate) }
+    end_call(mut session, CallEnd { call: move failed, runtime_context: ["now"] })?
+    note_waiting(mut session, "02", Trial { state: "waiting", attempt: 1, cause: "server", message: Some("later") })?
+    note_resending(mut session, "03", Trial { state: "retrying", attempt: 2, cause: "server" }, "Gateway error")?
+    let answered = ModelCallRecord { at_ms: 2, provider: "fake", model: "m", resent_as_try: Some(2), resent_cause: Some("Gateway error") }
+    end_call(mut session, CallEnd { call: move answered, usage: Some(TokenUsage { input: Some(5) }), answered: true, recovered: Some(Trial { state: "recovered", attempt: 2, cause: "server" }) })?
+    let call = ToolCall { id: "c1", name: "read_file", arguments: "\{\}" }
+    save_step(mut session, Reply { text: "Look" }, [CallRecord { call: call.clone(), text: "ok" }], Some("04"), Some(call.clone()))?
+    finish_turn(mut session, Reply {}, [], None, false)?
+    name_after_turn(mut session, "Read it now", false)?
+    expect session.setting("language") == Some("\"und-Latn\"") && session.title() == Some("Read it now")
+    let text = str.from_utf8(session.log()?).or("").to_string()
+    var kinds: Vec<str> = []
+    for line in text.lines() {
+        if line.split_once("\"type\":\"") is Some((_, rest)) && rest.split_once("\"") is Some((name, _)) { kinds.push(name) }
+        if line.contains("\"record\":\"04\"") { expect line.contains("\"blobs\":[\"") }
+    }
+    expect kinds.join(" ") == "user toolbox_menu recovery runtime_context model_call recovery model_recovery model_recovery recovery own_resend model_call recovery model_recovery recovery assistant tool_call tool_result tool_call turn_end"
+    expect text.contains("\"image_identity\":[255,7],\"compaction_count\":1") && text.contains("\"resent_as_try\":2,\"resent_cause\":\"Gateway error\"")
     session.close()?
 }
 

@@ -1,3 +1,4 @@
+use tools.trouble.failed_with
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use json.tree.{Tree, quoted, read_tree}
 use skills.catalog.{Catalog, diagnostic_summary, load}
@@ -233,7 +234,7 @@ fn managed(context: ToolContext) -> String
 fn catalog_of(context: ToolContext) -> Catalog
     needs Alloc, Fs, Env
 {
-    load(context.workspace, context.home, managed(context))
+    load(context.workspace, context.home, managed(context), context.skills.links)
 }
 
 fn behind_has(name: str) -> bool
@@ -289,6 +290,15 @@ pub fn title(arguments: str) -> String
     let opened = tree.text_at("open").or("")
     if opened.is_empty() { return "Using a skill or tool" }
     "Opening {if is_location(opened) { file_name(opened).or(opened) } else { opened }}"
+}
+
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try decode(arguments) {
+        Ok(_) => None
+        Err(why) => Some(why.clone())
+    }
 }
 
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
@@ -393,17 +403,19 @@ fn open_skill_or_nothing(context: ToolContext, catalog: Catalog, wanted: Wanted)
     needs Alloc, Fs
 {
     let name = wanted.target.as_str()
-    let twins = catalog.skills.iter().filter(|skill| skill.name == name).count()
+    let is_at_open = |path: str| if context.skills.known is Some(known) { known.iter().any(|one| one == path) } else { true }
+    let twins = catalog.skills.iter().filter(|skill| skill.name == name && is_at_open(skill.path)).count()
+    let reads_whole = context.skills.loads.chunk.source == Standard
     var request = Request { name: name.to_string(), resource: wanted.resource.clone().or(""), offset: wanted.offset }
-    if wanted.offset is None && (is_location(name) || twins == 1) {
+    if wanted.offset is None && reads_whole && (is_location(name) || twins == 1) {
         request.whole = true
         var path: String = ""
         if is_location(name) {
-            path = catalog.resolve(name) catch { cause => return refused("skill failed: {cause:?}") }
+            path = catalog.resolve(name) catch { cause => return failed_with("skill failed: {cause:?}", "{cause:?}") }
             request.name = ""
         }
         for skill in catalog.skills {
-            if (path.is_empty() && skill.name == name) || (!path.is_empty() && skill.path == path) {
+            if (path.is_empty() && skill.name == name && is_at_open(skill.path)) || (!path.is_empty() && skill.path == path) {
                 request.name = skill.name.clone()
                 path = skill.path.clone()
                 break
@@ -411,7 +423,7 @@ fn open_skill_or_nothing(context: ToolContext, catalog: Catalog, wanted: Wanted)
         }
         request.location = Some(move path)
     }
-    let found = load_skill(catalog, request) catch { cause => return refused("skill failed: {cause:?}") }
+    let found = load_skill(catalog, request, context.skills.loads) catch { cause => return failed_with("skill failed: {cause:?}", "{cause:?}") }
     if found.not_found { return refused("Nothing named {scalar(name)} is in the toolbox menu. Use toolbox search to find it.") }
     var out = if found.failed { refused(found.text) } else { done(found.text) }
     for note in [found.notice.trim_end(), found.diagnostic.trim_end()] { if !note.is_empty() { out.notices.push(note.to_string()) } }

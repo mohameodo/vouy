@@ -261,16 +261,16 @@ pub fn shown_result(server: str, tool: str, result: Tree, cap: usize) -> ToolOut
     let failed = result.truth_at("isError").or(false)
     let pictures = pictures_of(result) else { return refused("MCP protocol failure: ImageLimitExceeded") }
     let structured = result.get("structuredContent")
-    var out: Vec<Member> = []
-    for m in result.members() {
-        if m.name != "content" { out.push(Member { name: m.name.clone(), value: safe(m.value) }); continue }
-        var items: Vec<Tree> = []
-        for item in m.value.items() {
+    var items: Vec<Tree> = []
+    if result.get("content") is Some(content) {
+        for item in content.items() {
             if !failed && structured is Some(s) { if !s.is_nothing() && repeats(item, s) { continue } }
             items.push(safe(without_media(item)))
         }
-        out.push(Member { name: "content".to_string(), value: Items(move items) })
     }
+    var out: Vec<Member> = [Member { name: "content".to_string(), value: Items(move items) }]
+    if structured is Some(s) { out.push(Member { name: "structuredContent".to_string(), value: safe(s) }) }
+    out.push(Member { name: "isError".to_string(), value: Truth(failed) })
     let shown = Tree.Members(move out)
     let whole: String = "{envelope_start(server, tool)}{shown.compact()}\}"
     if whole.len <= cap { return ToolOutput { text: move whole, failed, move pictures } }
@@ -323,8 +323,8 @@ test "a long result is cut to the cap" {
     let result = read_tree("\{\"content\":[\{\"type\":\"text\",\"text\":\"{long}\"\}]\}")?
     let out = shown_result("s", "t", result, 1000)
     expect out.text.len <= 1000 && out.text.len > 900
-    expect out.text.contains("mcp tool result truncated for s/t: original 8074 bytes; cap is 1000 bytes")
-    expect out.text.ends_with(",\"truncated\":true,\"original_bytes\":8074,\"cap_bytes\":1000\}\}")
+    expect out.text.contains("mcp tool result truncated for s/t: original 8090 bytes; cap is 1000 bytes")
+    expect out.text.ends_with(",\"truncated\":true,\"original_bytes\":8090,\"cap_bytes\":1000\}\}")
     expect read_tree(out.text)?.get("result") is Some(_)
 }
 

@@ -1,14 +1,20 @@
 use acp.cell.Cell
-use agent.route.{Keys, Route, ask_model}
+use acp.prompt.ChildPart
 use agent.model.Book
+use agent.route.{Keys, Route, ask_model}
 use core.conversation.{Item, ModelRequest, ToolCall}
 use core.toolkit.Need
+use json.tree.{Tree, quoted, read_tree}
 use permissions.ask.Held
-use permissions.evidence.{PriorResult, ReviewAction, ReviewJob}
+use permissions.branch.pushed_branch
+use permissions.evidence.{AnsweredQuestion, PriorResult, Receiver, ReviewAction, ReviewJob}
+use permissions.paths.drafts
 use permissions.reviewer.{Outcome, ReviewTurn, review_in_turn}
+use process.desk.Shells
 use std.task.Cancelled
-
-const MOST_RESULTS: usize = 8
+use tools.files.change.ShownChange
+use tools.search.repository.{Found, current_branch, discover}
+use tools.shell.shell.{command_name, runs_plain, shell_path, typed_into}
 
 pub struct ReviewBench {
     pub turn: ReviewTurn = ReviewTurn {}
@@ -16,46 +22,68 @@ pub struct ReviewBench {
 }
 
 pub service Reviews {
-    fn judge(call: ToolCall, need: Need, shell: str, reads_startup: bool, schema: str)
+    fn judge(call: ToolCall, subject: Subject)
         needs Net, Env
         fails Cancelled
     fn outcome() -> Outcome
         needs Alloc
 }
 
+@derive(Clone)
+pub struct Subject {
+    pub action: ReviewAction
+    pub targets: Vec<(String, String)> = []
+    pub branch: Option<String> = None
+}
+
+pub struct ToolFacts {
+    pub from_server: bool = false
+    pub from_host: bool = false
+    pub target: Option<String> = None
+    pub schema: Option<String> = None
+    pub change: Option<ShownChange> = None
+}
+
 pub struct Panel {
     pub bench: view Cell<ReviewBench>
     pub route: view Route
     pub model: str
+    pub child: view Option<ChildPart>
 }
 
-fn action_of(call: ToolCall, need: Need, shell: str, reads_startup: bool, schema: str) -> ReviewAction
+pub fn review_panel(bench: view Cell<ReviewBench>, route: view Route, model: str, child: view Option<ChildPart>) -> Panel from (bench, route, model, child) {
+    Panel { bench, route, model, child }
+}
+
+fn answers_of(name: str, text: str, failed: bool) -> Vec<AnsweredQuestion>
     needs Alloc
 {
-    match need {
-        RunCommand { command, folder } => Command { command: command.clone(), folder: folder.clone(), background: false, shell: shell.to_string(), startup_files: reads_startup }
-        _ => ReviewAction.Tool { tool: call.name.clone(), arguments: call.arguments.clone(), schema: if schema.is_empty() { None } else { Some(schema.to_string()) }, from_server: false }
+    if name != "ask_user_question" || failed { return [] }
+    let tree = read_tree(text) else { return [] }
+    if !tree.is_list() { return [] }
+    var all: Vec<AnsweredQuestion> = []
+    for one in tree.items() {
+        let question = one.text_at("question") else { return [] }
+        let answer = one.text_at("answer") else { return [] }
+        all.push(AnsweredQuestion { question: question.to_string(), answer: answer.to_string() })
     }
+    all
 }
 
-fn words_of(items: [Item]) -> Vec<String>
-    needs Alloc
-{
-    var words: Vec<String> = []
-    for item in items { if item is User { text, .. } && !text.starts_with("<") { words.push(text.clone()) } }
-    words
-}
+fn is_held_note(text: str) -> bool { text.starts_with("\{\"error\":\{\"type\":\"tool_review_held\"") }
 
 fn results_of(items: [Item]) -> Vec<PriorResult>
     needs Alloc
 {
     var out: Vec<PriorResult> = []
-    for item in items { if item is Result { call_id, name, text, .. } { out.push(PriorResult { call_id: call_id.clone(), tool: name.clone(), text: text.clone() }) } }
-    while out.len > MOST_RESULTS { out.remove(0) }
+    for item in items {
+        if item is Result { call_id, name, text, failed, .. } {
+            if failed && is_held_note(text) { continue }
+            out.push(PriorResult { call_id: call_id.clone(), tool: name.clone(), text: text.clone(), answers: answers_of(name, text, failed) })
+        }
+    }
     out
 }
-
-pub fn review_panel(bench: view Cell<ReviewBench>, route: view Route, model: str) -> Panel from (bench, route, model) { Panel { bench, route, model } }
 
 fn told_once(request: ModelRequest) -> ModelRequest
     needs Alloc
@@ -66,18 +94,71 @@ fn told_once(request: ModelRequest) -> ModelRequest
     out
 }
 
+fn receiver_of(owner: str, id: str) -> Option<Receiver>
+    needs Alloc, Shells
+{
+    let number = Shells.find(owner, id)?
+    if !Shells.is_on_screen(number) { return None }
+    let seen = Shells.peek(number)
+    if seen.phase != Running { return None }
+    Some(Receiver { session_id: seen.id.clone(), command: seen.command.clone(), folder: seen.folder.clone(), screen: str.from_utf8_lossy(seen.output).to_string() })
+}
+
+fn branch_for(command: str, folder: str) -> Option<String>
+    needs Alloc, Fs
+{
+    let pushed = pushed_branch(command)?
+    if discover(folder) is Repository(layout) && current_branch(layout)? == pushed { Some(move pushed) } else { None }
+}
+
+fn target_role() -> String
+    needs Alloc
+{
+    "target"
+}
+
+pub fn subject_of(session: str, call: ToolCall, need: Need, facts: ToolFacts) -> Subject
+    needs Alloc, Fs, Shells
+{
+    var subject = Subject { action: ReviewAction.Tool { tool: call.name.clone(), arguments: call.arguments.clone(), schema: facts.schema.clone(), from_server: facts.from_server } }
+    if facts.target is Some(name) { subject.targets.push((target_role(), name.clone())) }
+    let own_tool = !facts.from_server && !facts.from_host
+    match need {
+        RunCommand { command, folder } if own_tool => {
+            subject.targets.push((target_role(), "{folder}::{command_name(call.arguments, command)}"))
+            subject.branch = branch_for(command, folder)
+            subject.action = Command { command: command.clone(), folder: folder.clone(), background: false, shell: shell_path(call.arguments), startup_files: !runs_plain(call.arguments) }
+        }
+        WriteFile { path } if own_tool => {
+            if facts.change is Some(change) {
+                for (i, place) in drafts(change.path).iter().enumerate() { subject.targets.push((if i == 0 { target_role() } else { "parent" }, place.clone())) }
+                subject.action = Change { tool: call.name.clone(), path: change.shown.clone(), before: change.before.clone(), after: change.after.clone() }
+            } else { subject.targets.push((target_role(), path.clone())) }
+        }
+        _ => if own_tool && call.name == "shell" && typed_into(call.arguments) is Some(id) {
+            subject.targets.push((target_role(), "shell"))
+            subject.action = Input { arguments: call.arguments.clone(), receiver: receiver_of(session, id) }
+        }
+    }
+    subject
+}
+
 impl Reviews for Panel {
-    fn judge(self, call: ToolCall, need: Need, shell: str, reads_startup: bool, schema: str)
+    fn judge(self, call: ToolCall, subject: Subject)
         needs Alloc, Book, Io, Keys, Net, Env
         fails Cancelled
     {
-        let items = Book.items()
+        let words = if self.child is Some(own) { own.words.clone() } else { Book.words() }
         let job = ReviewJob {
             model: self.model.to_string(),
             call: call.clone(),
-            action: action_of(call, need, shell, reads_startup, schema),
-            words: words_of(items),
-            results: results_of(items)
+            action: subject.action.clone(),
+            targets: subject.targets.clone(),
+            branch: subject.branch.clone(),
+            words: words.said.clone(),
+            words_gone: words.gone,
+            results: results_of(Book.turn_items()),
+            from_child: self.child is Some(_)
         }
         var turn = self.bench.with(|mut b| replace(mut b.turn, ReviewTurn {}))
         let route = self.route
@@ -92,5 +173,13 @@ impl Reviews for Panel {
         needs Alloc, Io
     {
         self.bench.look(|b| b.outcome.clone())
+    }
+}
+
+test "only the answers of the user count as answers" {
+    let answered = r#"[{"question":"Go?","answer":"yes"}]"#
+    expect answers_of("ask_user_question", answered, false).len == 1
+    for (name, text, failed) in [("ask_user_question", answered, true), ("shell", answered, false), ("ask_user_question", "(user cancelled the question)", false), ("ask_user_question", r#"[{"question":"Go?"}]"#, false)] {
+        expect answers_of(name, text, failed).is_empty()
     }
 }

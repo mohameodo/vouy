@@ -1,0 +1,73 @@
+use core.toolkit.ToolOutput
+
+const PHRASES: [(str, str); 18] = [
+    ("FileNotFound", "the file was not found"),
+    ("AccessDenied", "access was denied"),
+    ("PermissionDenied", "access was denied"),
+    ("IsDir", "the path names a folder, not a file"),
+    ("NotDir", "a part of the path is not a folder"),
+    ("FileTooBig", "the file is too large"),
+    ("StreamTooLong", "the file is too large"),
+    ("NameTooLong", "the path is too long"),
+    ("SymLinkLoop", "the path loops through links"),
+    ("ResultHandleNotFound", "there is no saved result by that name"),
+    ("ConnectionRefused", "the connection was refused"),
+    ("ConnectionResetByPeer", "the connection was reset"),
+    ("ConnectionTimedOut", "the connection timed out"),
+    ("Timeout", "it timed out"),
+    ("HomeNotSet", "HOME is not set"),
+    ("OutOfMemory", "vouy ran out of memory"),
+    ("McpConfigInvalidJson", "it is not valid JSON"),
+    ("DurablePathUnsafe", "it is a link, or not the kind of file or folder vouy expects")
+]
+
+pub fn in_words(name: str) -> String
+    needs Alloc
+{
+    for (known, words) in PHRASES { if known == name { return words.to_string() } }
+    let letters: Vec<char> = name.chars().collect()
+    var out: String = ""
+    for (i, c) in letters.iter().enumerate() {
+        if c == '_' {
+            out.push(' ')
+            continue
+        }
+        if i > 0 && c.is_ascii_upper() && letters[i - 1] != '_' {
+            let before = letters[i - 1]
+            let ends_run = before.is_ascii_upper() && i + 1 < letters.len && letters[i + 1].is_ascii_lower()
+            if before.is_ascii_lower() || before.is_digit() || ends_run { out.push(' ') }
+        }
+        out.push(c.to_ascii_lower())
+    }
+    move out
+}
+
+fn sentence(name: str) -> String
+    needs Alloc
+{
+    let words = in_words(name)
+    if words.starts_with("vouy ") || words.is_empty() { return "{words}." }
+    var out: String = ""
+    for (i, c) in words.chars().enumerate() { out.push(if i == 0 { c.to_ascii_upper() } else { c }) }
+    out.push('.')
+    move out
+}
+
+pub fn failed_with(text: str, cause: str) -> ToolOutput
+    needs Alloc
+{
+    let name = cause.split('(').next().or("").split(' ').next().or("")
+    ToolOutput { text: text.to_string(), failed: true, shown: Some(sentence(name)) }
+}
+
+test "an error reads in words and never by its name" {
+    for (name, words) in [
+        ("FileNotFound", "the file was not found"),
+        ("ReadFailed", "read failed"),
+        ("TLSInitializationFailed", "tls initialization failed"),
+        ("rate_limited", "rate limited"),
+        ("unavailable", "unavailable")
+    ] { expect in_words(name) == words }
+    expect failed_with("skill failed: x", "SkillInstallFailed").shown == Some("Skill install failed.".to_string())
+    expect failed_with("x", "ResultHandleNotFound").shown == Some("There is no saved result by that name.".to_string())
+}

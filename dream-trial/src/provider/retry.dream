@@ -28,6 +28,16 @@ pub struct RetryNote {
     pub attempt: u32
     pub cause: String
     pub message: Option<String> = None
+    pub shown: String = ""
+    pub step: usize = 0
+    pub offline_step: usize = 0
+    pub retry_after_s: Option<u64> = None
+}
+
+pub fn seed_at(now_ms: i64) -> u32 {
+    let now = now_ms as u64
+    let mixed = ((now ^ (now >> 32)) & 0xffff_ffff) as u32
+    (mixed *% 0x9e3779b9) | 1
 }
 
 pub struct RetryPolicy {
@@ -41,9 +51,7 @@ pub struct RetryPolicy {
 
 impl RetryPolicy {
     pub fn new(now_ms: i64, budget_ms: Option<i64> = None) -> RetryPolicy {
-        let now = now_ms as u64
-        let mixed = ((now ^ (now >> 32)) & 0xffff_ffff) as u32
-        RetryPolicy { seed: (mixed *% 0x9e3779b9) | 1, budget_ms }
+        RetryPolicy { seed: seed_at(now_ms), budget_ms }
     }
 
     fn jittered(mut self, base: i64) -> i64 {
@@ -156,16 +164,21 @@ pub fn stream_with_retries<C: Codec>(
     mut codec: C,
     each: fn(StreamEvent),
     tell: fn(RetryNote),
-    budget_ms: Option<i64> = None
+    budget_ms: Option<i64> = None,
+    seed: Option<u32> = None
 ) -> FinishReason
     needs Net, Io, Env, Alloc
     fails Cancelled, Failure
 {
     var policy = RetryPolicy.new(now_ms(), budget_ms)
+    if seed is Some(own) { policy.seed = own }
     var attempt = 1u32
     var last: Option<RetryCause> = None
     loop {
-        let result = try stream(endpoint, mut codec, each)
+        let result = match endpoint.whole_ms {
+            None => try stream(endpoint, mut codec, each)
+            Some(ms) => Io.within(millis(ms), || try stream(endpoint, mut codec, each))? else { Err(network_failure("Timeout")) }
+        }
         match move result {
             Ok(reason) => {
                 if last is Some(cause) { tell(RetryNote { state: Recovered, attempt, cause: cause_word(cause).to_string() }) }
@@ -179,11 +192,11 @@ pub fn stream_with_retries<C: Codec>(
                 if cause is Some(kind) && wait is Some(ms) {
                     let word = cause_word(kind)
                     let shown = shown_cause(kind, failure)
-                    tell(RetryNote { state: Waiting, attempt, cause: word.to_string(), message: Some("{shown} · retrying in {clock(ms)} (try {attempt +| 1})") })
+                    tell(RetryNote { state: Waiting, attempt, cause: word.to_string(), message: Some("{shown} · retrying in {clock(ms)} (try {attempt +| 1})"), shown: shown.clone(), step: policy.step, offline_step: policy.offline_step, retry_after_s: failure.retry_after_s })
                     Io.sleep(millis(ms))?
                     attempt +|= 1
                     last = Some(kind)
-                    tell(RetryNote { state: Retrying, attempt, cause: word.to_string(), message: Some("{shown} · retrying (try {attempt})") })
+                    tell(RetryNote { state: Retrying, attempt, cause: word.to_string(), message: Some("{shown} · retrying (try {attempt})"), move shown, step: policy.step, offline_step: policy.offline_step })
                     continue
                 }
                 if last is Some(earlier) {

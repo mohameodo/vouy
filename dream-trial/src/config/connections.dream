@@ -1,4 +1,4 @@
-use std.checksum.sha256
+use core.digest.sha256
 use config.effort.is_auto
 use config.tree.{Node, read_tree, write_tree}
 

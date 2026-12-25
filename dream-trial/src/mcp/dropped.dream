@@ -1,7 +1,8 @@
 use auth.storage.{read_secret, write_secret}
 use json.tree.{Tree, quoted, read_tree}
 use std.calendar.Zone
-use std.checksum.{sha256, to_hex}
+use core.digest.sha256
+use std.checksum.to_hex
 use std.time.Time
 use tools.web.words.inline_safe
 

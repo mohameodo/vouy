@@ -1,5 +1,4 @@
 use json.tree.{Tree, read_tree}
-use tools.files.repair.{contract_of, repair}
 
 pub struct BadArguments {
     text: String
@@ -8,17 +7,6 @@ pub struct BadArguments {
 pub struct Arguments {
     tool: str
     values: Tree
-}
-
-pub fn open_arguments(tool: str, schema: str, text: str, accepts: fn(Arguments) -> bool) -> Arguments
-    needs Alloc
-    fails BadArguments
-{
-    if contract_of(schema) is Some(contract) {
-        let good = |values: Tree| accepts(Arguments { tool, values: values.clone() })
-        if repair(contract, text, good) is Some(values) { return Arguments { tool, move values } }
-    }
-    read_arguments(tool, text)?
 }
 
 pub fn read_arguments(tool: str, text: str) -> Arguments

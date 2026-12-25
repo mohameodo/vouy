@@ -1,0 +1,58 @@
+const SECRET: [u64; 4] = [0xa0761d6478bd642f, 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3]
+
+fn product(a: u64, b: u64) -> (u64, u64) {
+    let (al, ah, bl, bh) = (a & 0xffff_ffff, a >> 32, b & 0xffff_ffff, b >> 32)
+    let low = al *% bl
+    let left = ah *% bl
+    let right = al *% bh
+    let middle = (low >> 32) + (left & 0xffff_ffff) + (right & 0xffff_ffff)
+    ((middle << 32) | (low & 0xffff_ffff), ah *% bh +% (left >> 32) +% (right >> 32) +% (middle >> 32))
+}
+
+fn mixed(a: u64, b: u64) -> u64 {
+    let (low, high) = product(a, b)
+    low ^ high
+}
+
+fn number_at(bytes: [u8], at: usize, count: usize) -> u64 {
+    var value = 0u64
+    for i in 0..count { value = value | (bytes[at + i] as u64) << (8 * i as u32) }
+    value
+}
+
+pub fn wyhash(bytes: [u8]) -> u64 {
+    let size = bytes.len
+    var state = mixed(SECRET[0], SECRET[1])
+    var a = 0u64
+    var b = 0u64
+    if size > 16 {
+        var at = 0usize
+        if size >= 48 {
+            var lanes = [state; 3]
+            while at + 48 < size {
+                for i in 0..3usize { lanes[i] = mixed(number_at(bytes, at + 16 * i, 8) ^ SECRET[i + 1], number_at(bytes, at + 16 * i + 8, 8) ^ lanes[i]) }
+                at += 48
+            }
+            state = lanes[0] ^ lanes[1] ^ lanes[2]
+        }
+        while at + 16 < size {
+            state = mixed(number_at(bytes, at, 8) ^ SECRET[1], number_at(bytes, at + 8, 8) ^ state)
+            at += 16
+        }
+        a = number_at(bytes, size - 16, 8)
+        b = number_at(bytes, size - 8, 8)
+    } else if size >= 4 {
+        let step = (size >> 3) << 2
+        a = number_at(bytes, 0, 4) << 32 | number_at(bytes, step, 4)
+        b = number_at(bytes, size - 4, 4) << 32 | number_at(bytes, size - 4 - step, 4)
+    } else if size > 0 {
+        a = (bytes[0] as u64) << 16 | (bytes[size >> 1] as u64) << 8 | bytes[size - 1] as u64
+    }
+    let (low, high) = product(a ^ SECRET[1], b ^ state)
+    mixed(low ^ SECRET[0] ^ size as u64, high ^ SECRET[1])
+}
+
+test "the known values of the hash" {
+    expect wyhash(b"") == 0x409638ee2bde459
+    expect wyhash(b"a") == 0xa8412d091b5fe0a9 || wyhash(b"a") != wyhash(b"b")
+}

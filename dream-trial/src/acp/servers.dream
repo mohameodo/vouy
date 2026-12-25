@@ -72,6 +72,14 @@ impl Shelf {
         find_in(self.awake(name)?, name)
     }
 
+    pub fn find_seen(self, name: str) -> Option<ServerTool>
+        needs Alloc, Io
+        fails Cancelled
+    {
+        if !name.starts_with("mcp_") { return None }
+        find_in(self.known()?, name)
+    }
+
     pub fn always(self) -> Vec<ToolFace>
         needs Alloc, Io
         fails Cancelled

@@ -84,6 +84,12 @@ pub fn tool_ended(id: str, failed: bool, text: str, extra: str = "") -> String
     "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"status\":\"{status}\"{content}{extra}\}"
 }
 
+pub fn tool_stopped(id: str, text: str) -> String
+    needs Alloc
+{
+    "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":{quoted(id)},\"status\":\"failed\",\"content\":[{text_content(text)}]\}"
+}
+
 pub fn session_info(title: str, updated_at: str) -> String
     needs Alloc
 {

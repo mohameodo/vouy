@@ -251,7 +251,7 @@ fn rename(contract: Contract, mut object: Vec<Member>) -> bool
     changed
 }
 
-fn whole_text(number: str) -> Option<str> from number {
+pub fn whole_text(number: str) -> Option<str> from number {
     let (whole, fraction) = number.split_once('.')?
     let digits = whole.strip_prefix("-").or(whole)
     if digits.is_empty() || fraction.is_empty() { return None }
@@ -291,11 +291,13 @@ fn mended(value: Tree, expected: Expected) -> Option<Tree>
     None
 }
 
-fn mend(contract: Contract, mut object: Vec<Member>) -> bool
+fn mend(contract: Contract, mut object: Vec<Member>, strange: [String] = []) -> bool
     needs Alloc
 {
     var changed = false
-    for fault in faults_of(contract, object) {
+    var faults = faults_of(contract, object)
+    for name in strange { faults.push(Fault { name: name.clone(), expected: None, required: false }) }
+    for fault in faults {
         let i = place_of(object, fault.name) else { continue }
         if !fault.required && is_absent(object[i].value) {
             object.remove(i)
@@ -379,6 +381,15 @@ fn paths_hold(contract: Contract, arguments: Tree) -> bool {
 pub fn repair(contract: Contract, arguments: str, accepts: fn(Tree) -> bool, items: Option<(String, Contract)> = None) -> Option<Tree>
     needs Alloc
 {
+    repair_with(contract, arguments, accepts, |all: [Member]| [], |mut all: Vec<Member>| {
+        if items is Some((name, inner)) && place_of(all, name) is Some(i) { return mend_items(inner, mut all[i].value) }
+        false
+    })
+}
+
+pub fn repair_with(contract: Contract, arguments: str, accepts: fn(Tree) -> bool, strange: fn([Member]) -> Vec<String>, own: fn(mut Vec<Member>) -> bool) -> Option<Tree>
+    needs Alloc
+{
     if arguments.len > MOST_BYTES || is_deep(arguments) { return None }
     var tree = read_tree(arguments) else { return None }
     if has_double_names(tree) { return None }
@@ -397,15 +408,25 @@ pub fn repair(contract: Contract, arguments: str, accepts: fn(Tree) -> bool, ite
     for _ in 0..ROUNDS {
         var object = tree.members().clone_all()
         var changed = rename(contract, mut object)
-        if mend(contract, mut object) { changed = true }
-        if items is Some((name, inner)) {
-            if place_of(object, name) is Some(i) { if mend_items(inner, mut object[i].value) { changed = true } }
-        }
+        let others = strange(object)
+        if mend(contract, mut object, others) { changed = true }
+        if own(mut object) { changed = true }
         if !changed { return None }
         tree = Members(move object)
         if good(tree) { return Some(move tree) }
     }
     None
+}
+
+pub fn mend_arguments(schema: str, arguments: str, accepts: fn(str) -> bool) -> String
+    needs Alloc
+{
+    let contract = contract_of(schema) else { return arguments.to_string() }
+    let tree = repair(contract, arguments, |t: Tree| {
+        let text = t.compact()
+        accepts(text)
+    }) else { return arguments.to_string() }
+    tree.compact()
 }
 
 fn sample() -> Contract

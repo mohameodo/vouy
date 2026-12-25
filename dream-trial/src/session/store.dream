@@ -1,13 +1,12 @@
 use session.catalog.{append as append_to_index, gone_line, opened_at, put_line, read_index, summary}
-use session.files.{
-    corrupt, create_file, failed, is_plain_file, is_plain_folder, load_plain, make_folder, new_id, now_ms, random_hex,
-    read_pid, refused, stamp_of, StoreTrouble, valid_id, write_whole,
-}
-use session.fold.{Event, prepare, Prepared, Reason, Record, State}
+use session.files.{corrupt, create_file, failed, is_plain_file, is_plain_folder, load_plain, make_folder, new_id, now_ms, random_hex, read_pid, refused, stamp_of, StoreTrouble, valid_id, write_whole, copy_folder}
+use json.tree.{Tree, read_tree}
+use session.fold.{Child, Event, prepare, Prepared, Reason, Record, State}
 use session.lines.{Fields, fields_of, LineTrouble, MOST_RAW_BYTES, quoted, text_of, write_line}
 use session.locks.{free_lock, note_pid, take_lock}
 use session.log.{entry_at, first_entry, Identity, is_message, item_type, load, Loaded, LogTrouble}
-use std.checksum.{sha256, to_hex}
+use core.digest.sha256
+use std.checksum.to_hex
 use std.os.IoError
 use std.path.join
 use std.task.TaskIo
@@ -16,6 +15,7 @@ pub const MOST_BLOB_BYTES: usize = 512 << 20
 const SNAPSHOT_EVERY: u64 = 65536
 const OPEN_TRIES: u32 = 200
 const OPEN_PAUSE_MS: i64 = 10
+const SHORT_TRIES: u32 = 4
 const CHILD_DEPTH: usize = 8
 const MOST_WORKSPACE_BYTES: usize = 4096
 
@@ -77,6 +77,7 @@ pub struct Session {
     waiting_blobs: Vec<String> = []
     worked: bool = false
     listed_message: bool = false
+    unlisted: bool = false
     cause: Option<String> = None
     closed: bool = false
 }
@@ -327,61 +328,142 @@ impl Store {
         needs Alloc, Fs, Io, Clock, Rand
         fails StoreTrouble
     {
+        self.fork_whole(id, turn, host)?.id
+    }
+    pub fn fork_whole(self, id: str, turn: Option<u64>, host: Host) -> Forked
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
         if !self.exists(id) { fail StoreTrouble.NotFound }
         let whole = load_plain(join(self.folder(id), "log.jsonl"))?
         let source = load(whole) catch { e => fail log_trouble(e) }
         if source.identity.is_child { fail StoreTrouble.IsChild }
         let bytes = whole[..source.good_end as usize]
         let cut = fork_point(bytes, turn)?
+        let children = children_at(bytes, cut, source.identity.fork_seq())?
+        let name = new_id()
+        let now = now_ms()
+        let workspace = saved_workspace(source)
+        let identity = Identity { id: name.clone(), workspace: workspace.clone(), host: host.name().to_string(), forked_from: Some((id.to_string(), cut.seq)) }
+        let copied = draft_copy(identity, bytes, cut, now)?
+        var draft = move copied
+        draft.withdraw_inputs(now)?
+        var registered: Vec<Record> = []
+        var copies: Vec<String> = []
+        var published = false
+        defer if !published { for copy in copies { self.delete(copy) else {} } }
+        for child in children {
+            let copy = self.copy_child(child.id, name, workspace, cut.time)?
+            copies.push(copy.clone())
+            let outcome = if child.open { "cancelled" } else { child.outcome.clone().or("cancelled") }
+            registered.push(Record.Spawned { child: copy.clone(), work_id: child.work_id.clone(), data: child.spawn_data.clone() })
+            registered.push(Record.Finished { child: move copy, work_id: child.work_id.clone(), outcome: outcome.to_string(), data: Some(copied_finish(child, outcome)) })
+        }
+        draft.end_with(registered, now)?
+        draft.keep_permissions(source.state.setting("permissions"), now)?
+        if draft.state.setting("title") is Some(raw) && text_of(raw) is Some(title) {
+            let marked: String = if title.ends_with(" (fork)") { move title } else { "{title} (fork)" }
+            draft.end_with([Record.Set { key: "title".to_string(), value: quoted(marked) }], now)?
+        }
+        self.settle_copy(mut draft, identity, id, now)?
+        published = true
+        var files_complete = self.copy_side_files(id, name)
+        for (i, child) in children.iter().enumerate() { if !self.copy_side_files(child.id, copies[i]) { files_complete = false } }
+        Forked { id: move name, workspace: move workspace, copied_agents: copies.len, files_complete }
+    }
+    fn copy_side_files(self, from: str, to: str) -> bool
+        needs Alloc, Fs
+    {
+        var is_whole = true
+        let profile = join(self.root, "../..")
+        for folder in ["terminal", "session-files"] {
+            let place = join(profile, folder)
+            if !copy_folder(join(place, from), join(place, to)) { is_whole = false }
+        }
+        is_whole
+    }
+    pub fn recover(self, id: str, host: Host) -> String
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        if !self.exists(id) { fail StoreTrouble.NotFound }
+        let bytes = load_plain(join(self.folder(id), "log.jsonl"))?
+        let (_, source) = first_entry(bytes) catch { e => fail log_trouble(e) }
+        if source.is_child { fail StoreTrouble.NotFound }
+        let good = self.good_part(id, bytes)
+        let cut = good.last_turn else { fail StoreTrouble.NothingToRecover }
+        let name = new_id()
+        let now = now_ms()
+        let identity = Identity { id: name.clone(), workspace: source.workspace.clone(), host: host.name().to_string(), forked_from: Some((id.to_string(), cut.seq)) }
+        let copied = draft_copy(identity, bytes, cut, now)?
+        var draft = move copied
+        draft.withdraw_inputs(now)?
+        draft.keep_permissions(if good.permissions is Some(value) { Some(value.as_str()) } else { None }, now)?
+        self.settle_copy(mut draft, identity, id, now)?
+        let _ = self.copy_side_files(id, name)
+        name
+    }
+    fn good_part(self, id: str, bytes: [u8]) -> GoodPart
+        needs Alloc, Fs
+    {
+        var good = GoodPart {}
+        var blobs: Set<String> = Set.new()
+        var at = 0usize
+        while try entry_at(bytes, at) is Ok(Some(entry)) {
+            let line = entry.line
+            at = entry.end as usize
+            if line.kind == "item" || line.kind == "set" {
+                let fields = fields_of(line.body) else { break }
+                if fields.raw("blobs") is Some(list) {
+                    blobs.clear()
+                    note_blobs(list, mut blobs)
+                    if !self.has_blobs(id, blobs) { break }
+                }
+                if line.kind == "set" && fields.text("key") == Some("permissions") && fields.raw("value") is Some(value) { good.permissions = Some(value.to_string()) }
+            }
+            if line.kind == "turn_committed" || line.kind == "turn_interrupted" { good.last_turn = Some(Cut { seq: line.seq, end: entry.end, time: line.time }) }
+        }
+        good
+    }
+    fn has_blobs(self, id: str, blobs: Set<String>) -> bool
+        needs Alloc, Fs
+    {
+        let folder = join(self.folder(id), "blobs")
+        for hash in blobs.iter() {
+            let bytes = load_plain(join(folder, hash)) else { return false }
+            if to_hex(sha256(bytes)) != hash.as_str() { return false }
+        }
+        true
+    }
+    fn copy_child(self, id: str, parent: str, workspace: str, until: u64) -> String
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        let bytes = load_plain(join(self.folder(id), "log.jsonl"))?
+        let cut = child_cut(bytes, until)?
         let name = new_id()
         let now = now_ms()
         let identity = Identity {
-            id: name.clone(), workspace: saved_workspace(source), host: host.name().to_string(), forked_from: Some((id.to_string(), cut.seq)),
+            id: name.clone(), workspace: workspace.to_string(), is_child: true, host: Host.Child.name().to_string(), parent: Some(parent.to_string()),
+            forked_from: Some((id.to_string(), cut.seq)),
         }
-        var text: String = ""
-        write_line(mut text, 1, 1, now, "session_created", created_body(identity)) catch { e => fail line_trouble(e) }
-        var state = State { last_seq: 1 }
-        var blobs: Set<String> = Set.new()
-        var version = 1u64
-        let (first, _) = first_entry(bytes) catch { e => fail log_trouble(e) }
-        var at = first.end
-        while at < cut.end {
-            let Some(entry) = entry_at(bytes, at as usize) catch { e => fail log_trouble(e) } else { break }
-            let line = entry.line
-            let place = text.len as u64
-            if line.kind == "snapshot" {
-                let body: String = ",\"covers_seq\":{line.seq - 1},\"state\":{state.encode()}"
-                write_line(mut text, line.version, line.seq, line.time, line.kind, body) catch { e => fail line_trouble(e) }
-            } else {
-                text.push_str(str.from_utf8(bytes[entry.offset as usize..entry.end as usize]).or(""))
-                if fields_of(line.body) is Some(fields) && fields.raw("blobs") is Some(list) { note_blobs(list, mut blobs) }
-            }
-            version = line.version
-            state.apply(Event { seq: line.seq, offset: place, kind: line.kind, body: line.body }, cut.seq) catch { e => fail corrupt(e.why) }
-            at = entry.end
-        }
-        var added: Vec<Record> = state.open_inputs.iter().map(|input| Record.InputWithdrawn { id: input.id }).collect()
-        if source.state.setting("permissions") is Some(newest) && state.setting("permissions") != Some(newest) {
-            added.push(Record.Set { key: "permissions".to_string(), value: newest.to_string() })
-        }
-        if state.setting("title") is Some(raw) && text_of(raw) is Some(title) {
-            let marked: String = if title.ends_with(" (fork)") { move title } else { "{title} (fork)" }
-            added.push(Record.Set { key: "title".to_string(), value: quoted(marked) })
-        }
-        let endings = prepare(state, added) catch { e => fail refused(e.why) }
-        for one in endings {
-            let seq = state.last_seq + 1
-            write_line(mut text, version, seq, now, one.kind, one.body) catch { e => fail line_trouble(e) }
-            state.last_seq = seq
-        }
-        let closing = state.last_seq + 1
-        write_line(mut text, version, closing, now, "closed", "") catch { e => fail line_trouble(e) }
-        let lock = self.publish(name, text, blobs, Some(self.folder(id))) catch { e => fail failed(e) }
-        free_lock(lock, true)
-        let path = join(self.folder(name), "log.jsonl")
-        let made = load(text.bytes()) catch { e => fail log_trouble(e) }
-        if try stamp_of(path) is Ok(stamp) { append_to_index(self.root, put_line(summary(made, stamp, opened_at(host.name(), 0)))) }
+        let copied = draft_copy(identity, bytes, cut, now)?
+        var draft = move copied
+        draft.withdraw_inputs(cut.time)?
+        if draft.state.open_turn is Some(_) { draft.end_with([Record.Interrupted(Reason.Cancel)], cut.time)? }
+        self.settle_copy(mut draft, identity, id, now)?
         name
+    }
+    fn settle_copy(self, mut draft: Draft, identity: Identity, source: str, now: u64)
+        needs Alloc, Fs, Io, Clock, Rand
+        fails StoreTrouble
+    {
+        let closing = draft.state.last_seq + 1
+        write_line(mut draft.text, draft.version, closing, now, "closed", "") catch { e => fail line_trouble(e) }
+        let lock = self.publish(identity.id, draft.text, draft.blobs, Some(self.folder(source))) catch { e => fail failed(e) }
+        free_lock(lock, true)
+        let made = load(draft.text.bytes()) catch { e => fail log_trouble(e) }
+        if try stamp_of(join(self.folder(identity.id), "log.jsonl")) is Ok(stamp) { append_to_index(self.root, put_line(summary(made, stamp, opened_at(identity.host, 0)))) }
     }
     fn publish(self, id: str, text: str, blobs: Set<String>, source: Option<String>) -> i32
         needs Alloc, Fs, Io
@@ -444,9 +526,146 @@ fn saved_workspace(loaded: Loaded) -> String
     loaded.identity.workspace.clone()
 }
 
+pub struct Forked {
+    pub id: String
+    pub workspace: String
+    pub copied_agents: usize
+    pub files_complete: bool = true
+}
+
+@derive(Clone, Debug)
 struct Cut {
     seq: u64
     end: u64
+    time: u64 = 0
+}
+
+struct GoodPart {
+    last_turn: Option<Cut> = None
+    permissions: Option<String> = None
+}
+
+struct Draft {
+    text: String = ""
+    state: State
+    blobs: Set<String>
+    version: u64 = 1
+    fork_seq: u64
+}
+
+impl Draft {
+    fn end_with(mut self, records: [Record], time: u64)
+        needs Alloc
+        fails StoreTrouble
+    {
+        if records.is_empty() { return }
+        let prepared = prepare(self.state, records) catch { e => fail refused(e.why) }
+        for one in prepared {
+            if one.version > self.version { self.version = one.version }
+            let seq = self.state.last_seq + 1
+            let offset = self.text.len as u64
+            write_line(mut self.text, self.version, seq, time, one.kind, one.body) catch { e => fail line_trouble(e) }
+            self.state.apply(Event { seq, offset, kind: one.kind, body: one.body }, self.fork_seq) catch { e => fail corrupt(e.why) }
+        }
+    }
+    fn withdraw_inputs(mut self, time: u64)
+        needs Alloc
+        fails StoreTrouble
+    {
+        let waiting: Vec<Record> = self.state.open_inputs.iter().map(|input| Record.InputWithdrawn { id: input.id }).collect()
+        self.end_with(waiting, time)?
+    }
+    fn keep_permissions(mut self, newest: Option<str>, time: u64)
+        needs Alloc
+        fails StoreTrouble
+    {
+        let Some(value) = newest else { return }
+        if self.state.setting("permissions") == Some(value) { return }
+        self.end_with([Record.Set { key: "permissions".to_string(), value: value.to_string() }], time)?
+    }
+}
+
+fn draft_copy(identity: Identity, bytes: [u8], cut: Cut, now: u64) -> Draft
+    needs Alloc
+    fails StoreTrouble
+{
+    var draft = Draft { state: State { last_seq: 1 }, blobs: Set.new(), fork_seq: cut.seq }
+    write_line(mut draft.text, 1, 1, now, "session_created", created_body(identity)) catch { e => fail line_trouble(e) }
+    let (first, _) = first_entry(bytes) catch { e => fail log_trouble(e) }
+    var at = first.end
+    while at < cut.end {
+        let Some(entry) = entry_at(bytes, at as usize) catch { e => fail log_trouble(e) } else { break }
+        let line = entry.line
+        let place = draft.text.len as u64
+        if line.kind == "snapshot" {
+            let body: String = ",\"covers_seq\":{line.seq - 1},\"state\":{draft.state.encode()}"
+            write_line(mut draft.text, line.version, line.seq, line.time, line.kind, body) catch { e => fail line_trouble(e) }
+        } else {
+            draft.text.push_str(str.from_utf8(bytes[entry.offset as usize..entry.end as usize]).or(""))
+            if fields_of(line.body) is Some(fields) && fields.raw("blobs") is Some(list) { note_blobs(list, mut draft.blobs) }
+        }
+        if line.version > draft.version { draft.version = line.version }
+        draft.state.apply(Event { seq: line.seq, offset: place, kind: line.kind, body: line.body }, cut.seq) catch { e => fail corrupt(e.why) }
+        at = entry.end
+    }
+    draft
+}
+
+fn finish_says(child: Child, name: str) -> Option<Tree>
+    needs Alloc
+{
+    let data = (child.finish_data.clone())?
+    let tree = read_tree(data) else { return None }
+    Some(tree.get(name)?.clone())
+}
+
+pub fn is_closed(child: Child) -> bool
+    needs Alloc
+{
+    !child.open && finish_says(child, "closed") is Some(Truth(true))
+}
+
+fn copied_finish(child: Child, outcome: str) -> String
+    needs Alloc
+{
+    if outcome == "failed" && finish_says(child, "failure") is Some(Text(failure)) { return "\{\"failure\":{quoted(failure)},\"report\":false\}" }
+    "\{\"report\":false\}"
+}
+
+fn children_at(bytes: [u8], cut: Cut, fork_seq: u64) -> Vec<Child>
+    needs Alloc
+    fails StoreTrouble
+{
+    var state = State {}
+    var at = 0usize
+    while true {
+        let Some(entry) = entry_at(bytes, at) catch { e => fail log_trouble(e) } else { break }
+        let line = entry.line
+        if line.seq > cut.seq && (cut.seq > fork_seq || line.kind != "child_spawned" && line.kind != "child_finished") { break }
+        if line.kind == "child_spawned" || line.kind == "child_finished" {
+            state.apply(Event { seq: line.seq, offset: entry.offset, kind: line.kind, body: line.body }, fork_seq) catch { e => fail corrupt(e.why) }
+        }
+        at = entry.end as usize
+    }
+    var kept: Vec<Child> = []
+    for child in state.children {
+        if !child.open && child.outcome == Some("lost") || is_closed(child) { continue }
+        kept.push(child.clone())
+    }
+    kept
+}
+
+fn child_cut(bytes: [u8], until: u64) -> Cut
+    needs Alloc
+    fails StoreTrouble
+{
+    let (first, _) = first_entry(bytes) catch { e => fail log_trouble(e) }
+    var cut = Cut { seq: 1, end: first.end, time: first.line.time }
+    while try entry_at(bytes, cut.end as usize) is Ok(Some(entry)) {
+        if entry.line.time > until { break }
+        cut = Cut { seq: entry.line.seq, end: entry.end, time: entry.line.time }
+    }
+    cut
 }
 
 fn note_blobs(list: str, mut blobs: Set<String>)
@@ -467,23 +686,23 @@ fn fork_point(bytes: [u8], turn: Option<u64>) -> Cut
     var at = 0usize
     while true {
         let Some(entry) = entry_at(bytes, at) catch { e => fail log_trouble(e) } else { break }
-        if entry.line.kind == "turn_started" && before_first is None { before_first = Some(Cut { seq: cut.seq, end: cut.end }) }
-        cut = Cut { seq: entry.line.seq, end: entry.end }
+        if entry.line.kind == "turn_started" && before_first is None { before_first = Some(cut.clone()) }
+        cut = Cut { seq: entry.line.seq, end: entry.end, time: entry.line.time }
         if entry.line.kind == "turn_committed" || entry.line.kind == "turn_interrupted" {
-            last_ended = Some(Cut { seq: cut.seq, end: cut.end })
+            last_ended = Some(cut.clone())
             if fields_of(entry.line.body) is Some(fields) && turn is Some(wanted) && fields.number("turn") == Some(wanted) { return cut }
         }
         at = entry.end as usize
     }
     let first = match before_first {
-        Some(one) => Cut { seq: one.seq, end: one.end }
+        Some(one) => one.clone()
         None => cut
     }
     match turn {
         Some(0) => first
         Some(_) => fail refused("the session has no such turn")
         None => match last_ended {
-            Some(one) => Cut { seq: one.seq, end: one.end }
+            Some(one) => one.clone()
             None => first
         }
     }
@@ -610,7 +829,7 @@ impl Session {
         self.updated = now
         self.worked = true
         self.listed_message = has_message(records)
-        self.list_row()
+        self.list_soon(SHORT_TRIES)
     }
     fn append(mut self, prepared: [Prepared], now: u64, sync: bool, records: [Record])
         needs Alloc, Fs, Io, Clock
@@ -650,7 +869,7 @@ impl Session {
         }
         let compacted = records.iter().any(|record| record is Compacted { .. })
         self.maybe_snapshot(compacted, now)
-        if first_message || changes_listing(records) { self.list_row() }
+        if first_message || changes_listing(records) { self.list_soon(SHORT_TRIES) } else if self.unlisted { self.list_soon(0) }
     }
     fn maybe_snapshot(mut self, compacted: bool, now: u64)
         needs Alloc, Fs
@@ -691,7 +910,12 @@ impl Session {
     fn list_row(self)
         needs Alloc, Fs, Io
     {
-        if self.row_text() is Some(line) { append_to_index(self.store.root, line) }
+        if self.row_text() is Some(line) { let _ = append_to_index(self.store.root, line) }
+    }
+    fn list_soon(mut self, tries: u32)
+        needs Alloc, Fs, Io
+    {
+        self.unlisted = if self.row_text() is Some(line) { !append_to_index(self.store.root, line, tries) } else { false }
     }
     fn repair(mut self, saved: str)
         needs Alloc, Fs, Io, Clock
@@ -958,4 +1182,65 @@ test "a refused batch leaves no trace" {
     session.write([message("user", "a"), Record.Committed])?
     session.close()?
     expect try session.start_turn() is Err(_)
+}
+
+test "a fork takes its open subagents along and a closed one stays behind" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    let id = session.id.clone()
+    let _ = session.start_turn()?
+    var made: Vec<String> = []
+    for name in ["busy", "shut", "lost"] {
+        var child = store.create("/w", Host.Child, None, Some(id.clone()))?
+        let _ = child.start_turn()?
+        child.write([message("user", name)])?
+        session.write([Record.Spawned { child: child.id.clone(), work_id: "w-{name}", data: Some("\{\"agent\":\"{name}\"\}".to_string()) }])?
+        made.push(child.id.clone())
+        child.close()?
+    }
+    session.write([
+        Record.Finished { child: made[1].clone(), work_id: "w-shut", outcome: "ok", data: Some("\{\"closed\":true\}".to_string()) },
+        Record.Finished { child: made[2].clone(), work_id: "w-lost", outcome: "lost", data: None },
+    ])?
+    session.write([message("user", "a"), Record.Committed])?
+    session.close()?
+    let side = join(join(join(store.root, "../.."), "session-files"), id)
+    make_folder(side)?
+    create_file(join(side, "note.txt"), 0o600, "kept".bytes())?
+    let forked = store.fork_whole(id, None, App)?
+    expect forked.files_complete && Fs.load(join(join(join(store.root, "../../session-files"), forked.id), "note.txt"))? == "kept".bytes()
+    expect forked.copied_agents == 1
+    let fork = store.open(forked.id, App)?
+    expect fork.state.children.len == 1
+    let copy = fork.state.children[0].id.clone()
+    expect copy != made[0] && !fork.state.children[0].open && fork.state.children[0].outcome == Some("cancelled")
+    let text = load_plain(join(store.folder(copy), "log.jsonl"))?
+    let child = load(text) catch { _ => panic("the copy does not load") }
+    expect child.identity.is_child && child.identity.parent == Some(forked.id.clone()) && child.state.open_turn is None && child.state.interrupted == 1
+}
+
+test "a recovery keeps what was whole before the damage" {
+    provide Io = TaskIo.new()
+    let store = test_store()?
+    defer tidy(store)
+    var session = store.create("/w", Acp)?
+    let id = session.id.clone()
+    let _ = session.start_turn()?
+    session.write([message("user", "a"), Record.Committed])?
+    let _ = session.start_turn()?
+    let hash = session.put_blob("gone".bytes())?
+    session.write([Record.Item { type_: "user".to_string(), data: "\{\"text\":\"b\"\}".to_string(), blobs: [hash.clone()] }, Record.Committed])?
+    session.close()?
+    Fs.remove(join(join(store.folder(id), "blobs"), hash))?
+    let saved = store.open(store.recover(id, App)?, App)?
+    expect saved.state.committed == 1 && saved.identity.forked_from is Some((from, _)) && from == id
+    var empty = store.create("/w", Acp)?
+    let none = empty.id.clone()
+    let _ = empty.start_turn()?
+    empty.write([message("user", "a")])?
+    let refused_empty = try store.recover(none, App)
+    expect refused_empty is Err(NothingToRecover)
+    expect try store.recover("nope", App) is Err(NotFound)
 }

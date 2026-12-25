@@ -13,6 +13,8 @@ pub fn signal_group(leader: u32, signal: i32) -> bool {
 
 pub fn group_lives(leader: u32) -> bool { leader > 1 && sys.tell_process(leader as usize, true, 0) == 0 }
 
+pub fn is_alive(process: u32) -> bool { process > 1 && sys.tell_process(process as usize, false, 0) == 0 }
+
 pub fn signal_process(process: u32, signal: i32) -> bool {
     if process <= 1 || signal <= 0 { return false }
     sys.tell_process(process as usize, false, signal as usize) == 0

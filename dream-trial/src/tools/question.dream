@@ -1,3 +1,4 @@
+use tools.trouble.failed_with
 use acp.client.{Client, Reply}
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use json.tree.{Tree, quoted, read_tree}
@@ -36,6 +37,15 @@ struct Question {
 
 enum QuestionTrouble { Wrong(String) }
 
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try read_questions(arguments) {
+        Ok(_) => None
+        Err(Wrong(text)) => Some(text.clone())
+    }
+}
+
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     needs Alloc, Client
     fails Cancelled
@@ -47,7 +57,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
         let reply = match Client.request("session/request_permission", request_of(context, question, i, questions.len)) {
             Result(text) => text
             Error(_) => return done(CANCELLED)
-            Full => return refused("ask_user_question failed: PermissionRequestAlreadyPending")
+            Full => return failed_with("ask_user_question failed: PermissionRequestAlreadyPending", "PermissionRequestAlreadyPending")
             Cancelled | Closed => fail Cancelled
         }
         let answer = answer_of(reply, question) else { return done(CANCELLED) }

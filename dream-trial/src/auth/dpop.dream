@@ -1,6 +1,6 @@
 use auth.encoding.{base64_url, from_base64_url}
 use json.tree.quoted
-use std.checksum.sha256
+use core.digest.sha256
 use std.rand.system_random
 use tls.nist.NistCurve
 

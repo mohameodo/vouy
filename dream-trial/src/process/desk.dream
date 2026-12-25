@@ -17,6 +17,7 @@ use std.users.Users
 pub const MOST_LIVE: usize = 64
 pub const MOST_ENDED: usize = 32
 const MOST_WAITING_BYTES: usize = 65536
+const MOST_FRESH_BYTES: usize = 1024 * 1024
 const STOP_GRACE: Duration = millis(700)
 const SCREEN_GRACE: Duration = seconds(2)
 const SETTLE_LIMIT: Duration = seconds(5)
@@ -80,9 +81,12 @@ pub service Shells {
     fn is_over(number: u32) -> bool
     fn is_on_screen(number: u32) -> bool
     fn quiet_time(number: u32) -> u64
+    fn watch(number: u32, is_watched: bool)
     fn take_fresh(number: u32, mut into: Vec<u8>)
         needs Alloc
     fn observe(number: u32) -> Seen
+        needs Alloc
+    fn peek(number: u32) -> Seen
         needs Alloc
     fn take_notice() -> String
         needs Alloc
@@ -129,6 +133,7 @@ struct Entry {
     is_forgotten: bool = false
     is_incomplete: bool = false
     uses_processor: bool = false
+    is_watched: bool = false
 }
 
 impl Entry {
@@ -137,7 +142,7 @@ impl Entry {
         needs Alloc
     {
         self.total += bytes.len as u64
-        if self.fresh.len + bytes.len <= MOST_WAITING_BYTES { self.fresh.extend(bytes) }
+        if self.is_watched || self.fresh.len + bytes.len <= MOST_WAITING_BYTES { self.fresh.extend(bytes) }
         if self.dropped == 0 && self.waiting.len + bytes.len <= MOST_WAITING_BYTES {
             self.waiting.extend(bytes)
             return
@@ -314,6 +319,11 @@ impl Shells for Desk {
         let now = Io.now()
         self.book.with(|mut book| if find_entry(book, number) is Some(i) { millis_between(book.entries[i].printed, now) } else { 0 })
     }
+    fn watch(self, number: u32, is_watched: bool)
+        needs Io
+    {
+        change(self, number, |mut e| e.is_watched = is_watched)
+    }
     fn take_fresh(self, number: u32, mut into: Vec<u8>)
         needs Alloc, Io
     {
@@ -366,6 +376,21 @@ impl Shells for Desk {
             }
             seen.retained = book.entries[i].is_published
             if !seen.retained { let _ = book.entries.remove(i) }
+        })
+        seen
+    }
+    fn peek(self, number: u32) -> Seen
+        needs Alloc, Io
+    {
+        var seen = Seen { phase: Lost }
+        self.book.with(|mut book| {
+            let i = find_entry(book, number) else { return }
+            seen.id.push_str(book.entries[i].id)
+            seen.phase = book.entries[i].phase
+            seen.on_screen = book.entries[i].on_screen
+            seen.command.push_str(book.entries[i].command)
+            seen.folder.push_str(book.entries[i].folder)
+            if book.entries[i].screen is Some(screen) { screen.put_text(mut seen.output) }
         })
         seen
     }
@@ -741,7 +766,12 @@ fn tend(desk: view Desk, number: u32, job: Job, mut child: Child, mut spool: Spo
     var ticks = 0u64
     loop {
         var got = 0usize
-        if !is_closed {
+        let is_behind = desk.book.with(|mut book| {
+            if find_entry(book, number) is Some(i) { book.entries[i].is_watched && book.entries[i].fresh.len >= MOST_FRESH_BYTES } else { false }
+        })
+        if is_behind {
+            Io.sleep(millis(2)) else { outcome.is_cancelled = true }
+        } else if !is_closed {
             let read = try Io.within(STEP, || {
                 if job.on_screen { Proc.read_screen(child, mut piece)? } else { Fs.read(child.out(), mut piece)? }
             })
@@ -770,6 +800,7 @@ fn tend(desk: view Desk, number: u32, job: Job, mut child: Child, mut spool: Spo
             let is_left = group_lives(id)
             if is_left && now >= clear_at { signal_group(id, KILL) }
             if is_closed && !is_left { return outcome }
+            if is_behind { drain_until = now.after(DRAIN_LIMIT) }
             if now >= drain_until { outcome.is_incomplete = false; return outcome }
             continue
         }

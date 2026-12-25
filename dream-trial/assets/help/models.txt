@@ -1,0 +1,12 @@
+vouy models
+
+List available models
+
+Usage:
+  vouy models [ls] [--json]
+
+Commands:
+  ls  List available models (default)
+
+Options:
+  --json  Emit machine-readable JSON instead of text

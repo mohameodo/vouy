@@ -1,0 +1,10 @@
+vouy upgrade
+
+Upgrade vouy on the selected release channel
+
+Usage:
+  vouy upgrade [--channel <stable|dev>] [--json]
+
+Options:
+  --channel <stable|dev>  Select and remember the release channel
+  --json                  Emit machine-readable JSON instead of text

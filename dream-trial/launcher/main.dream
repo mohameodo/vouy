@@ -1,0 +1,98 @@
+use std.os.IoError
+
+const APP_COMMANDS: [str; 9] = ["--gui", "telegram", "telegram-send", "copilot-token", "kimi-token", "provider-key", "import", "memory", "remote-serve"]
+const LOST: i32 = 127
+
+@derive(Eq, Debug, Clone)
+enum Who {
+    App
+    Engine
+}
+
+fn who_answers(words: [str]) -> Who {
+    let command = words.at(0) else { return App }
+    let detail = words.at(1).or("")
+    if APP_COMMANDS.contains(command) { return App }
+    match command {
+        "tides" => if detail == "serve" || detail == "run" { App } else { Engine }
+        "login" => if detail == "openrouter" { App } else { Engine }
+        _ => Engine
+    }
+}
+
+fn own_path(called: str) -> String
+    needs Alloc, Fs
+    fails IoError
+{
+    let named = try Fs.real_path("/proc/self/exe")
+    if named is Ok(path) { return path.clone() }
+    Fs.real_path(called)?
+}
+
+fn beside(own: str, name: str) -> String
+    needs Alloc
+{
+    let (folder, _) = own.rsplit_once('/') else { return name.to_string() }
+    "{folder}/{name}"
+}
+
+fn given(name: str) -> Option<String>
+    needs Alloc, Env
+{
+    let value = Env.get(name)?
+    if value.is_empty() { None } else { Some(value.to_string()) }
+}
+
+fn find_program(who: Who, own: str) -> Option<String>
+    needs Alloc, Env, Fs
+{
+    let (variable, name) = match who {
+        App => ("VOUY_APP", "vouy-app")
+        Engine => ("VOUY_ENGINE", "vouy-dream")
+    }
+    if given(variable) is Some(path) { return Some(path.clone()) }
+    let near = beside(own, name)
+    if Fs.exists(near) { return Some(move near) }
+    if who == App { given("APPIMAGE") } else { None }
+}
+
+fn advice(who: Who) -> str {
+    match who {
+        App => "vouy launcher: the Vouy app was not found. Set VOUY_APP to its program file, or put a link named vouy-app beside the launcher."
+        Engine => "vouy launcher: the Dream engine was not found. Set VOUY_ENGINE to its program file, or put vouy-dream beside the launcher."
+    }
+}
+
+fn main(args: [str])
+    needs Alloc, Env, Err, Fs, Proc
+{
+    let words = if args.is_empty() { args } else { args[1..] }
+    let who = who_answers(words)
+    let own = own_path(args.at(0).or("")) else { "".to_string() }
+    let program = find_program(who, own) else {
+        Err.println(advice(who))
+        Proc.exit(LOST)
+    }
+    let real = Fs.real_path(program) else { program.clone() }
+    if real == own {
+        Err.println("vouy launcher: {program} is the launcher itself")
+        Proc.exit(LOST)
+    }
+    var command: Vec<str> = [program]
+    command.extend(words)
+    Proc.become(command) catch {
+        e => {
+            Err.println("vouy launcher: {program} did not start: {e}")
+            Proc.exit(LOST)
+        }
+    }
+}
+
+test "what only the app knows goes to the app" {
+    for words in [["provider-key", "openai"], ["copilot-token", ""], ["kimi-token", ""], ["tides", "serve"], ["tides", "run"], ["login", "openrouter"], ["remote-serve", ""], ["--gui", ""]] { expect who_answers(words) == App }
+    expect who_answers([]) == App
+}
+
+test "the rest goes to the engine" {
+    for words in [["acp", ""], ["ask", "tides serve"], ["tides", "due"], ["tides", "list"], ["login", "codex"], ["session", "fork"], ["mcp", "login"], ["hook", "list"], ["--version", ""]] { expect who_answers(words) == Engine }
+}

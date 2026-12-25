@@ -1,4 +1,4 @@
-use std.checksum.Sha256
+use core.digest.Sha256
 use std.os.IoError
 use std.path.{file_name, join, parent}
 use agent.context_text.{head_of, path_inside, scalar, shown_path, trimmed, write_carried_escaped, write_scalar}

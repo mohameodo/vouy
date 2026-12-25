@@ -1,3 +1,4 @@
+use skills.rules.skill_rules
 use acp.gate.{ChatPool, Pool}
 use agents.desk.ChildEnd
 use acp.nursery.{Base, Crib, Cribs, Nursery, Watcher, open_team, revive}
@@ -12,7 +13,9 @@ use acp.wire.Wire
 use agent.compaction.summary_text
 use agent.context
 use agent.record_store.saved_records
-use agent.route.{Keys, open_route}
+use agent.route.{Keys, open_route, settle}
+use provider.built_in.{built_in, has_ticket, wanted_source}
+use provider.presets.no_credential_text
 use agent.talk
 use agent.talk.Talk
 use agent.turn.{TurnEnd, TurnJob}
@@ -27,6 +30,7 @@ use mcp.hub
 use mcp.hub.SessionSetup
 use mcp.post.new_hub
 use permissions.decide.Policy
+use permissions.saved.{EMPTY_RULES, read_saved}
 use permissions.rules.{Mode, Rule}
 use process.desk.Shells
 use session.files.StoreTrouble
@@ -218,17 +222,22 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     for note in settings.notes { Err.println("vouy: {note}") }
     if settings.refused is Some(text) { return stopped(1, "InvalidSettings", text) }
     let provider: String = match ask.provider { Some(name) => name.clone(), None => settings.provider.clone() }
-    let connection = settings.connection(provider) else {
-        if !is_built_in(provider) { return stopped(2, "InvalidAskArgs", "unknown provider {provider}; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.vouy/settings.json or an installed mod") }
-        return stopped(1, "MissingCredentials", "The provider {provider} is not in this engine yet. Use a connection from ~/.vouy/settings.json.")
-    }
+    let own = built_in(provider)
+    let connection = settings.connection(provider)
+    if own is None && connection is None { return stopped(2, "InvalidAskArgs", "unknown provider {provider}; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.vouy/settings.json or an installed mod") }
     let first = first_choice(settings)
     let model: String = if ask.model is Some(name) { name.clone() } else if first is Some(choice) { choice.model.clone() } else { return stopped(1, "MissingModel", no_model_message(provider)) }
-    if ask.effort is Some(effort) && !connection.effort_names(model).contains(effort) { return stopped(2, "InvalidAskArgs", "Reasoning effort is unavailable for the active model") }
-    if !has_key(connection) { return stopped(1, "MissingCredentials", "Configured provider authentication is unavailable") }
+    if ask.effort is Some(effort) && connection is Some(one) && !one.effort_names(model).contains(effort) { return stopped(2, "InvalidAskArgs", "Reasoning effort is unavailable for the active model") }
+    if own is Some(one) && !has_ticket(one, place.home.root, wanted_source(settings)) { return stopped(1, "MissingCredentials", no_credential_text(provider)) }
+    if connection is Some(one) && !has_key(one) { return stopped(1, "MissingCredentials", "Configured provider authentication is unavailable") }
     let effort: String = if ask.effort is Some(own) { own.clone() } else if first is Some(choice) { choice.effort.clone() } else { "auto" }
     let mode = Mode.read(if ask.permission is Some(own) { own } else if first is Some(choice) { choice.mode } else { "auto" }).or(Mode.Auto)
-    let route = open_route(settings, place.home.root, provider, model, effort, place.trust_problem) catch { e => return stopped(1, "MissingCredentials", "{e}") }
+    var route = open_route(settings, place.home.root, provider, model, effort, place.trust_problem) catch { e => return stopped(1, "MissingCredentials", "{e}") }
+    if own is Some(_) {
+        if first is Some(choice) { route.ride(choice.fast, choice.ultrafast, "") }
+        settle(mut route, model)?
+        if ask.effort is Some(effort) && !route.efforts.contains(effort) { return stopped(2, "InvalidAskArgs", "Reasoning effort is unavailable for the active model") }
+    }
     let saved_rules = rules_of(settings) catch { No { message, .. } => return stopped(1, "InvalidSettings", message) }
     let read_only = Env.get("VOUY_READ_ONLY") == Some("1")
     let policy = Policy { mode, rules: limits(saved_rules, read_only), can_ask: true }
@@ -247,6 +256,9 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
         if t.session is Some(mut session) { journal.set_prefs(mut session, t.provider, model, effort, false) else {} }
     })
     defer hall.seat.talk.with(|mut t| talk.close(mut t))
+    let saved_text: String = hall.seat.talk.look(|t| if t.session is Some(own) && own.setting("permissions") is Some(text) { text.to_string() } else { EMPTY_RULES.to_string() })
+    let saved = read_saved(saved_text) catch { _ => return stopped(1, "SessionFailed", "the saved permission rules could not be read") }
+    hall.seat.policy.with(|mut p| p.saved = saved.clone())
     let pictures = load_pictures(ask.pictures) else { return stopped(1, "InvalidImage", "an image could not be read") }
     let id: String = hall.seat.talk.look(|t| if t.session is Some(session) { session.id.clone() } else { "" })
     let resumed = ask.resume is Some(_)
@@ -270,6 +282,7 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     }
     defer hub.close_session(hall.common.hub, id)
     let root = place.home.root
+    route.session = id.clone()
     let turn = TurnJob {
         session: id.clone(),
         greeting,
@@ -283,7 +296,7 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     }
     let job = Job {
         id: "", session: id.clone(), text: ask.prompt.clone(), pictures: pictures.clone(), move route, model: model.clone(), effort: effort.clone(), mode,
-        instructions: "", client: "", terminal: true, host: [], guarded: ["{root}/hook-trust.json", "{root}/control"], most_result: settings.max_tool_result_bytes,
+        instructions: "", client: "", terminal: true, host: [], guarded: ["{root}/hooks-trust.json"], folders: settings.additional_directories.clone(), most_result: settings.max_tool_result_bytes, skills: skill_rules(settings),
         home: place.home.home.clone(), root: root.clone(), workspace: ask.workspace.clone(), percent: settings.auto_compact_percent as u64,
         titles: ask.save && settings.switch("session_titles"), system: ask.system.clone(), bare: ask.bare, hooks: settings.switch("experimental.hooks"), resumed, profile: true, surface: Surface.Ask, work: Work.Compact
     }
@@ -292,7 +305,8 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     provide TeamWatch = Watcher { hall }
     provide Team = new_team()
     let ends: Cell<Vec<(String, ChildEnd)>> = Cell.of([])
-    provide Crib = Cribs { hall, place, ends }
+    let cut: Cell<Vec<(String, Talk)>> = Cell.of([])
+    provide Crib = Cribs { hall, place, ends, cut }
     provide ChildRunner = Nursery { place }
     let team = Io.spawn(|| serve_team()?)
     defer {

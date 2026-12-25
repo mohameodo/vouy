@@ -1,10 +1,13 @@
 use agent.compaction_notes.CompactTrouble
+use agent.estimate.RequestCost
 use acp.updates.Card
 use core.conversation.{Item, ModelRequest, Picture, StreamEvent, TokenUsage, ToolCall}
 use core.toolkit.{ToolFace, ToolContext, ToolOutput, Need, Progress}
 use hooks.moments.ToolMoment
 use permissions.decide.HookWish
+use session.journal.Trial
 use std.task.Cancelled
+use tools.files.change.ShownChange
 
 pub enum ModelEnd {
     Whole
@@ -12,9 +15,19 @@ pub enum ModelEnd {
     Broken { name: String, text: String }
 }
 
+@derive(Clone, Debug)
+pub struct Retry {
+    pub trial: Trial
+    pub shown: String
+    pub step: u64
+    pub offline_step: u64
+}
+
 pub service Hear {
+    fn sending(cost: RequestCost, seed: u32) -> u32
     fn event(event: StreamEvent)
-    fn failed(name: str)
+    fn failed(name: str, retry_after_s: Option<u64>)
+    fn retry(retry: Retry)
     fn again()
 }
 
@@ -37,6 +50,7 @@ pub service Room {
     fn counted(input: u64)
 }
 
+@derive(Clone, Debug)
 pub struct DoneCall {
     pub call: ToolCall
     pub output: ToolOutput
@@ -49,6 +63,7 @@ pub struct DoneStep {
     pub calls: Vec<DoneCall>
 }
 
+@derive(Clone, Debug)
 pub struct CallNote {
     pub started_ms: i64
     pub elapsed_ms: i64
@@ -59,13 +74,29 @@ pub struct CallNote {
     pub generation: Option<String>
     pub finish: Option<String>
     pub usage: TokenUsage
+    pub retry_after_s: Option<u64> = None
+    pub thinking_ms: i64 = 0
+    pub lost_tokens: u64 = 0
+}
+
+@derive(Clone, Debug)
+pub struct UserWords {
+    pub said: Vec<String> = []
+    pub gone: usize = 0
 }
 
 pub service Book {
     fn items() -> Vec<Item>
         needs Alloc
+    fn turn_items() -> Vec<Item>
+        needs Alloc
+    fn words() -> UserWords
+        needs Alloc
     fn partial(text: str)
+    fn sending(cost: RequestCost, seed: u32) -> u32
+    fn retry(retry: Retry)
     fn running(text: str, replay: Option<str>, calls: [ToolCall])
+    fn ran(done: DoneCall)
     fn step(step: DoneStep)
     fn remark(text: str)
     fn steer() -> bool
@@ -96,6 +127,10 @@ pub service Bench {
         needs Alloc
     fn check(context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
         needs Alloc
+    fn change(context: ToolContext, name: str, arguments: str) -> Option<ShownChange>
+        needs Alloc
+    fn strayed(context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
+        needs Alloc
     fn need(context: ToolContext, name: str, arguments: str) -> Need
         needs Alloc
     fn capped(context: ToolContext, name: str, text: str) -> String
@@ -111,6 +146,8 @@ pub enum Admission {
 }
 
 pub service Gate {
+    fn waves(call: ToolCall, need: Need, wish: HookWish) -> bool
+        needs Alloc
     fn admit(call: ToolCall, need: Need, wish: HookWish, moment: ToolMoment) -> Admission
         needs Alloc
         fails Cancelled

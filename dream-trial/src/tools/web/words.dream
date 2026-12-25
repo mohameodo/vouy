@@ -219,14 +219,15 @@ pub fn mask_secrets(text: str) -> String
 pub fn failure_json(tool: str, message: str, details: [(str, str)], suggestion: str) -> String
     needs Alloc
 {
-    var out: String = "\{\"error\":\{\"type\":\"tool_execution_failed\",\"tool_name\":{quoted(tool)},\"message\":{quoted(message)},\"details\":\{"
+    var out: String = "\{\"error\":\{\"type\":\"tool_execution_failed\",\"tool_name\":{quoted(tool)},\"message\":{quoted(message)}"
+    if details.len > 0 { out.push_str(",\"details\":\{") }
     for (i, detail) in details.iter().enumerate() {
         if i > 0 { out.push(',') }
         out.push_str(quoted(detail.0))
         out.push(':')
         out.push_str(detail.1)
     }
-    out.push('\}')
+    if details.len > 0 { out.push('\}') }
     if suggestion.len > 0 { out.push_str(",\"suggestion\":{quoted(suggestion)}") }
     out.push_str("\}\}")
     out

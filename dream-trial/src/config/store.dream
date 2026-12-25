@@ -3,7 +3,7 @@ use config.effort.parse_effort
 use config.home.{Home, home_from}
 use config.keys.{is_credential_source, limits_fit, KEYS, Key, current_path, find_key, fits_resource_name, older_name, split_path}
 use config.tree.{Entry, Node, empty_group, read_tree, text_node, write_tree}
-use std.checksum.sha256
+use core.digest.sha256
 use std.os.File
 use std.path.join
 use std.time.millis

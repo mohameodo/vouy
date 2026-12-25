@@ -139,7 +139,6 @@ fn object_of(tool: str, arguments: str) -> Tree
     needs Alloc
     fails BadCall
 {
-    if mended_tree(tool, arguments) is Some(tree) { return tree.clone() }
     let tree = read_tree(arguments) catch { _ => fail Refused("{tool} arguments must be valid JSON") }
     if has_double_names(tree) { fail Refused("{tool} arguments must be valid JSON") }
     if !tree.is_object() { fail Refused("{tool} arguments must be an object") }
@@ -231,7 +230,8 @@ test "the lines of read_file are checked and limited" {
 }
 
 test "near misses of a model are mended" {
-    expect read_call(r#"{"file_path":"a","offset":"2","limit":3}"#)? is ReadCall { path: "a", start: 2, count: 3 }
+    expect told(try read_call(r#"{"file_path":"a"}"#)) == "read_file requires string field \"path\""
+    expect read_call(tidy("read_file", r#"{"file_path":"a","offset":"2","limit":3}"#))? is ReadCall { path: "a", start: 2, count: 3 }
     expect tidy("read_file", r#"{"path":"a","start_line":"2"}"#) == r#"{"path":"a","start_line":2}"#
     expect tidy("edit_file", r#"{"path":"a","edits":[{"old_str":"x","new_str":"y","replace_all":"true"}]}"#) == r#"{"path":"a","edits":[{"replace_all":true,"old_string":"x","new_string":"y"}]}"#
     expect tidy("edit_file", r#"{"path":"a","edits":"[{\"old_string\":\"x\",\"new_string\":\"y\"}]"}"#) == r#"{"path":"a","edits":[{"old_string":"x","new_string":"y"}]}"#

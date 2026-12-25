@@ -1,0 +1,510 @@
+use auth.access.{Login, Pass, has_login, open_pass}
+use auth.fault.{AuthError, endpoint}
+use auth.keys.{GATEWAY_KEY, GEMINI_KEY, save_key}
+use auth.storage.read_secret
+use auth.subscription.Freshness
+use auth.web.{RealWeb, Web}
+use config.connections.{Auth, Connection}
+use config.settings.Settings
+use provider.catalog.{ModelInfo, ModelsTrouble}
+use provider.codec_parts.Node
+use provider.failure.Failure
+use provider.gateway_catalog.{infos, picker_order, read_gateway}
+use provider.gemini
+use provider.http.{Endpoint, Reply, ask_once}
+use provider.plan_catalog.{CODEX_REVIEWER, GOOGLE_DEFAULT, GOOGLE_SMALL, google_models, google_table, read_codex, read_google_page, read_grok}
+use provider.presets.no_credential_text
+use std.address.Address
+use std.net.{Listener, Net}
+use std.os.FakeEnv
+use std.path.join
+use std.task.Cancelled
+
+pub const AGENT: str = "vouy/0.0.20"
+pub const CODEX_VERSION: str = "0.175.0"
+pub const GROK_VERSION: str = "1.0.106"
+const MOST_KEY: usize = 16384
+const LIST_MS: i64 = 30000
+const GOOGLE_LIST_MS: i64 = 5000
+const MOST_LIST: usize = 4194304
+const MOST_SMALL_LIST: usize = 1048576
+const MOST_PAGES: usize = 4
+
+@derive(Clone, Debug, Eq)
+pub enum BuiltIn { Gateway, Google, Codex, Grok }
+
+pub const ALL: [BuiltIn; 4] = [BuiltIn.Gateway, BuiltIn.Google, BuiltIn.Codex, BuiltIn.Grok]
+
+@derive(Clone, Debug, Eq)
+pub enum Source { OidcToken, GatewayKey, VouyLogin, StoredKey, CodexPlan, GrokPlan, GeminiKey, GooglePlan }
+
+@derive(Clone, Debug)
+pub struct Ticket {
+    pub source: Source
+    pub token: String
+    pub account: String = ""
+}
+
+@derive(Clone, Debug)
+pub enum NoTicket {
+    Missing
+    Unusable { text: String }
+    Cancelled
+}
+
+impl From<Cancelled> for NoTicket {
+    fn from(move e: Cancelled) -> NoTicket { NoTicket.Cancelled }
+}
+
+@derive(Clone, Debug)
+pub struct Lists {
+    pub models: Vec<ModelInfo> = []
+    pub menu: Vec<ModelInfo> = []
+}
+
+pub fn built_in(id: str) -> Option<BuiltIn> {
+    match id {
+        "gateway" => Some(Gateway)
+        "google" => Some(Google)
+        "codex" => Some(Codex)
+        "grok" => Some(Grok)
+        _ => None
+    }
+}
+
+impl BuiltIn {
+    pub fn id(self) -> str {
+        match self {
+            Gateway => "gateway"
+            Google => "google"
+            Codex => "codex"
+            Grok => "grok"
+        }
+    }
+
+    pub fn title_model(self) -> str {
+        match self {
+            Gateway => "openai/gpt-5.6-luna"
+            Google => GOOGLE_SMALL
+            Codex => CODEX_REVIEWER
+            Grok => "grok-4.5"
+        }
+    }
+
+    pub fn reviewer(self, on_plan: bool) -> str {
+        if self != Google { return self.title_model() }
+        if on_plan { GOOGLE_DEFAULT } else { "gemini-3.8-flash" }
+    }
+}
+
+impl Source {
+    pub fn label(self) -> str {
+        match self {
+            OidcToken => "WOOZLIT_OIDC_TOKEN"
+            GatewayKey => "AI_GATEWAY_API_KEY"
+            VouyLogin => "vouy login"
+            StoredKey => "stored API key (profile file)"
+            CodexPlan => "Codex subscription"
+            GrokPlan => "Grok subscription"
+            GeminiKey => "Gemini API key"
+            GooglePlan => "Google AI Ultra plan"
+        }
+    }
+
+    pub fn renews(self) -> bool { self == VouyLogin || self == CodexPlan || self == GrokPlan || self == GooglePlan }
+
+    fn setting(self) -> str {
+        match self {
+            OidcToken => "woozlit_oidc_token"
+            GatewayKey => "ai_gateway_api_key"
+            VouyLogin => "vouy_login"
+            StoredKey => "stored_key"
+            CodexPlan => "chatgpt_subscription"
+            GrokPlan => "grok_subscription"
+            GeminiKey => "gemini_api_key"
+            GooglePlan => "google_subscription"
+        }
+    }
+
+    fn login(self) -> Option<Login> {
+        match self {
+            VouyLogin => Some(Woozlit)
+            CodexPlan => Some(Codex)
+            GrokPlan => Some(Grok)
+            GooglePlan => Some(Google)
+            _ => None
+        }
+    }
+}
+
+fn sources(one: BuiltIn) -> Vec<Source>
+    needs Alloc
+{
+    match one {
+        Gateway => [OidcToken, GatewayKey, VouyLogin, StoredKey]
+        Google => [GooglePlan, GeminiKey]
+        Codex => [CodexPlan]
+        Grok => [GrokPlan]
+    }
+}
+
+pub fn wanted_source(settings: Settings) -> str {
+    if settings.merged.get("credential_source") is Some(node) && node.text() is Some(word) { word } else { "" }
+}
+
+fn ordered(one: BuiltIn, wanted: str) -> Vec<Source>
+    needs Alloc
+{
+    let all = sources(one)
+    if one == Gateway || one == Google { for source in all { if source.setting() == wanted { return [source.clone()] } } }
+    all
+}
+
+fn from_env(name: str) -> Option<String>
+    needs Env, Alloc
+{
+    let text = Env.get(name)?.trim()
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+fn from_file(root: str, name: str) -> Option<String>
+    needs Fs, Alloc
+{
+    let text = read_secret(root, name, MOST_KEY) else { return None }
+    let key = text?.trim().to_string()
+    if key.is_empty() { None } else { Some(move key) }
+}
+
+fn plain_ticket(source: Source, move token: Option<String>) -> Option<Ticket>
+    needs Alloc
+{
+    Some(Ticket { source: source.clone(), token: token? })
+}
+
+fn login_ticket(source: Source, login: Login, root: str, how: Freshness) -> Option<Ticket>
+    needs Web, Env, Fs, Io, Clock, Alloc
+    fails AuthError
+{
+    let pass = open_pass(login, root, how)? else { return None }
+    Some(Ticket { source: source.clone(), token: pass.token.clone(), account: if login == Google { "" } else { pass.account.clone() } })
+}
+
+fn key_ticket(source: Source, root: str) -> Option<Ticket>
+    needs Env, Fs, Alloc
+{
+    match source {
+        OidcToken => plain_ticket(source, from_env("WOOZLIT_OIDC_TOKEN"))
+        GatewayKey => plain_ticket(source, from_env("AI_GATEWAY_API_KEY"))
+        StoredKey => plain_ticket(source, from_file(root, GATEWAY_KEY))
+        GeminiKey => plain_ticket(source, if from_env("GEMINI_API_KEY") is Some(key) { Some(key.clone()) } else { from_file(root, GEMINI_KEY) })
+        _ => None
+    }
+}
+
+pub fn open_ticket(one: BuiltIn, root: str, wanted: str, how: Freshness = IfNeeded) -> Ticket
+    needs Env, Fs, Io, Clock, Net, Alloc
+    fails NoTicket
+{
+    provide Web = RealWeb {}
+    let choices = ordered(one, wanted)
+    for source in choices {
+        if source.login() is Some(login) {
+            match try login_ticket(source, login, root, how.clone()) {
+                Ok(Some(ticket)) => return ticket.clone()
+                Ok(None) => {}
+                Err(Stopped) => fail NoTicket.Cancelled
+                Err(why) => {
+                    if one == Gateway && choices.len > 1 { continue }
+                    fail Unusable { text: login.advice(why) }
+                }
+            }
+        } else if key_ticket(source, root) is Some(ticket) {
+            return ticket
+        }
+    }
+    fail Missing
+}
+
+pub fn found_source(one: BuiltIn, root: str, wanted: str) -> Option<Source>
+    needs Env, Fs, Alloc
+{
+    for source in ordered(one, wanted) {
+        let is_there = if source.login() is Some(login) { has_login(login, root) } else { key_ticket(source, root) is Some(_) }
+        if is_there { return Some(source.clone()) }
+    }
+    None
+}
+
+pub fn has_ticket(one: BuiltIn, root: str, wanted: str) -> bool
+    needs Env, Fs, Alloc
+{
+    ordered(one, wanted).iter().any(|source| if source.login() is Some(login) { has_login(login, root) } else { key_ticket(source, root) is Some(_) })
+}
+
+pub fn no_ticket_text(one: BuiltIn, why: NoTicket) -> String
+    needs Alloc
+{
+    if why is Unusable { text } { text.clone() } else { no_credential_text(one.id()).to_string() }
+}
+
+fn chat_url(one: BuiltIn, plan: bool) -> String
+    needs Env, Alloc
+    fails AuthError
+{
+    match one {
+        Gateway => {
+            let asked = endpoint("VOUY_GATEWAY_CHAT_URL", "https://ai-gateway.vo.uy/v4/ai/language-model")?
+            endpoint("VOUY_TEST_GATEWAY_CHAT_URL", asked)?
+        }
+        Google => {
+            let base = endpoint("VOUY_TEST_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")?
+            "{base}{gemini.PATH}{if plan { ":createPerUserQuota" } else { "" }}"
+        }
+        Codex => endpoint("VOUY_TEST_OPENAI_CODEX_RESPONSES_URL", "https://chatgpt.com/backend-api/codex/responses")?
+        Grok => endpoint("VOUY_TEST_XAI_GROK_RESPONSES_URL", "https://cli-chat-proxy.grok.com/v1/responses")?
+    }
+}
+
+pub struct Caller {
+    pub session: str
+    pub parent: str = ""
+    pub is_turn: bool = true
+}
+
+fn is_trace_id(id: str) -> bool {
+    !id.is_empty() && id.len <= 128 && id.bytes().iter().all(|b| b.is_alnum() || b == b'.' || b == b'_' || b == b':' || b == b'-')
+}
+
+fn add(mut headers: Vec<(String, String)>, name: str, value: str)
+    needs Alloc
+{
+    headers.push((name.to_string(), value.to_string()))
+}
+
+fn grok_headers(mut headers: Vec<(String, String)>)
+    needs Alloc
+{
+    add(mut headers, "x-grok-client-version", GROK_VERSION)
+    add(mut headers, "x-grok-client-identifier", "vouy")
+}
+
+pub fn chat_endpoint(one: BuiltIn, ticket: Ticket, model: str, caller: Caller) -> Endpoint
+    needs Env, Alloc
+    fails AuthError
+{
+    let url = chat_url(one, ticket.source == GooglePlan)?
+    var made = Endpoint { move url, connection: one.id().to_string(), user_agent: AGENT.to_string(), authorization: Some("Bearer {ticket.token}"), first_response_ms: 3600000 }
+    match one {
+        Gateway => {
+            add(mut made.headers, "http-referer", "https://github.com/woozlit/vouy")
+            add(mut made.headers, "x-title", "vouy")
+            add(mut made.headers, "x-woozlit-gateway-extended-time", "true")
+            add(mut made.headers, "ai-gateway-protocol-version", "0.0.1")
+            add(mut made.headers, "ai-language-model-specification-version", "4")
+            add(mut made.headers, "ai-language-model-id", model)
+            add(mut made.headers, "ai-language-model-streaming", "true")
+            if !ticket.account.is_empty() { add(mut made.headers, "x-woozlit-ai-gateway-team", ticket.account) }
+            if !caller.session.is_empty() {
+                add(mut made.headers, "x-session-id", caller.session)
+                add(mut made.headers, "x-session-affinity", caller.session)
+            }
+            if is_trace_id(caller.session) { add(mut made.headers, "x-ai-trace-id", caller.session) }
+            if caller.is_turn { add(mut made.headers, "x-ai-trace-kind", if caller.parent.is_empty() { "main" } else { "subagent" }) }
+            if is_trace_id(caller.parent) { add(mut made.headers, "x-ai-parent-trace-id", caller.parent) }
+        }
+        Codex => {
+            add(mut made.headers, "chatgpt-account-id", ticket.account)
+            add(mut made.headers, "originator", "vouy")
+            add(mut made.headers, "openai-beta", "responses=experimental")
+            if !caller.session.is_empty() {
+                add(mut made.headers, "session-id", caller.session)
+                add(mut made.headers, "x-client-request-id", caller.session)
+            }
+        }
+        Grok => {
+            add(mut made.headers, "x-xai-token-auth", "xai-grok-cli")
+            add(mut made.headers, "x-authenticateresponse", "authenticate-response")
+            grok_headers(mut made.headers)
+            add(mut made.headers, "x-grok-model-override", model)
+            add(mut made.headers, "x-grok-user-id", ticket.account)
+            if !caller.session.is_empty() { add(mut made.headers, "x-grok-conv-id", caller.session) }
+        }
+        Google => {
+            made.stall_ms = 3600000
+            if ticket.source == GeminiKey {
+                made.authorization = None
+                add(mut made.headers, "x-goog-api-key", ticket.token)
+            }
+        }
+    }
+    made
+}
+
+fn trouble_of(failure: Failure) -> ModelsTrouble {
+    if failure.name == "Timeout" { return TimedOut }
+    if failure.kind is Dropped || failure.kind is Unreadable || failure.kind is Codec { return Unreadable }
+    Unreachable
+}
+
+fn fetch(place: Endpoint, most: usize, time_ms: i64) -> Reply
+    needs Net, Io, Env, Alloc
+    fails ModelsTrouble
+{
+    match try ask_once(place, None, most_bytes: most, time_ms: time_ms) {
+        Ok(reply) => reply.clone()
+        Err(Cancelled.Cancelled) => fail ModelsTrouble.Cancelled
+        Err(failure @ Failure) => fail trouble_of(failure)
+    }
+}
+
+fn list_place(url: str, trust_problem: Option<str>) -> Endpoint
+    needs Alloc
+{
+    var made = Endpoint { url: url.to_string(), user_agent: AGENT.to_string() }
+    if trust_problem is Some(text) { made.trust_problem = Some(text.to_string()) }
+    made
+}
+
+fn url_of(variable: str, usual: str) -> String
+    needs Env, Alloc
+    fails ModelsTrouble
+{
+    endpoint(variable, usual) else { fail Unreachable }
+}
+
+fn whole(reply: Reply) -> String
+    needs Alloc
+    fails ModelsTrouble
+{
+    if reply.status != 200 { fail Refused { status: reply.status } }
+    reply.body.clone()
+}
+
+fn list_gateway(ticket: Ticket, trust_problem: Option<str>) -> Lists
+    needs Net, Io, Env, Alloc
+    fails ModelsTrouble
+{
+    let url = url_of("VOUY_TEST_GATEWAY_MODELS_URL", "https://ai-gateway.vo.uy/coding-agent/v1/models")?
+    var place = list_place(url, trust_problem)
+    if !ticket.account.is_empty() { place.url = "{url}?teamId={ticket.account}" }
+    place.authorization = Some("Bearer {ticket.token}")
+    var reply = fetch(place, MOST_LIST, LIST_MS)?
+    if reply.status == 401 {
+        place = list_place(url, trust_problem)
+        reply = fetch(place, MOST_LIST, LIST_MS)?
+    }
+    let entries = read_gateway(whole(reply)?) else { fail Unreadable }
+    Lists { models: infos(entries), menu: picker_order(entries) }
+}
+
+fn list_codex(ticket: Ticket, trust_problem: Option<str>) -> Vec<ModelInfo>
+    needs Net, Io, Env, Alloc
+    fails ModelsTrouble
+{
+    let base = url_of("VOUY_TEST_OPENAI_CODEX_MODELS_URL", "https://chatgpt.com/backend-api/codex/models")?
+    var place = list_place("{base}?client_version={CODEX_VERSION}", trust_problem)
+    place.authorization = Some("Bearer {ticket.token}")
+    add(mut place.headers, "chatgpt-account-id", ticket.account)
+    add(mut place.headers, "originator", "vouy")
+    read_codex(whole(fetch(place, MOST_LIST, LIST_MS)?)?) else { fail Unreadable }
+}
+
+fn list_grok(ticket: Ticket, trust_problem: Option<str>) -> Vec<ModelInfo>
+    needs Net, Io, Env, Alloc
+    fails ModelsTrouble
+{
+    var place = list_place(url_of("VOUY_TEST_XAI_GROK_MODELS_URL", "https://cli-chat-proxy.grok.com/v1/models")?, trust_problem)
+    place.authorization = Some("Bearer {ticket.token}")
+    add(mut place.headers, "x-xai-token-auth", "xai-grok-cli")
+    add(mut place.headers, "x-userid", ticket.account)
+    grok_headers(mut place.headers)
+    let body = whole(fetch(place, MOST_SMALL_LIST, LIST_MS)?)?
+    var other = list_place(url_of("VOUY_TEST_XAI_GROK_MODALITIES_URL", "https://api.x.ai/v1/language-models")?, trust_problem)
+    other.authorization = place.authorization.clone()
+    let modalities: String = match try fetch(other, MOST_SMALL_LIST, LIST_MS) {
+        Ok(reply) => if reply.status == 200 { reply.body.clone() } else { "" }
+        Err(Cancelled) => fail ModelsTrouble.Cancelled
+        Err(_) => ""
+    }
+    read_grok(body, modalities) else { fail Unreadable }
+}
+
+fn is_page_token(text: str) -> bool { text.len <= 4096 && text.bytes().iter().all(|b| b.is_alnum() || b == b'-' || b == b'_' || b == b'.' || b == b'~' || b == b'=') }
+
+fn list_google(ticket: Ticket, trust_problem: Option<str>) -> Vec<ModelInfo>
+    needs Net, Io, Env, Alloc
+    fails ModelsTrouble
+{
+    let base = url_of("VOUY_TEST_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com")?
+    var listed: Vec<Node> = []
+    var next: String = ""
+    for _ in 0..MOST_PAGES {
+        var place = list_place("{base}/v1beta/models?pageSize=1000{if next.is_empty() { "" } else { "&pageToken=" }}{next}", trust_problem)
+        add(mut place.headers, "x-goog-api-key", ticket.token)
+        let page = read_google_page(whole(fetch(place, MOST_SMALL_LIST, GOOGLE_LIST_MS)?)?) else { fail Unreadable }
+        for one in page.models { listed.push(one.clone()) }
+        if page.next.is_empty() { return google_models(listed) else { fail Unreadable } }
+        if !is_page_token(page.next) { fail Unreadable }
+        next = page.next.replace("=", "%3D")
+    }
+    fail Unreadable
+}
+
+pub fn list_built(one: BuiltIn, ticket: Ticket, trust_problem: Option<str>) -> Lists
+    needs Net, Io, Env, Alloc
+    fails ModelsTrouble
+{
+    let models = match one {
+        Gateway => return list_gateway(ticket, trust_problem)?
+        Codex => list_codex(ticket, trust_problem)?
+        Grok => list_grok(ticket, trust_problem)?
+        Google => if ticket.source == GooglePlan {
+            google_table()
+        } else {
+            match try list_google(ticket, trust_problem) {
+                Ok(found) => found.clone()
+                Err(Cancelled) => fail ModelsTrouble.Cancelled
+                Err(_) => google_table()
+            }
+        }
+    }
+    Lists { menu: models.clone(), move models }
+}
+
+fn token_from(entries: [(str, str)], root: str, one: BuiltIn, wanted: str) -> String
+    needs Fs, Io, Clock, Net, Alloc
+{
+    provide Env = FakeEnv { entries }
+    match try open_ticket(one, root, wanted) {
+        Ok(ticket) => "{ticket.source.label()} {ticket.token} {has_ticket(one, root, wanted)}"
+        Err(why) => "{why:?} {has_ticket(one, root, wanted)}"
+    }
+}
+
+test "a key in the environment comes before a stored one, and a chosen source stands alone" {
+    Fs.with_temporary_dir(|home| {
+        let root = join(home, ".vouy")
+        save_key(root, GATEWAY_KEY, "stored")?
+        let env: [(str, str)] = [("AI_GATEWAY_API_KEY", " env ")]
+        expect token_from(env, root, Gateway, "") == "AI_GATEWAY_API_KEY env true"
+        expect token_from(env, root, Gateway, "stored_key") == "stored API key (profile file) stored true"
+        expect token_from(env, root, Gateway, "vouy_login") == "Missing false"
+        expect token_from([], root, Gateway, "gemini_api_key") == "stored API key (profile file) stored true"
+        expect token_from([], root, Google, "") == "Missing false"
+        expect token_from([], root, Codex, "") == "Missing false"
+    })?
+}
+
+test "each provider gets its own address and headers" {
+    provide Env = FakeEnv { entries: [("VOUY_TEST_GEMINI_BASE_URL", "http://127.0.0.1:9")] }
+    let caller = Caller { session: "s-1", parent: "p" }
+    let gateway = chat_endpoint(Gateway, Ticket { source: VouyLogin, token: "t", account: "team_1" }, "a/b", caller)?
+    expect gateway.url == "https://ai-gateway.vo.uy/v4/ai/language-model" && gateway.authorization == Some("Bearer t")
+    expect gateway.headers.contains(("ai-language-model-id", "a/b")) && gateway.headers.contains(("x-ai-parent-trace-id", "p")) && gateway.headers.contains(("x-woozlit-ai-gateway-team", "team_1"))
+    let key = chat_endpoint(Google, Ticket { source: GeminiKey, token: "k" }, "m", caller)?
+    expect key.url == "http://127.0.0.1:9/v1beta/interactions" && key.authorization is None && key.headers == [("x-goog-api-key", "k")]
+    let plan = chat_endpoint(Google, Ticket { source: GooglePlan, token: "k" }, "m", caller)?
+    expect plan.url.ends_with(":createPerUserQuota") && plan.authorization == Some("Bearer k") && plan.headers.is_empty()
+    let grok = chat_endpoint(Grok, Ticket { source: GrokPlan, token: "k", account: "u" }, "m", caller)?
+    expect grok.headers.contains(("x-grok-model-override", "m")) && grok.headers.contains(("x-grok-conv-id", "s-1"))
+}

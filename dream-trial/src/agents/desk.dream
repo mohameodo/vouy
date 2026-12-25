@@ -4,7 +4,7 @@ use agents.reports.{By, Cause, Outcome, Report, finish_data, log_name, message_t
 use agents.request.{Message, Rule, rule_name}
 use agents.words.{Answer, MOST_CHILDREN, MOST_IDLE_NAMED, MOST_TEAM_LISTED, QUEUE_CAP, Refusal, bad, good, refuse, roster_text}
 use json.tree.quoted
-use std.checksum.Sha256
+use core.digest.Sha256
 use std.time.Instant
 
 pub const CLOSED_WORK: str = "fxclose:"
@@ -42,6 +42,7 @@ pub struct ParentAsk {
     pub tool: String
     pub arguments: String
     pub call: String
+    pub explanation: Option<String> = None
 }
 
 @derive(Clone, Debug, Eq)
@@ -792,8 +793,8 @@ impl State {
             } else { lines.push("No open subagent is named \"{agent}\".") }
         }
         if closed < agents.len { lines.push(roster_text(self.open_names(root, false))) }
-        if closed == 0 { return bad("child_unavailable", lines.join("\n")) }
         lines.push("A later message to a closed name starts a new one.")
+        if closed == 0 { return bad("child_unavailable", lines.join("\n")) }
         good(lines.join("\n"))
     }
 

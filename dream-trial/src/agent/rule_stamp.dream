@@ -1,0 +1,30 @@
+use core.wyhash.wyhash
+use session.replay.NoteSource
+use std.time.Time
+
+const KEPT_BITS: u64 = 0x1f_ffff_ffff_ffff
+
+pub fn hash_of_four(words: [u64; 4]) -> u64 {
+    var bytes = [0u8; 32]
+    for (at, word) in words.iter().enumerate() {
+        for i in 0..8usize { bytes[at * 8 + i] = ((word >> (8 * i as u32)) & 255) as u8 }
+    }
+    wyhash(bytes)
+}
+
+fn nanos(time: Time) -> u64 { (time.seconds *% 1_000_000_000 +% time.nanos as i64) as u64 }
+
+pub fn stamp_of_rule(path: str) -> u64
+    needs Fs
+{
+    let info = Fs.info(path) else { return 0 }
+    (hash_of_four([info.size, nanos(info.modified), nanos(info.changed), info.inode]) & KEPT_BITS) | 1
+}
+
+pub fn stamped(paths: [String]) -> Vec<NoteSource>
+    needs Alloc, Fs
+{
+    var all: Vec<NoteSource> = []
+    for path in paths { all.push(NoteSource { path: path.clone(), stamp: stamp_of_rule(path) }) }
+    all
+}

@@ -1,7 +1,7 @@
 use acp.cell.Cell
 use acp.client.{Client, Reply}
 use acp.host_tools.HostTool
-use acp.review.Reviews
+use acp.review.{Reviews, ToolFacts, subject_of}
 use acp.servers.question_words
 use acp.updates
 use agent.hooking.Hooks
@@ -11,15 +11,18 @@ use tools.registry.card_of
 use agent.model.{Admission, Bench, Book, Gate}
 use hooks.moments.ToolMoment
 use core.conversation.ToolCall
-use core.toolkit.{Need, ToolFace}
-use json.tree.Tree
+use core.toolkit.{Need, ToolContext, ToolFace}
+use json.tree.{Tree, quoted, read_tree}
 use permissions.ask.{Answer, Held, Question, Reason, ask_params, label, denied_text, explain, held_text, read_answer}
-use permissions.decide.{Case, HookWish, Policy, Verdict, decide, with_command}
+use permissions.decide.{Case, HookWish, Policy, Verdict, decide, is_waved_through, with_command}
 use permissions.levels.{Level, builtin_level, host_level, read_approval}
 use permissions.rules.{Grant, Mode, remember}
+use permissions.safe.safe_text
 use process.desk.Shells
 use std.task.Cancelled
-use tools.shell.shell.{runs_plain, shell_path}
+use core.digest.sha256
+use std.checksum.to_hex
+use tools.shell.shell.{command_name, is_terminal, runs_plain, typed_into}
 
 const CHECK_ALLOWED: str = "The parent's check allowed this call."
 const CHECK_REFUSED: str = "The parent's check refused this call."
@@ -31,6 +34,9 @@ pub struct Doorman {
     pub guarded: view Vec<String>
     pub host: view Vec<HostTool>
     pub agent: str
+    pub folders: view Vec<String>
+    pub context: view ToolContext
+    pub has_person: bool
 }
 
 pub struct Lent {
@@ -137,7 +143,7 @@ pub fn ask_person(session: str, agent: str, ask: ParentAsk) -> Checked
     var card = card_of(id, ask.tool, ask.arguments)
     card.title = "{agent}: {card.title}"
     Client.update(session, updates.tool_started(card))
-    let question = Question { session_id: session.to_string(), call_id: id.clone(), tool: ask.tool.clone(), title: ask.label.clone(), kind: card.kind.clone(), arguments: ask.arguments.clone(), explanation: None }
+    let question = Question { session_id: session.to_string(), call_id: id.clone(), tool: ask.tool.clone(), title: ask.label.clone(), kind: card.kind.clone(), arguments: ask.arguments.clone(), explanation: ask.explanation.clone() }
     let answer = ask_client(question) else {
         Pool.settle(id, false)
         Client.update(session, updates.tool_ended(id, true, CHECK_REFUSED))
@@ -178,15 +184,13 @@ fn question_title(tool: str, need: Need) -> String
     if need is WriteFile { .. } { "file_mutation" } else { label(tool, need) }
 }
 
-impl Gate for Doorman {
-    fn admit(self, call: ToolCall, need: Need, wish: HookWish, moment: ToolMoment) -> Admission
-        needs Alloc, Bench, Book, Client, Env, Fs, Io, Net, Grants, Pool, Hooks, Reviews, Shells, Team
-        fails Cancelled
+impl Doorman {
+    fn case_of(self, call: ToolCall, need: Need, wish: HookWish, policy: Policy) -> Case
+        needs Alloc, Bench, Shells
     {
-        let policy = Grants.policy()
         let is_shell = call.name == "shell" && need is RunCommand { .. }
         let clean = is_shell && runs_plain(call.arguments)
-        let case = Case {
+        Case {
             tool: call.name.clone(),
             need: need.clone(),
             arguments: call.arguments.clone(),
@@ -194,22 +198,67 @@ impl Gate for Doorman {
             workspace: self.workspace.to_string(),
             home: self.home.to_string(),
             guarded: self.guarded.clone(),
+            folders: self.folders.clone(),
             background: is_shell && !(clean && policy.mode == Mode.Auto),
             names_clear: clean,
+            terminal_name: if need is RunCommand { command, .. } && is_shell && is_terminal(call.arguments) { Some(command_name(call.arguments, command)) } else { None },
+            file_key: if !policy.saved.is_empty() && need is WriteFile { .. } && Bench.change(self.context, call.name, call.arguments) is Some(change) { Some(change.key.clone()) } else { None },
             hook: wish.clone()
         }
+    }
+    fn facts_of(self, call: ToolCall, case: Case) -> ToolFacts
+        needs Alloc, Bench
+    {
+        let card = Bench.card(call.id, call.name, call.arguments)
+        if !card.server.is_empty() || call.name.starts_with("mcp_") {
+            let face = Bench.face(call.name)
+            let schema: Option<String> = if face is Some(own) && try read_tree(own.schema) is Ok(_) {
+                Some("\{\"type\":\"function\",\"name\":{quoted(call.name)},\"description\":{quoted(own.description)},\"inputSchema\":{own.schema}\}")
+            } else { None }
+            return ToolFacts { from_server: true, target: Some(call.name.clone()), move schema }
+        }
+        if self.host.iter().any(|t| t.name == call.name) {
+            let target: String = if case.level == Level.Review { "{call.name}#{to_hex(sha256(call.arguments.bytes()))}" } else { call.name.clone() }
+            return ToolFacts { from_host: true, target: Some(move target) }
+        }
+        ToolFacts {
+            target: if case.need is Named { tool, .. } { Some(tool.clone()) } else { None },
+            change: if case.need is WriteFile { .. } { Bench.change(self.context, call.name, call.arguments) } else { None }
+        }
+    }
+}
+
+fn ended_text(id: str) -> String
+    needs Alloc
+{
+    "Session {safe_text(id, usize.MAX).text} is no longer running, so it can't take input. Nothing was sent. Start a new session, or read the old session's final output with an interact call that sends no input."
+}
+
+impl Gate for Doorman {
+    fn waves(self, call: ToolCall, need: Need, wish: HookWish) -> bool
+        needs Alloc, Bench, Env, Fs, Grants, Pool, Shells
+    {
+        let policy = Grants.policy()
+        is_waved_through(self.case_of(call, need, wish, policy), policy)
+    }
+    fn admit(self, call: ToolCall, need: Need, wish: HookWish, moment: ToolMoment) -> Admission
+        needs Alloc, Bench, Book, Client, Env, Fs, Io, Net, Grants, Pool, Hooks, Reviews, Shells, Team
+        fails Cancelled
+    {
+        let policy = Grants.policy()
+        let case = self.case_of(call, need, wish, policy)
         let (grants, why): (Vec<Grant>, Option<String>) = match move decide(case, policy) {
             Allow { command } => return admitted(call, command.clone())
             Deny { reason } => return refuse(denied_text(call.name, reason))
             Ask { grants } => (move grants, None)
             Review { grants } => {
-                let schema: String = if Bench.face(call.name) is Some(face) { face.schema.clone() } else { "" }
-                let shell: String = if is_shell { shell_path(call.arguments) } else { "" }
-                Reviews.judge(call, need, shell, !clean, schema)?
+                if call.name == "shell" && typed_into(call.arguments) is Some(id) && Shells.find(self.session, id) is Some(number) && Shells.is_on_screen(number) && Shells.is_over(number) { return refuse(ended_text(id)) }
+                Reviews.judge(call, subject_of(self.session, call, need, self.facts_of(call, case)))?
                 match Reviews.outcome() {
                     Cleared { .. } => return admitted(call, None)
                     Stopped(held) => {
-                        if !policy.can_ask || !held.is_unavailable() {
+                        let can_ask = self.has_person || !self.agent.is_empty()
+                        if !can_ask || !held.is_unavailable() {
                             let why = match held { Caution { .. } => "review_caution", Incomplete => "review_evidence_incomplete", _ => "review_unavailable" }
                             let again = why != "review_unavailable" && Hooks.retry(moment, why, Book.retries(0))?
                             if again { let _ = Book.retries(1) }
@@ -232,7 +281,7 @@ impl Gate for Doorman {
         let title: String = if card.server.is_empty() { question_title(call.name, need) } else { question_words(card.server, card.tool) }
         if !self.agent.is_empty() {
             Pool.lend("subagent:{self.agent}:{call.id}", grants)
-            return match ask_parent(self.session, ParentAsk { label: move title, tool: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone() })? {
+            return match ask_parent(self.session, ParentAsk { label: move title, tool: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), explanation: why.clone() })? {
                 Allowed => admitted(call, None)
                 Denied { reason } => Refuse { text: denied_text(call.name, User), feedback: reason.clone(), retry: false }
             }

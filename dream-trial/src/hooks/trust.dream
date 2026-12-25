@@ -2,7 +2,7 @@ use std.os.File
 use hooks.config.{Hook, Layer, hex}
 use hooks.strict.read_strict_bytes
 use json.tree.Tree
-use std.checksum.Sha256
+use core.digest.Sha256
 use std.json.Writer
 use std.os.{FileKind, IoError}
 use std.path.{file_name, join, parent}

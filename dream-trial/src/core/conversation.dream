@@ -9,6 +9,7 @@ pub struct ToolCall {
     pub id: String
     pub name: String
     pub arguments: String
+    pub provider_result: Option<String> = None
 }
 
 @derive(Clone, Debug)
@@ -36,6 +37,8 @@ pub struct ModelRequest {
     pub effort: Option<String> = None
     pub max_output_tokens: Option<u64> = None
     pub required_tool: Option<String> = None
+    pub cache_marks: Vec<usize> = []
+    pub search: bool = false
 }
 
 @derive(Clone, Debug)
@@ -65,6 +68,9 @@ pub enum StreamEvent {
     CallStarted { index: u64, id: String, name: String }
     CallArguments { index: u64, text: String }
     CallEnded { index: u64 }
+    SearchStarted { id: String, name: String }
+    Searched { id: String, name: String, arguments: String, result: String }
+    SpeedUnconfirmed
     Usage(TokenUsage)
     Finished(FinishReason)
     Failed { code: Option<String>, message: String, retryable: bool }

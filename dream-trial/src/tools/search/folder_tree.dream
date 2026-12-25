@@ -42,6 +42,14 @@ fn call_of(arguments: Arguments) -> Call
     Call { path: arguments.path()?, depth: min(arguments.count("depth", 1)?.or(2), MOST_DEPTH) }
 }
 
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    let read = read_arguments(NAME, arguments) catch { e => return Some(e.text.clone()) }
+    let _ = call_of(read) catch { e => return Some(e.text.clone()) }
+    None
+}
+
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     needs Alloc, Fs, Env
 {

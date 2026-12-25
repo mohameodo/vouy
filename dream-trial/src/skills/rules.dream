@@ -1,0 +1,37 @@
+use config.settings.{Origin, Settings}
+use skills.loading.{Limit, LimitSource, LoadLimits}
+
+@derive(Clone, Debug, Default)
+pub struct SkillRules {
+    pub links: Vec<String> = []
+    pub known: Option<Vec<String>> = None
+    pub loads: LoadLimits = LoadLimits {}
+    pub description: Option<Limit> = None
+    pub menu: Option<Limit> = None
+}
+
+fn set_limit(settings: Settings, name: str) -> Option<Limit>
+    needs Alloc
+{
+    let source = match settings.origin("context_limits.{name}") {
+        Default | Project => return None
+        Global => LimitSource.UserSettings
+        Workspace => LimitSource.WorkspaceSettings
+        Process => LimitSource.CommandLine
+    }
+    Some(Limit { bytes: settings.limit(name), source })
+}
+
+pub fn skill_rules(settings: Settings) -> SkillRules
+    needs Alloc
+{
+    var loads = LoadLimits { result: settings.max_tool_result_bytes }
+    if set_limit(settings, "skill_chunk_bytes") is Some(limit) { loads.chunk = limit.clone() }
+    if set_limit(settings, "skill_file_bytes") is Some(limit) { loads.file = limit.clone() }
+    SkillRules {
+        links: settings.words("skill_symlink_authorities"),
+        move loads,
+        description: set_limit(settings, "skill_description_bytes"),
+        menu: set_limit(settings, "skill_catalog_bytes")
+    }
+}

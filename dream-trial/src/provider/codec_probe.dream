@@ -36,6 +36,7 @@ impl Seen {
                     self.reasoning.push_str(text)
                 }
                 Replay(text) => self.replay = Some(move text)
+                SearchStarted { .. } | Searched { .. } | SpeedUnconfirmed => {}
                 CallStarted { index, id, name } => {
                     self.started.push_str("{index}:{id}:{name};")
                     let call = ToolCall { move id, move name, arguments: "" }

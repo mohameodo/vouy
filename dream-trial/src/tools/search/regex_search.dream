@@ -32,6 +32,15 @@ pub fn need(context: ToolContext, arguments: str) -> Need
     Need.Nothing
 }
 
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try decode(arguments) {
+        Ok(_) => None
+        Err(e) => Some(e.text.clone())
+    }
+}
+
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     needs Alloc, Fs, Env
 {

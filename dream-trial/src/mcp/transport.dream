@@ -1,7 +1,7 @@
 use http.{Call, ClientSettings, Connection, HttpError}
 use json.tree.read_tree
 use mcp.config.ServerSpec
-use mcp.post.{Hub, Letter, signal_group}
+use mcp.post.{GUARD_PIPE, Hub, Letter, signal_group}
 use mcp.stream.Events
 use mcp.url.parts_of
 use process.group.{file_of, number_of}
@@ -14,6 +14,7 @@ use std.time.{Duration, millis, seconds}
 
 pub const MOST_MESSAGE: usize = 16777216
 const GRACE: Duration = millis(1500)
+const GUARD: str = file_text! { "src/mcp/guard.txt" }
 const MOST_TAIL: usize = 240
 const TAIL_LINES: usize = 3
 const MOST_RESUMES: usize = 2
@@ -134,6 +135,30 @@ fn start_problem(e: IoError) -> String
     }
 }
 
+pub fn guard_servers(hub: Hub)
+    needs Io, Proc, Fs
+    fails Cancelled
+{
+    provide Alloc = Heap {}
+    let first = hub.fed(GUARD_PIPE)? else { return }
+    let started = try Proc.start(["/bin/sh", "-c", GUARD], input: Piped, out: Nothing, err: Nothing, folder: "/", environment: Only([("PATH", "/usr/bin:/bin")]), group: Detached)
+    match move started {
+        Err(_) => while hub.fed(GUARD_PIPE)? is Some(_) {}
+        Ok(c) => {
+            var child = move c
+            defer Proc.leave(move child)
+            let input = child.take_input()
+            defer Fs.close(move input)
+            var next = Some(first)
+            while next is Some(one) {
+                let line: String = "{if one.kind is Open { "+" } else { "-" }} {one.count}\n"
+                Fs.write_all(input, line.bytes()) else {}
+                next = hub.fed(GUARD_PIPE)?
+            }
+        }
+    }
+}
+
 pub fn run_process(hub: Hub, job: Letter, inbox: usize, outbox: usize)
     needs Io, Proc, Fs
 {
@@ -157,6 +182,7 @@ pub fn run_process(hub: Hub, job: Letter, inbox: usize, outbox: usize)
         }
     }
     let leader = child.id()
+    hub.push(GUARD_PIPE, Letter { kind: Open, count: leader as i64 })
     let input = number_of(child.take_input())
     let out = number_of(child.take_out())
     let err = number_of(child.take_err())
@@ -188,6 +214,7 @@ pub fn run_process(hub: Hub, job: Letter, inbox: usize, outbox: usize)
     Io.cancel(errors)
     let tail = Io.wait(move errors)
     signal_group(leader, 9)
+    hub.push(GUARD_PIPE, Letter { kind: Close, count: leader as i64 })
     let _ = Proc.stop(move child, millis(10))
     hub.push(inbox, Letter { kind: Ended, key, ticket: code as usize, b: hub.pack(ending), c: hub.pack(tail) })
 }

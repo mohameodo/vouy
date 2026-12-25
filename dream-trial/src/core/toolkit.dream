@@ -1,3 +1,5 @@
+use skills.rules.SkillRules
+
 @derive(Clone, Debug)
 pub struct ToolContext {
     pub workspace: String
@@ -9,6 +11,7 @@ pub struct ToolContext {
     pub call_id: String
     pub approved_path: Option<String> = None
     pub approved_stamp: Option<String> = None
+    pub skills: SkillRules = SkillRules {}
 }
 
 @derive(Clone, Debug)
@@ -39,6 +42,7 @@ pub struct ToolOutput {
     pub pictures: Vec<ToolPicture> = []
     pub notices: Vec<String> = []
     pub command_result: Option<String> = None
+    pub shown: Option<String> = None
 }
 
 @derive(Clone, Debug, Eq)

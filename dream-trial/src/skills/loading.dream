@@ -16,7 +16,7 @@ pub enum LimitSource {
 }
 
 impl LimitSource {
-    fn label(self) -> str {
+    pub fn label(self) -> str {
         match self {
             Standard => "compiled default"
             UserSettings => "global settings"
@@ -24,7 +24,7 @@ impl LimitSource {
             CommandLine => "command line"
         }
     }
-    fn phrase(self) -> str {
+    pub fn phrase(self) -> str {
         match self {
             Standard => "set by default"
             UserSettings => "set in your settings"
@@ -175,7 +175,7 @@ fn read_resource(file: File, info: Info, limit: usize) -> Reading
     Reading { text: seen[..line_prefix(seen, limit)].to_string(), observed }
 }
 
-fn bounded_encoding(text: str, most: usize) -> usize {
+pub fn bounded_encoding(text: str, most: usize) -> usize {
     let end = prefix_at(text, most)
     if text[..end].rfind("&") is Some(at) && !text[at..end].contains(";") { return at }
     end

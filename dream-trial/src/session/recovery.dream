@@ -1,0 +1,88 @@
+use std.checksum.{crc32, to_hex}
+
+@derive(Clone, Debug, Eq)
+pub struct RecoveryMark {
+    pub waiting: bool = false
+    pub attempt: u64 = 1
+    pub streak: u64 = 0
+    pub cause: String = ""
+    pub streak_cause: String = ""
+    pub step: u64 = 0
+    pub offline_step: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub seed: u32 = 1
+}
+
+fn cause_number(cause: str) -> u8 {
+    match cause {
+        "offline" => 1
+        "dropped" => 2
+        "server" => 3
+        "rate_limited" => 4
+        "unreadable" => 11
+        _ => 0
+    }
+}
+
+fn small(number: u64) -> u8 { min(number, 255) as u8 }
+
+fn put(mut bytes: [u8; 32], at: usize, size: usize, number: u64) {
+    for i in 0..size { bytes[at + i] = ((number >> (8 * i as u32)) & 255) as u8 }
+}
+
+impl RecoveryMark {
+    pub fn failed(mut self, cause: str)
+        needs Alloc
+    {
+        self.waiting = true
+        self.cause = cause.to_string()
+        if cause == "offline" { return }
+        self.streak = if self.streak_cause == cause { self.streak +| 1 } else { 1 }
+        self.streak_cause = cause.to_string()
+    }
+    pub fn encoded(self) -> String
+        needs Alloc
+    {
+        var bytes = [0u8; 32]
+        bytes[0] = 1
+        bytes[1] = if self.waiting { 2 } else { 1 }
+        put(mut bytes, 4, 2, min(self.attempt, 65535))
+        bytes[6] = small(self.streak)
+        bytes[8] = small(self.step)
+        bytes[9] = cause_number(self.cause)
+        bytes[10] = cause_number(self.streak_cause)
+        bytes[11] = small(self.offline_step)
+        put(mut bytes, 12, 4, min(self.elapsed_ms, u32.MAX as u64))
+        put(mut bytes, 20, 4, self.seed as u64)
+        let sum = crc32(bytes[..28])
+        put(mut bytes, 28, 4, sum as u64)
+        to_hex(bytes)
+    }
+}
+
+test "records are the bytes of the real engine" {
+    var mark = RecoveryMark { seed: 0x0d39764d }
+    mark.failed("server")
+    mark.step = 1
+    mark.elapsed_ms = 5
+    expect mark.encoded() == "01020000010001000103030005000000000000004d76390d00000000f3a0fb7a"
+    mark.waiting = false
+    mark.attempt = 2
+    mark.elapsed_ms = 0x389
+    expect mark.encoded() == "01010000020001000103030089030000000000004d76390d000000005d70d37b"
+    mark.failed("rate_limited")
+    mark.elapsed_ms = 0x391
+    expect mark.encoded() == "01020000020001000104040091030000000000004d76390d00000000607d63f6"
+    let fresh = RecoveryMark { seed: 0x8be60ef1 }
+    expect fresh.encoded() == "0101000001000000000000000000000000000000f10ee68b0000000007e2b90b"
+}
+
+test "a lost network does not count as the same failure again" {
+    var mark = RecoveryMark {}
+    mark.failed("server")
+    mark.failed("offline")
+    mark.failed("server")
+    expect mark.streak == 2
+    mark.failed("dropped")
+    expect mark.streak == 1 && mark.streak_cause == "dropped"
+}

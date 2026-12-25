@@ -1,0 +1,19 @@
+vouy sessions
+
+List saved sessions for the current workspace
+
+Usage:
+  vouy sessions [ls] [--all] [--limit <1-100>] [--cursor <cursor>] [--json] | sessions [ls] --live [--all] [--json] | sessions convert [--json]
+
+Commands:
+  ls       List saved sessions (default)
+  convert  Convert every session saved in the previous format
+
+Options:
+  --live             List only the sessions an vouy process has open now, with their subagents
+  --all              List saved sessions across every workspace in this profile
+  --limit <1-100>    Set the maximum sessions returned per page
+  --cursor <cursor>  Continue from a prior sessions result
+  --json             Emit machine-readable JSON instead of text
+
+--live shows each session's state (working, idle, or unknown) and the model saved with it, with its subagents in a tree below it; vouy session <id>/<agent> reads one.

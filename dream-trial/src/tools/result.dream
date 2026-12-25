@@ -1,8 +1,10 @@
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, ToolPicture, done, refused}
 use json.tree.{Tree, quoted, read_tree}
-use std.checksum.{sha256, to_hex}
+use core.digest.sha256
+use std.checksum.to_hex
 use std.os.{IoError, MemFs}
-use tools.web.words.{is_digit, is_word, model_text, put_safe, scalar, text_as_tree, trimmed}
+use tools.trouble.failed_with
+use tools.web.words.{head_of, is_digit, is_word, model_text, put_safe, scalar, terminal_safe, text_as_tree, trimmed}
 
 pub const MOST_SHOWN: usize = 32 * 1024
 pub const MOST_UNSIZED_SHOWN: usize = 16 * 1024
@@ -39,7 +41,35 @@ pub fn face() -> ToolFace
     }
 }
 
+const MOST_QUERY_SHOWN: usize = 60
+
+pub fn title(arguments: str) -> String
+    needs Alloc
+{
+    let wish = (try read_wish(arguments)) else { return "Reading" }
+    match wish {
+        Search(_) => "Searching earlier conversation"
+        Pictures(_) => "Reloading saved images"
+        PicturesInPart => "Reloading saved images"
+        Part { handle, record, query, .. } => {
+            let is_command = handle.starts_with("vouy-command-replay-")
+            if record { return "Opening earlier {if handle.starts_with("compacted-M") { "turn" } else if handle.starts_with("compacted-T") { "tool call" } else { "compaction" }}" }
+            if query is Some(words) { return "Searching {if is_command { "command" } else { "saved" }} output for \"{terminal_safe(head_of(words, MOST_QUERY_SHOWN))}\"" }
+            if is_command { "Reading more command output" } else { "Reading more output" }
+        }
+    }
+}
+
 pub fn need(context: ToolContext, arguments: str) -> Need { Nothing }
+
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try read_wish(arguments) {
+        Ok(_) => None
+        Err(Refused(text)) => Some(text.clone())
+    }
+}
 
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     needs Alloc, Fs, Records
@@ -50,7 +80,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
             if context.session_folder == "" { return refused("Nothing is saved: this session has no tool-result store.") }
             match Records.search_records(context.session_folder, phrases) {
                 Some(found) => done(found)
-                None => refused("Searching saved turns, tool calls and earlier compactions failed: SearchUnavailable")
+                None => failed_with("Searching saved turns, tool calls and earlier compactions failed: SearchUnavailable", "SearchUnavailable")
             }
         }
         Ok(Pictures(handle)) => {
@@ -62,7 +92,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
             if context.session_folder == "" { return refused("No active session tool-result store is available.") }
             match try part_of(context.session_folder, handle, record, start, count, query) {
                 Ok(text) => done(text)
-                Err(why) => refused(unread(handle, why))
+                Err(why) => failed_with(unread(handle, why), cause_of(why))
             }
         }
     }
@@ -154,6 +184,12 @@ enum ReadTrouble {
     InvalidText
     InvalidReplayFormat
     Unreadable(IoError)
+}
+
+fn cause_of(why: ReadTrouble) -> String
+    needs Alloc
+{
+    if why is Unreadable(e) { "{e:?}" } else { "{why:?}" }
 }
 
 fn unread(handle: str, why: ReadTrouble) -> String
@@ -348,7 +384,7 @@ fn pictures_of(folder: str, handle: str) -> ToolOutput
             text: "Stored tool images attached to this result. They are sent to the model with your next request when this model accepts image input; when they cannot be sent, that request notes why and what to do instead."
             move pictures
         }
-        Err(why) => refused(unread(handle, why))
+        Err(why) => failed_with(unread(handle, why), cause_of(why))
     }
 }
 

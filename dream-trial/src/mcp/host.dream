@@ -1,7 +1,7 @@
 use auth.web.{RealWeb, Web}
 use json.tree.{Member, Tree, quoted, read_tree}
 use mcp.config.{Pair, ServerSpec}
-use mcp.credentials.{Bearer, Key, ask_more, bearer, key_of, now_ms, why_gone}
+use mcp.credentials.{Bearer, Key, ask_more, bearer, key_of, now_ms, saved_token, why_gone}
 use mcp.dropped.{LoginWhy, cause}
 use mcp.login.{Challenge, read_challenge}
 use mcp.post.{Hub, Letter, Parcel, signal_group}
@@ -16,6 +16,7 @@ use std.task.{Cancelled, Task}
 use std.time.{Instant, millis}
 
 const HARD_MS: i64 = 600000
+const INITIALIZED_MS: i64 = 5000
 const REFRESH_MS: i64 = 30000
 const LONGEST_WAIT: i64 = 30000
 const STABLE_MS: i64 = 60000
@@ -23,6 +24,7 @@ const IDLE_MS: i64 = 600000
 const MOST_TRIES: i64 = 8
 const MOST_LOST: i64 = 2
 const NO_VERSION: str = "it answered with an MCP version vouy doesn't support (vouy speaks 2025-03-26 and newer)"
+const NOT_RENEWED: str = "its login couldn't be renewed: the sign-in server didn't answer; vouy tries again"
 const NO_ANSWER: str = "it refused or never answered vouy's initialize request"
 const STOP_MS: i64 = 4000
 const MOST_LISTENS: usize = 8
@@ -110,7 +112,9 @@ struct Host {
     login: LoginWhy = LoginWhy {}
     said: LoginWhy = LoginWhy {}
     asks_more: String = ""
-    is_fresh: bool = false
+    dead_token: String = ""
+    token_old_at: i64 = i64.MAX
+    is_stale: bool = false
     is_unread: bool = false
     pending: Vec<Pending> = []
     again: Vec<Pending> = []
@@ -420,6 +424,7 @@ fn settle_http(mut host: Host, id: i64, status: i64, why: str, wanted: i64) -> O
         return None
     }
     if status < 400 && why != "the server's answer was malformed" { host.lost += 1 }
+    if status == 401 { host.login = LoginWhy { kind: "login_refused", status: 401, at_ms: 0, .. host.said.clone() } }
     let text = if status == 401 || (status == 403 && !host.asks_more.is_empty()) { login_text(host.spec, cause(host.spec.name, host.login)) } else if status >= 400 { ended_text(host.spec.name, "the server answered with HTTP {status}", false) } else { ended_text(host.spec.name, if why == "the server's answer was malformed" { why } else { "the connection failed" }, true) }
     finish(mut host, at, refused(text))
     None
@@ -430,7 +435,6 @@ fn take_tree(mut host: Host, mut running: Vec<Running>, tree: Tree, wanted: i64)
 {
     match sort_message(tree) {
         Answer { id } => {
-            host.is_fresh = false
             if id == wanted { return Some(Message { tree: tree.clone(), status: 200 }) }
             if host.pending.iter().position(|p| p.id == id) is Some(at) { answer_call(mut host, at, tree) }
         }
@@ -453,11 +457,12 @@ fn take_tree(mut host: Host, mut running: Vec<Running>, tree: Tree, wanted: i64)
 }
 
 fn take_letter(mut host: Host, mut running: Vec<Running>, letter: Letter, wanted: i64) -> Option<Outcome>
-    needs Alloc, Io, Net
+    needs Alloc, Io, Net, Clock
 {
     match letter.kind {
         Call => {
-            if host.ready && !host.login_refused && !host.session_gone { start_call(mut host, mut running, letter) } else { host.waiting.push(letter) }
+            if !host.token.is_empty() && host.token_old_at < i64.MAX && now_ms() >= host.token_old_at { host.is_stale = true }
+            if host.ready && !host.login_refused && !host.session_gone && !host.is_stale { start_call(mut host, mut running, letter) } else { host.waiting.push(letter) }
             return None
         }
         Cancel => { cancel_call(mut host, mut running, letter.ticket); return None }
@@ -507,7 +512,7 @@ fn take_letter(mut host: Host, mut running: Vec<Running>, letter: Letter, wanted
 }
 
 fn pump(mut host: Host, mut running: Vec<Running>, wanted: i64, until: i64) -> Outcome
-    needs Alloc, Io, Net
+    needs Alloc, Io, Net, Clock
     fails Cancelled
 {
     loop {
@@ -517,7 +522,7 @@ fn pump(mut host: Host, mut running: Vec<Running>, wanted: i64, until: i64) -> O
         expire(mut host, mut running)
         if wanted == 0 && until != i64.MAX && !(host.pending.is_empty() && host.waiting.is_empty()) { return Late }
         if wanted == 0 && host.lost >= MOST_LOST && host.pending.is_empty() { return Late }
-        if wanted == 0 && (host.relist || host.session_gone || host.login_refused || !host.asks_more.is_empty()) { return Late }
+        if wanted == 0 && (host.relist || host.session_gone || host.login_refused || host.is_stale || !host.asks_more.is_empty()) { return Late }
         let limit = min(until, first_deadline(host)) - host.now()
         let hub = host.hub
         let inbox = host.inbox
@@ -530,7 +535,7 @@ fn pump(mut host: Host, mut running: Vec<Running>, wanted: i64, until: i64) -> O
 }
 
 fn ask(mut host: Host, mut running: Vec<Running>, method: str, fields: [Member], limit: i64) -> Outcome
-    needs Alloc, Io, Net
+    needs Alloc, Io, Net, Clock
     fails Cancelled
 {
     let id = take_id(mut host)
@@ -549,12 +554,11 @@ fn renew_token(mut host: Host) -> bool
 {
     let key = key_of(host.spec.name, host.spec.url, host.spec.source, host.spec.workspace)
     if host.spec.source == "editor" { host.needs_login = true; return false }
-    if host.is_fresh && !host.token.is_empty() && host.refused_token == host.token { return refuse_saved(mut host) }
     let got = bearer(host.home, key, host.refused_token, host.said)
     match got {
         Token(t) => {
-            host.is_fresh = !host.refused_token.is_empty()
             host.token = t.clone()
+            host.token_old_at = saved_token(host.home, key).old_at_ms
             host.needs_login = false
             host.login = LoginWhy {}
             true
@@ -563,27 +567,38 @@ fn renew_token(mut host: Host) -> bool
             host.token = ""
             host.needs_login = true
             let old = why_gone(host.home, key)
-            if !old.kind.is_empty() && host.login.kind != old.kind { host.login = move old }
+            if !old.kind.is_empty() && host.login.kind.is_empty() { host.login = move old }
             false
         }
         Dropped(why) => {
             host.token = ""
             host.needs_login = true
-            host.login = why.clone()
+            if host.login.kind != "login_refused" { host.login = why.clone() }
             false
         }
         Unreadable => { host.token = ""; host.is_unread = true; host.needs_login = true; false }
-        Trouble(why) => { host.token = ""; host.why = why.clone(); false }
+        Trouble(_) => { host.why = NOT_RENEWED.to_string(); false }
     }
 }
 
-fn refuse_saved(mut host: Host) -> bool
+fn refuse_saved(mut host: Host)
     needs Alloc, Clock
 {
     host.login = LoginWhy { kind: "login_refused", status: 401, at_ms: now_ms(), .. host.said.clone() }
+    host.dead_token = host.token.clone()
     host.token = ""
     host.needs_login = true
-    host.is_fresh = false
+}
+
+fn renew_at_start(mut host: Host, renewed: bool) -> bool
+    needs Alloc, Io, Fs, Clock, Web
+{
+    if host.spec.source == "editor" { host.needs_login = true; return false }
+    if renewed { refuse_saved(mut host); return false }
+    host.refused_token = host.token.clone()
+    if renew_token(mut host) { return true }
+    if host.login.kind == "login_refused" { host.dead_token = host.refused_token.clone() }
+    host.needs_login = host.why.is_empty()
     false
 }
 
@@ -628,8 +643,7 @@ fn shake_hands(mut host: Host, mut running: Vec<Running>, limit: i64) -> bool
             }
             Trouble { status, .. } => {
                 if status == 401 {
-                    host.refused_token = host.token.clone()
-                    if !renew_token(mut host) || renewed { host.needs_login = host.why.is_empty(); return false }
+                    if !renew_at_start(mut host, renewed) { return false }
                     renewed = true
                     continue
                 }
@@ -658,13 +672,16 @@ fn shake_hands(mut host: Host, mut running: Vec<Running>, limit: i64) -> bool
                 host.instructions = result.text_at("instructions").or("").to_string()
                 if result.get("serverInfo") is Some(i) { host.server_version = i.text_at("version").or("").to_string() }
                 let body = notice("notifications/initialized", "")
-                send_text(host, mut running, 0, "notifications/initialized", body, false)
-                return true
+                if !host.is_http { send_text(host, mut running, 0, "notifications/initialized", body, false); return true }
+                let id = take_id(mut host)
+                send_text(host, mut running, id, "notifications/initialized", body, false)
+                let end = host.now() + INITIALIZED_MS
+                let _ = pump(mut host, mut running, id, end)?
+                return !host.broken && !host.closing
             }
             Trouble { status, .. } => {
                 if status == 401 {
-                    host.refused_token = host.token.clone()
-                    if !renew_token(mut host) || renewed { host.needs_login = host.why.is_empty(); return false }
+                    if !renew_at_start(mut host, renewed) { return false }
                     renewed = true
                     continue
                 }
@@ -678,7 +695,7 @@ fn shake_hands(mut host: Host, mut running: Vec<Running>, limit: i64) -> bool
 }
 
 fn list_tools(mut host: Host, mut running: Vec<Running>, limit: i64) -> bool
-    needs Alloc, Io, Net
+    needs Alloc, Io, Net, Clock
     fails Cancelled
 {
     let until = host.now() + limit
@@ -749,10 +766,16 @@ fn serve(mut host: Host, mut running: Vec<Running>)
             host.report("ready", "")
             continue
         }
+        if host.is_stale {
+            host.is_stale = false
+            host.login_refused = true
+            host.refused_token = ""
+        }
         if host.login_refused {
             host.login_refused = false
             if !renew_token(mut host) {
                 if host.needs_login { return }
+                host.why = ""
                 answer_waiting(mut host, ended_text(host.spec.name, "its login couldn't be renewed because the sign-in server didn't answer. The tool didn't run; try again shortly", false))
             }
             send_waiting(mut host, mut running)
@@ -881,16 +904,26 @@ fn one_life(mut host: Host, mut running: Vec<Running>) -> bool
     } else if host.spec.stores_login || host.spec.source != "editor" {
         host.refused_token = ""
         host.is_unread = false
-        host.is_fresh = false
+        let key = key_of(host.spec.name, host.spec.url, host.spec.source, host.spec.workspace)
+        if !host.dead_token.is_empty() && saved_token(host.home, key).access == host.dead_token {
+            host.needs_login = true
+            return false
+        }
+        host.dead_token = ""
         renew_token(mut host)
+        if !host.why.is_empty() || (host.needs_login && ["login_refused", "refresh_refused"].contains(host.login.kind.as_str())) { return false }
         host.needs_login = false
-        host.why = ""
     }
     let until = host.now() + host.spec.startup_ms
     if !shake_hands(mut host, mut running, host.spec.startup_ms)? { return false }
-    let listed = list_tools(mut host, mut running, max(1, until - host.now()))?
+    var listed = list_tools(mut host, mut running, max(1, until - host.now()))?
+    if host.login_refused && !host.broken && !host.closing {
+        host.login_refused = false
+        if !renew_at_start(mut host, false) { return false }
+        listed = list_tools(mut host, mut running, max(1, until - host.now()))?
+        if host.login_refused { refuse_saved(mut host); return false }
+    }
     if host.broken || host.closing { return false }
-    if host.login_refused { host.needs_login = true; return false }
     if !listed && host.tools.is_empty() { host.report("ready", "") }
     host.ready = true
     host.report("ready", "")

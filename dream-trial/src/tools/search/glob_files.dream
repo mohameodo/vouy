@@ -1,6 +1,6 @@
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use std.os.IoError
-use tools.search.arguments.{Arguments, BadArguments, open_arguments}
+use tools.search.arguments.{Arguments, BadArguments, read_arguments}
 use tools.search.disk.{is_folder, joined}
 use tools.search.glob.{Glob, MOST_GLOB_BYTES, glob_of}
 use tools.search.listing.{ListOptions, Listing, below_hidden, last_part, list_files}
@@ -38,6 +38,15 @@ pub fn read_need(context: ToolContext, asked: str) -> Need
     Need.ReadFile { path: move path }
 }
 
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try decode(arguments) {
+        Ok(_) => None
+        Err(e) => Some(e.text.clone())
+    }
+}
+
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     needs Alloc, Fs, Env
 {
@@ -65,7 +74,7 @@ fn decode(text: str) -> Call
     needs Alloc
     fails BadArguments
 {
-    call_of(open_arguments(NAME, SCHEMA, text, |a| try call_of(a) is Ok(_))?)?
+    call_of(read_arguments(NAME, text)?)?
 }
 
 struct Found {

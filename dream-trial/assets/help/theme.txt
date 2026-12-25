@@ -1,0 +1,22 @@
+vouy theme
+
+List vouy's color themes, show the one in use, and choose one
+
+Usage:
+  vouy theme [list|show|check <name|path>|set <name>|schema] [--json]
+
+Commands:
+  list               List the themes /theme offers, with why one does not load (default)
+  show               Show the theme in use, where it comes from, and its light or dark mode
+  check <name|path>  Check a theme's files: every value vouy can't use, and every key it ignores
+  set <name>         Save a theme in ~/.vouy/settings.json, as vouy config set theme does
+  schema             Print the JSON Schema for a theme file, with every slot
+
+Options:
+  --json  Emit machine-readable JSON instead of text
+
+Themes come from vouy, from files in ~/.vouy/themes, and from enabled mods. Choose one with /theme or vouy theme set <name>.
+set checks the theme first, as vouy config set theme does: it refuses a name no theme has or a theme that does not load, and changes nothing then. It saves the theme for every workspace and warns about keys vouy ignores.
+show names the theme value, where it is set (VOUY_THEME, ~/.vouy/settings.json, or the default), the theme whose colors show, and the light or dark mode with how vouy knows it.
+check reads a theme by name, with its -dark or -light sibling, or a file by path, and names each problem by its key. It exits 1 when the theme does not load; keys vouy ignores are warnings.
+schema prints a JSON Schema for a theme file, with a line for each slot. A theme whose "$schema" names https://vo.uy/schemas/theme.json gets the same check in an editor.

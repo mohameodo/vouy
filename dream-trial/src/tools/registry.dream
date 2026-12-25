@@ -19,6 +19,8 @@ use std.hash.hash_of
 use std.macros.{MacroError, Parser, Tokens}
 use std.task.Cancelled
 use tools.files.{edit_file, read_file, write_file}
+use tools.files.change.{ShownChange, shown_change, strayed}
+use tools.files.repair.mend_arguments
 use tools.plan
 use tools.question
 use tools.result
@@ -49,10 +51,13 @@ macro tool_table(input: Tokens) -> Code
         let kind = from.ident()?.text
         faces = faces + quote { $name => Some($home.face()), }
         needs_of = needs_of + quote { $name => $home.need(context, arguments), }
-        runs = runs + if kind == "waits" { quote { $name => $home.run(context, arguments)?, } } else { quote { $name => $home.run(context, arguments), } }
+        runs = runs + if kind == "waits" || kind == "nested" || kind == "placed" || kind == "told" { quote { $name => $home.run(context, arguments)?, } } else { quote { $name => $home.run(context, arguments), } }
         if place == "front" { front = front + quote { $name, } }
         if place == "behind" { behind = behind + quote { $name, } }
-        if kind == "checked" || kind == "stamped" {
+        if kind == "nested" { tidies = tidies + quote { $name => $home.tidied(arguments), } }
+        if kind == "plain" || kind == "waits" || kind == "told" { tidies = tidies + quote { $name => mended(name, arguments, |text: str| $home.problem(text) is None), } }
+        if kind == "plain" || kind == "waits" || kind == "nested" || kind == "unmended" { checks = checks + quote { $name => refusal_for($home.problem(arguments)), } }
+        if kind == "checked" || kind == "stamped" || kind == "placed" {
             tidies = tidies + quote { $name => $home.tidied(arguments), }
             checks = checks + quote { $name => $home.preflight(context, arguments), }
         }
@@ -75,12 +80,12 @@ macro tool_table(input: Tokens) -> Code
             match name { $faces _ => None }
         }
         fn built_tidy(name: str, arguments: str) -> String
-            needs Alloc
+            needs Alloc, Shells
         {
             match name { $tidies _ => arguments.to_string() }
         }
         fn built_check(context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
-            needs Alloc, Fs
+            needs Alloc, Fs, Shells
         {
             match name { $checks _ => None }
         }
@@ -109,12 +114,12 @@ tool_table! {
     grep_files grep_files front plain
     edit_file edit_file front stamped
     write_file write_file front stamped
-    shell shell front waits
-    subagent subagent front waits
-    toolbox toolbox front plain
+    shell shell front placed
+    subagent subagent front nested
+    toolbox toolbox front unmended
     update_plan plan front plain
-    ask_user_question question front waits
-    web_fetch fetch front waits
+    ask_user_question question front told
+    web_fetch fetch front placed
     read_tool_result result front plain
     install_skill install behind waits
     file_outline file_outline behind plain
@@ -124,6 +129,20 @@ tool_table! {
     find_symbol find_symbol behind plain
     git_history git_history behind plain
     folder_tree folder_tree behind plain
+}
+
+fn mended(name: str, arguments: str, accepts: fn(str) -> bool) -> String
+    needs Alloc
+{
+    let face = built_face(name) else { return arguments.to_string() }
+    mend_arguments(face.schema, arguments, accepts)
+}
+
+fn refusal_for(move problem: Option<String>) -> Option<ToolOutput>
+    needs Alloc
+{
+    let text = problem?
+    Some(refused(text))
 }
 
 pub fn behind_faces() -> Vec<ToolFace>
@@ -169,6 +188,13 @@ impl Workshop {
         let found = self.shelf.find(name) else { None }
         found.clone()
     }
+    fn seen_server(self, name: str) -> Option<ServerTool>
+        needs Alloc, Io
+    {
+        if self.host_tool(name) is Some(_) || built_face(name) is Some(_) { return None }
+        let found = self.shelf.find_seen(name) else { None }
+        found.clone()
+    }
     fn behind(self) -> Vec<ToolFace>
         needs Alloc
     {
@@ -195,15 +221,6 @@ fn host_face(tool: HostTool) -> ToolFace
     ToolFace { name: tool.name.clone(), description: tool.description.clone(), schema: tool.schema.clone(), title: "Running", kind: "other" }
 }
 
-fn fits_shell(tree: Tree) -> bool
-    needs Alloc
-{
-    let face = shell.face()
-    let schema = read_tree(face.schema) else { return false }
-    let known = schema.get("properties") else { return false }
-    tree.members().iter().all(|m| known.get(m.name) is Some(_))
-}
-
 pub fn card_of(id: str, name: str, arguments: str) -> Card
     needs Alloc
 {
@@ -213,7 +230,9 @@ pub fn card_of(id: str, name: str, arguments: str) -> Card
         return Card { id: id.to_string(), name: name.to_string(), title: toolbox.title(arguments), kind: "other", input: arguments.to_string(), internal: true }
     }
     let face = built_face(name)
-    let (title, kind): (str, str) = match face { Some(known) => (known.title, known.kind), None => (name, "other") }
+    let (usual, kind): (str, str) = match face { Some(known) => (known.title, known.kind), None => (name, "other") }
+    if name == "read_tool_result" { return Card { id: id.to_string(), name: name.to_string(), title: result.title(arguments), kind: kind.to_string(), input: arguments.to_string(), internal: true } }
+    let title = if name == "shell" { shell.title(arguments) } else { usual }
     Card { id: id.to_string(), name: name.to_string(), title: title.to_string(), kind: kind.to_string(), input: arguments.to_string() }
 }
 
@@ -253,7 +272,7 @@ impl Bench for Workshop {
     fn card(self, id: str, name: str, arguments: str) -> Card
         needs Alloc, Io
     {
-        if self.from_server(name) is Some(found) {
+        if self.seen_server(name) is Some(found) {
             return Card { id: id.to_string(), name: name.to_string(), title: found.title.clone(), kind: "other", input: arguments.to_string(), server: found.server.clone(), tool: found.tool.clone() }
         }
         if self.host_tool(name) is Some(_) { return Card { id: id.to_string(), name: name.to_string(), title: "Running", kind: "other", input: arguments.to_string() } }
@@ -267,18 +286,13 @@ impl Bench for Workshop {
         Some(Carried { name: found.name.clone(), arguments: found.arguments.clone() })
     }
     fn tidy(self, name: str, arguments: str) -> String
-        needs Alloc
+        needs Alloc, Shells
     {
-        if arguments.trim().is_empty() { return "\{\}" }
         if self.host_tool(name) is Some(_) { return arguments.to_string() }
-        if name == "shell" && try read_tree(arguments) is Ok(tree) && tree.text_at("command") is Some(_) && tree.get("action") is None && fits_shell(tree) {
-            let rest = tree.compact()
-            return if rest == "\{\}" { "\{\"action\":\"run\"\}" } else { "\{\"action\":\"run\",{rest[1..]}" }
-        }
         built_tidy(name, arguments)
     }
     fn check(self, context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
-        needs Alloc, Fs
+        needs Alloc, Fs, Shells
     {
         if self.host_tool(name) is Some(_) { return None }
         built_check(context, name, arguments)
@@ -289,11 +303,23 @@ impl Bench for Workshop {
         if self.host_tool(name) is Some(_) { return None }
         built_stamp(context, name, arguments)
     }
+    fn change(self, context: ToolContext, name: str, arguments: str) -> Option<ShownChange>
+        needs Alloc, Fs
+    {
+        if self.host_tool(name) is Some(_) { return None }
+        shown_change(context, name, arguments)
+    }
+    fn strayed(self, context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
+        needs Alloc, Fs
+    {
+        if self.host_tool(name) is Some(_) { return None }
+        strayed(context, name, arguments)
+    }
     fn need(self, context: ToolContext, name: str, arguments: str) -> Need
         needs Alloc, Env, Fs, Io, Shells
     {
         if self.host_tool(name) is Some(_) { return Nothing }
-        if self.from_server(name) is Some(_) { return hub.need_for(self.shelf.hub, self.shelf.session, name, arguments) else { Need.Named { tool: name.to_string(), detail: arguments.to_string() } } }
+        if self.seen_server(name) is Some(_) { return hub.need_for(self.shelf.hub, self.shelf.session, name, arguments) else { Need.Named { tool: name.to_string(), detail: arguments.to_string() } } }
         let shelf = self.shelf.toolbox(None, self.behind()) else { return Nothing }
         provide Toolbox = shelf
         built_need(context, name, arguments).clone()
@@ -324,7 +350,7 @@ impl Bench for Workshop {
         }
         if self.child is Some(_) { Team.doing(context.session_id, Some(name)) }
         defer if self.child is Some(_) { Team.doing(context.session_id, None) }
-        var output = if self.from_server(name) is Some(_) {
+        var output = if self.seen_server(name) is Some(_) {
             hub.call(self.shelf.hub, self.shelf.session, name, arguments, self.most_result)?
         } else {
             let wanted: Option<String> = if name == "toolbox" { server_wanted(arguments) } else { None }

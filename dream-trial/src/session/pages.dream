@@ -9,7 +9,8 @@ use session.lines.{fields_of, members_of}
 use session.log.{entry_at, entry_before}
 use session.replay.{is_frame, passage, PARENT_LABEL, recovery_words, RESUME_NOTICE, RESUME_PROMPT, SavedPicture, SavedReplay, SavedResult, Steering, Step, Turn, TurnEnding}
 use session.store.{Host, Session, Store}
-use std.checksum.{sha256, to_hex}
+use core.digest.sha256
+use std.checksum.to_hex
 use std.os.IoError
 use std.task.TaskIo
 

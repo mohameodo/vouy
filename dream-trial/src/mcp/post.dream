@@ -7,6 +7,7 @@ use std.task.{Cancelled, Channel}
 
 pub const MOST_CALLS: usize = 256
 pub const MOST_PIPES: usize = 256
+pub const GUARD_PIPE: usize = MOST_PIPES - 1
 
 pub struct Parcel {
     heap: usize = 0

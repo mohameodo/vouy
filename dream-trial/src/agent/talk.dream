@@ -1,14 +1,20 @@
 use acp.cell.Cell
 use acp.client.Client
 use acp.updates
-use agent.model.{Book, CallNote, DoneStep}
+use agent.call_log.{CallLog, CallPlace, measure_in, now_ms}
+use agent.compaction_checkpoint.{parse, saved_runtime_context}
+use agent.context.is_update
+use agent.rule_stamp.stamp_of_rule
+use agent.estimate.RequestCost
+use agent.file_use.note_file
+use agent.model.{Book, CallNote, DoneCall, DoneStep, Retry, UserWords}
 use core.conversation.{Item, Picture, TokenUsage, ToolCall}
 use agent.compaction.{Compacted, summary_item}
 use agent.compaction_window.{Correction, PastTurn}
 use session.files.StoreTrouble
-use session.replay.History
+use session.replay.{ABORTED_CALL, History, NoteSource, is_frame, steering_for_model}
 use session.journal
-use session.journal.{CallRecord, Compaction, ModelCallRecord, Opening, ReplaySource, Reply, TurnTimes}
+use session.journal.{CallRecord, Compaction, Opening, ReplaySource, Reply, SavedFile}
 use session.store.Session
 use agents.reports.parent_steering
 use agents.team.{Team, take_joined}
@@ -23,6 +29,15 @@ const ABORTED: str = "<turn_aborted>\nThe previous turn ended before completion.
 pub struct Steer {
     pub id: String
     pub text: String
+    pub input: Option<u64> = None
+}
+
+pub struct OpenStep {
+    pub text: String
+    pub reasoning: String = ""
+    pub replay: Option<String>
+    pub calls: Vec<ToolCall>
+    pub done: Vec<DoneCall> = []
 }
 
 pub struct Talk {
@@ -45,6 +60,8 @@ pub struct Talk {
     pub trouble: Option<String> = None
     pub began_ms: u64 = 0
     pub starts: Vec<(usize, u64)> = []
+    pub words: Vec<Option<String>> = []
+    pub words_gone: usize = 0
     pub summary: Option<String> = None
     pub compactions: usize = 0
     pub records: Vec<(String, String)> = []
@@ -57,13 +74,17 @@ pub struct Talk {
     pub estimate: u64 = 0
     pub fixed: Option<u64> = None
     pub correction: Option<Correction> = None
-}
-
-fn now_ms() -> u64
-    needs Clock
-{
-    let now = Clock.time()
-    max(0, now.seconds * 1000 + (now.nanos / 1000000) as i64) as u64
+    pub calls: CallLog = CallLog {}
+    pub open: Option<OpenStep> = None
+    pub cut: Option<(CallNote, CallPlace)> = None
+    pub files: Vec<SavedFile> = []
+    pub noted: Vec<(u64, NoteSource)> = []
+    pub menu: Option<(String, u64)> = None
+    pub menu_noted: u64 = 0
+    pub runtime: Vec<String> = []
+    pub runtime_update: Option<String> = None
+    pub prompt: String = ""
+    pub has_pictures: bool = false
 }
 
 pub struct InTalk { pub talk: view Cell<Talk>, pub child: bool = false }
@@ -101,13 +122,19 @@ pub fn begin(mut talk: Talk, text: str, move pictures: Vec<Picture>)
     talk.trouble = None
     talk.idle = false
     talk.changed.clear()
+    talk.files.clear()
+    talk.open = None
+    talk.cut = None
+    talk.calls.begin_turn(text)
+    talk.prompt = text.to_string()
+    talk.has_pictures = !pictures.is_empty()
     talk.began_ms = now_ms()
     var number = 0u64
     if talk.session is Some(mut session) {
         number = journal.begin_turn(mut session, Opening { text: text.to_string(), pictures: pictures.clone() })?
-        journal.set_title_from_prompt(mut session, text, !pictures.is_empty())?
     }
     talk.starts.push((talk.items.len, number))
+    talk.words.push(Some(text.to_string()))
     talk.items.push(User { text: text.to_string(), move pictures })
 }
 
@@ -115,7 +142,12 @@ pub fn begin_mail(mut talk: Talk, text: str, child: str, work: str)
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
 {
-    begin(mut talk, text, [])?
+    let begun = try begin(mut talk, text, [])
+    if talk.words.last_mut() is Some(mut last) { last = None }
+    match move begun {
+        Ok(_) => {}
+        Err(e) => fail move e
+    }
     if work.is_empty() { return }
     if talk.session is Some(mut session) { session.write([Record.Item { type_: "child_report", data: "\{\"child\":{quoted(child)},\"work_id\":{quoted(work)}\}", blobs: [] }])? }
 }
@@ -152,6 +184,38 @@ pub fn find_starts(items: [Item], history: History) -> Vec<(usize, u64)>
     starts
 }
 
+fn later_words(words: [Option<String>], first: usize) -> Vec<Option<String>>
+    needs Alloc
+{
+    var all: Vec<Option<String>> = []
+    for (i, word) in words.iter().enumerate() { if i >= first { all.push(word.clone()) } }
+    all
+}
+
+pub fn saved_words(history: History, starts: [(usize, u64)]) -> Vec<Option<String>>
+    needs Alloc
+{
+    var all: Vec<Option<String>> = []
+    for (_, number) in starts {
+        var word: Option<String> = None
+        for turn in history.turns { if turn.number == number && turn.author is None && !is_frame(turn.text) { word = Some(turn.text.clone()) } }
+        all.push(move word)
+    }
+    all
+}
+
+pub fn words_of(talk: Talk) -> UserWords
+    needs Alloc
+{
+    var said: Vec<String> = []
+    for word in talk.words { if word is Some(text) { said.push(text.clone()) } }
+    UserWords { move said, gone: talk.words_gone }
+}
+
+pub fn words_before(history: History) -> usize {
+    if history.summary is Some(saved) { max(1, saved.removed as usize) } else { 0 }
+}
+
 pub fn adopt(mut talk: Talk, made: Compacted, running: bool)
     needs Alloc, Fs, Io, Clock
     fails StoreTrouble
@@ -182,9 +246,16 @@ pub fn adopt(mut talk: Talk, made: Compacted, running: bool)
     if running { talk.before = if made.removed_items == 0 && starts.last() is Some(last) { last.0 } else { items.len } }
     talk.items = move items
     talk.starts = move starts
+    talk.words = later_words(talk.words, first)
+    talk.words_gone += max(1, first)
     talk.summary = Some(made.summary.clone())
     talk.compactions = made.count
     talk.correction = None
+    talk.calls.measured = None
+    let kept_from = number.or(u64.MAX)
+    let is_cut = made.removed_items > 0
+    talk.calls.runtime_context = talk.runtime.clone()
+    talk.noted.retain(|note| note.0 > kept_from || (note.0 == kept_from && !is_cut))
 }
 
 pub fn add_to_prompt(mut talk: Talk, more: str)
@@ -196,11 +267,17 @@ pub fn add_to_prompt(mut talk: Talk, more: str)
     }
 }
 
-pub fn save_context_note(mut talk: Talk, text: str)
+pub fn save_context_note(mut talk: Talk, text: str, sources: [NoteSource] = [])
     needs Alloc, Fs, Io, Clock
 {
+    let turn = if talk.starts.last() is Some(last) { last.1 } else { 0 }
+    var listed: Vec<String> = []
+    for source in sources {
+        listed.push("\{\"path\":{quoted(source.path)},\"stamp\":{source.stamp}\}")
+        talk.noted.push((turn, source.clone()))
+    }
     let result: Result<(), StoreTrouble> = match talk.session {
-        Some(mut session) => try session.write([Record.Item { type_: "context_note", data: "\{\"text\":{quoted(text)},\"sources\":[]\}", blobs: [] }])
+        Some(mut session) => try session.write([Record.Item { type_: "context_note", data: "\{\"text\":{quoted(text)},\"sources\":[{listed.join(",")}]\}", blobs: [] }])
         None => Ok(())
     }
     talk.heed(result)
@@ -242,10 +319,80 @@ test "a saved note goes back to the result it came with" {
     expect items.len == 1 && items[0] is Result { text, .. } && text == "one\n\nrules\n\nmore"
 }
 
+pub fn recall(mut talk: Talk, history: History)
+    needs Alloc, Fs
+{
+    if history.summary is Some(saved) {
+        talk.runtime = saved_runtime_context(saved.text)
+        if parse(saved.text) is Some(payload) && payload.toolbox_menu is Some(menu) {
+            talk.menu = Some((menu.text.clone(), menu.entries_hash))
+            talk.menu_noted = menu.entries_hash
+        }
+    }
+    let count = if history.summary is Some(saved) { saved.count } else { 0 }
+    for turn in history.turns {
+        if !turn.runtime_context.is_empty() { talk.runtime = turn.runtime_context.clone() }
+        if talk.menu is None && turn.toolbox_menu is Some((text, hash)) {
+            talk.menu = Some((text.clone(), hash))
+            talk.menu_noted = hash
+        }
+        if turn.toolbox_noted is Some((hash, at)) && at >= count { talk.menu_noted = hash }
+        for note in turn.notes {
+            if is_update(note.text) { talk.runtime_update = Some(note.text.clone()) }
+            for source in note.sources { talk.noted.push((turn.number, source.clone())) }
+        }
+    }
+    if talk.session is Some(session) && try session.log() is Ok(bytes) && str.from_utf8(bytes) is Some(text) { talk.calls.measured = measure_in(text) }
+}
+
+pub fn standing_rules(talk: Talk) -> (Vec<String>, Vec<String>)
+    needs Alloc, Fs
+{
+    var fresh: Vec<String> = []
+    var old: Vec<String> = []
+    for (at, note) in talk.noted.iter().enumerate() {
+        let source = note.1
+        if talk.noted[at + 1..].iter().any(|later| later.1.path == source.path) { continue }
+        if stamp_of_rule(source.path) == source.stamp { fresh.push(source.path.clone()) } else { old.push(source.path.clone()) }
+    }
+    (move fresh, move old)
+}
+
 pub fn change_prompt(mut talk: Talk, text: str)
     needs Alloc
 {
     if talk.items.last_mut() is Some(mut item) && item is User { text: mut old, .. } { old = text.to_string() }
+}
+
+pub fn accept_input(mut talk: Talk, text: str) -> Option<u64>
+    needs Alloc, Fs, Io, Clock
+{
+    let Some(mut session) = talk.session else { return None }
+    if !session.state.inputs_known { return None }
+    let id = session.state.last_input + 1
+    let result = try session.write([Record.InputAccepted { id, text: text.to_string(), blobs: [] }])
+    if result is Err(_) { return None }
+    Some(id)
+}
+
+pub fn keep_noted(mut talk: Talk, hash: u64)
+    needs Alloc, Fs, Io, Clock, Rand
+{
+    let result: Result<(), StoreTrouble> = match talk.session {
+        Some(mut session) => try journal.save_noted(mut session, hash, talk.compactions as u64)
+        None => Ok(())
+    }
+    talk.heed(result)
+}
+
+pub fn keep_menu(mut talk: Talk, text: str, hash: u64)
+    needs Alloc, Fs, Io, Clock, Rand
+{
+    let result: Result<(), StoreTrouble> = match talk.session {
+        Some(mut session) => try journal.save_menu(mut session, text, hash)
+        None => Ok(())
+    }
+    talk.heed(result)
 }
 
 pub fn finish(mut talk: Talk, usage: TokenUsage)
@@ -255,29 +402,48 @@ pub fn finish(mut talk: Talk, usage: TokenUsage)
     talk.idle = true
     let replay: Option<str> = match talk.last_replay { Some(text) => Some(text.as_str()), None => None }
     let reply = talk.reply(talk.last_text, replay)
+    end_in_log(mut talk, reply, true)
+}
+
+fn end_in_log(mut talk: Talk, reply: Reply, answered: bool)
+    needs Alloc, Fs, Io, Clock, Rand
+{
+    let times = talk.calls.times(talk.began_ms)
     let result: Result<(), StoreTrouble> = match talk.session {
-        Some(mut session) => try close_turn(mut session, reply, usage, talk.began_ms)
+        Some(mut session) => try journal.finish_turn(mut session, reply, talk.files, Some(times), answered)
         None => Ok(())
     }
     talk.heed(result)
     talk.partial = ""
+    name_chat(mut talk)
 }
 
-fn close_turn(mut session: Session, reply: Reply, usage: TokenUsage, began_ms: u64)
-    needs Alloc, Fs, Io, Clock, Rand
-    fails StoreTrouble
+fn name_chat(mut talk: Talk)
+    needs Alloc, Fs, Io, Clock
 {
-    journal.add_usage(mut session, usage)?
-    journal.finish_turn(mut session, reply, [], Some(TurnTimes { started_ms: began_ms, ended_ms: now_ms(), input_tokens: usage.input.or(0), output_tokens: usage.output.or(0), input_exact: usage.input is Some(_), output_exact: usage.output is Some(_) }))?
+    let result: Result<(), StoreTrouble> = match talk.session {
+        Some(mut session) => try journal.name_after_turn(mut session, talk.prompt, talk.has_pictures)
+        None => Ok(())
+    }
+    talk.heed(result)
 }
+
+pub fn kept_after_failure(talk: Talk) -> bool { talk.steps > 0 }
 
 pub fn drop_turn(mut talk: Talk)
     needs Alloc, Fs, Io, Clock, Rand
 {
+    if talk.idle { return }
+    if kept_after_failure(talk) {
+        talk.idle = true
+        end_in_log(mut talk, Reply {}, false)
+        return
+    }
     while talk.items.len > talk.before { talk.items.pop() }
     while talk.starts.last() is Some(last) && last.0 >= talk.items.len { talk.starts.pop() }
+    talk.words.truncate(talk.starts.len)
     let result: Result<(), StoreTrouble> = match talk.session {
-        Some(mut session) => if session.open_turn() is Some(_) { try journal.interrupt_turn(mut session, true, "", [], None) } else { Ok(()) }
+        Some(mut session) => if session.open_turn() is Some(_) { try journal.drop_turn(mut session) } else { Ok(()) }
         None => Ok(())
     }
     talk.heed(result)
@@ -295,26 +461,90 @@ pub fn stop_turn(mut talk: Talk)
     needs Alloc, Fs, Io, Clock, Rand
 {
     if talk.idle { return }
-    let partial = talk.partial.trim_end().to_string()
-    let result: Result<(), StoreTrouble> = match talk.session {
-        Some(mut session) => if session.open_turn() is Some(_) { try stop_in_log(mut session, partial) } else { Ok(()) }
-        None => Ok(())
+    let open = replace(mut talk.open, None)
+    var call: Option<ToolCall> = None
+    var partial = talk.partial.clone()
+    if open is Some(step) {
+        partial = ""
+        if step.done.len < step.calls.len {
+            call = Some(step.calls[step.done.len].clone())
+            partial = step.text.clone()
+        }
+        if !step.done.is_empty() { put_step(mut talk, DoneStep { text: step.text.clone(), reasoning: step.reasoning.clone(), replay: step.replay.clone(), calls: step.done.clone() }) }
     }
+    let result = stop_in_log(mut talk, open, call, partial)
     talk.heed(result)
+    name_chat(mut talk)
     let names = done_tools(talk)
     let end: String = if names.is_empty() { ENDED_EARLY.to_string() } else { "Interrupted by user after completing {names.len} tool call{if names.len == 1 { "" } else { "s" }}: {names.join(", ")}." }
-    let text: String = if partial.is_empty() { move end } else { "{partial}\n\n{end}" }
-    talk.items.push(Assistant { move text, replay: None })
+    if call is Some(cut) {
+        let text: String = if names.is_empty() { partial.clone() } else if partial.is_empty() { move end } else { "{partial}\n\n{end}" }
+        if !text.is_empty() { talk.items.push(Assistant { move text, replay: None }) }
+        talk.items.push(Call(cut.clone()))
+        talk.items.push(Result { call_id: cut.id.clone(), name: cut.name.clone(), text: ABORTED_CALL.to_string(), failed: true, pictures: [] })
+    } else {
+        let text: String = if partial.is_empty() { move end } else { "{partial}\n\n{end}" }
+        talk.items.push(Assistant { move text, replay: None })
+    }
     talk.items.push(User { text: ABORTED.to_string(), pictures: [] })
     talk.partial = ""
 }
 
-fn stop_in_log(mut session: Session, partial: str)
+fn stop_in_log(mut talk: Talk, open: Option<OpenStep>, call: Option<ToolCall>, partial: str) -> Result<(), StoreTrouble>
+    needs Alloc, Fs, Io, Clock, Rand
+{
+    var records: Vec<CallRecord> = []
+    var reply = Reply {}
+    if open is Some(step) {
+        records = records_of(step.done)
+        if !step.done.is_empty() { reply = talk.reply(step.text, match step.replay { Some(text) => Some(text.as_str()), None => None }) }
+    }
+    let cut = replace(mut talk.cut, None)
+    if talk.session is Some(mut session) {
+        if session.open_turn() is None { return Ok(()) }
+        if try journal.cancelling(mut session) is Err(e) { return Err(e.clone()) }
+    }
+    if cut is Some((note, place)) && try talk.calls.ended(mut talk.session, note, place) is Err(e) { return Err(e.clone()) }
+    let Some(mut session) = talk.session else { return Ok(()) }
+    try write_stop(mut session, reply, records, call, partial, talk.files)
+}
+
+fn write_stop(mut session: Session, reply: Reply, records: [CallRecord], call: Option<ToolCall>, partial: str, files: [SavedFile])
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
 {
     journal.cancelling(mut session)?
-    journal.interrupt_turn(mut session, false, partial, [], None)?
+    if !records.is_empty() || call is Some(_) { journal.save_step(mut session, reply, records, None, call)? }
+    journal.interrupt_turn(mut session, false, partial, files, None)?
+}
+
+fn records_of(calls: [DoneCall]) -> Vec<CallRecord>
+    needs Alloc, Clock
+{
+    let at_ms = now_ms()
+    var records: Vec<CallRecord> = []
+    for done in calls {
+        let change = if done.output.changes.is_empty() { None } else { Some(done.output.changes[0].clone()) }
+        records.push(CallRecord { call: done.call.clone(), text: done.output.text.clone(), failed: done.output.failed, at_ms, move change })
+    }
+    records
+}
+
+fn put_step(mut talk: Talk, step: DoneStep)
+    needs Alloc
+{
+    if !step.reasoning.is_empty() { talk.items.push(Reasoning { text: step.reasoning.clone(), replay: None }) }
+    if !step.text.is_empty() || !step.calls.is_empty() || step.replay is Some(_) {
+        talk.items.push(Assistant { text: step.text.clone(), replay: step.replay.clone() })
+    }
+    for done in step.calls { talk.items.push(Call(done.call.clone())) }
+    for done in step.calls {
+        var pictures: Vec<Picture> = []
+        for p in done.output.pictures { pictures.push(Picture { media_type: p.media_type.clone(), base64: p.base64.clone() }) }
+        talk.items.push(Result { call_id: done.call.id.clone(), name: done.call.name.clone(), text: done.output.text.clone(), failed: done.output.failed, move pictures })
+        for file in done.output.changes { if !talk.changed.contains(file.path) { talk.changed.push(file.path.clone()) } }
+        note_file(mut talk.files, done.call, done.output)
+    }
 }
 
 pub fn close(mut talk: Talk)
@@ -330,6 +560,20 @@ impl Book for InTalk {
     {
         self.talk.look(|t| t.items.clone())
     }
+    fn turn_items(self) -> Vec<Item>
+        needs Alloc, Io
+    {
+        self.talk.look(|t| {
+            var all: Vec<Item> = []
+            for i in min(t.before, t.items.len)..t.items.len { all.push(t.items[i].clone()) }
+            all
+        })
+    }
+    fn words(self) -> UserWords
+        needs Alloc, Io
+    {
+        self.talk.look(|t| words_of(t))
+    }
     fn partial(self, text: str)
         needs Alloc, Io
     {
@@ -339,9 +583,44 @@ impl Book for InTalk {
         needs Alloc, Fs, Io, Clock, Rand
     {
         self.talk.with(|mut t| {
+            t.open = Some(OpenStep { text: text.to_string(), replay: match replay { Some(parts) => Some(parts.to_string()), None => None }, calls: calls.iter().map(|call| call.clone()).collect() })
             let reply = t.reply(text, replay)
             let result: Result<(), StoreTrouble> = match t.session {
                 Some(mut session) => try journal.note_running(mut session, reply, calls)
+                None => Ok(())
+            }
+            t.heed(result)
+        })
+    }
+    fn ran(self, done: DoneCall)
+        needs Alloc, Io
+    {
+        self.talk.with(|mut t| if t.open is Some(mut step) { step.done.push(done.clone()) })
+    }
+    fn sending(self, cost: RequestCost, seed: u32) -> u32
+        needs Alloc, Fs, Io, Clock, Rand
+    {
+        self.talk.with(|mut t| {
+            let place: String = "{t.connection}/{t.model}"
+            let sent: Result<u32, StoreTrouble> = match t.session {
+                Some(mut session) => try t.calls.sending(mut session, cost, seed, place)
+                None => Ok(seed)
+            }
+            match move sent {
+                Ok(own) => own
+                Err(trouble) => {
+                    t.heed(Err(move trouble))
+                    seed
+                }
+            }
+        })
+    }
+    fn retry(self, retry: Retry)
+        needs Alloc, Fs, Io, Clock, Rand
+    {
+        self.talk.with(|mut t| {
+            let result: Result<(), StoreTrouble> = match t.session {
+                Some(mut session) => try t.calls.retry(mut session, retry)
                 None => Ok(())
             }
             t.heed(result)
@@ -352,33 +631,20 @@ impl Book for InTalk {
     {
         self.talk.with(|mut t| {
             t.steps += 1
-            if !step.reasoning.is_empty() { t.items.push(Reasoning { text: step.reasoning.clone(), replay: None }) }
-            if !step.text.is_empty() || !step.calls.is_empty() || step.replay is Some(_) {
-                t.items.push(Assistant { text: step.text.clone(), replay: step.replay.clone() })
-            }
-            for done in step.calls { t.items.push(Call(done.call.clone())) }
-            for done in step.calls {
-                var pictures: Vec<Picture> = []
-                for p in done.output.pictures { pictures.push(Picture { media_type: p.media_type.clone(), base64: p.base64.clone() }) }
-                t.items.push(Result { call_id: done.call.id.clone(), name: done.call.name.clone(), text: done.output.text.clone(), failed: done.output.failed, move pictures })
-            }
+            put_step(mut t, step)
             t.partial = ""
+            t.open = None
             if step.calls.is_empty() {
                 t.last_text = step.text.clone()
                 t.last_replay = step.replay.clone()
                 return
             }
-            let at_ms = now_ms()
-            var records: Vec<CallRecord> = []
-            for done in step.calls {
-                for file in done.output.changes { if !t.changed.contains(file.path) { t.changed.push(file.path.clone()) } }
-                let change = if done.output.changes.is_empty() { None } else { Some(done.output.changes[0].clone()) }
-                records.push(CallRecord { call: done.call.clone(), text: done.output.text.clone(), failed: done.output.failed, at_ms, move change })
-            }
+            let records = records_of(step.calls)
+            let next = t.calls.plan_next()
             let replay: Option<str> = match step.replay { Some(text) => Some(text.as_str()), None => None }
             let reply = t.reply(step.text, replay)
             let result: Result<(), StoreTrouble> = match t.session {
-                Some(mut session) => try journal.save_step(mut session, reply, records)
+                Some(mut session) => try journal.save_step(mut session, reply, records, Some(next.as_str()))
                 None => Ok(())
             }
             t.heed(result)
@@ -404,12 +670,12 @@ impl Book for InTalk {
             if t.steers.is_empty() { return None }
             let steer = t.steers.remove(0)
             let result: Result<(), StoreTrouble> = match t.session {
-                Some(mut session) => try journal.save_steering(mut session, steer.text)
+                Some(mut session) => try journal.save_steering(mut session, steer.text, steer.input)
                 None => Ok(())
             }
             t.heed(result)
             t.steered += 1
-            t.items.push(User { text: steer.text.clone(), pictures: [] })
+            t.items.push(User { text: steering_for_model(steer.text), pictures: [] })
             let update = updates.user_text("steer-{t.steered}", steer.text, steer.id)
             t.taken.push(move steer)
             Some(move update)
@@ -421,26 +687,12 @@ impl Book for InTalk {
         needs Alloc, Fs, Io, Clock, Rand
     {
         self.talk.with(|mut t| {
-            let record = ModelCallRecord {
-                at_ms: max(0, note.started_ms) as u64,
-                elapsed_ms: max(0, note.elapsed_ms) as u64,
-                outcome: Some(note.outcome.clone()),
-                provider: t.connection.clone(),
-                model: t.model.clone(),
-                served_model: note.served_model.clone(),
-                generation: note.generation.clone(),
-                finish: note.finish.clone(),
-                failure: note.failure.clone(),
-                showed_text: note.shown,
-                input_tokens: note.usage.input,
-                output_tokens: note.usage.output,
-                after_steps: t.steps,
-                after_steering: t.steered
+            let place = CallPlace { provider: t.connection.clone(), model: t.model.clone(), steps: t.steps, steered: t.steered, compactions: t.compactions as u64 }
+            if note.outcome == "cancelled" {
+                t.cut = Some((note.clone(), move place))
+                return
             }
-            let result: Result<(), StoreTrouble> = match t.session {
-                Some(mut session) => try journal.note_model_call(mut session, record)
-                None => Ok(())
-            }
+            let result = try t.calls.ended(mut t.session, note, place)
             t.heed(result)
         })
     }

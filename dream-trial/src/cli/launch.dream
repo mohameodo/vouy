@@ -1,0 +1,229 @@
+use cli.arguments.{Flag, Item, Reader, asks_help, closest, shown}
+use cli.ask.{AskJob, Wrong, take_choice}
+use cli.command.{ELSEWHERE, KNOWN}
+use std.io.CollectErr
+
+const USAGE: str = "usage: vouy [--context-limit <spec>] [--add-dir <path>] [--no-additional-dirs] [--tool-placement <spec>] [--provider <name>] [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--permission-mode <mode>] [--ask] [--auto] [--full-access] [--yolo] [--profile <name>] [--instances <n>] [--control-dir <path>] [--control-key-fd <n>] <command>"
+const ACP_HELP: str = file_text! { "assets/help/acp.txt" }
+const LAUNCH: [Flag] = [
+    Flag { name: "--context-limit", takes_value: true }, Flag { name: "--add-dir", takes_value: true }, Flag { name: "--no-additional-dirs" }, Flag { name: "--tool-placement", takes_value: true },
+    Flag { name: "--provider", takes_value: true }, Flag { name: "--provider-order", takes_value: true }, Flag { name: "--provider-strict" }, Flag { name: "--no-provider-strict" },
+    Flag { name: "--model", takes_value: true }, Flag { name: "--effort", takes_value: true }, Flag { name: "--fast" }, Flag { name: "--no-fast" }, Flag { name: "--ultrafast" }, Flag { name: "--no-ultrafast" },
+    Flag { name: "--permission-mode", takes_value: true }, Flag { name: "--ask" }, Flag { name: "--auto" }, Flag { name: "--full-access" }, Flag { name: "--yolo" },
+    Flag { name: "--profile", takes_value: true }, Flag { name: "--instances", takes_value: true }, Flag { name: "--control-dir", takes_value: true }, Flag { name: "--control-key-fd", takes_value: true }
+]
+const ACP_FLAGS: [Flag] = [
+    Flag { name: "--permission-mode", takes_value: true }, Flag { name: "--ask" }, Flag { name: "--auto" }, Flag { name: "--full-access" }, Flag { name: "--yolo" }, Flag { name: "--provider", takes_value: true },
+    Flag { name: "--model", takes_value: true }, Flag { name: "--effort", takes_value: true }, Flag { name: "--fast" }, Flag { name: "--no-fast" }, Flag { name: "--ultrafast" }, Flag { name: "--no-ultrafast" }, Flag { name: "--log-file", takes_value: true }
+]
+
+pub enum Front {
+    Go(Vec<str>)
+    Stop(i32)
+}
+
+pub enum AcpStart {
+    Serve(AskJob)
+    Stop(i32)
+}
+
+fn flag_of(name: str) -> Option<Flag> {
+    for flag in LAUNCH { if flag.name == name { return Some(flag) } }
+    None
+}
+
+fn refuse(text: str) -> Front
+    needs Alloc, Err
+{
+    Err.println("vouy: {text}")
+    Front.Stop(2)
+}
+
+fn refuse_with_usage(text: str) -> Front
+    needs Alloc, Err
+{
+    Err.println("vouy: {text}\n{USAGE}")
+    Front.Stop(2)
+}
+
+fn without_language(words: [str]) -> Vec<str> from (words, Alloc)
+    needs Alloc
+{
+    var out: Vec<str> = []
+    var i = 0usize
+    while i < words.len {
+        if words[i] == "--" { break }
+        if words[i] == "--lang" && i + 1 < words.len { i += 2; continue }
+        if !words[i].starts_with("--lang=") { out.push(words[i]) }
+        i += 1
+    }
+    while i < words.len { out.push(words[i]); i += 1 }
+    out
+}
+
+fn is_plain(word: str) -> bool { !word.starts_with("-") || word.len < 2 || word == "--" || word == "-h" || word == "--help" || word == "-v" || word == "--version" }
+
+fn example(flag: Flag) -> String
+    needs Alloc
+{
+    let form = match flag.name {
+        "--provider" => " <name>"
+        "--provider-order" => " <a,b,...>"
+        "--model" => " <id>"
+        "--effort" => " <level>"
+        "--permission-mode" => " <mode>"
+        _ => ""
+    }
+    "{flag.name}{form}"
+}
+
+fn plain_name(name: str) -> str { if name == "--yolo" || name == "--ask" || name == "--auto" || name == "--full-access" { "--permission-mode" } else { name } }
+
+pub fn read_front(all: [str]) -> Front from (all, Alloc)
+    needs Alloc, Err
+{
+    let words = without_language(all)
+    var i = 0usize
+    var run: str = ""
+    var folders = false
+    var missing: str = ""
+    var alone: str = ""
+    var job = AskJob {}
+    while i < words.len && !is_plain(words[i]) {
+        let word = words[i]
+        let cut = word.find("=")
+        let name = if cut is Some(end) { word[..end] } else { word }
+        let flag = flag_of(name) else {
+            var names: Vec<str> = []
+            for one in LAUNCH { names.push(one.name) }
+            let hint: String = if closest(name, names) is Some(near) { " (did you mean {near}?)" } else { "" }
+            return refuse_with_usage("unknown flag {shown(name)}{hint}")
+        }
+        var value: str = ""
+        if cut is Some(end) {
+            if !flag.takes_value { return refuse_with_usage("{name} does not take a value") }
+            value = word[end + 1..]
+        } else if flag.takes_value {
+            if i + 1 >= words.len { return refuse_with_usage("{name} needs a value") }
+            i += 1
+            value = words[i]
+        }
+        i += 1
+        match flag.name {
+            "--context-limit" | "--tool-placement" | "--control-dir" | "--control-key-fd" => missing = flag.name
+            "--add-dir" | "--no-additional-dirs" => { missing = flag.name; folders = true }
+            "--profile" | "--instances" => alone = flag.name
+            _ => {
+                if run.is_empty() { run = plain_name(flag.name) }
+                let _ = take_choice(mut job, flag.name, value) catch { e => return refuse_with_usage(match flag.name {
+                    "--model" => "--model requires a model id"
+                    "--effort" => "--effort value is not a valid reasoning effort"
+                    _ => e.text.as_str()
+                }) }
+            }
+        }
+    }
+    let rest: Vec<str> = words[i..].iter().map(|word| word).collect()
+    let command = rest.first() else { return Go(move rest) }
+    let runs = command == "ask" || command == "acp" || command == "pr" || command == "issue"
+    let known = KNOWN.contains(command) || ELSEWHERE.contains(command)
+    if runs && !run.is_empty() {
+        let shape: String = if flag_of(run) is Some(flag) { example(flag) } else { run.to_string() }
+        return refuse("put agent-run flags after the command, as in vouy {command} {shape}")
+    }
+    if known && !runs {
+        if folders { return refuse("--add-dir and --no-additional-dirs are only supported for interactive, resume, ask, ACP, PR, and issue launches") }
+        if !run.is_empty() { return refuse("agent-run flags such as {run} apply to a session and to vouy ask, vouy pr, vouy issue, and vouy acp") }
+    }
+    if known && !alone.is_empty() { return refuse("{alone} applies to interactive sessions") }
+    if (runs || missing.starts_with("--control")) && !missing.is_empty() && !asks_help(rest[1..]) {
+        Err.println("vouy: {missing} is not in this engine yet")
+        return Front.Stop(1)
+    }
+    Go(move rest)
+}
+
+fn acp_wrong(text: str) -> AcpStart
+    needs Alloc, Err
+{
+    var usage: str = ""
+    for line in ACP_HELP.lines() { if line.starts_with("  vouy acp") { usage = line.trim() } }
+    if !text.is_empty() { Err.println("vouy acp: {text}") }
+    Err.println("usage: {usage}")
+    AcpStart.Stop(2)
+}
+
+pub fn read_acp(words: [str]) -> AcpStart
+    needs Alloc, Out, Err
+{
+    if asks_help(words) { Out.print(ACP_HELP); return AcpStart.Stop(0) }
+    var job = AskJob {}
+    var reader = Reader { words, flags: ACP_FLAGS }
+    while true {
+        let item = reader.next() catch { why => return acp_wrong(why) }
+        match item {
+            None => break
+            Some(Item.Word(_)) => return acp_wrong("")
+            Some(Item.Option { name, value }) => {
+                if name == "--log-file" || name.contains("fast") || name == "--effort" && !value.trim().is_empty() {
+                    Err.println("vouy acp: {name} is not in this engine yet")
+                    return AcpStart.Stop(1)
+                }
+                let _ = take_choice(mut job, name, value) catch { e => return acp_wrong(e.text) }
+            }
+        }
+    }
+    Serve(move job)
+}
+
+pub fn chosen_values(job: AskJob) -> Vec<(str, str)> from (job, Alloc)
+    needs Alloc
+{
+    var out: Vec<(str, str)> = []
+    if job.model is Some(text) { out.push(("VOUY_MODEL", text)) }
+    if job.provider is Some(text) { out.push(("VOUY_PROVIDER", text)) }
+    if job.permission is Some(text) { out.push(("VOUY_PERMISSION_MODE", text)) }
+    out
+}
+
+pub struct LaunchValues {
+    pub base: Vec<(str, str)>
+    pub chosen: Vec<(str, str)>
+}
+
+impl Env for LaunchValues {
+    fn get(self, name: str) -> Option<str> {
+        for (key, value) in self.chosen { if key == name { return Some(value) } }
+        for (key, value) in self.base { if key == name { return Some(value) } }
+        None
+    }
+    fn all(self) -> Iter<(str, str)> {
+        for pair in self.base { yield pair }
+    }
+}
+
+fn front_of(words: [str]) -> String
+    needs Alloc
+{
+    var told: String = ""
+    let ended: String = {
+        provide Err = CollectErr { into: mut told }
+        match read_front(words) {
+            Go(rest) => "go {rest.join(" ")}"
+            Front.Stop(code) => "{code} "
+        }
+    }
+    let line = told.lines().next().or("")
+    "{ended}{line}"
+}
+
+test "words before the command" {
+    expect front_of(["--lang", "de", "session", "x"]) == "go session x"
+    expect front_of(["ask", "--lang=de", "--", "--lang", "de"]) == "go ask -- --lang de"
+    expect front_of(["--nope", "x"]) == "2 vouy: unknown flag --nope"
+    expect front_of(["--model", "m", "status"]) == "2 vouy: agent-run flags such as --model apply to a session and to vouy ask, vouy pr, vouy issue, and vouy acp"
+    expect front_of(["--yolo", "status"]).contains("--permission-mode")
+    expect front_of(["--model", "m", "ask", "x"]) == "2 vouy: put agent-run flags after the command, as in vouy ask --model <id>"
+    expect front_of(["--no-additional-dirs", "ask", "x"]) == "1 vouy: --no-additional-dirs is not in this engine yet"
+    expect front_of(["--model"]) == "2 vouy: --model needs a value"
+}

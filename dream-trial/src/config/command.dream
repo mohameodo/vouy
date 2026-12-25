@@ -237,6 +237,19 @@ fn read_value(home: Home, options: Options) -> Node
     }
 }
 
+pub fn read_setting(home: Home, key: str, raw: str) -> Node
+    needs Alloc
+    fails String
+{
+    let refusal = |why: str| -> String { "can't change {terminal_safe(key)} with --config; {why}" }
+    if key.starts_with("shortcuts.") { fail refusal("shortcuts are saved with vouy config set, never for one run") }
+    if key == "experimental.mods" { fail refusal("this setting is saved with vouy config set, never for one run") }
+    if key == "sandbox_team" || key == "sandbox_project" { fail refusal("the sandbox destination is saved with vouy config set, never for one run") }
+    let options = Options { action: Put, key: key.to_string(), value: raw.to_string() }
+    let (_, value) = plan_change(home, options) catch { e => fail e.message.replace(" with vouy config; ", " with --config; ") }
+    move value
+}
+
 fn plan_change(home: Home, options: Options) -> (Change, Node)
     needs Alloc
     fails Trouble
@@ -789,4 +802,13 @@ test "each value shows where it comes from" {
         expect lines_text(home, folder, options, matching(all, "permission_mode"), true) == "workspace:{folder}\tfull-access\n"
         expect lines_text(home, folder, options, matching(all, "status_line"), false).contains("default\tstatus_line.session=false\n")
     })?
+}
+
+test "a value for one run is checked like a saved one" {
+    let home = home_from("/home/u", "")?
+    expect read_setting(home, "fast_mode", "on")? == Flag(true)
+    let told = |key: str, raw: str| match try read_setting(home, key, raw) { Ok(_) => "fine", Err(why) => why.clone() }
+    expect told("fast_mode", "maybe") == "invalid value for fast_mode: maybe (use true or false)"
+    expect told("provider", "x") == "can't change provider with --config; use vouy provider <name>"
+    expect told("sandbox_team", "x") == "can't change sandbox_team with --config; the sandbox destination is saved with vouy config set, never for one run"
 }

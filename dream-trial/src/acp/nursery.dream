@@ -1,3 +1,4 @@
+use skills.rules.skill_rules
 use acp.cell.Cell
 use acp.client.Client
 use acp.prompt.{ChildPart, Common, Frame, Hall, Job, Seat, Work, drive}
@@ -7,7 +8,7 @@ use acp.updates
 use agent.compaction.summary_text
 use agent.hooking.Chat
 use agent.record_store.saved_records
-use agent.route.{Keys, open_route}
+use agent.route.{Keys, open_route, settle}
 use agent.talk
 use agent.talk.Talk
 use agent.turn.{TurnEnd, TurnJob}
@@ -20,6 +21,7 @@ use core.toolkit.ToolContext
 use hooks.event.Surface
 use json.tree.{quoted, read_tree}
 use permissions.decide.Policy
+use permissions.saved.for_child
 use permissions.rules.Mode
 use process.desk.Shells
 use session.files.StoreTrouble
@@ -62,7 +64,10 @@ pub fn revive(move session: Session, provider: str, model: str) -> Talk
     let starts = talk.find_starts(items, history)
     let records = saved_records(session)
     let summary: Option<String> = match history.summary { Some(saved) => Some(saved.text.clone()), None => None }
-    Talk { session: Some(move session), move items, move starts, move records, move summary, title_asked: true }
+    let compactions = if history.summary is Some(saved) { saved.count as usize } else { 0 }
+    var own = Talk { session: Some(move session), move items, words: talk.saved_words(history, starts), words_gone: talk.words_before(history), move starts, move records, move summary, compactions, title_asked: true }
+    talk.recall(mut own, history)
+    move own
 }
 
 pub struct Watcher { pub hall: view Hall }
@@ -135,8 +140,10 @@ fn put_to_bed(hall: Hall, place: Place, seat: Seat, turn: ChildTurn) -> Bed
     seat.policy.with(|mut p| {
         p = hall.seat.policy.look(|root| root.clone())
         p.mode = mode
+        p.saved = for_child(p.saved)
     })
-    let route = open_route(base.settings, place.home.root, base.choice.provider, model, effort, place.trust_problem) catch { e => fail "{e}" }
+    var route = open_route(base.settings, place.home.root, base.choice.provider, model, effort, place.trust_problem) catch { e => fail "{e}" }
+    route.ride(base.choice.fast, base.choice.ultrafast, turn.session, turn.root)
     let root = place.home.root
     let work = TurnJob {
         session: turn.session.clone(),
@@ -151,11 +158,11 @@ fn put_to_bed(hall: Hall, place: Place, seat: Seat, turn: ChildTurn) -> Bed
     }
     let job = Job {
         id: "", session: turn.session.clone(), text: turn.text.clone(), pictures: [], move route, model: model.clone(), effort: effort.clone(), mode,
-        instructions: base.instructions.clone(), client: base.client.clone(), terminal: base.terminal, host: [], guarded: ["{root}/hook-trust.json", "{root}/control"],
-        most_result: base.settings.max_tool_result_bytes, home: place.home.home.clone(), root: root.clone(), workspace: turn.workspace.clone(),
+        instructions: base.instructions.clone(), client: base.client.clone(), terminal: base.terminal, host: [], guarded: ["{root}/hooks-trust.json"], folders: base.settings.additional_directories.clone(),
+        most_result: base.settings.max_tool_result_bytes, skills: skill_rules(base.settings), home: place.home.home.clone(), root: root.clone(), workspace: turn.workspace.clone(),
         percent: base.settings.auto_compact_percent as u64, titles: false, system: None, bare: false, hooks: base.settings.switch("experimental.hooks"),
         resumed: false, profile: base.with_profile, surface: Surface.Subagent, work: Work.Compact, served: turn.root.clone(),
-        child: Some(ChildPart { agent: turn.agent.clone(), profile: turn.profile.clone(), role: role_text(turn.agent, "main", turn.instructions) })
+        child: Some(ChildPart { agent: turn.agent.clone(), profile: turn.profile.clone(), role: role_text(turn.agent, "main", turn.instructions), words: hall.seat.talk.look(|t| talk.words_of(t)) })
     }
     Bed { route_model: model.clone(), move effort, move job, turn: move work }
 }
@@ -177,13 +184,15 @@ fn written(place: Place, child: str) -> String
     ""
 }
 
-fn child_turn(hall: Hall, place: Place, turn: ChildTurn) -> ChildEnd
+fn child_turn(hall: Hall, place: Place, cut: Cell<Vec<(String, Talk)>> from (hall, place), turn: ChildTurn) -> ChildEnd
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
     fails Cancelled
 {
     let seat = Seat.new()
     defer seat.talk.with(|mut t| talk.close(mut t))
-    let bed = put_to_bed(hall, place, seat, turn) catch { why => return ChildEnd { outcome: Failed, text: "", cause: Some(why.to_string()) } }
+    var bed = put_to_bed(hall, place, seat, turn) catch { why => return ChildEnd { outcome: Failed, text: "", cause: Some(why.to_string()) } }
+    settle(mut bed.job.route, bed.route_model)?
+    bed.turn.window = bed.job.route.window
     seat.chat.with(|mut c| c = Chat { begun: true })
     Client.update(turn.session, updates.user_text("child-{turn.session}-{seat.talk.look(|t| t.starts.len)}", turn.text))
     defer Shells.close_owner(turn.session)
@@ -204,7 +213,8 @@ fn child_turn(hall: Hall, place: Place, turn: ChildTurn) -> ChildEnd
             ChildEnd { outcome: Failed, text: "", cause: Some(move fault), move files }
         }
         Err(_) => {
-            seat.talk.with(|mut t| talk.stop_turn(mut t))
+            let left = seat.talk.with(|mut t| replace(mut t, Talk {}))
+            cut.with(|mut all| all.push((turn.session.clone(), move left)))
             fail Cancelled
         }
     }
@@ -213,6 +223,7 @@ fn child_turn(hall: Hall, place: Place, turn: ChildTurn) -> ChildEnd
 pub service Crib {
     fn sleep(turn: ChildTurn)
         fails Cancelled
+    fn settle(child: str)
     fn told(child: str) -> Option<ChildEnd>
         needs Alloc
     fn forget(child: str)
@@ -222,6 +233,7 @@ pub struct Cribs {
     pub hall: view Hall
     pub place: view Place
     pub ends: view Cell<Vec<(String, ChildEnd)>>
+    pub cut: view Cell<Vec<(String, Talk)>>
 }
 
 impl Crib for Cribs {
@@ -229,8 +241,19 @@ impl Crib for Cribs {
         needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
         fails Cancelled
     {
-        let end = child_turn(self.hall, self.place, turn)?
+        let end = child_turn(self.hall, self.place, self.cut, turn)?
         self.ends.with(|mut all| all.push((turn.session.clone(), end.clone())))
+    }
+    fn settle(self, child: str)
+        needs Alloc, Fs, Io, Clock, Rand
+    {
+        self.cut.with(|mut all| {
+            while all.iter().position(|left| left.0 == child) is Some(at) {
+                var own = all.remove(at)
+                talk.stop_turn(mut own.1)
+                talk.close(mut own.1)
+            }
+        })
     }
     fn told(self, child: str) -> Option<ChildEnd>
         needs Alloc, Io
@@ -258,8 +281,9 @@ impl ChildRunner for Nursery {
         move end
     }
     fn last_text(self, child: str) -> String
-        needs Alloc, Fs
+        needs Alloc, Fs, Crib
     {
+        Crib.settle(child)
         written(self.place, child)
     }
     fn history(self, child: str) -> Option<ChildHistory>

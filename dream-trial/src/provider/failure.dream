@@ -29,7 +29,7 @@ pub fn trouble_of(error: CodecError) -> CodecTrouble
     needs Alloc
 {
     let resend = match error {
-        MalformedMessagesEvent | MalformedInteractionsEvent | MalformedResponsesEvent => true
+        MalformedMessagesEvent | MalformedInteractionsEvent | MalformedResponsesEvent | MalformedGatewaySseEvent => true
         _ => false
     }
     CodecTrouble { name: "{error}", resend }
@@ -76,6 +76,7 @@ pub struct Failure {
     pub detail: String = ""
     pub retry_after_s: Option<u64> = None
     pub status_cause: Option<String> = None
+    pub login: String = ""
 }
 
 impl Display for Failure {
@@ -316,7 +317,7 @@ impl Failure {
         needs Alloc
     {
         let Some(status) = self.status else { return self.detail.clone() }
-        if status == 401 { return "configured provider authentication failed · HTTP 401" }
+        if status == 401 { return "{if self.login.is_empty() { "configured provider" } else { self.login.as_str() }} authentication failed · HTTP 401" }
         var detail = self.detail.clone()
         if status == 413 {
             if detail.len > 0 { detail.push_str("\n\n") }

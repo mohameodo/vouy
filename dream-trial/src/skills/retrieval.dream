@@ -1,4 +1,4 @@
-use std.checksum.sha256
+use core.digest.sha256
 
 pub const MOST_QUERY_BYTES: usize = 4096
 pub const USUAL_LIMIT: usize = 5

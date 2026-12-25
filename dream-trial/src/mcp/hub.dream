@@ -2,10 +2,12 @@ use core.toolkit.{Need, Progress, ToolFace, ToolOutput, ToolPicture, refused}
 use mcp.config.{Pair, ServerSpec, load_files, read_editor_servers, repeated_name, resolve}
 use mcp.host.{Reply, Report, login_text, run_host, send_final, unavailable_text}
 use mcp.names.{alias, permission_name}
-use mcp.post.{Hub, Letter, MOST_CALLS, MOST_PIPES, signal_group}
+use mcp.post.{GUARD_PIPE, Hub, Letter, MOST_CALLS, signal_group}
+use mcp.transport.guard_servers
 use skills.escape.scalar
 use std.alloc.Heap
-use std.checksum.{sha256, to_hex}
+use core.digest.sha256
+use std.checksum.to_hex
 use std.json.parse
 use std.task.{Cancelled, Task}
 use std.time.millis
@@ -13,6 +15,7 @@ use std.time.millis
 const MOST_SELECTED: usize = 65536
 const MOST_INSTRUCTIONS: usize = 2048
 const RETRY_MS: i64 = 30000
+const MOST_WAITED_FALLS: usize = 4
 
 pub struct SessionSetup {
     pub session: String
@@ -87,6 +90,7 @@ struct Parked {
     session: String
     how: i64
     name: String
+    falls: Vec<(u64, usize)>
 }
 
 linear struct Place {
@@ -97,6 +101,7 @@ linear struct Place {
     report: Report
     settled: bool
     failed_at: i64
+    falls: usize
     work: Task<(), never>
 }
 
@@ -135,7 +140,7 @@ fn start_place(mut desk: Desk, mut places: Vec<Place>, spec: ServerSpec, session
     desk.next_key += 1
     let hub = desk.hub
     let job = Letter { kind: Open, key, a: hub.pack(spec.to_json()), b: hub.pack(desk.home), c: hub.pack(desk.version) }
-    places.push(Place { key, move mark, inbox, outbox, report: Report { state: "connecting" }, settled: false, failed_at: 0, work: Io.spawn(move || run_host(hub, job, inbox, outbox)) })
+    places.push(Place { key, move mark, inbox, outbox, report: Report { state: "connecting" }, settled: false, failed_at: 0, falls: 0, work: Io.spawn(move || run_host(hub, job, inbox, outbox)) })
     key
 }
 
@@ -213,7 +218,7 @@ fn settle(mut desk: Desk, places: Vec<Place>)
     var at = 0usize
     while at < desk.parked.len {
         let p = desk.parked[at]
-        let busy = desk.rooms.iter().any(|r| r.session == p.session && r.seats.iter().any(|s| wants(s, p.how, p.name) && is_busy(places, s.host)))
+        let busy = desk.rooms.iter().any(|r| r.session == p.session && r.seats.iter().any(|s| wants(s, p.how, p.name) && is_busy(places, s.host, p.falls)))
         if busy { at += 1; continue }
         let done = desk.parked.remove(at)
         let text = view_of(desk, places, done.session).to_json()
@@ -221,9 +226,10 @@ fn settle(mut desk: Desk, places: Vec<Place>)
     }
 }
 
-fn is_busy(places: Vec<Place>, key: u64) -> bool {
+fn is_busy(places: Vec<Place>, key: u64, falls: [(u64, usize)]) -> bool {
     let at = place_at(places, key) else { return false }
-    !places[at].settled
+    if !places[at].settled { return true }
+    places[at].report.state == "retrying" && places[at].falls < MOST_WAITED_FALLS && falls.iter().any(|f| f.0 == key && f.1 == places[at].falls)
 }
 
 fn wake(mut desk: Desk, mut places: Vec<Place>, session: str, how: i64, name: str)
@@ -331,7 +337,9 @@ fn take(mut desk: Desk, mut places: Vec<Place>, letter: Letter)
             let session = letter.a.open()
             let name = letter.b.open()
             if letter.count > 0 && !desk.stopping { wake(mut desk, mut places, session, letter.count, name) }
-            desk.parked.push(Parked { ticket: letter.ticket, move session, how: letter.count, move name })
+            var falls: Vec<(u64, usize)> = []
+            for p in places { falls.push((p.key, p.falls)) }
+            desk.parked.push(Parked { ticket: letter.ticket, move session, how: letter.count, move name, move falls })
         }
         Look => {
             let session = letter.a.open()
@@ -347,6 +355,8 @@ fn take(mut desk: Desk, mut places: Vec<Place>, letter: Letter)
             let at = place_at(places, letter.key) else { return }
             let report = parse<Report>(text) else { return }
             places[at].settled = report.state != "connecting"
+            if report.state == "retrying" || report.state == "failed" { places[at].falls += 1 }
+            if report.state == "ready" { places[at].falls = 0 }
             if report.state == "failed" { places[at].failed_at = desk.now_ms }
             let keeps = report.tools.is_empty() && report.state != "ready"
             let tools = replace(mut places[at].report.tools, [])
@@ -376,8 +386,13 @@ pub fn keep(hub: Hub, home: str, version: str)
 {
     provide Alloc = Heap {}
     var desk = Desk { hub, home: home.to_string(), version: version.to_string() }
-    for i in 0..MOST_PIPES { desk.free.push(MOST_PIPES - 1 - i) }
+    for i in 0..GUARD_PIPE { desk.free.push(GUARD_PIPE - 1 - i) }
     for _ in 0..MOST_CALLS { desk.routes.push(0) }
+    let guard = Io.spawn(|| guard_servers(hub)?)
+    defer {
+        Io.cancel(guard)
+        Io.wait(move guard) else {}
+    }
     var places: Vec<Place> = []
     defer {
         for p in move places {
@@ -421,7 +436,7 @@ pub fn read_servers(setup: SessionSetup) -> Vec<ServerSpec>
 {
     var all: Vec<ServerSpec> = []
     let own = read_editor_servers(if setup.servers.is_empty() { "[]" } else { setup.servers.as_str() }) catch { e => fail Params(e.text.clone()) }
-    if repeated_name(own) is Some(name) { fail Params("MCP server names must be unique: {name} appears more than once") }
+    if repeated_name(own) is Some(problem) { fail Params(move problem) }
     for s in move own { all.push(move s) }
     let loaded = load_files(setup.home, setup.workspace)
     for s in loaded.servers { if !all.iter().any(|o| o.name == s.name) { all.push(s.clone()) } }

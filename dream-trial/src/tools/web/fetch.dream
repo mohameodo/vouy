@@ -15,6 +15,7 @@ use tools.web.markdown.to_markdown
 use tools.web.pages.{KeptPages, Kind, NoPages, Page, PageCache}
 use tools.web.reply.{DecodeTrouble, FetchTrouble, MOST_BODY_BYTES, Reply, Source, decoded, read_reply}
 use tools.web.shown_url.shown
+use tools.files.repair.mend_arguments
 use tools.web.words.{failure_json, head_of, mask_secrets, model_text, scalar, trimmed}
 
 const MOST_HOPS: usize = 10
@@ -51,6 +52,14 @@ fn read_wish(arguments: str) -> Target
     needs Alloc
     fails WishTrouble
 {
+    let url = read_form(arguments)?
+    target_of(url) catch { e => fail Wrong(e.refusal().to_string()) }
+}
+
+fn read_form(arguments: str) -> String
+    needs Alloc
+    fails WishTrouble
+{
     let tree = read_tree(arguments) else { fail Wrong("web_fetch arguments must be valid JSON") }
     if !tree.is_object() { fail Wrong("web_fetch arguments must be an object") }
     for member in tree.members() {
@@ -58,7 +67,7 @@ fn read_wish(arguments: str) -> Target
     }
     let given = tree.get("url") else { fail Wrong("web_fetch field \"url\" is required") }
     let url = given.text() else { fail Wrong("web_fetch field \"url\" must be a string") }
-    target_of(trimmed(url)) catch { e => fail Wrong(e.refusal().to_string()) }
+    trimmed(url).to_string()
 }
 
 enum Got {
@@ -239,6 +248,31 @@ fn extension_of(mime: str) -> str {
         "image/svg+xml" => "svg"
         "application/zip" => "zip"
         _ => "bin"
+    }
+}
+
+fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try read_form(arguments) {
+        Ok(_) => None
+        Err(Wrong(text)) => Some(text.clone())
+    }
+}
+
+pub fn tidied(arguments: str) -> String
+    needs Alloc
+{
+    let known = face()
+    mend_arguments(known.schema, arguments, |text: str| problem(text) is None)
+}
+
+pub fn preflight(context: ToolContext, arguments: str) -> Option<ToolOutput>
+    needs Alloc
+{
+    match try read_wish(arguments) {
+        Ok(_) => None
+        Err(Wrong(text)) => Some(refused(text))
     }
 }
 

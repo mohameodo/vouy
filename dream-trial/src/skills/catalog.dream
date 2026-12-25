@@ -1,6 +1,6 @@
 use skills.escape.{scalar, prefix_at}
 use skills.frontmatter.{MOST_HEADER_BYTES, Metadata, MetadataFault, header_end, header_start, read_metadata}
-use std.checksum.sha256
+use core.digest.sha256
 use std.os.{File, Info, IoError}
 use std.path.{file_name, is_absolute, join, parent}
 

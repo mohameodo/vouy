@@ -130,6 +130,14 @@ fn missing(walked: str, key: str, members: Members) -> ToolOutput
     refused("json_query: {place} has no key {named}. Its keys: {scalar(keys)}")
 }
 
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    let read = read_arguments(NAME, arguments) catch { e => return Some(e.text.clone()) }
+    let _ = call_of(read) catch { e => return Some(e.text.clone()) }
+    None
+}
+
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     needs Alloc, Fs
 {

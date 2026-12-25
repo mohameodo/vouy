@@ -1,3 +1,4 @@
+use std.path.join
 use std.os.{File, FileKind, IoError}
 
 @derive(Clone, Debug, Eq)
@@ -11,6 +12,7 @@ pub enum StoreTrouble {
     Refused { why: String }
     Failed { why: String }
     Cancelled
+    NothingToRecover
 }
 
 impl Display for StoreTrouble {
@@ -25,6 +27,7 @@ impl Display for StoreTrouble {
             Refused { why } => out.write("The session did not take this: {why}.")
             Failed { why } => out.write("The session could not be saved: {why}")
             Cancelled => out.write("Cancelled.")
+            NothingToRecover => out.write("No exact trustworthy recovery boundary was found; the source was left unchanged.")
         }
     }
 }
@@ -149,6 +152,31 @@ pub fn load_plain(path: str) -> Vec<u8>
 {
     if !is_plain_file(path) { fail StoreTrouble.NotFound }
     Fs.load(path) catch { e => fail failed(e) }
+}
+
+const MOST_NESTED: usize = 8
+
+pub fn copy_folder(from: str, to: str, depth: usize = 0) -> bool
+    needs Alloc, Fs
+{
+    let info = match try Fs.link_info(from) {
+        Ok(found) => found
+        Err(e) => return e is IoError.NotFound
+    }
+    if info.kind != Directory || depth > MOST_NESTED { return false }
+    make_folder(to) else { return false }
+    let names = Fs.list(from) else { return false }
+    var is_whole = true
+    for name in names {
+        let source = join(from, name)
+        let kept = Fs.link_info(source) else { is_whole = false; continue }
+        let target = join(to, name)
+        if kept.kind == Directory { if !copy_folder(source, target, depth + 1) { is_whole = false } } else if kept.kind == Regular {
+            let bytes = Fs.load(source) else { is_whole = false; continue }
+            create_file(target, 0o600, bytes) else { is_whole = false }
+        } else { is_whole = false }
+    }
+    is_whole
 }
 
 pub fn stamp_of(path: str) -> (u64, u64)

@@ -1,11 +1,12 @@
 use core.toolkit.{Need, Progress, ToolContext, ToolFace, ToolOutput, done, refused}
+use json.tree.read_tree
 use process.desk.{Order, Seen, Shells}
 use process.startup.chosen_shell
 use std.os.IoError
 use std.task.Cancelled
 use std.time.{Duration, Instant, millis}
 use std.users.Users
-use tools.shell.arguments.{Action, Profile, ShellCall, read_call}
+use tools.shell.arguments.{Action, Profile, ShellCall, mend_call, read_call}
 use skills.install
 use tools.shell.report.{Extra, command_result, escaped, has_failed, report}
 
@@ -18,6 +19,7 @@ const LONGEST_TYPING_WAIT: u64 = 30000
 const AFTER_TYPING: u64 = 100
 const LONGEST_STOP: u64 = 8000
 const QUIET_LIMIT: u64 = 120000
+const MOST_UPDATE_BYTES: usize = 65536
 const POLL: Duration = millis(10)
 
 pub fn face() -> ToolFace
@@ -112,12 +114,61 @@ pub fn runs_plain(arguments: str) -> bool
     call.profile == Some(Clean)
 }
 
+pub fn is_terminal(arguments: str) -> bool
+    needs Alloc
+{
+    let call = read_call(arguments, "") else { return false }
+    call.tty
+}
+
+pub fn command_name(arguments: str, command: str) -> String
+    needs Alloc, Shells
+{
+    let path = shell_path(arguments)
+    let mode = if is_terminal(arguments) { "@vouy-shell-mode:tty:" } else { "" }
+    "{mode}@vouy-terminal-env:{if runs_plain(arguments) { "clean" } else { "user" }}:{path.len}:{path}::{command}"
+}
+
+pub fn typed_into(arguments: str) -> Option<String>
+    needs Alloc
+{
+    let call = read_call(arguments, "") else { return None }
+    if call.action is Interact && !call.chars.is_empty() { Some(call.session.clone()) } else { None }
+}
+
 pub fn shell_path(arguments: str) -> String
     needs Alloc, Shells
 {
     let login = Shells.login()
     let call = read_call(arguments, login) else { return login }
     if call.shell is Some(choice) { choice.path.clone() } else { login }
+}
+
+pub fn tidied(arguments: str) -> String
+    needs Alloc, Shells
+{
+    let login = Shells.login()
+    mend_call(SCHEMA, arguments, login)
+}
+
+pub fn preflight(context: ToolContext, arguments: str) -> Option<ToolOutput>
+    needs Alloc, Fs, Shells
+{
+    let login = Shells.login()
+    let call = read_call(arguments, login) catch { e => return Some(refused(e.text)) }
+    if call.action is Run { let _ = folder_of(context, call.cwd) catch { text => return Some(refused(text)) } }
+    None
+}
+
+pub fn title(arguments: str) -> str
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "Running" }
+    match tree.text_at("action").or("") {
+        "interact" => if tree.text_at("chars").or("").is_empty() { "Waiting for" } else { "Sending input to" }
+        "stop" => "Stopping"
+        _ => "Running"
+    }
 }
 
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
@@ -148,7 +199,13 @@ fn pass_on(number: u32, mut held: Vec<u8>, is_last: bool)
         if end > 0 && held[end - 1] >= 0xc0 { end -= 1 } else { end = held.len }
         if end == 0 { return }
     }
-    Progress.output(str.from_utf8_lossy(held[..end]))
+    var from = 0usize
+    while from < end {
+        var to = min(from + MOST_UPDATE_BYTES, end)
+        while to < end && to > from + 1 && held[to] & 0xc0 == 0x80 { to -= 1 }
+        Progress.output(str.from_utf8_lossy(held[from..to]))
+        from = to
+    }
     let _ = held.drain(0, end)
 }
 
@@ -156,6 +213,8 @@ fn wait_for(number: u32, limit: u64)
     needs Alloc, Io, Progress, Shells
     fails Cancelled
 {
+    Shells.watch(number, true)
+    defer Shells.watch(number, false)
     let end = Io.now().after(millis(limit as i64))
     var held: Vec<u8> = []
     loop {
@@ -209,7 +268,7 @@ fn interact(context: ToolContext, call: ShellCall) -> ToolOutput
     needs Alloc, Io, Progress, Shells
     fails Cancelled
 {
-    let number = Shells.find(context.session_id, call.session) else { return trouble("ExecutionNotFound") }
+    let number = Shells.find(context.session_id, call.session) else { return trouble(if call.chars.is_empty() { "ExecutionNotFound" } else { "InvalidBackend" }) }
     if call.chars.is_empty() {
         let before = Shells.quiet_time(number)
         wait_for(number, min(max(call.wait, SHORTEST_LOOK), LONGEST_LOOK))?

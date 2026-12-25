@@ -1,5 +1,5 @@
 use core.conversation.{FinishReason, Item, ModelRequest, Picture, StreamEvent, TokenUsage, ToolCall, ToolDefinition}
-use provider.codec_parts.{CodecError, CodecOptions, LiveCall, MAX_REPLAY_BYTES, Node, ReplyIds, SettingField, WireIds}
+use provider.codec_parts.{BodyShape, CodecError, CodecOptions, LiveCall, MAX_REPLAY_BYTES, Node, ReplyIds, SettingField, WireIds}
 use provider.codec_parts.{as_str, check_request, check_tools, diagnostic, end_call, failure_text, is_json_object, joined_instructions, masked}
 use provider.codec_parts.{node_text, parts_of, put_description, put_node, put_schema, put_settings, put_text, read_json, said_replay}
 use provider.codec_parts.{said_text, same_json, served_model}
@@ -191,19 +191,10 @@ fn phase_of(node: Node) -> Option<Option<Phase>> {
     }
 }
 
-pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
+fn put_items(mut input: Input, request: ModelRequest, ids: WireIds)
     needs Alloc
     fails CodecError
 {
-    check_request(request)?
-    check_tools(request.tools)?
-    if request.effort is Some(_) && options.effort_fields is None { fail UnsupportedProviderOption }
-    let ids = WireIds.of(request.items)?
-    var out: String = r#"{"model":"#
-    put_text(mut out, request.model)
-    out.push_str(r#","stream":true,"store":false,"input":["#)
-    var input = Input { out: move out }
-    input.put_system(joined_instructions(request.items))
     for part in parts_of(request.items) {
         match part {
             User(at) => {
@@ -214,23 +205,94 @@ pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
             Outcome(at) => input.put_result(request.items[at], ids)
         }
     }
+}
+
+fn put_tools(mut out: String, tools: [ToolDefinition])
+    needs Alloc
+    fails CodecError
+{
+    if tools.len == 0 { return }
+    out.push_str(r#","tools":["#)
+    for (at, tool) in tools.iter().enumerate() {
+        if at > 0 { out.push(',') }
+        out.push_str(r#"{"type":"function","name":"#)
+        put_text(mut out, tool.name)
+        if tool.description.len > 0 {
+            out.push_str(r#","description":"#)
+            put_description(mut out, tool.description)
+        }
+        out.push_str(r#","parameters":"#)
+        put_schema(mut out, tool.schema)?
+        out.push_str(r#","strict":false}"#)
+    }
+    out.push(']')
+}
+
+fn plan_body(request: ModelRequest, options: CodecOptions) -> String
+    needs Alloc
+    fails CodecError
+{
+    let ids = WireIds.of(request.items)?
+    let codex = options.shape == BodyShape.CodexPlan
+    let said = joined_instructions(request.items)
+    let instructions: str = if said.is_empty() { "You are a helpful assistant." } else { said }
+    var input = Input { out: r#"{"model":"# }
+    put_text(mut input.out, request.model)
+    input.out.push_str(r#","store":false,"stream":true"#)
+    if codex {
+        input.out.push_str(r#","input":[{"role":"developer","content":[{"type":"input_text","text":"#)
+        put_text(mut input.out, instructions)
+        input.out.push_str("\}]\}")
+        input.first = false
+    } else {
+        input.out.push_str(r#","instructions":"#)
+        put_text(mut input.out, instructions)
+        input.out.push_str(r#","input":["#)
+    }
+    put_items(mut input, request, ids)?
+    var out = move input.out
+    out.push(']')
+    put_tools(mut out, request.tools)?
+    if codex || request.tools.len > 0 {
+        let choice = if request.tools.is_empty() { "none" } else if request.required_tool is Some(_) { "required" } else { "auto" }
+        out.push_str(",\"tool_choice\":\"{choice}\",\"parallel_tool_calls\":true")
+    }
+    out.push_str(r#","include":["reasoning.encrypted_content"]"#)
+    let speed = if options.fast { r#","service_tier":"priority""# } else { "" }
+    if codex { out.push_str(speed) }
+    out.push_str(r#","text":{"verbosity":"low"}"#)
+    if options.level is Some(level) {
+        out.push_str(r#","reasoning":{"effort":"#)
+        put_text(mut out, if codex && level == "minimal" { "low" } else { level })
+        out.push_str(r#","summary":"auto"}"#)
+    }
+    if !codex {
+        out.push_str(speed)
+        if request.max_output_tokens is Some(limit) { out.push_str(",\"max_output_tokens\":{limit}") }
+    }
+    out.push('\}')
+    out
+}
+
+pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
+    needs Alloc
+    fails CodecError
+{
+    check_request(request)?
+    check_tools(request.tools)?
+    if options.shape != BodyShape.Open { return plan_body(request, options)? }
+    if request.effort is Some(_) && options.effort_fields is None { fail UnsupportedProviderOption }
+    let ids = WireIds.of(request.items)?
+    var out: String = r#"{"model":"#
+    put_text(mut out, request.model)
+    out.push_str(r#","stream":true,"store":false,"input":["#)
+    var input = Input { out: move out }
+    input.put_system(joined_instructions(request.items))
+    put_items(mut input, request, ids)?
     out = move input.out
     out.push(']')
+    put_tools(mut out, request.tools)?
     if request.tools.len > 0 {
-        out.push_str(r#","tools":["#)
-        for (at, tool) in request.tools.iter().enumerate() {
-            if at > 0 { out.push(',') }
-            out.push_str(r#"{"type":"function","name":"#)
-            put_text(mut out, tool.name)
-            if tool.description.len > 0 {
-                out.push_str(r#","description":"#)
-                put_description(mut out, tool.description)
-            }
-            out.push_str(r#","parameters":"#)
-            put_schema(mut out, tool.schema)?
-            out.push_str(r#","strict":false}"#)
-        }
-        out.push(']')
         if request.required_tool is Some(name) {
             out.push_str(r#","tool_choice":{"type":"function","name":"#)
             put_text(mut out, name)
@@ -921,6 +983,20 @@ test "the exact body" {
     expect request_body(request, CodecOptions { effort_fields: Some([]) })?.contains(r#""tool_choice":{"type":"function","name":"shell"}"#)
     request.effort = None
     expect request_body(request, options)?.ends_with(r#","temperature":0.2,"top_p":0.9}"#)
+}
+
+test "the bodies of the two subscriptions" {
+    var request = with_tools([system("first"), user("hi")])
+    request.max_output_tokens = Some(512)
+    let codex = request_body(request, CodecOptions { shape: BodyShape.CodexPlan, fast: true, level: Some("minimal") })?
+    expect codex.starts_with(r#"{"model":"claude-local","store":false,"stream":true,"input":[{"role":"developer","content":[{"type":"input_text","text":"first"}]},{"role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":["#)
+    expect codex.ends_with(r#"],"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"service_tier":"priority","text":{"verbosity":"low"},"reasoning":{"effort":"low","summary":"auto"}}"#)
+    let grok = request_body(request, CodecOptions { shape: BodyShape.GrokPlan, fast: true, level: Some("high") })?
+    expect grok.starts_with(r#"{"model":"claude-local","store":false,"stream":true,"instructions":"first","input":[{"role":"user","#)
+    expect grok.ends_with(r#""text":{"verbosity":"low"},"reasoning":{"effort":"high","summary":"auto"},"service_tier":"priority","max_output_tokens":512}"#)
+    request.tools.clear()
+    expect request_body(request, CodecOptions { shape: BodyShape.CodexPlan })?.contains(r#"],"tool_choice":"none","parallel_tool_calls":true,"include""#)
+    expect request_body(request, CodecOptions { shape: BodyShape.GrokPlan })?.contains(r#"}],"include":["reasoning.encrypted_content"],"text""#)
 }
 
 test "instructions stand alone and empty turns leave nothing" {

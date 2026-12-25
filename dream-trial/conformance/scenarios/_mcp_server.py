@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -78,12 +79,17 @@ def serve_stdio():
                 sys.stdout.write(json.dumps(answer) + "\n")
                 sys.stdout.flush()
 
+    if os.environ.get("SERVER_STUBBORN"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
     note({"started": sys.argv[1:], "cwd": os.getcwd(), "environment": sorted(os.environ)})
     for line in sys.stdin:
         if line.strip():
             message = json.loads(line)
             note(message)
             threading.Thread(target=handle, args=(message,), daemon=True).start()
+    if os.environ.get("SERVER_STUBBORN"):
+        time.sleep(300)
 
 
 class HttpServer:

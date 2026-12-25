@@ -1,3 +1,4 @@
+use tools.trouble.failed_with
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use json.tree.{quoted, read_tree}
 use skills.catalog.{Candidate, load, open_plain, read_identity}
@@ -86,6 +87,15 @@ pub fn need(context: ToolContext, arguments: str) -> Need
     Named { tool: "install_skill", move detail }
 }
 
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try read_arguments(arguments) {
+        Ok(_) => None
+        Err(why) => Some(why.clone())
+    }
+}
+
 pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     needs Alloc, Fs, Io, Proc, Clock, Rand
     fails Cancelled
@@ -94,7 +104,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     match try install(join(context.data_folder, "skills"), wanted.source, wanted.filter) {
         Ok(names) => done(result_text(wanted.source, names))
         Err(Cancelled) => fail Cancelled
-        Err(cause) => refused("install_skill failed: {cause:?}")
+        Err(cause) => failed_with("install_skill failed: {cause:?}", "{cause:?}")
     }
 }
 

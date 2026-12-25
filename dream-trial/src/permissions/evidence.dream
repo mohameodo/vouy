@@ -1,7 +1,7 @@
 use core.conversation.ToolCall
 use json.tree.quoted
 use permissions.safe.safe_text
-use text.diff.{LineChange, compare}
+use text.diff.{LineChange, RowKind, compare}
 
 const MOST_ACTION_BYTES: usize = 65536
 const MOST_RESULT_FIELD: usize = 512
@@ -12,7 +12,7 @@ const MOST_RESULTS: usize = 16
 const MOST_WORDS_BYTES: usize = 1024
 const MOST_SCREEN_BYTES: usize = 2048
 const COUNT_RESERVE: usize = 64
-const CONTEXT_LINES: usize = 3
+const CONTEXT_LINES: usize = 5
 const OMITTED_EVIDENCE: str = " ...[evidence omitted]... "
 const OMITTED_WORDS: str = " [... omitted ...] "
 const CURRENT: str = "current_request: "
@@ -56,6 +56,8 @@ pub struct ReviewJob {
     pub action: ReviewAction
     pub targets: Vec<(String, String)> = []
     pub words: Vec<String> = []
+    pub words_gone: usize = 0
+    pub branch: Option<String> = None
     pub results: Vec<PriorResult> = []
     pub from_child: bool = false
 }
@@ -175,11 +177,14 @@ pub fn changed_rows(before: str, after: str) -> Vec<(str, str)> from (before, af
     }
     var rows: Vec<(str, str)> = []
     for (i, line) in all.iter().enumerate() {
-        if !near[i] { continue }
+        if !near[i] {
+            if i == 0 || near[i - 1] { rows.push((RowKind.Elision.name(), "")) }
+            continue
+        }
         rows.push((match line.change {
-            Same => "equal"
-            Added => "add"
-            Removed => "remove"
+            Same => RowKind.Context.name()
+            Added => RowKind.Addition.name()
+            Removed => RowKind.Deletion.name()
         }, line.text))
     }
     rows
@@ -196,8 +201,8 @@ fn write_change(mut evidence: Evidence, tool: str, path: str, before: Option<Str
     var removed = 0usize
     let rows = changed_rows(old, after)
     for (op, _) in rows {
-        if op == "add" { added += 1 }
-        if op == "remove" { removed += 1 }
+        if op == RowKind.Addition.name() { added += 1 }
+        if op == RowKind.Deletion.name() { removed += 1 }
     }
     evidence.text.push_str("preimage: {if before is Some(_) { "present" } else { "absent" }}\nadditions: {added}\ndeletions: {removed}\n")
     let start = evidence.text.len
@@ -218,6 +223,7 @@ pub fn evidence_of(job: ReviewJob) -> Evidence
 {
     var evidence = Evidence { text: "" }
     write_results(mut evidence, job.results)
+    if job.branch is Some(name) { evidence.field("proven_current_branch", name) }
     for (role, path) in job.targets { evidence.field("target[{role}]", path) }
     match job.action {
         Command { command, folder, background, shell, startup_files } => {
@@ -290,7 +296,7 @@ fn shares(lengths: [usize], capacity: usize) -> Vec<usize>
     all
 }
 
-pub fn user_words(turns: [String]) -> String
+pub fn user_words(turns: [String], gone: usize = 0) -> String
     needs Alloc
 {
     if turns.len == 0 { return "" }
@@ -299,15 +305,17 @@ pub fn user_words(turns: [String]) -> String
     let n = shown.len
     var labels: Vec<str> = [CURRENT]
     var texts: Vec<str> = [shown[n - 1]]
-    if n > 1 {
+    let firsts = if gone == 0 && n > 1 { 1usize } else { 0 }
+    if firsts > 0 {
         labels.push(FIRST)
         texts.push(shown[0])
     }
-    if n > 2 {
+    if n > 1 + firsts {
         labels.push(RECENT)
         texts.push(shown[n - 2])
     }
-    var room = MOST_WORDS_BYTES - if n > 3 { COUNT_RESERVE } else { 0 }
+    let recent = n - 1 - firsts
+    var room = MOST_WORDS_BYTES - if recent > 1 || gone > 0 { COUNT_RESERVE } else { 0 }
     var lengths: Vec<usize> = []
     for i in 0..texts.len {
         room -= labels[i].len + 1
@@ -316,16 +324,16 @@ pub fn user_words(turns: [String]) -> String
     let budgets = shares(lengths, room)
     var out = String.new()
     for i in 0..texts.len { out.push_str("{labels[i]}{bounded(texts[i], budgets[i], OMITTED_WORDS, true)}\n") }
-    if n <= 3 { return out }
-    var at = n - 2
-    while at > 1 {
-        let reserve = if at - 1 > 1 { COUNT_RESERVE } else { 0 }
+    var at = if recent > 0 { n - 2 } else { firsts }
+    while at > firsts {
+        let reserve = if at - 1 > firsts || gone > 0 { COUNT_RESERVE } else { 0 }
         let used = out.len + RECENT.len + 1 + reserve
         if used + OMITTED_WORDS.len > MOST_WORDS_BYTES { break }
         at -= 1
         out.push_str("{RECENT}{bounded(shown[at], MOST_WORDS_BYTES - used, OMITTED_WORDS, true)}\n")
     }
-    if at > 1 { out.push_str("omitted_proven_root_user_turns: {at - 1}\n") }
+    let left = at - firsts + gone
+    if left > 0 { out.push_str("omitted_proven_root_user_turns: {left}\n") }
     out
 }
 
@@ -354,9 +362,9 @@ test "evidence that does not fit is marked" {
 }
 
 test "the evidence of a file change shows what goes" {
-    let job = ReviewJob { model: "m", call: ToolCall { id: "c", name: "edit_file", arguments: "\{\}" }, action: ReviewAction.Change { tool: "edit_file", path: "/h/.bashrc", before: Some("a\nb\nc\nd\ne\nf\ng\n"), after: "a\nb\nc\nd\ne\nX\ng\n" } }
+    let job = ReviewJob { model: "m", call: ToolCall { id: "c", name: "edit_file", arguments: "\{\}" }, action: ReviewAction.Change { tool: "edit_file", path: "/h/.bashrc", before: Some("z\na\nb\nc\nd\ne\nf\ng\n"), after: "z\na\nb\nc\nd\ne\nX\ng\n" } }
     let text = evidence_of(job).text
-    expect text.contains("preimage: present\nadditions: 1\ndeletions: 1\nreview[equal]: c\nreview[equal]: d\nreview[equal]: e\nreview[remove]: f\nreview[add]: X\nreview[equal]: g\n")
+    expect text.contains("preimage: present\nadditions: 1\ndeletions: 1\nreview[elision]: \nreview[context]: a\nreview[context]: b\nreview[context]: c\nreview[context]: d\nreview[context]: e\nreview[deletion]: f\nreview[addition]: X\nreview[context]: g\n")
 }
 
 test "answers of the user are shown whole or not at all" {

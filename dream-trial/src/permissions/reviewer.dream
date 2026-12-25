@@ -5,7 +5,7 @@ use permissions.evidence.{AnsweredQuestion, Evidence, PriorResult, ReviewAction,
 use permissions.review_policy.REVIEW_POLICY
 use permissions.safe.safe_text
 use permissions.strict.strict_tree
-use std.checksum.sha256
+use core.digest.sha256
 
 pub const DEFAULT_REVIEW_MODEL: str = "openai/gpt-5.6-luna"
 pub const REVIEW_SECONDS: u64 = 30
@@ -268,7 +268,7 @@ pub fn review<E>(job: ReviewJob, call: fn(ModelRequest) -> ReviewReply fails E) 
     if job.model == "" || job.call.id == "" { return Stopped(NoReviewer) }
     let evidence = evidence_of(job)
     if !evidence.whole { return Stopped(Incomplete) }
-    let words = if is_contextual(job) { user_words(job.words) } else { "" }
+    let words = if is_contextual(job) { user_words(job.words, job.words_gone) } else { "" }
     let request = request_of(job, words, evidence.text)
     match asked(request, call)? {
         Err(held) => Stopped(move held)
@@ -293,7 +293,7 @@ fn cleared(evidence: Evidence, note: str) -> Outcome
 fn fingerprint(job: ReviewJob) -> String
     needs Alloc
 {
-    let text: String = "{job.call.name}\0{job.call.arguments}\0{job.action:?}\0{job.targets:?}"
+    let text: String = "{job.call.name}\0{job.call.arguments}"
     var out = String.new()
     for b in sha256(text.bytes()) { out.push_str("{b:02x}") }
     out
@@ -354,7 +354,7 @@ test "the policy is the one of the original" {
 
 test "what the reviewer is sent" {
     let job = command_job("cat a && echo <b>")
-    let text = message(job, user_words(job.words), evidence_of(job).text)
+    let text = message(job, user_words(job.words, job.words_gone), evidence_of(job).text)
     expect text.starts_with("review_context_kind: contextual\ntrusted_root_context:\ncurrent_request: please &lt;fix&gt; it\n\n<review_data encoding=\"xml-escaped-text\">review_context_kind: contextual\nreview_origin: root\ntarget_tool_call_id: \"c1\"\nThe first user message")
     expect text.contains("command: cat a &amp;&amp; echo &lt;b&gt;\n") && text.ends_with("action_evidence_incomplete: false\n</review_data>\n")
     expect message(job, "", "e").starts_with("review_context_kind: normal\n\n<review_data")

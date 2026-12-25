@@ -1,8 +1,10 @@
 use acp.cell.Cell
 use cli.arguments.{Flag, Item, Reader, asks_help, closest, shown}
 use cli.mask.{MOST_TEXT, cut_text, mask_text, shown_arguments}
+use config.command.read_setting
 use config.home.{Home, find_home}
 use config.keys.{current_path, describe_unknown, unknown_part}
+use config.tree.Node
 use json.tree.quoted
 use session.catalog.list
 use session.files.valid_id
@@ -48,10 +50,10 @@ const LAUNCH_FLAGS: [(str, str); 4] = [
     ("--context-limit", "--context-limit <spec>"), ("--add-dir", "--add-dir <path>"), ("--no-additional-dirs", "--no-additional-dirs"), ("--tool-placement", "--tool-placement <spec>")
 ]
 
-@derive(Clone, Debug, Eq)
+@derive(Clone, Debug)
 pub struct Setting {
     pub key: String
-    pub value: String
+    pub value: Node
 }
 
 @derive(Clone, Debug)
@@ -362,11 +364,11 @@ fn usage_line() -> str {
     "vouy ask"
 }
 
-struct Wrong {
-    code: String
-    text: String
-    status: i32 = 2
-    usage: bool = true
+pub struct Wrong {
+    pub code: String
+    pub text: String
+    pub status: i32 = 2
+    pub usage: bool = true
 }
 
 fn bad(text: str) -> Wrong
@@ -420,7 +422,7 @@ fn launch_hint(problem: str) -> String
     ""
 }
 
-fn read_setting(text: str) -> Setting
+fn one_setting(home: Home, text: str) -> Setting
     needs Alloc
     fails Wrong
 {
@@ -429,8 +431,54 @@ fn read_setting(text: str) -> Setting
     if key.is_empty() { fail bad("--config needs key=value, such as --config fast_mode=on") }
     let path = current_path(key)
     if unknown_part(key) is Some(part) { fail bad(describe_unknown(part)) }
-    if path == "permission_mode" { fail bad("can't change permission_mode with --config; use /permissions in a session, or --permission-mode for one run") }
-    Setting { key: path.to_string(), value: text[at + 1..].to_string() }
+    let value = read_setting(home, path, text[at + 1..]) catch { why => fail bad(why) }
+    Setting { key: path.to_string(), move value }
+}
+
+fn some_home() -> Home
+    needs Alloc
+{
+    Home { home: "/", root: "/.vouy" }
+}
+
+pub fn take_choice(mut job: AskJob, name: str, value: str) -> bool
+    needs Alloc
+    fails Wrong
+{
+    match name {
+        "--permission-mode" => {
+            job.permission = Some(match value.to_lower().as_str() {
+                "ask" => "ask"
+                "auto" => "auto"
+                "full-access" | "full access" | "yolo" => "full-access"
+                _ => fail bad("--permission-mode accepts ask, auto, or full-access")
+            }.to_string())
+        }
+        "--ask" => job.permission = Some("ask")
+        "--auto" => job.permission = Some("auto")
+        "--full-access" | "--yolo" => job.permission = Some("full-access")
+        "--provider" => {
+            if !valid_provider(value) { fail bad("--provider accepts gateway, google, codex, grok, or a configured provider name") }
+            job.provider = Some(value.to_string())
+        }
+        "--model" => {
+            if value.trim().is_empty() { fail bad("invalid value for --model: {shown(value)}") }
+            job.model = Some(value.trim().to_string())
+        }
+        "--effort" => {
+            let effort = value.trim()
+            var fine = !effort.is_empty() && effort.len <= 64
+            for b in effort.bytes() { if !b.is_alnum() && b != b'-' && b != b'_' && b != b'.' { fine = false } }
+            if !fine { fail bad("invalid value for --effort: {shown(value)}") }
+            job.effort = Some(effort.to_string())
+        }
+        "--fast" => job.fast = Some(true)
+        "--no-fast" => job.fast = Some(false)
+        "--ultrafast" => job.ultrafast = Some(true)
+        "--no-ultrafast" => job.ultrafast = Some(false)
+        _ => return false
+    }
+    true
 }
 
 struct Read {
@@ -440,7 +488,7 @@ struct Read {
     quiet: bool
 }
 
-fn read_words(words: [str]) -> Read
+fn read_words(words: [str], home: Home) -> Read from (words, Alloc)
     needs Alloc
     fails Wrong
 {
@@ -455,37 +503,7 @@ fn read_words(words: [str]) -> Read
         let Some(found) = item else { break }
         match found {
             Item.Word(word) => said.push(word)
-            Item.Option { name, value } => match name {
-                "--permission-mode" => {
-                    job.permission = Some(match value.to_lower().as_str() {
-                        "ask" => "ask"
-                        "auto" => "auto"
-                        "full-access" | "full access" | "yolo" => "full-access"
-                        _ => fail bad("--permission-mode accepts ask, auto, or full-access")
-                    }.to_string())
-                }
-                "--ask" => job.permission = Some("ask")
-                "--auto" => job.permission = Some("auto")
-                "--full-access" | "--yolo" => job.permission = Some("full-access")
-                "--provider" => {
-                    if !valid_provider(value) { fail bad("--provider accepts gateway, google, codex, grok, or a configured provider name") }
-                    job.provider = Some(value.to_string())
-                }
-                "--model" => {
-                    if value.trim().is_empty() { fail bad("invalid value for --model: {shown(value)}") }
-                    job.model = Some(value.trim().to_string())
-                }
-                "--effort" => {
-                    let effort = value.trim()
-                    var fine = !effort.is_empty() && effort.len <= 64
-                    for b in effort.bytes() { if !b.is_alnum() && b != b'-' && b != b'_' && b != b'.' { fine = false } }
-                    if !fine { fail bad("invalid value for --effort: {shown(value)}") }
-                    job.effort = Some(effort.to_string())
-                }
-                "--fast" => job.fast = Some(true)
-                "--no-fast" => job.fast = Some(false)
-                "--ultrafast" => job.ultrafast = Some(true)
-                "--no-ultrafast" => job.ultrafast = Some(false)
+            Item.Option { name, value } => if !take_choice(mut job, name, value)? { match name {
                 "--provider-order" => {
                     let order = read_order(value) else { fail bad("--provider-order accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats") }
                     job.provider_order = move order
@@ -500,7 +518,7 @@ fn read_words(words: [str]) -> Read
                     let seconds = value.to_u64() else { fail bad("invalid value for --timeout: {shown(value)}") }
                     job.command_seconds = Some(seconds)
                 }
-                "--config" => job.settings.push(read_setting(value)?)
+                "--config" => job.settings.push(one_setting(home, value)?)
                 "--no-save" => no_save = true
                 "--bare" => { job.bare = true; no_save = true }
                 "--resume" => {
@@ -508,7 +526,7 @@ fn read_words(words: [str]) -> Read
                     resume = Some(value.to_string())
                 }
                 _ => {}
-            }
+            } }
         }
     }
     if no_save && resume is Some(_) { fail bad("--no-save cannot be used with --resume") }
@@ -593,7 +611,8 @@ pub fn read_ask(words: [str], workspace: str) -> (AskJob, bool)
     needs Alloc, Fs, Io, Clock, Env, Proc
     fails Wrong
 {
-    let read = read_words(words)?
+    let home = find_home() else { some_home() }
+    let read = read_words(words, home)?
     let Read { job, words: said, has_words, quiet } = move read
     var full = move job
     full.workspace = workspace.to_string()
@@ -633,13 +652,13 @@ fn plain_read(words: [str]) -> Read
     needs Alloc
     fails Wrong
 {
-    read_words(words)?
+    read_words(words, some_home())?
 }
 
 fn told_wrong(words: [str]) -> String
     needs Alloc
 {
-    match try read_words(words) {
+    match try read_words(words, some_home()) {
         Ok(_) => "fine"
         Err(wrong) => wrong.text.clone()
     }
