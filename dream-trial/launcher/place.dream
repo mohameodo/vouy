@@ -1,0 +1,54 @@
+@trusted
+
+use std.utf16
+use std.intrinsics.{addr_of_mut, c_call, on_macos, on_windows, windows_call}
+use std.os.IoError
+
+const MOST_PATH: usize = 4096
+
+pub fn own_path(called: str) -> String
+    needs Alloc, Fs
+    fails IoError
+{
+    if on_macos() {
+        var room = [0u8; MOST_PATH]
+        var size = [MOST_PATH as u32, 0]
+        if c_call("_NSGetExecutablePath", addr_of_mut(mut room).address(), addr_of_mut(mut size).address(), 0, 0, 0, 0) as i32 != 0 { return Fs.real_path(called)? }
+        let name = str.from_utf8(room[..room.find(0).or(0)]).or("")
+        return Fs.real_path(if name.is_empty() { called } else { name })?
+    }
+    if on_windows() {
+        let (name, size) = name_on_windows()
+        if size == 0 || size >= MOST_PATH { return Fs.real_path(called)? }
+        return utf16.from_wide(name[..size]).replace("\\", "/")
+    }
+    let named = try Fs.real_path("/proc/self/exe")
+    if named is Ok(path) { return path.clone() }
+    Fs.real_path(called)?
+}
+
+fn name_on_windows() -> ([u16; MOST_PATH], usize) {
+    var name = [0u16; MOST_PATH]
+    let at = addr_of_mut(mut name)
+    let size = windows_call("GetModuleFileNameW@kernel32", [0, at.address(), MOST_PATH]) as u32 as usize
+    (at.load(), size)
+}
+
+pub fn waits_for_its_program() -> bool { on_windows() }
+
+pub fn end_children_with_us() {
+    const ENDS_WHEN_CLOSED: u32 = 0x2000
+    const MAY_LEAVE: u32 = 0x800
+    if !on_windows() { return }
+    let job = windows_call("CreateJobObjectW@kernel32", [0, 0]) as usize
+    if job == 0 { return }
+    var limits = [0u32; 36]
+    limits[4] = ENDS_WHEN_CLOSED | MAY_LEAVE
+    let at = addr_of_mut(mut limits).address()
+    windows_call("SetInformationJobObject@kernel32", [job, 9, at, 144])
+    windows_call("AssignProcessToJobObject@kernel32", [job, usize.MAX])
+}
+
+test "this program has a place" {
+    expect own_path("")?.starts_with("/")
+}

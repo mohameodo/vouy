@@ -1,0 +1,59 @@
+use json.tree.{Tree, read_tree}
+use process.screen.width_of
+use tools.web.words.terminal_safe
+
+const ALIASES: [str] = ["exa_search", "perplexity_search", "parallel_search"]
+const MOST_QUERY: usize = 120
+const MOST_DOMAIN: usize = 48
+const MOST_DOMAINS: usize = 3
+
+pub fn is_provider_search(name: str) -> bool { ALIASES.contains(name) }
+
+pub fn title(arguments: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "Searching web" }
+    if !tree.is_object() { return "Searching web" }
+    let query = tree.text_at("query").or("web")
+    let words: String = "{clipped(query, MOST_QUERY)}{domains(tree, "allowed")}{domains(tree, "blocked")}"
+    "Searching {terminal_safe(words)}"
+}
+
+fn clipped(text: str, most: usize) -> String
+    needs Alloc
+{
+    var width: usize = 0
+    var kept: String = ""
+    for letter in text.chars() {
+        width += width_of(letter)
+        if width <= most - 3 { kept.push(letter) }
+    }
+    if width <= most { text.to_string() } else { "{kept}..." }
+}
+
+fn domains(tree: Tree, label: str) -> String
+    needs Alloc
+{
+    let name: String = "{label}_domains"
+    let Some(list) = tree.get(name) else { return "" }
+    if !list.is_list() { return "" }
+    var shown: Vec<String> = []
+    var count: usize = 0
+    for one in list.items() {
+        if count < MOST_DOMAINS { shown.push(if one.text() is Some(text) { clipped(text, MOST_DOMAIN) } else { "?" }) }
+        count += 1
+    }
+    if count == 0 { return "" }
+    let rest: String = if count > MOST_DOMAINS { " +{count - MOST_DOMAINS}" } else { "" }
+    " | {label}: {shown.join(", ")}{rest}"
+}
+
+test "a search card names the query and the domains" {
+    expect title(r#"{"query":"zig news"}"#) == "Searching zig news"
+    expect title("oops") == "Searching web"
+    expect title("\{\}") == "Searching web"
+    expect title(r#"{"query":"x","allowed_domains":["a.org",1,"b.org","c.org","d.org"],"blocked_domains":[]}"#) == "Searching x | allowed: a.org, ?, b.org +2"
+    let long: String = "é".repeat(130)
+    expect title(r#"{"query":"LONG"}"#.replace("LONG", long)) == "Searching {"é".repeat(117)}..."
+    expect is_provider_search("exa_search") && !is_provider_search("web_search")
+}

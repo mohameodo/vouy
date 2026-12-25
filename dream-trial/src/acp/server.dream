@@ -1,5 +1,7 @@
+use windows.place.{as_known_here, forward, is_rooted}
 use acp.blocks
 use acp.cell.Cell
+use acp.command_calls.keep_door
 use acp.client.{Client, Reply}
 use acp.host_tools.{HostTool, read_host_tools}
 use acp.prompt.{ChatFacts, Event, Frame, Hall, INTERNAL, INVALID_PARAMS, INVALID_REQUEST, Job, Work, chat_hooks, prompt_task, stamp, title_text}
@@ -27,6 +29,7 @@ use agent.turn.{TurnEnd, TurnJob, run_turn, stop_name}
 use core.conversation.{Item, ModelRequest, ToolCall, ToolDefinition, TokenUsage}
 use core.toolkit.{Need, ToolContext, ToolFace}
 use config.home.Home
+use acp.server_questions.modes_of
 use config.keep.{Shelf, new_shelf}
 use config.options.{Choice, Offers, Step, apply_option, change_option, first_choice, write_modes, write_options}
 use config.settings.{Settings, binding_problem, is_built_in, load_settings, no_model_message}
@@ -178,6 +181,7 @@ fn stop_prompt(hall: Hall from Alloc, app: App, place: Place, move running: Runn
     needs Alloc, Io, Fs, Proc, Env, Clock, Rand, Post, Client, Team
 {
     let Running { id, work, text, pictures, .. } = move running
+    if app.open is Some(open) { hall.common.calls.stop(open.id) }
     Io.cancel(work)
     if try Io.wait(move work) is Ok(_) { return }
     hall.seat.talk.with(|mut t| talk.stop_turn(mut t))
@@ -189,7 +193,7 @@ fn stop_prompt(hall: Hall from Alloc, app: App, place: Place, move running: Runn
         if hooks.home.enabled { show(open.id, hooks.interrupt() else { [] }) }
     }
     if app.open is Some(open) { Client.update(open.id, title_text(hall, text, pictures)) }
-    Post.put(respond_text(id, updates.prompt_result("cancelled", TokenUsage {})))
+    Post.put(respond_text(id, updates.prompt_result("cancelled", hall.seat.talk.look(|t| t.spent.clone()))))
 }
 
 pub enum Refusal { No { code: i64, message: String, data: String } }
@@ -227,6 +231,7 @@ fn hello(mut app: App, wire: Wire, place: Place, params: Tree) -> String
     let version = params.whole_at("protocolVersion") else { fail bad(wrong) }
     if version < 0 || version > 65535 { fail bad(wrong) }
     if params.get("clientCapabilities") is Some(abilities) {
+        wire.take_asks(modes_of(abilities))
         if abilities.get("session") is Some(session) && session.get("notices") is Some(notices) { wire.show_notices(notices.is_object()) }
         if abilities.get("libvouy") is Some(libvouy) {
             if !libvouy.is_object() { fail bad(wrong) }
@@ -263,8 +268,8 @@ fn folder_of(params: Tree, launch: str) -> String
 {
     let value = params.get("cwd") else { return launch.to_string() }
     if value.is_nothing() { return launch.to_string() }
-    let path = value.text() else { fail bad("cwd must be a string") }
-    if !path.starts_with("/") { fail bad("cwd must be an absolute path") }
+    let path = forward(value.text() else { fail bad("cwd must be a string") })
+    if !is_rooted(path) { fail bad("cwd must be an absolute path") }
     let info = Fs.info(path) else { fail bad("cwd must name an existing directory") }
     if info.kind != FileKind.Directory { fail bad("cwd must name an existing directory") }
     path.to_string()
@@ -454,7 +459,7 @@ fn connect_servers(hall: Hall, place: Place, id: str, folder: str, params: Tree)
     for name in front_names() { reserved.push(name.to_string()) }
     for name in behind_names() { reserved.push(name.to_string()) }
     let given: String = if params.get("mcpServers") is Some(list) && !list.is_nothing() { list.compact() } else { "" }
-    hub.open_session(hall.common.hub, SessionSetup { session: id.to_string(), workspace: folder.to_string(), home: place.home.root.clone(), user_home: place.home.home.clone(), servers: move given, move reserved }) catch {
+    hub.open_session(hall.common.hub, SessionSetup { session: id.to_string(), workspace: folder.to_string(), home: place.home.root.clone(), user_home: place.home.home.clone(), servers: move given, asks: hall.wire.asked_modes(), move reserved }) catch {
         Params(text) => fail bad(text)
         Stopped => fail refusal(INTERNAL, "The MCP servers could not be started")
     }
@@ -525,7 +530,7 @@ fn open_saved(hall: Hall, place: Place, params: Tree, shows: bool, paged: bool) 
     var out: Vec<String> = []
     var news: Vec<String> = []
     var folder: String = ""
-    let gone = params.text_at("cwd") is Some(path) && path.starts_with("/") && try Fs.info(path) is Err(_)
+    let gone = params.text_at("cwd") is Some(path) && is_rooted(path) && try Fs.info(path) is Err(_)
     if gone { folder = place.launch.clone() } else { folder = folder_of(params, place.launch)? }
     let settings = read_settings(place, folder)?
     let rules = rules_of(settings)?
@@ -601,11 +606,12 @@ fn list_text(place: Place, params: Tree) -> String
     needs Alloc, Io, Fs, Clock
     fails Refusal
 {
+    var place_asked: String = ""
     var folder: Option<str> = None
     if params.get("cwd") is Some(value) && !value.is_nothing() {
-        let path = value.text() else { fail bad("cwd must be a string") }
-        if !path.starts_with("/") { fail bad("cwd must be an absolute path") }
-        folder = Some(path)
+        place_asked = forward(value.text() else { fail bad("cwd must be a string") })
+        if !is_rooted(place_asked) { fail bad("cwd must be an absolute path") }
+        folder = Some(place_asked)
     }
     var after: Option<Cursor> = None
     if params.get("cursor") is Some(value) && !value.is_nothing() {
@@ -619,7 +625,7 @@ fn list_text(place: Place, params: Tree) -> String
     var rows: Vec<String> = []
     for row in listing.rows {
         let title: String = if row.title is Some(text) { ",\"title\":{quoted(text)}" } else { "" }
-        rows.push("\{\"sessionId\":{quoted(row.id)},\"cwd\":{quoted(row.workspace)}{title},\"updatedAt\":\"{stamp(Time { seconds: (row.updated / 1000) as i64, nanos: 0 })}\"\}")
+        rows.push("\{\"sessionId\":{quoted(row.id)},\"cwd\":{quoted(as_known_here(row.workspace))}{title},\"updatedAt\":\"{stamp(Time { seconds: (row.updated / 1000) as i64, nanos: 0 })}\"\}")
     }
     let next: String = if listing.next is Some(cursor) { ",\"nextCursor\":{quoted("{cursor.updated}:{cursor.id}")}" } else { "" }
     "\{\"sessions\":[{rows.join(",")}]{next}\}"
@@ -697,7 +703,7 @@ pub fn serve(input: File, output: File, place: Place)
 }
 
 fn run_hall(input: File, output: File, place: Place)
-    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys
+    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Users
     fails IoError
 {
     let hall = Hall.new(256)
@@ -707,8 +713,7 @@ fn run_hall(input: File, output: File, place: Place)
     provide TeamWatch = Watcher { hall }
     provide Team = new_team()
     let ends: Cell<Vec<(String, ChildEnd)>> = Cell.of([])
-    let cut: Cell<Vec<(String, Talk)>> = Cell.of([])
-    provide Crib = Cribs { hall, place, ends, cut }
+    provide Crib = Cribs { hall, place, ends }
     provide ChildRunner = Nursery { place }
     Io.both(
         || write_lines(hall.wire, output)?,
@@ -724,6 +729,11 @@ fn run_hall(input: File, output: File, place: Place)
                 let _ = Io.within(seconds(3), || hub.stop_all(hall.common.hub)?) else { None }
                 Io.cancel(servers)
                 Io.wait(move servers) else {}
+            }
+            let door = Io.spawn(|| keep_door(hall.common.calls, hall.common.hub)?)
+            defer {
+                Io.cancel(door)
+                Io.wait(move door) else {}
             }
             let team = Io.spawn(|| serve_team()?)
             defer {

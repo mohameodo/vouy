@@ -32,6 +32,7 @@ pub struct Wire {
     desk: Cell<Desk>
     slots: Vec<Channel<Reply>>
     notices: Cell<bool>
+    asks: Cell<String>
 }
 
 pub service Post {
@@ -99,9 +100,19 @@ impl Wire {
     {
         var slots: Vec<Channel<Reply>> = []
         for _ in 0..MOST_REQUESTS { slots.push(Channel.new(2)) }
-        Wire { out: Channel.new(1024), desk: Cell.of(Desk {}), move slots, notices: Cell.of(false) }
+        Wire { out: Channel.new(1024), desk: Cell.of(Desk {}), move slots, notices: Cell.of(false), asks: Cell.of("".to_string()) }
     }
     pub fn lines(self) -> view Channel<String> { self.out }
+    pub fn take_asks(self, move modes: String)
+        needs Io
+    {
+        self.asks.with(|mut a| a = move modes)
+    }
+    pub fn asked_modes(self) -> String
+        needs Alloc, Io
+    {
+        self.asks.look(|a| a.clone())
+    }
     pub fn show_notices(self, wanted: bool)
         needs Io
     {

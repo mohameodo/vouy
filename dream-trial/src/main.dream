@@ -1,3 +1,6 @@
+use windows.programs.{Values, home_folder}
+use windows.process.end_children_with_us
+use windows.place.is_here
 use acp.asking.run_ask
 use acp.server.{Place, serve}
 use agent.route.{Keys, new_key_ring}
@@ -25,6 +28,9 @@ fn main(args: [str])
 {
     survive_closed_pipes()
     provide Alloc = Heap {}
+    end_children_with_us()
+    let own_home = home_folder()
+    provide Env = Values { home: own_home }
     let words = match read_front(args[1..]) {
         Go(rest) => move rest
         Stop(status) => Proc.exit(status)
@@ -35,7 +41,9 @@ fn main(args: [str])
             Serve(job) => move job
             Stop(status) => Proc.exit(status)
         }
-        provide Env = LaunchValues { base: Env.all().collect(), chosen: chosen_values(job) }
+        var chosen = chosen_values(job)
+        if is_here() { chosen.push(("HOME", own_home)) }
+        provide Env = LaunchValues { base: Env.all().collect(), move chosen }
         let place = find_place()?
         let input = Fs.standard(Input)?
         defer Fs.close(move input)

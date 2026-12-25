@@ -21,9 +21,12 @@ use core.toolkit.ToolContext
 use hooks.event.Surface
 use json.tree.{quoted, read_tree}
 use permissions.decide.Policy
-use permissions.saved.for_child
+use permissions.saved.{EMPTY_RULES, for_child}
 use permissions.rules.Mode
 use process.desk.Shells
+use permissions.evidence.user_words
+use agent.model.UserWords
+use session.language.language_of
 use session.files.StoreTrouble
 use session.fold.Record
 use session.journal
@@ -70,6 +73,19 @@ pub fn revive(move session: Session, provider: str, model: str) -> Talk
     move own
 }
 
+fn with_root(data: Option<String>, mode: Mode, words: UserWords) -> Option<String>
+    needs Alloc
+{
+    let given = data.as_view()?
+    let start = given.strip_suffix("\}")?
+    let word = match mode { Full => "yolo", Auto => "auto", Ask => "ask" }
+    Some("{start},\"permission_mode\":\"{word}\",\"root_user_intent_context\":{quoted(user_words(words.said, words.gone))},\"root_user_evidence_complete\":true\}")
+}
+
+test "a child's start names what the person asked for" {
+    expect with_root(Some("\{\"agent\":\"a\"\}"), Full, UserWords { said: ["Go"] }) == Some("\{\"agent\":\"a\",\"permission_mode\":\"yolo\",\"root_user_intent_context\":\"current_request: Go\\n\",\"root_user_evidence_complete\":true\}")
+}
+
 pub struct Watcher { pub hall: view Hall }
 
 impl TeamWatch for Watcher {
@@ -82,11 +98,16 @@ impl TeamWatch for Watcher {
         needs Alloc, Fs, Io, Clock
     {
         let line = if record.spawned {
-            Record.Spawned { child: record.child.clone(), work_id: record.work.clone(), data: record.data.clone() }
+            let mode = self.hall.seat.policy.look(|p| p.mode)
+            let data = self.hall.seat.talk.look(|t| with_root(record.data, mode, talk.words_of(t)))
+            Record.Spawned { child: record.child.clone(), work_id: record.work.clone(), data: data.clone() }
         } else {
             Record.Finished { child: record.child.clone(), work_id: record.work.clone(), outcome: record.outcome.clone(), data: record.data.clone() }
         }
-        self.hall.seat.talk.with(|mut t| if t.session is Some(mut session) && session.id == root { session.write([line.clone()]) else {} })
+        self.hall.seat.talk.with(|mut t| {
+            if t.session is Some(mut session) && session.id == root { session.write([line.clone()]) else {} }
+            if record.spawned { talk.note_child_start(mut t) }
+        })
     }
     fn check(self, root: str, agent: str, ask: ParentAsk) -> Checked
         needs Alloc, Client, Pool
@@ -122,7 +143,7 @@ fn put_to_bed(hall: Hall, place: Place, seat: Seat, turn: ChildTurn) -> Bed
     let store = Store.at(place.home.home, place.pid)
     let provider = provider_json(base.settings, base.choice.provider)
     let old = store.exists(turn.session)
-    let session = match if old { try store.open(turn.session, Host.Acp, None, Some(turn.root)) } else { try store.create(turn.workspace, Host.Acp, Some(turn.session.clone()), Some(turn.root.clone())) } {
+    let session = match if old { try store.open(turn.session, Host.Child, None, Some(turn.root)) } else { try store.create(turn.workspace, Host.Child, Some(turn.session.clone()), Some(turn.root.clone())) } {
         Ok(found) => move found
         Err(e) => fail "{e}"
     }
@@ -133,7 +154,14 @@ fn put_to_bed(hall: Hall, place: Place, seat: Seat, turn: ChildTurn) -> Bed
     own.connection = base.choice.provider.clone()
     own.model = model.clone()
     if own.session is Some(mut log) { journal.set_prefs(mut log, provider, model, effort, base.choice.fast) else {} }
-    let begun = try talk.begin(mut own, turn.text, [])
+    if !old {
+        let language = quoted(language_of(turn.text, "und"))
+        if own.session is Some(mut log) {
+            log.set("permissions", EMPTY_RULES) else {}
+            log.set("language", language) else {}
+        }
+    }
+    let begun = try talk.begin_child(mut own, turn.text, turn.work)
     seat.talk.with(|mut t| t = move own)
     if begun is Err(e) { fail "{e}" }
     let mode = Mode.read(if turn.profile.permission_mode is Some(name) { name } else { base.choice.mode }).or(Mode.Auto)
@@ -184,38 +212,43 @@ fn written(place: Place, child: str) -> String
     ""
 }
 
-fn child_turn(hall: Hall, place: Place, cut: Cell<Vec<(String, Talk)>> from (hall, place), turn: ChildTurn) -> ChildEnd
+fn child_turn(hall: Hall, place: Place, turn: ChildTurn) -> ChildEnd
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
     fails Cancelled
 {
     let seat = Seat.new()
     defer seat.talk.with(|mut t| talk.close(mut t))
     var bed = put_to_bed(hall, place, seat, turn) catch { why => return ChildEnd { outcome: Failed, text: "", cause: Some(why.to_string()) } }
-    settle(mut bed.job.route, bed.route_model)?
-    bed.turn.window = bed.job.route.window
     seat.chat.with(|mut c| c = Chat { begun: true })
     Client.update(turn.session, updates.user_text("child-{turn.session}-{seat.talk.look(|t| t.starts.len)}", turn.text))
     defer Shells.close_owner(turn.session)
-    let ended = try drive(seat, hall.common, bed.job, bed.turn)
+    let ended: Option<TurnEnd> = Io.race(|| {
+        settle(mut bed.job.route, bed.route_model)?
+        bed.turn.window = bed.job.route.window
+        Some(drive(seat, hall.common, bed.job, bed.turn)?)
+    }, || {
+        Team.stop_wanted(turn.session)?
+        None
+    })?
     let files = seat.talk.look(|t| t.changed.clone())
     match ended {
-        Ok(Stopped { usage, dropped, .. }) => {
+        Some(Stopped { usage, dropped, .. }) => {
+            Client.spent(turn.agent, turn.session, usage)
             seat.talk.with(|mut t| if dropped { talk.drop_turn(mut t) } else { talk.finish(mut t, usage) })
             let (text, fault) = seat.talk.look(|t| (t.last_text.clone(), t.fault.clone()))
             if dropped { return ChildEnd { outcome: Failed, move text, cause: Some("provider_http_error: {updates.plain_failure(fault)}"), move files } }
             ChildEnd { outcome: Completed, move text, move files }
         }
-        Ok(Failed) => {
+        Some(Failed) => {
             let fault = seat.talk.with(|mut t| {
                 talk.drop_turn(mut t)
                 t.fault.clone()
             })
             ChildEnd { outcome: Failed, text: "", cause: Some(move fault), move files }
         }
-        Err(_) => {
-            let left = seat.talk.with(|mut t| replace(mut t, Talk {}))
-            cut.with(|mut all| all.push((turn.session.clone(), move left)))
-            fail Cancelled
+        None => {
+            seat.talk.with(|mut t| talk.stop_turn(mut t))
+            ChildEnd { outcome: Cancelled, text: written(place, turn.session), move files }
         }
     }
 }
@@ -223,7 +256,6 @@ fn child_turn(hall: Hall, place: Place, cut: Cell<Vec<(String, Talk)>> from (hal
 pub service Crib {
     fn sleep(turn: ChildTurn)
         fails Cancelled
-    fn settle(child: str)
     fn told(child: str) -> Option<ChildEnd>
         needs Alloc
     fn forget(child: str)
@@ -233,7 +265,6 @@ pub struct Cribs {
     pub hall: view Hall
     pub place: view Place
     pub ends: view Cell<Vec<(String, ChildEnd)>>
-    pub cut: view Cell<Vec<(String, Talk)>>
 }
 
 impl Crib for Cribs {
@@ -241,19 +272,8 @@ impl Crib for Cribs {
         needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
         fails Cancelled
     {
-        let end = child_turn(self.hall, self.place, self.cut, turn)?
+        let end = child_turn(self.hall, self.place, turn)?
         self.ends.with(|mut all| all.push((turn.session.clone(), end.clone())))
-    }
-    fn settle(self, child: str)
-        needs Alloc, Fs, Io, Clock, Rand
-    {
-        self.cut.with(|mut all| {
-            while all.iter().position(|left| left.0 == child) is Some(at) {
-                var own = all.remove(at)
-                talk.stop_turn(mut own.1)
-                talk.close(mut own.1)
-            }
-        })
     }
     fn told(self, child: str) -> Option<ChildEnd>
         needs Alloc, Io
@@ -281,9 +301,8 @@ impl ChildRunner for Nursery {
         move end
     }
     fn last_text(self, child: str) -> String
-        needs Alloc, Fs, Crib
+        needs Alloc, Fs
     {
-        Crib.settle(child)
         written(self.place, child)
     }
     fn history(self, child: str) -> Option<ChildHistory>

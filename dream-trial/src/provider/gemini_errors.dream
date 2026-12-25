@@ -1,0 +1,286 @@
+use provider.codec_parts.{Node, masked, prefix_within, read_json}
+use provider.failure.{Failure, http_failure}
+
+const MOST_BODY: usize = 8192
+const MOST_DETAIL: usize = 256
+const SHORT_WAIT: u64 = 15
+const RESET_FROM: u64 = 300
+const MOST_SECONDS: u64 = 4294967295
+const UPGRADE: str = "https://ai.dev/ultra"
+const HELP: str = "https://ai.dev/connect"
+
+@derive(Clone, Debug, Eq)
+enum Kind {
+    RateLimited(u64)
+    Allowance { model: Option<String>, reset: Option<u64> }
+    NoModel(Option<String>)
+    NotEntitled
+    BadKey
+    ScopeMissing
+    ClientRefused
+    PlanSetup
+    ServiceDisabled
+    NotAllowlisted
+    Location
+    Stateless
+    SignedOut
+    ServerError
+    Other
+}
+
+fn plain_lower(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for c in text.chars() { out.push(if c >= 'A' && c <= 'Z' { (c as u8 + 32) as char } else { c }) }
+    out
+}
+
+fn holds(text: str, part: str) -> bool
+    needs Alloc
+{
+    text.to_lower().contains(part.to_lower())
+}
+
+fn detail_of(problem: Node, kind: str) -> Option<view Node> from problem {
+    let Some(List(details)) = problem.get("details") else { return None }
+    for detail in details { if detail.text_of("@type") is Some(name) && name.strip_prefix("type.googleapis.com/google.rpc.") == Some(kind) { return Some(detail) } }
+    None
+}
+
+fn seconds_in(digits: str) -> Option<u64> {
+    if digits.is_empty() || !digits.bytes().iter().all(|b| b.is_digit()) { return None }
+    Some(min(MOST_SECONDS, digits.to_u64().or(MOST_SECONDS)))
+}
+
+fn delay_in(text: str) -> Option<u64> {
+    let number = text.strip_suffix("s")?
+    let (whole, part) = number.split_once('.') else { return seconds_in(number) }
+    let seconds = seconds_in(whole)?
+    if part.is_empty() || !part.bytes().iter().all(|b| b.is_digit()) { return None }
+    Some(if part.bytes().iter().all(|b| b == b'0') { seconds } else { min(MOST_SECONDS, seconds + 1) })
+}
+
+fn first_word(text: str) -> Option<str> from text {
+    let end = text.bytes().iter().position(|b| b <= b' ').or(text.len)
+    if end == 0 { None } else { Some(text[..end]) }
+}
+
+fn allowance_words(message: str) -> Option<Option<String>>
+    needs Alloc
+{
+    let lower = plain_lower(message)
+    for start in ["reached your monthly ", "reached today's "] {
+        let at = lower.find(start) else { continue }
+        let from = at + start.len
+        var end: Option<usize> = None
+        for word in ["allowance", "limit"] {
+            if lower[from..].find(word) is Some(place) {
+                let here = from + place + word.len
+                if end is None || end is Some(best) && here - word.len < best { end = Some(here) }
+            }
+        }
+        let stop = end else { continue }
+        if !lower[stop..].starts_with(" for ") { return Some(None) }
+        return Some(match first_word(message[stop + 5..]) { Some(name) => Some(name.to_string()), None => None })
+    }
+    None
+}
+
+fn quota_words(rest: str) -> Option<bool> {
+    var text = rest.strip_prefix(" (")?
+    var is_zero = false
+    if text.strip_prefix("limit: ") is Some(more) {
+        let (digits, tail) = more.split_once(' ')?
+        if seconds_in(digits) is None { return None }
+        is_zero = digits == "0"
+        text = tail
+    }
+    let unit = ["tokens", "requests", "usage", "allowance"].iter().find(|u| text.starts_with(u))?
+    let period = text[unit.len..].strip_prefix(" per ")?
+    if period.starts_with("month)") || period.starts_with("day)") { Some(is_zero) } else { None }
+}
+
+struct Quota { model: Option<String>, is_zero: bool }
+
+fn sanitized(message: str) -> Option<Quota>
+    needs Alloc
+{
+    let lower = plain_lower(message)
+    let start = "rate limit exceeded"
+    var from = 0usize
+    while lower[from..].find(start) is Some(place) {
+        let at = from + place + start.len
+        if lower[at..].strip_prefix(" for model ") is Some(named) && first_word(named) is Some(name) {
+            if quota_words(named[name.len..]) is Some(is_zero) { return Some(Quota { model: Some(message[at + 11..at + 11 + name.len].to_string()), is_zero }) }
+        }
+        if quota_words(lower[at..]) is Some(is_zero) { return Some(Quota { model: None, is_zero }) }
+        from = at
+    }
+    None
+}
+
+fn is_zero(violation: Node) -> bool {
+    match violation.get("quotaValue") {
+        Some(Number(digits)) => digits == "0"
+        Some(Text(text)) => text == "0"
+        _ => false
+    }
+}
+
+fn too_many(problem: Node, message: str, header: Option<u64>) -> Kind
+    needs Alloc
+{
+    var violations: Vec<view Node> = []
+    if detail_of(problem, "QuotaFailure") is Some(failure) && failure.get("violations") is Some(List(all)) { for one in all { violations.push(one) } }
+    var over: Option<view Node> = None
+    for one in violations {
+        let id = one.text_of("quotaId").or("")
+        if over is None && ["Month", "Per30Days", "Week", "PerDay"].iter().any(|mark| id.contains(mark)) { over = Some(one) }
+    }
+    let is_over = over is Some(_)
+    let shown: Option<view Node> = if over is Some(one) { Some(one) } else if violations.len > 0 { Some(violations[0]) } else { None }
+    let said = allowance_words(message)
+    let quota = sanitized(message)
+    var wait = header
+    if detail_of(problem, "RetryInfo") is Some(info) && info.text_of("retryDelay") is Some(text) && delay_in(text) is Some(seconds) { wait = Some(seconds) }
+    var model: Option<String> = None
+    if shown is Some(one) && one.get("quotaDimensions") is Some(sizes) && sizes.text_of("model") is Some(name) && !name.is_empty() { model = Some(name.to_string()) }
+    if model is None && said is Some(Some(name)) { model = Some(name.clone()) }
+    if model is None && quota is Some(found) { model = found.model.clone() }
+    let upgrade_only = wait is None && message.contains("Please upgrade your tier") && !message.contains("Please retry in")
+    if quota is Some(found) && found.is_zero { return NoModel(move model) }
+    if said is None && (upgrade_only || shown is Some(one) && is_zero(one)) { return NoModel(move model) }
+    let reset = if wait is Some(seconds) && seconds >= RESET_FROM { Some(seconds) } else { None }
+    if said is Some(_) || quota is Some(_) || is_over || reset is Some(_) { return Allowance { move model, reset } }
+    RateLimited(wait.or(SHORT_WAIT))
+}
+
+fn classify(status: u16, problem: Node, message: str, header: Option<u64>) -> Kind
+    needs Alloc
+{
+    let reason: str = if detail_of(problem, "ErrorInfo") is Some(info) { info.text_of("reason").or("") } else { "" }
+    match status {
+        429 => too_many(problem, message, header)
+        400 => {
+            if reason == "API_KEY_INVALID" || holds(message, "API key not valid") { return BadKey }
+            if holds(message, "location is not supported") || holds(message, "not available in your current location") { return Location }
+            if holds(message, "stored interactions") || holds(message, "previous_interaction_id") { return Stateless }
+            for phrase in ["not supported for per-user quota", "isn't supported for this request", "aren't supported for this request"] { if holds(message, phrase) { return NoModel(None) } }
+            Other
+        }
+        403 => {
+            if reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || holds(message, "insufficient authentication scopes") { return ScopeMissing }
+            if reason == "SERVICE_DISABLED" { return ServiceDisabled }
+            if holds(message, "oauth client is not authorized") { return ClientRefused }
+            if holds(message, "serviceusage.services.use") { return PlanSetup }
+            NotEntitled
+        }
+        402 => NotEntitled
+        401 => SignedOut
+        404 => NotAllowlisted
+        500..=599 => ServerError
+        _ => Other
+    }
+}
+
+fn length_text(seconds: u64) -> String
+    needs Alloc
+{
+    if seconds < 60 { return "under a minute" }
+    let days = seconds / 86400
+    let hours = seconds % 86400 / 3600
+    let minutes = seconds % 3600 / 60
+    if days > 0 { return if hours > 0 { "{days} d {hours} h" } else { "{days} d" } }
+    if hours > 0 { return if minutes > 0 { "{hours} h {minutes} min" } else { "{hours} h" } }
+    "{minutes} min"
+}
+
+fn refused_key(status: u16, message: str, secrets: [String]) -> String
+    needs Alloc
+{
+    let safe = masked(message, secrets)
+    let detail = prefix_within(safe.trim(), MOST_DETAIL)
+    if detail.is_empty() { "Google refused this Gemini API key (HTTP {status})." } else { "Google refused this Gemini API key (HTTP {status}). {detail}" }
+}
+
+pub fn google_failure(status: u16, body: str, retry_after_s: Option<u64>, on_plan: bool, secrets: [String]) -> Failure
+    needs Alloc
+{
+    let root = if body.len <= MOST_BODY { read_json(body) else { Node.Null } } else { Node.Null }
+    let problem = if root.get("error") is Some(inner) { inner.clone() } else { Node.Null }
+    let message = problem.text_of("message").or("")
+    let kind = classify(status, problem, message, retry_after_s)
+    let plain = http_failure(status, body, retry_after_s)
+    let is_too_long = plain.context_overflow()
+    let not_entitled = "Your Google account needs an active Google AI Ultra subscription to use your plan in vouy. Upgrade to Google AI Ultra: {UPGRADE}. Or use a Gemini API key: vouy login google --api-key."
+    let needs_account = kind is BadKey || on_plan && kind is NotEntitled
+    var wait = retry_after_s
+    let (name, text): (str, String) = match kind {
+        RateLimited(seconds) => {
+            wait = Some(retry_after_s.or(seconds))
+            ("rate_limited", "Rate limited by Gemini; retry in {seconds} s.")
+        }
+        Allowance { model, reset } => {
+            wait = reset
+            let again: String = if reset is Some(seconds) { "; resets in {length_text(seconds)}" } else { "" }
+            let shown: str = if model is Some(id) { id.as_str() } else { "Gemini" }
+            let words: String = if on_plan { "Monthly Google AI Ultra plan allowance used up{again}. All Gemini models share it. Use a Gemini API key: vouy login google --api-key. Help: {HELP}" } else { "Daily limit reached for {shown}{again}. Switch models or try again after reset." }
+            ("quota_exhausted", move words)
+        }
+        NoModel(Some(id)) => ("invalid_request", "Gemini model {id} is unavailable on this route. Switch to a supported Gemini model.")
+        NoModel(None) => ("invalid_request", "This Gemini model is unavailable on this route. Switch to a supported Gemini model.")
+        NotEntitled => ("forbidden", if on_plan { not_entitled.to_string() } else { refused_key(status, message, secrets) })
+        BadKey => ("forbidden", if on_plan { not_entitled.to_string() } else { "Google refused this Gemini API key. Paste a valid key: vouy login google --api-key." })
+        ScopeMissing => ("forbidden", if on_plan { "Sign in with Google again." } else { refused_key(status, message, secrets) })
+        SignedOut => ("unauthorized", if on_plan { "Google authentication failed. Sign in with Google again." } else { refused_key(status, message, secrets) })
+        PlanSetup => ("forbidden", if on_plan { "Google is still setting up your plan for vouy. Try again in a few minutes." } else { refused_key(status, message, secrets) })
+        ClientRefused => ("forbidden", "Google has turned off sign-in for vouy. Use a Gemini API key, or update vouy.")
+        ServiceDisabled => ("forbidden", "Generative Language API is disabled for this Google project.")
+        NotAllowlisted => ("provider_error", "Gemini endpoint or project is not allowlisted (HTTP 404).")
+        Location => ("invalid_request", "Gemini API is not available in your current location.")
+        Stateless => ("invalid_request", "Gemini rejected stored interaction state; stateless mode is required.")
+        ServerError => (plain.name.as_str(), "Gemini service error (HTTP {status}); please retry.")
+        Other => (plain.name.as_str(), if status == 400 && is_too_long { "Gemini request exceeds the context window." } else { "Gemini request failed (HTTP {status})." })
+    }
+    var made = plain.clone()
+    made.name = name.to_string()
+    made.detail = masked(text, secrets)
+    made.retry_after_s = wait
+    made.wrong_account = needs_account
+    made
+}
+
+fn told(status: u16, body: str, header: Option<u64> = None, on_plan: bool = false) -> String
+    needs Alloc
+{
+    let made = google_failure(status, body, header, on_plan, ["sekret"])
+    "{made.name}: {made.detail}"
+}
+
+test "a refused key is told in Google's words" {
+    expect told(400, r#"{"error":{"message":"API key not valid. Pass one."}}"#) == "forbidden: Google refused this Gemini API key. Paste a valid key: vouy login google --api-key."
+    expect told(403, r#"{"error":{"message":"denied sekret"}}"#) == "forbidden: Google refused this Gemini API key (HTTP 403). denied ******"
+    expect told(403, r#"{"error":{"message":"x","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"SERVICE_DISABLED"}]}}"#) == "forbidden: Generative Language API is disabled for this Google project."
+    expect told(404, "") == "provider_error: Gemini endpoint or project is not allowlisted (HTTP 404)."
+    expect told(400, "no") == "invalid_request: Gemini request failed (HTTP 400)."
+    expect told(400, r#"{"error":{"message":"User location is not supported"}}"#).contains("current location")
+    expect told(403, "", None, true).contains("https://ai.dev/ultra")
+}
+
+test "a used up quota is not a short wait" {
+    expect told(429, "") == "rate_limited: Rate limited by Gemini; retry in 15 s."
+    expect told(429, "", Some(30)) == "rate_limited: Rate limited by Gemini; retry in 30 s."
+    expect told(429, "", Some(300)) == "quota_exhausted: Daily limit reached for Gemini; resets in 5 min. Switch models or try again after reset."
+    let daily = r#"{"error":{"message":"x","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"RequestsPerDay","quotaValue":"5","quotaDimensions":{"model":"gemini-x"}}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"7200.5s"}]}}"#
+    expect told(429, daily) == "quota_exhausted: Daily limit reached for gemini-x; resets in 2 h. Switch models or try again after reset."
+    expect told(429, daily.replace("\"5\"", "\"0\"")) == "invalid_request: Gemini model gemini-x is unavailable on this route. Switch to a supported Gemini model."
+    expect told(429, r#"{"error":{"message":"You have reached your monthly allowance."}}"#, None, true).starts_with("quota_exhausted: Monthly Google AI Ultra plan allowance used up. All")
+    expect told(429, r#"{"error":{"message":"Rate limit exceeded for model gemini-y (limit: 9 requests per day)"}}"#).contains("for gemini-y.")
+    expect told(429, r#"{"error":{"message":"rate limit exceeded (limit: 0 tokens per month)"}}"#).starts_with("invalid_request: This Gemini model")
+    expect told(429, r#"{"error":{"message":"No quota. Please upgrade your tier"}}"#).starts_with("invalid_request")
+}
+
+test "times are told in days, hours and minutes" {
+    expect length_text(59) == "under a minute" && length_text(60) == "1 min" && length_text(3661) == "1 h 1 min" && length_text(90000) == "1 d 1 h" && length_text(172800) == "2 d"
+}

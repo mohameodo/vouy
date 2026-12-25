@@ -1,10 +1,13 @@
-use std.path.{file_name, is_absolute, join, normalize, parent}
+use std.path.{file_name, join, normalize, parent}
+use windows.place.{forward, has_odd_name, is_here, is_rooted}
 
 const MOST_LEVELS: usize = 256
 const SENSITIVE: [str; 23] = [
     ".git", ".vouy", ".vouy.json", ".ssh", "Library/LaunchAgents", "Library/LaunchDaemons", ".config/autostart", ".config/systemd", ".config/fish/config.fish", ".config/git",
     ".zshrc", ".zshenv", ".zprofile", ".zlogin", ".bashrc", ".bash_profile", ".bash_login", ".profile", ".gitconfig", ".envrc", "etc/cron.d", "etc/profile.d", "etc/sudoers.d",
 ]
+
+const SENSITIVE_ON_WINDOWS: [str; 5] = ["start menu/programs/startup", "windowspowershell", "documents/powershell", "windows/system32", "etc/gitconfig"]
 
 fn is_missing(path: str) -> bool
     needs Fs
@@ -33,8 +36,9 @@ pub fn is_folder(path: str) -> bool
 pub fn resolved(path: str) -> Option<String>
     needs Alloc, Fs
 {
-    if !is_absolute(path) || path.contains("\0") { return None }
-    let clean = normalize(path)
+    let place = forward(path)
+    if !is_rooted(place) || place.contains("\0") || has_odd_name(place) { return None }
+    let clean = normalize(place)
     var at = clean.as_str()
     var rest: Vec<String> = []
     var steps = 0usize
@@ -54,7 +58,7 @@ pub fn resolved(path: str) -> Option<String>
 
 pub fn is_inside(folder: str, path: str) -> bool {
     if folder == "" { return false }
-    if folder == "/" { return path.starts_with("/") }
+    if folder.ends_with("/") { return path.starts_with(folder) }
     path.strip_prefix(folder) is Some(rest) && (rest == "" || rest.starts_with("/"))
 }
 
@@ -75,6 +79,7 @@ pub fn is_sensitive(path: str) -> bool
 {
     let low: String = "{path.to_lower()}/"
     for s in SENSITIVE { if low.contains("/{s.to_lower()}/") { return true } }
+    if is_here() { for s in SENSITIVE_ON_WINDOWS { if low.contains("/{s}/") { return true } } }
     false
 }
 

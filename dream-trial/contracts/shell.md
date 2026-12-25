@@ -24,9 +24,14 @@ Commands that go on after their call need state that outlives the call. `src/pro
 `src/tools/shell/monitor.dream`: face, need, run without services but Alloc. The real engine does not offer `monitor` over ACP, so do not list it for the model.
 
 ## Saved output
-Output that is cut or escaped has a `full_output_handle` `vouy-command-replay-{12 hex}-{sha256 hex}.bin`. Its bytes are the file
+Every command with output saves it and names it in `command_result.output_file`. Output that is cut or escaped also has a `full_output_handle` for the model:
+`vouy-command-replay-{12 hex}-{sha256 hex}.bin`. Its bytes are the file
 `{session_folder}/blobs/{sha256 hex}`, mode 0400, in the format of the real engine: `FXRPLY01`, then frames of
 1 byte stream (0), 8 bytes little endian length, the bytes. `src/process/replay.dream`: `pub fn replay_text(file: [u8]) -> Option<Vec<u8>> needs Alloc`.
+
+## Quiet commands and fast output
+`Shells.observe(number)` answers a `Seen` with `is_long_quiet`, `uses_processor` and `writes_files`. A running command without a terminal that printed nothing for 120 s gets a `quiet_notice` in each result. `VOUY_TEST_SHELL_QUIET_NOTICE_MS` (100 to 120000) changes the limit.
+`Shells.watch(number, true)` keeps all new output for `take_fresh` and slows the reader when 1 MiB waits, so the app gets every byte. End it with `watch(number, false)`. A live update has at most 64 KiB.
 
 ## Helper for other modules
 `src/process/launch.dream`: run one program with input, limits and a kill of its whole group. See the signatures in the file:

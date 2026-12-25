@@ -41,7 +41,7 @@ pub enum Reason {
 pub enum Held {
     Caution { advice: String }
     Incomplete
-    Malformed
+    Malformed { cause: String }
     NoAnswer { tries: usize, cause: String }
     Refused { cause: String }
     BudgetUsed
@@ -176,7 +176,7 @@ fn held_words(held: Held) -> (str, str, str, str) {
     match held {
         Caution { advice: _ } => ("review_caution", "", "Action held after safety review", "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.")
         Incomplete => ("review_evidence_incomplete", "", "Safety review evidence incomplete; action held", "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.")
-        Malformed => ("review_unavailable", "malformed_response", "Safety reviewer returned an invalid response; action held", "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.")
+        Malformed { cause } => ("review_unavailable", cause.as_str(), "Safety reviewer returned an invalid response; action held", "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.")
         BudgetUsed => ("review_unavailable", "turn_review_budget_exhausted", gone, "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.")
         NoReviewer => ("review_unavailable", "reviewer_unconfigured", gone, wait)
         AnswersUnread => ("review_unavailable", "stored_answers_unread", "Held: the review could not read the user's full answers to the earlier question.", wait)
@@ -215,7 +215,7 @@ pub fn explain(held: Held) -> String
         BudgetUsed => "Safety review unavailable: this turn used all of its reviews. {ASK_YOURSELF}"
         NoReviewer => "Safety review unavailable: no reviewer is set up. {ASK_YOURSELF}"
         AnswersUnread => "Safety review unavailable: the reviewer could not read all of your earlier answers. {ASK_YOURSELF}"
-        Malformed => "Safety review unavailable: the reviewer did not return a valid decision. {ASK_YOURSELF}"
+        Malformed { cause: _ } => "Safety review unavailable: the reviewer did not return a valid decision. {ASK_YOURSELF}"
         Incomplete => "Safety review could not read the whole action. {ASK_YOURSELF}"
         Caution { advice } => "Safety review held this action: {safe_text(advice, 240).text}. {ASK_YOURSELF}"
     }

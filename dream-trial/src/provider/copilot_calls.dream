@@ -1,0 +1,257 @@
+use config.access.{Access, AccessError, open_access, refuse_token}
+use config.connections.{Auth, Connection, ModelFacts, Protocol, RequestField, request_fields}
+use config.keep.{Shelf, new_shelf}
+use core.conversation.{Item, ModelRequest}
+use provider.codec_parts.{CodecOptions, SettingField}
+use provider.copilot
+use provider.copilot.{AUTO_MODEL, AUTO_PATH, Chosen, MODELS_PATH, SESSION_BODY, SESSION_PATH, auto_body, base_url_for, chosen_in, drops_session, has_pictures, included_model, listed_models, request_headers, serves, session_usable}
+use provider.failure.Failure
+use provider.http.{Endpoint, ask_once}
+use std.task.Cancelled
+
+const AGENT: str = "vouy/0.0.20"
+const AUTO_MS: i64 = 5000
+const MODELS_MS: i64 = 10000
+const MOST_SESSIONS: usize = 32
+const ORDER: str = "copilot order"
+
+@derive(Clone)
+pub struct Way {
+    pub model: String
+    pub protocol: Protocol
+    pub base_url: String
+    pub token: Option<String> = None
+    pub headers: Vec<(String, String)> = []
+}
+
+pub fn is_copilot(connection: Connection) -> bool
+    needs Alloc
+{
+    serves(connection.base_url, connection.auth is Command { .. })
+}
+
+fn plain(protocol: copilot.Protocol) -> Protocol {
+    match protocol {
+        ChatCompletions => Protocol.ChatCompletions
+        Responses => Protocol.Responses
+        Messages => Protocol.Messages
+    }
+}
+
+fn copilots(protocol: Protocol) -> copilot.Protocol {
+    match protocol {
+        ChatCompletions => copilot.Protocol.ChatCompletions
+        Responses => copilot.Protocol.Responses
+        Messages => copilot.Protocol.Messages
+    }
+}
+
+fn named(text: str) -> Option<copilot.Protocol> {
+    match text {
+        "chat" => Some(copilot.Protocol.ChatCompletions)
+        "responses" => Some(copilot.Protocol.Responses)
+        "messages" => Some(copilot.Protocol.Messages)
+        _ => None
+    }
+}
+
+fn name_of(protocol: copilot.Protocol) -> str {
+    match protocol {
+        ChatCompletions => "chat"
+        Responses => "responses"
+        Messages => "messages"
+    }
+}
+
+struct Asking {
+    connection: view Connection
+    shelf: view Shelf
+    home: str
+    trust_problem: Option<String>
+}
+
+fn call(ask: Asking, path: str, body: Option<str>, time_ms: i64) -> Option<String>
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails Cancelled
+{
+    let access = match try open_access(ask.connection, ask.shelf, ask.home, time_ms) {
+        Ok(one) => move one
+        Err(AccessError.Cancelled) => fail Cancelled {}
+        Err(_) => return None
+    }
+    var endpoint = Endpoint { url: "{ask.connection.base_url}{path}", authorization: access.authorization.clone(), headers: access.headers.clone(), connection: ask.connection.id.clone(), user_agent: AGENT.to_string(), trust_problem: ask.trust_problem.clone() }
+    if ask.connection.timeouts.connect_ms is Some(ms) { endpoint.connect_ms = ms as i64 }
+    let reply = match try ask_once(endpoint, body, time_ms: time_ms) {
+        Ok(one) => move one
+        Err(Cancelled.Cancelled) => fail Cancelled {}
+        Err(_) => return None
+    }
+    if reply.status == 401 { refuse_token(ask.connection, access, ask.shelf) }
+    if reply.status == 200 { Some(reply.body.clone()) } else { None }
+}
+
+fn listing_name(connection: Connection) -> String
+    needs Alloc
+{
+    "copilot models {connection.binding()}"
+}
+
+fn session_name(connection: Connection, session: str) -> String
+    needs Alloc
+{
+    "copilot session {connection.binding()} {session}"
+}
+
+fn in_listing(text: str, model: str) -> Option<copilot.Protocol> {
+    for line in text.lines() { if line.split_once('\t') is Some((protocol, id)) && id == model { return named(protocol) } }
+    None
+}
+
+fn listed_protocol(ask: Asking, model: str) -> Option<copilot.Protocol>
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails Cancelled
+{
+    let name = listing_name(ask.connection)
+    if ask.shelf.get(name) is Some((text, _)) { return in_listing(text, model) }
+    let body = call(ask, MODELS_PATH, None, MODELS_MS)? else { return None }
+    let models = listed_models(body) else { return None }
+    var text: String = ""
+    for one in models { if !one.id.contains('\n') { text.push_str("{name_of(one.protocol)}\t{one.id}\n") } }
+    ask.shelf.put(name, text)
+    in_listing(text, model)
+}
+
+fn read_kept(text: str) -> Option<Chosen>
+    needs Alloc
+{
+    let lines: Vec<str> = text.lines().collect()
+    if lines.len != 5 { return None }
+    Some(Chosen { protocol: named(lines[0]), vision: Some(lines[1] == "sees"), expires_at: lines[2].to_i64()?, model: lines[3].to_string(), token: lines[4].to_string() })
+}
+
+fn held(ask: Asking, session: str, pictures: bool) -> Option<Chosen>
+    needs Alloc, Io, Clock
+{
+    let (text, _) = ask.shelf.get(session_name(ask.connection, session))?
+    let chosen = read_kept(text)?
+    if session_usable(chosen, Clock.time().seconds, pictures) { Some(move chosen) } else { None }
+}
+
+fn keep(ask: Asking, session: str, reply: str) -> Option<Chosen>
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails Cancelled
+{
+    var chosen = chosen_in(reply) else { return None }
+    if chosen.protocol is None { chosen.protocol = listed_protocol(ask, chosen.model)? }
+    let protocol = chosen.protocol.clone().or(copilots(ask.connection.protocol))
+    let name = session_name(ask.connection, session)
+    let eyes = if chosen.vision == Some(false) { "blind" } else { "sees" }
+    var order: Vec<String> = [name.clone()]
+    if ask.shelf.get(ORDER) is Some((names, _)) {
+        for old in names.lines() {
+            if old == name { continue }
+            if order.len < MOST_SESSIONS { order.push(old.to_string()) } else { ask.shelf.drop(old) }
+        }
+    }
+    ask.shelf.put(ORDER, order.join("\n"))
+    ask.shelf.put(name, "{name_of(protocol)}\n{eyes}\n{chosen.expires_at}\n{chosen.model}\n{chosen.token}")
+    chosen.protocol = Some(move protocol)
+    Some(move chosen)
+}
+
+fn opened(ask: Asking, session: str, items: [Item]) -> Option<Chosen>
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails Cancelled
+{
+    if auto_body(items) is Some(body) && call(ask, AUTO_PATH, Some(body), AUTO_MS)? is Some(reply) && keep(ask, session, reply)? is Some(_) { return held(ask, session, false) }
+    let reply = call(ask, SESSION_PATH, Some(SESSION_BODY), AUTO_MS)? else { return None }
+    if keep(ask, session, reply)? is Some(_) { held(ask, session, false) } else { None }
+}
+
+pub fn find_way(connection: Connection, shelf: Shelf, home: str, trust_problem: str, session: str, request: ModelRequest) -> Way
+    needs Alloc, Net, Io, Proc, Fs, Clock, Env
+    fails Cancelled
+{
+    let ask = Asking { connection, shelf, home, trust_problem: if trust_problem.is_empty() { None } else { Some(trust_problem.to_string()) } }
+    var model: String = request.model.clone()
+    var protocol = copilots(connection.protocol)
+    var token: Option<String> = None
+    if request.model != AUTO_MODEL {
+        if listed_protocol(ask, request.model)? is Some(known) { protocol = known.clone() }
+    } else {
+        var chosen = held(ask, session, has_pictures(request.items))
+        if chosen is None { chosen = opened(ask, session, request.items)? }
+        if chosen is Some(found) {
+            model = found.model.clone()
+            token = Some(found.token.clone())
+            protocol = found.protocol.clone().or(protocol.clone())
+        } else if call(ask, MODELS_PATH, None, MODELS_MS)? is Some(body) && included_model(body) is Some(pick) {
+            model = pick.id.clone()
+            protocol = pick.protocol.clone()
+        }
+    }
+    var headers: Vec<(String, String)> = []
+    let shown: Option<str> = if token is Some(text) { Some(text.as_str()) } else { None }
+    for header in request_headers(request.items, request.starts_turn, shown) { headers.push((header.name.clone(), header.value.clone())) }
+    Way { move model, base_url: base_url_for(connection.base_url, protocol), protocol: plain(protocol), move token, move headers }
+}
+
+pub fn forget_way(connection: Connection, shelf: Shelf, session: str, model: str, status: u16)
+    needs Alloc, Io
+{
+    if model == AUTO_MODEL && drops_session(status as u32) { shelf.drop(session_name(connection, session)) }
+}
+
+pub fn for_way(way: Way, request: ModelRequest) -> ModelRequest
+    needs Alloc
+{
+    var own = request.clone()
+    own.model = way.model.clone()
+    let is_other = way.model != request.model
+    own.items = []
+    for item in request.items {
+        own.items.push(match item {
+            Assistant { text, replay: Some(_) } if is_other => Item.Assistant { text: text.clone(), replay: None }
+            Reasoning { text, replay: Some(_) } if is_other => Item.Reasoning { text: text.clone(), replay: None }
+            _ => item.clone()
+        })
+    }
+    own
+}
+
+fn as_settings(fields: [RequestField]) -> Vec<SettingField>
+    needs Alloc
+{
+    var out: Vec<SettingField> = []
+    for field in fields { out.push(SettingField { name: field.key.clone(), value: field.json.clone() }) }
+    out
+}
+
+fn spelled(protocol: Protocol, level: str) -> Vec<SettingField>
+    needs Alloc
+{
+    match protocol {
+        Responses => [SettingField { name: "reasoning", value: "\{\"effort\":\"{level}\",\"summary\":\"auto\"\}" }]
+        _ => [SettingField { name: "thinking", value: "\{\"type\":\"adaptive\"\}" }, SettingField { name: "output_config", value: "\{\"effort\":\"{level}\"\}" }]
+    }
+}
+
+pub fn configured_options(connection: Connection, facts: ModelFacts, protocol: Protocol, effort: str) -> CodecOptions
+    needs Alloc
+{
+    var options = CodecOptions { send_tool_choice: connection.send_tool_choice, request_fields: as_settings(request_fields(facts, None)) }
+    let levels = facts.efforts.clone() else { return options }
+    options.include_reasoning = protocol == Responses && !levels.is_empty()
+    for level in levels {
+        if level.name != effort { continue }
+        options.effort_fields = Some(if is_copilot(connection) && protocol != ChatCompletions { spelled(protocol, level.name) } else { as_settings(level.fields) })
+    }
+    options
+}
+
+test "a kept session is read back whole" {
+    let kept = read_kept("messages\nblind\n99\nclaude\ntoken") else { expect false; return }
+    expect kept.model == "claude" && kept.token == "token" && kept.expires_at == 99 && kept.vision == Some(false) && kept.protocol == Some(copilot.Protocol.Messages)
+    expect read_kept("messages\nblind\n99") is None
+    expect in_listing("chat\ta\nresponses\tb\n", "b") == Some(copilot.Protocol.Responses) && in_listing("chat\ta\n", "c") is None
+}

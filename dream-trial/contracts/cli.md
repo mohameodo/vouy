@@ -4,16 +4,20 @@ Owner: cli. Text returned is owned by the Alloc in scope.
 ## For core: every command except `acp` and `ask`
 `src/cli/command.dream`
 - `pub fn run_command(arguments: [str], workspace: str) -> i32 needs Alloc, Web, Env, Fs, Io, Clock, Rand, Proc, Net, Out, Err, ServerTrust`. arguments come without the program name. It gives the exit status and never ends the process.
-- It runs --version, help, login, logout, session, sessions, hook, mcp and config. Other commands of the real engine print that they are not in this engine yet and give 1. An unknown word close to a known one gives 2, any other word gives 1.
+- It runs --version, help, login, logout, session (with fork and recover), sessions, hook, mcp, config, tides, status, doctor, usage and models. Other commands of the real engine (theme, workspace, provider, pr, issue, completion, upgrade, credits, permissions, mod, slack, teams) print that they are not in this engine yet and give 1. An unknown word gives 2.
+- `src/main.dream` first calls `read_front(words)` of src/cli/launch.dream. It takes off `--lang` and checks the flags before the command. `Front.Stop(status)` ends the process. `--context-limit`, `--tool-placement`, `--add-dir`, `--no-additional-dirs` and `--control-*` are not in this engine yet and give 1.
+- `read_acp(words)` of the same file reads the flags of `acp`. Mode, provider and model take effect through `LaunchValues`, an `Env` that puts the chosen values over the environment. `--log-file`, `--effort`, the fast and the ultrafast flags give 1 with a clear text.
+- `src/cli/health.dream` has status, doctor, usage and models. doctor starts no MCP servers, reads no themes and does not ask built-in providers about the login; it says so. `--fix` gives 1.
+- `src/cli/saved.dream` has session and sessions, `src/cli/transcript.dream` the view of one session. `Store.fork_whole(id, turn, host) -> Forked { id, copied_agents, files_complete }` and `Store.recover(id, host)` make the copies.
 - Provide `Net` with TLS and the proxy of the environment, `Web = RealWeb {}` (src/auth/web.dream) and `ServerTrust` (src/hooks/command.dream) first.
 
 `src/cli/ask.dream`
 - `pub enum AskStart { Run { job: AskJob, printer: AskPrinter } End(i32) }`
 - `pub fn start_ask(arguments: [str], workspace: str) -> AskStart` reads flags, prompt (also from stdin) and image paths. arguments come without the word `ask`. On a bad call it has printed the reason.
 - `AskJob`: prompt, pictures, provider, model, effort, permission (ask, auto, full-access), fast, ultrafast, provider_order, provider_strict, system, bare, save, resume (a session id that was found), command_seconds, settings (`Setting { key, value }`), prompt_permissions, workspace. None means not said.
-- `pub service AskWatch`: `started(session, model, provider)`, `text(text)`, `tool_started(call, name, title, target, arguments)`, `tool_ended(call, status, output)`, `notice(topic, tone, text)`, `blocked(call, name, title, arguments)`. status is completed, failed or denied. arguments is the JSON of the call. Secrets are masked by the printer.
+- `pub service AskWatch`: `started(session, model, provider)`, `text(text)`, `tool_started(call, name, title, target, arguments)`, `asked(call, name, arguments)` for a question, which gives a record and no event, `command_text(text)` for the output of a running command (stderr), `tool_ended(call, status, shown, output, command_result)`, `notice(topic, tone, text)`, `recovery(note)` with the JSON of a model request that was sent again, `blocked(call, name, title, arguments, is_auto, by_rule)`. status is completed, failed or denied. shown is what a person reads, output what the model reads, command_result the JSON of a command or "". arguments is the JSON of the call. Secrets are masked by the printer.
 - `Showing { printer }` is the handler. It looks at the printer, it does not own it.
-- `AskEnd`, all fields with defaults: exit_code, model, served_model, provider (resolved by the gateway, "" prints null), session, steps, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens (`Option<i64>`), error (a code, "" for none), message (printed as `vouy ask: ..`), note (printed as it is), auth_failure (JSON or ""), interrupted (gives 130 and prints no result).
+- `AskEnd`, all fields with defaults: exit_code, model, served_model, provider (resolved by the gateway, "" prints null), session, steps, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens (`Option<i64>`), error (a code, "" for none), message (printed as `vouy ask: ..`), note (printed as it is, not with --json), auth_failure (JSON or ""), interrupted (gives 130 and prints no result).
 - `printer.finish(end) -> i32` prints the result and gives the exit status.
 
     match start_ask(words[1..], workspace) {
@@ -23,6 +27,12 @@ Owner: cli. Text returned is owned by the Alloc in scope.
             Proc.exit(printer.finish(end))
         }
     }
+
+`--config` values are checked by `read_setting(home, key, raw)` of src/config/command.dream, put in `job.settings` and laid over the settings by `override_settings` in `run_ask`. A session that is resumed keeps its model and its folder.
+
+The printer takes only the updates of the session of the run. What subagents say and do is not shown; `AskEnd.agents` (`AgentUse { name, session, usage }`) gives their usage as `subagents`.
+
+Tool call records have no `web_fetch` or `web_search` object yet, and `output_file` of a command is null.
 
 Core checks what needs the settings: an unknown provider (exit 2, `unknown provider X; expected gateway, google, codex, grok, or a name under "providers" in ~/.vouy/settings.json or an installed mod`), a missing credential and the values of `job.settings`.
 

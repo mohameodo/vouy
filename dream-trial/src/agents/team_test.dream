@@ -38,7 +38,10 @@ impl ChildRunner for Actor {
         fails Cancelled
     {
         Trace.saw("run {turn.agent}|{turn.first}|{turn.by_user}|{turn.instructions}|{turn.text}")
-        if turn.text.contains("hang") { Io.sleep(millis(20000))? }
+        if turn.text.contains("hang") {
+            Team.stop_wanted(turn.session)?
+            return ChildEnd { outcome: Cancelled, text: self.last_text(turn.session) }
+        }
         if turn.text.contains("slow") { Io.sleep(millis(60))? }
         if turn.text.contains("fail") { return ChildEnd { outcome: Failed, text: "", cause: Some("provider_http_error: x") } }
         if turn.text.contains("ask") {

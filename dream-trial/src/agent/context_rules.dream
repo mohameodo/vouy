@@ -1,3 +1,4 @@
+use windows.place.is_rooted
 use core.digest.Sha256
 use std.os.IoError
 use std.path.{file_name, join, parent}
@@ -367,7 +368,7 @@ fn collect_target(mut desk: Desk, query: RuleQuery, home: Option<str>, target: R
     if !target.folder && parent(target.path) is Some(folder) && !folder.is_empty() { endpoint = folder }
     if has(query.evaluated, endpoint) || has(desk.evaluated, endpoint) { return }
     desk.evaluated.push(endpoint.to_string())
-    if !endpoint.starts_with("/") {
+    if !is_rooted(endpoint) {
         desk.omit(if target.path.is_empty() { "(empty target)" } else { target.path.as_str() }, UnsafeTarget)
         return
     }
@@ -572,7 +573,7 @@ fn select(query: RuleQuery, at_start: bool) -> ProjectRules
                 desk.omit(query.workspace, HomeOutsideWorkspace)
             }
         }
-        if query.workspace.starts_with("/") {
+        if is_rooted(query.workspace) {
             for name in FILES {
                 if name == "vouy.md" && locals.iter().any(|r| file_name(r.source) == Some("VOUY.md")) { continue }
                 let source = join(query.workspace, name)

@@ -2,17 +2,19 @@ use acp.cell.Cell
 use acp.client.Client
 use agent.estimate.{RequestCost, measure_body}
 use agent.context.greeting_effort
+use agent.effort_updates.refuses_updates
 use agent.model.{Hear, Model, ModelEnd, Retry}
 use config.access.{Access, AccessError, open_access, refuse_token}
-use config.connections.{Auth, Connection, ModelFacts, Protocol, request_fields}
+use config.connections.{Auth, Connection, ModelFacts, Protocol}
 use auth.subscription.Freshness
 use config.effort.effective_effort
 use config.keep.{Shelf, new_shelf}
 use config.settings.Settings
-use core.conversation.{FinishReason, ModelRequest, StreamEvent, ToolCall}
+use core.conversation.{FinishReason, ModelRequest, StreamEvent, TokenUsage, ToolCall}
 use json.tree.quoted
 use permissions.reviewer.{REVIEW_RETRY_SECONDS, REVIEW_SECONDS, ReviewReply}
 use provider.built_in.{ALL, BuiltIn, Caller, Lists, NoTicket, Source, Ticket, built_in, chat_endpoint, found_source, list_built, no_ticket_text, open_ticket, wanted_source}
+use provider.copilot_calls.{Way, configured_options, find_way, for_way, forget_way, is_copilot}
 use provider.codec_parts.{BodyShape, CodecOptions, PromptCaching, SettingField}
 use provider.failure.{Codec, CodecTrouble, Failure, codec_failure}
 use provider.catalog.{ModelInfo, ModelsTrouble, list_models}
@@ -46,6 +48,8 @@ pub struct Route {
     pub ultrafast: bool = false
     pub session: String = ""
     pub parent: String = ""
+    pub provider_order: Vec<String> = []
+    pub provider_strict: bool = false
 }
 
 impl Route {
@@ -98,7 +102,9 @@ fn built_route(one: BuiltIn, settings: Settings, home: str, trust_problem: Optio
         pictures: false,
         asks_served: one == Gateway,
         built: Some(one.clone()),
-        wanted: wanted_source(settings).to_string()
+        wanted: wanted_source(settings).to_string(),
+        provider_order: if one == Gateway { settings.provider_order.clone() } else { [] },
+        provider_strict: one == Gateway && settings.provider_strict
     }
 }
 
@@ -133,14 +139,11 @@ pub fn open_route(settings: Settings, home: str, provider: str, model: str, effo
     if built_in(provider) is Some(one) { return built_route(one, settings, home, trust_problem) }
     let connection = settings.connection(provider) else { fail Because("The connection {provider} is not in this build yet. Use a connection from settings.json.") }
     let facts = connection.model(model) else { ModelFacts { id: model.to_string() } }
-    var fields: Vec<SettingField> = []
-    let wanted: Option<str> = if effort == "auto" || effort.is_empty() { None } else { Some(effort) }
-    for field in request_fields(facts, wanted) { fields.push(SettingField { name: field.key.clone(), value: field.json.clone() }) }
     Route {
         connection: connection.clone(),
         home: home.to_string(),
         trust_problem: trust_problem.clone(),
-        options: CodecOptions { send_tool_choice: connection.send_tool_choice, request_fields: move fields },
+        options: configured_options(connection, facts, connection.protocol, effort),
         completion_limit: facts.output_limit is Some(MaxCompletionTokens),
         max_output: request_limit(facts.max_output_tokens, facts.context_window),
         window: facts.context_window.map(|n| n as u64),
@@ -153,6 +156,7 @@ enum Sent {
     Done
     Failed(Failure)
     NoAccess(String)
+    OverInput
 }
 
 struct Measured<C> {
@@ -204,13 +208,17 @@ fn built_options(one: BuiltIn, route: Route, request: ModelRequest, purpose: Pur
         shape: match one { Codex => BodyShape.CodexPlan, Grok => BodyShape.GrokPlan, _ => BodyShape.Open }
     }
     if !ticket.account.is_empty() { options.secrets.push(ticket.account.clone()) }
+    if purpose == Turn || route.provider_strict {
+        options.provider_order = route.provider_order.clone()
+        options.provider_strict = route.provider_strict
+    }
     if purpose == Review { options.caching = PromptCaching.Prefix }
     if purpose != Turn { return options }
     if !greets && Env.get("VOUY_PROMPT_CACHING").or("1") != "0" { options.caching = PromptCaching.Auto }
     if request.search { options.search_tool = Some(search_json()) }
     options.fast = route.fast
     options.ultrafast = route.ultrafast
-    let level = if greets { greeting_effort(route.efforts) } else { Some(effective_effort(if request.effort is Some(own) { own } else { "auto" }, route.efforts)) }
+    let level = if request.effort_anchor is Some(anchor) { Some(effective_effort(anchor, route.efforts)) } else if greets { greeting_effort(route.efforts) } else { Some(effective_effort(if request.effort is Some(own) { own } else { "auto" }, route.efforts)) }
     if level is Some(name) && name != "auto" { options.level = Some(name.clone()) }
     options
 }
@@ -220,6 +228,7 @@ fn send_built(one: BuiltIn, route: Route, request: ModelRequest, purpose: Purpos
     fails Cancelled
 {
     var again = false
+    var plain: Option<ModelRequest> = None
     loop {
         if !again { Keys.open_built(one, route.home, route.wanted, "")? }
         let ticket = Keys.ticket() else { return NoAccess(Keys.no_ticket()) }
@@ -227,22 +236,37 @@ fn send_built(one: BuiltIn, route: Route, request: ModelRequest, purpose: Purpos
         var endpoint = chat_endpoint(one, ticket, request.model, caller) catch { e => return NoAccess("{e}") }
         endpoint.trust_problem = route.trust_problem.clone()
         if purpose == Review { endpoint.whole_ms = Some(REVIEW_SECONDS as i64 * 1000) }
-        let options = built_options(one, route, request, purpose, ticket)
+        let asked: ModelRequest = if plain is Some(other) { other.clone() } else { request.clone() }
+        let options = built_options(one, route, asked, purpose, ticket)
         let format = match one {
             Gateway => WireFormat.Gateway
             Google => WireFormat.Interactions
             _ => WireFormat.Responses
         }
-        var own = request.clone()
+        let sent_updates = !asked.effort_updates.is_empty()
+        var own = move asked
         own.effort = options.level.clone()
         var codec = Measured { inner: open_codec(format, own, options, false), body: None }
         let body = codec.inner.begin() catch { e => return Failed(codec_failure(e)) }
-        let seed = sending(measure_body(body))
+        let cost = measure_body(body)
+        if request.most_input is Some(most) && cost.tokens > most { return OverInput }
+        let seed = sending(cost)
         codec.body = Some(move body)
         match try stream_with_retries(endpoint, mut codec, each, tell, budget_ms, seed) {
-            Ok(_) => return Done
+            Ok(_) => {
+                if plain is Some(_) { tell(RetryNote { state: Recovered, attempt: 2, cause: "rejected" }) }
+                return Done
+            }
             Err(Cancelled.Cancelled) => fail Cancelled {}
             Err(failure @ Failure) => {
+                if failure.status == Some(400) && sent_updates && refuses_updates(failure.detail) {
+                    var other = request.clone()
+                    other.effort_anchor = None
+                    other.effort_updates = []
+                    plain = Some(move other)
+                    tell(RetryNote { state: Retrying, attempt: 2, cause: "rejected", message: Some("Retrying without the effort change") })
+                    continue
+                }
                 if failure.status == Some(401) && ticket.source.renews() && !again {
                     again = true
                     Keys.open_built(one, route.home, route.wanted, ticket.token)?
@@ -262,22 +286,31 @@ fn send(route: Route, request: ModelRequest, purpose: Purpose, budget_ms: Option
 {
     if route.built is Some(one) { return send_built(one, route, request, purpose, budget_ms, each, tell, sending)? }
     let connection = route.connection
+    let routed = is_copilot(connection)
+    let session: str = if purpose == Review { "" } else { route.session }
     var again = false
     loop {
+        var way = Way { model: request.model.clone(), protocol: connection.protocol.clone(), base_url: connection.base_url.clone() }
+        if routed {
+            let problem: String = route.trust_problem.clone().or("")
+            Keys.steer(connection, route.home, problem, session, request)?
+            if Keys.way() is Some(found) { way = found.clone() }
+        }
         Keys.open(connection, route.home)?
         let trouble = Keys.trouble()
         if !trouble.is_empty() { return NoAccess(move trouble) }
         let access = Keys.access()
         var endpoint = Endpoint {
-            url: connection.request_url(),
+            url: "{way.base_url}{way.protocol.request_path()}",
             connection: connection.id.clone(),
             user_agent: AGENT.to_string(),
             trust_problem: route.trust_problem.clone(),
             authorization: access.authorization.clone(),
             headers: access.headers.clone()
         }
-        let format = format_of(connection.protocol)
+        let format = format_of(way.protocol)
         add_format_headers(format, mut endpoint.headers)
+        for (name, value) in way.headers { endpoint.headers.push((name.clone(), value.clone())) }
         if connection.timeouts.connect_ms is Some(ms) { endpoint.connect_ms = ms as i64 }
         if connection.timeouts.first_response_ms is Some(ms) { endpoint.first_response_ms = ms as i64 }
         if connection.timeouts.stall_ms is Some(ms) { endpoint.stall_ms = ms as i64 }
@@ -285,10 +318,25 @@ fn send(route: Route, request: ModelRequest, purpose: Purpose, budget_ms: Option
         var options = route.options.clone()
         if !access.token.is_empty() { options.secrets.push(access.token.clone()) }
         for (_, value) in access.headers { options.secrets.push(value.clone()) }
-        var codec = Measured { inner: open_codec(format, request, options, route.completion_limit), body: None }
+        var own = request.clone()
+        var completion_limit = route.completion_limit
+        if routed {
+            own = for_way(way, request)
+            let facts = connection.model(way.model) else { ModelFacts { id: way.model.clone() } }
+            let secrets = replace(mut options.secrets, [])
+            options = configured_options(connection, facts, way.protocol, if request.effort is Some(name) { name } else { "" })
+            options.secrets = move secrets
+            options.reencrypts_reasoning = true
+            if way.model != request.model { completion_limit = if connection.model(way.model) is Some(facts) { facts.output_limit is Some(MaxCompletionTokens) } else { false } }
+            if way.token is Some(token) { options.secrets.push(token.clone()) }
+        }
+        if options.effort_fields is None { own.effort = None }
+        var codec = Measured { inner: open_codec(format, own, options, completion_limit), body: None }
         var seed: Option<u32> = None
         let body = codec.inner.begin() catch { e => return Failed(codec_failure(e)) }
-        seed = sending(measure_body(body))
+        let cost = measure_body(body)
+        if request.most_input is Some(most) && cost.tokens > most { return OverInput }
+        seed = sending(cost)
         codec.body = Some(move body)
         match try stream_with_retries(endpoint, mut codec, each, tell, budget_ms, seed) {
             Ok(_) => return Done
@@ -299,6 +347,7 @@ fn send(route: Route, request: ModelRequest, purpose: Purpose, budget_ms: Option
                     Keys.refuse(connection)
                     continue
                 }
+                if routed && failure.status is Some(status) { Keys.leave(connection, session, request.model, status) }
                 return Failed(failure.clone())
             }
         }
@@ -318,6 +367,12 @@ pub service Keys {
     fn trouble() -> String
         needs Alloc
     fn refuse(connection: Connection)
+    fn steer(connection: Connection, home: str, trust_problem: str, session: str, request: ModelRequest)
+        needs Net, Env
+        fails Cancelled
+    fn way() -> Option<Way>
+        needs Alloc
+    fn leave(connection: Connection, session: str, model: str, status: u16)
     fn list(connection: Connection, home: str)
         fails Cancelled
     fn listed() -> Option<Vec<ModelInfo>>
@@ -352,6 +407,7 @@ pub struct KeyRing {
     held: Cell<Held>
     listing: Cell<Option<Vec<ModelInfo>>>
     known: Cell<Vec<Known>>
+    way: Cell<Option<Way>>
     pass: Cell<Pass>
     turns: Vec<Channel<bool>>
 }
@@ -365,7 +421,7 @@ pub fn new_key_ring() -> KeyRing
         turn.send(true) else {}
         turns.push(move turn)
     }
-    KeyRing { shelf: new_shelf(), held: Cell.of(Held {}), listing: Cell.of(None), known: Cell.of([]), pass: Cell.of(Pass {}), move turns }
+    KeyRing { shelf: new_shelf(), held: Cell.of(Held {}), listing: Cell.of(None), known: Cell.of([]), way: Cell.of(None), pass: Cell.of(Pass {}), move turns }
 }
 
 impl Keys for KeyRing {
@@ -395,6 +451,23 @@ impl Keys for KeyRing {
     {
         let access = self.access()
         refuse_token(connection, access, self.shelf)
+    }
+    fn steer(self, connection: Connection, home: str, trust_problem: str, session: str, request: ModelRequest)
+        needs Alloc, Io, Proc, Fs, Clock, Env, Net
+        fails Cancelled
+    {
+        let found = find_way(connection, self.shelf, home, trust_problem, session, request)?.clone()
+        self.way.with(|mut w| w = Some(move found))
+    }
+    fn way(self) -> Option<Way>
+        needs Alloc, Io
+    {
+        self.way.look(|w| w.clone())
+    }
+    fn leave(self, connection: Connection, session: str, model: str, status: u16)
+        needs Alloc, Io
+    {
+        forget_way(connection, self.shelf, session, model, status)
     }
     fn list(self, connection: Connection, home: str)
         needs Alloc, Io, Proc, Fs, Clock, Env, Net
@@ -487,11 +560,12 @@ fn recovery(note: RetryNote) -> String
     "\{\"sessionUpdate\":\"session_info_update\",\"_meta\":\{\"vouy\":\{\"modelResponseRecovery\":\{\"state\":\"{state}\",\"attempt\":{note.attempt},\"cause\":{quoted(note.cause)}{message}\}\}\}\}"
 }
 
+const NO_RECOVERY: str = "\{\"sessionUpdate\":\"session_info_update\",\"_meta\":\{\"vouy\":\{\"modelResponseRecovery\":null\}\}\}"
 const USUAL_STALL_MS: i64 = 600000
 
 fn failure_name(note: RetryNote, quiet_ms: i64, stall_ms: i64) -> str {
     if note.message is Some(text) && text.contains("did not send a first response within") { return "Timeout" }
-    if note.cause == "dropped" && quiet_ms >= stall_ms { return "StreamStalled" }
+    if note.cause == "dropped" && quiet_ms * 10 >= stall_ms * 9 { return "StreamStalled" }
     match note.cause.as_str() {
         "server" => "server_error"
         "dropped" => "ReadFailed"
@@ -507,8 +581,10 @@ impl Model for OnRoute {
     {
         let stall_ms = match self.route.connection.timeouts.stall_ms { Some(ms) => ms as i64, None => USUAL_STALL_MS }
         let last: Cell<Instant> = Cell.of(Clock.now())
+        let resent: Cell<bool> = Cell.of(false)
         let each = |event: StreamEvent| {
             last.with(|mut at| at = Clock.now())
+            if resent.with(|mut r| replace(mut r, false)) { Client.update(self.session, NO_RECOVERY) }
             Hear.event(event)
         }
         let tell = |note: RetryNote| {
@@ -517,6 +593,7 @@ impl Model for OnRoute {
             Hear.retry(Retry { trial: Trial { state: state_name(note.state).to_string(), attempt: note.attempt as u64, cause: note.cause.clone(), message: note.message.clone() }, shown: note.shown.clone(), step: note.step as u64, offline_step: note.offline_step as u64 })
             if note.state is Retrying {
                 last.with(|mut at| at = Clock.now())
+                resent.with(|mut r| r = true)
                 Hear.again()
             }
         }
@@ -526,10 +603,11 @@ impl Model for OnRoute {
         }
         match send(self.route, request, Turn, None, each, tell, sending)? {
             Done => Whole
+            OverInput => ModelEnd.OverInput
             NoAccess(text) => Broken { name: text.clone(), text: text.clone() }
             Failed(failure) => {
                 Hear.failed(failure.name, failure.retry_after_s)
-                if failure.is_refusal() { return Refused { too_long: failure.context_overflow(), text: failure.turn_text(request.model, self.route.window, self.route.max_output) } }
+                if failure.is_refusal() { return Refused { too_long: failure.context_overflow(), keeps_turn: failure.wrong_account, text: failure.turn_text(request.model, self.route.window, self.route.max_output) } }
                 Broken { name: failure.name.clone(), text: failure.detail.clone() }
             }
         }
@@ -539,6 +617,7 @@ impl Model for OnRoute {
 pub struct Told {
     pub text: Option<String> = None
     pub overflow: bool = false
+    pub usage: TokenUsage = TokenUsage {}
     pub cut: bool = false
     pub failed: bool = false
 }
@@ -549,6 +628,7 @@ struct Asked {
     calls: Vec<ToolCall> = []
     open: Vec<u64> = []
     tries: usize = 1
+    usage: TokenUsage = TokenUsage {}
 }
 
 service Gather {
@@ -564,6 +644,7 @@ impl Gather for IntoAsked {
     {
         match event {
             Text(text) => self.asked.text.push_str(text)
+            Usage(usage) => self.asked.usage = usage.clone()
             Finished(reason) => if reason is Length { self.asked.cut = true }
             CallStarted { index, id, name } => {
                 self.asked.open.push(index)
@@ -594,7 +675,7 @@ pub fn ask_text(route: Route, request: ModelRequest, limit_seconds: i64) -> Told
         Io.within(seconds(limit_seconds), || send(route, request, Side, Some(limit_seconds * 1000), each, tell, |_cost| None)?)?
     }
     match sent {
-        Some(Done) => Told { cut: asked.cut, text: Some(asked.text.clone()) }
+        Some(Done) => Told { cut: asked.cut, text: Some(asked.text.clone()), usage: asked.usage.clone() }
         Some(Failed(failure)) => Told { overflow: failure.context_overflow() }
         _ => Told { failed: true }
     }
@@ -615,6 +696,7 @@ pub fn ask_model(route: Route, request: ModelRequest) -> ReviewReply
     match sent {
         Done => Answered { calls: move asked.calls }
         NoAccess(text) => ReviewReply.Failed { temporary: false, cause: text.clone(), tries }
+        OverInput => ReviewReply.Failed { temporary: false, cause: "OverInput", tries }
         Failed(failure) if failure.name == "RequiredToolMissing" => Answered { calls: [] }
         Failed(failure) => ReviewReply.Failed { temporary: failure.retry_cause() is Some(_), cause: failure.name.clone(), tries }
     }

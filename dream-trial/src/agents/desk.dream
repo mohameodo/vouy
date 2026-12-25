@@ -43,6 +43,8 @@ pub struct ParentAsk {
     pub arguments: String
     pub call: String
     pub explanation: Option<String> = None
+    pub server: String = ""
+    pub server_tool: String = ""
 }
 
 @derive(Clone, Debug, Eq)

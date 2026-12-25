@@ -10,7 +10,7 @@ Build with `./build.sh`. Run dream commands from this folder, because dream.toml
 - `src/agent/` is the turn. `turn.dream` is the loop, `model.dream` lists the services it needs, `talk.dream` keeps the conversation and its session, `route.dream` picks the connection, `hooking.dream` calls hooks, `context*.dream` write what the model is told, `compaction*.dream` shorten long chats.
 - `src/tools/` has the tools. `registry.dream` is the table with one line for each tool.
 - `src/provider/` streams from models, `src/session/` has the log files, `src/config/` the settings, `src/permissions/` the rules, `src/process/` running shells, `src/mcp/` servers, `src/skills/`, `src/hooks/`, `src/agents/`, `src/auth/`, `src/cli/`, `src/monitor/` tides, `src/json/`, `src/core/` shared types.
-- `contracts/` has one page for each module. `conformance/` plays scenarios against this engine or the Zig engine.
+- `contracts/` has one page for each module. `conformance/` plays scenarios against this engine or the Zig engine. `bench/bench.py ENGINE OTHER` measures two engines side by side in about a minute.
 
 ## Tasks
 The server has one reader task, one writer task, one task that owns the open chat, one desk for shells, one hub for servers, one team for subagents, and one task for each running prompt or child. Tasks share state only through a `Cell` or messages. The owner task never waits for a prompt, so cancel, mode changes and questions work during a turn.
@@ -30,7 +30,11 @@ The server has one reader task, one writer task, one task that owns the open cha
 
 ## Known differences from the Zig engine
 - There is no terminal interface.
-- `vouy mcp call` and `tides run` or `tides serve` are not there. They say so.
-- The saved source list of scoped rules is empty, so rules are sent once more after a chat is opened again.
-- `_vouy/tides` and `tides` read the local time zone from TZ or /etc/localtime on Unix. On Windows they use UTC.
+- `tides run` and `tides serve` belong to the app program. The launcher in `launcher/` sends them there, see README.md.
+- When another program holds the lock of the session list, a turn goes on and adds its row later. The Zig engine waits.
+- After tool calls, the log has the recovery record in the same write as the results. The Zig engine writes it on its own just before them. The fields are the same.
+- `_vouy/tides` and `tides` read the local time zone from TZ or /etc/localtime on Unix. On Windows they use the current difference to UTC that the system gives.
+- On Windows, paths are kept and shown with forward slashes. Commands and hooks run in PowerShell. The Zig engine tries /bin/sh for hooks and fails there.
+- On Windows, a command never gets the shortcut for safe commands with fixed programs. An allow rule and the list of harmless commands count only when PowerShell cuts the command into the same words as a Unix shell. All else asks or is reviewed.
+- On Windows there is no door for `vouy mcp call`, as in the Zig engine. Private files rely on the access list of the user folder.
 - See contracts/REQUESTS.md for open points between modules.

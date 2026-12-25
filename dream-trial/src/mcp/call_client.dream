@@ -1,0 +1,239 @@
+use windows.programs.open_input
+use json.tree.{Tree, quoted, read_tree}
+use mcp.call_texts.{safe_lines, shape_summary, too_deep}
+use permissions.safe.safe_text
+use std.net.Socket
+use std.os.IoError
+
+pub const VERSION: i64 = 1
+pub const MOST_REQUEST: usize = 1024 * 1024
+pub const MOST_ARGUMENT_DEPTH: usize = 128
+pub const MOST_DATA: usize = 16 * 1024 * 1024
+pub const SOCKET_VARIABLE: str = "VOUY_MCP_CALL_SOCKET"
+pub const TOKEN_VARIABLE: str = "VOUY_MCP_CALL_TOKEN"
+pub const TOKEN_LETTERS: usize = 64
+const MOST_REPLY: usize = MOST_DATA + 64 * 1024
+const MOST_HEADER: usize = 4096
+const MOST_HEADER_DEPTH: usize = 64
+const P: str = "vouy mcp call:"
+
+const FAILED: i32 = 1
+const MISUSED: i32 = 2
+const UNAVAILABLE: i32 = 3
+const BUSY: i32 = 4
+const DENIED: i32 = 5
+const TOOL_ERROR: i32 = 6
+const TOO_LARGE: i32 = 7
+
+@derive(Clone, Debug, Eq)
+pub enum Request {
+    Run { tool: String, arguments: Option<String> }
+    List(String)
+    Search(String)
+    Describe(String)
+}
+
+pub fn read_request(words: [str]) -> Request
+    needs Alloc
+    fails str
+{
+    let first = words.first() else { fail "vouy mcp call needs a TOOL, or list, search, or help." }
+    let rest = words[1..]
+    match first {
+        "list" => {
+            if rest.len != 1 || rest[0].is_empty() { fail "vouy mcp call list needs one server NAME." }
+            List(rest[0].to_string())
+        }
+        "search" => {
+            let query = rest.join(" ")
+            if query.trim().is_empty() { fail "vouy mcp call search needs a QUERY." }
+            Search(move query)
+        }
+        "help" => {
+            if rest.len != 1 || rest[0].is_empty() { fail "vouy mcp call help needs one TOOL." }
+            Describe(rest[0].to_string())
+        }
+        _ => {
+            if first.is_empty() || rest.len > 1 { fail "vouy mcp call needs a TOOL and at most one JSON argument." }
+            Run { tool: first.to_string(), arguments: if rest.first() is Some(text) { Some(text.to_string()) } else { None } }
+        }
+    }
+}
+
+pub fn is_token(text: str) -> bool { text.len == TOKEN_LETTERS && text.bytes().iter().all(|b| (b as char).digit(16) is Some(_)) }
+
+pub fn request_line(token: str, request: Request, arguments: str) -> String
+    needs Alloc
+{
+    let rest: String = match request {
+        Run { tool, .. } => "\"op\":\"call\",\"tool\":{quoted(tool)},\"arguments\":{arguments}"
+        List(server) => "\"op\":\"list\",\"server\":{quoted(server)}"
+        Search(query) => "\"op\":\"search\",\"query\":{quoted(query)}"
+        Describe(tool) => "\"op\":\"help\",\"tool\":{quoted(tool)}"
+    }
+    "\{\"v\":{VERSION},\"token\":\"{token}\",{rest}\}\n"
+}
+
+fn read_arguments(given: Option<String>) -> Result<String, String>
+    needs Alloc, Fs
+{
+    var text = given.clone().or("\{\}")
+    if text == "-" {
+        let unread: String = "{P} the arguments on stdin could not be read."
+        var bytes: Vec<u8> = []
+        let input = open_input() else { return Err(move unread) }
+        defer Fs.close(move input)
+        var piece = [0u8; 16384]
+        loop {
+            let count = Fs.read(input, mut piece) else { return Err(move unread) }
+            if count == 0 { break }
+            bytes.extend(piece[..count])
+            if bytes.len > MOST_REQUEST { return Err("{P} the arguments on stdin are larger than {MOST_REQUEST} bytes.") }
+        }
+        text = str.from_utf8_lossy(bytes).to_string()
+    }
+    if too_deep(text, MOST_ARGUMENT_DEPTH) { return Err("{P} the arguments nest deeper than {MOST_ARGUMENT_DEPTH} levels.") }
+    match try read_tree(text) {
+        Ok(tree) if tree.is_object() => Ok(tree.compact())
+        _ => Err("{P} the arguments must be one JSON object, such as '\{\"team\":\"ENG\"\}'.")
+    }
+}
+
+@derive(Clone, Debug, Eq)
+struct Header {
+    status: String
+    reason: String
+    is_too_large: bool
+    bytes: usize
+}
+
+enum Lost {
+    Malformed
+    OtherVersion
+    Gone
+}
+
+fn read_header(line: str) -> Header
+    needs Alloc
+    fails Lost
+{
+    if too_deep(line, MOST_HEADER_DEPTH) { fail Malformed }
+    let tree = read_tree(line) else { fail Malformed }
+    let version = tree.whole_at("v") else { fail Malformed }
+    if version != VERSION { fail OtherVersion }
+    let status = tree.text_at("status") else { fail Malformed }
+    if !["ok", "tool_error", "failed", "denied", "refused"].contains(status) { fail Malformed }
+    let bytes = tree.whole_at("bytes") else { fail Malformed }
+    if bytes < 0 || bytes > MOST_REPLY as i64 { fail Malformed }
+    Header { status: status.to_string(), reason: tree.text_at("reason").or("").to_string(), is_too_large: tree.truth_at("too_large").or(false), bytes: bytes as usize }
+}
+
+fn ask_vouy(socket: Socket, line: str) -> (Header, Vec<u8>)
+    needs Alloc, Net
+    fails Lost
+{
+    Net.write_all(socket, line.bytes()) else {}
+    var got: Vec<u8> = []
+    var piece = [0u8; 65536]
+    var end: Option<usize> = None
+    while end is None {
+        let count = Net.read(socket, mut piece) else { fail Gone }
+        if count == 0 { fail Gone }
+        got.extend(piece[..count])
+        end = got.iter().position(|b| b == b'\n')
+        if end.or(got.len) > MOST_HEADER { fail Malformed }
+    }
+    let at = end.or(0)
+    let header = read_header(str.from_utf8_lossy(got[..at]))?
+    var body: Vec<u8> = got[at + 1..].to_vec()
+    while body.len < header.bytes {
+        let count = Net.read(socket, mut piece) else { fail Gone }
+        if count == 0 { fail Gone }
+        body.extend(piece[..count])
+    }
+    body.truncate(header.bytes)
+    (move header, move body)
+}
+
+fn trouble_name(e: IoError) -> String
+    needs Alloc
+{
+    match e { NotFound => "FileNotFound", PermissionDenied => "AccessDenied", _ => "{e:?}" }
+}
+
+pub fn run_call(request: Request) -> i32
+    needs Alloc, Env, Err, Fs, Net, Proc
+{
+    let arguments: String = if request is Run { arguments, .. } {
+        match read_arguments(arguments) {
+            Ok(text) => text.clone()
+            Err(why) => { Err.println(why); return MISUSED }
+        }
+    } else { "" }
+    let path = Env.get("VOUY_MCP_CALL_SOCKET") else { "" }
+    let token = Env.get("VOUY_MCP_CALL_TOKEN") else { "" }
+    if path.is_empty() || !is_token(token) {
+        Err.println("{P} no running vouy shell command to reach. It works only in a command that vouy's shell tool runs, until that command ends.")
+        return UNAVAILABLE
+    }
+    let socket = Net.connect_at(path) catch {
+        e => {
+            Err.println("{P} cannot reach vouy ({trouble_name(e)}). The command that ran this call has ended, or vouy has exited.")
+            return UNAVAILABLE
+        }
+    }
+    defer Net.close(move socket)
+    let (header, body) = ask_vouy(socket, request_line(token, request, arguments)) catch {
+        OtherVersion => {
+            Err.println("{P} the running vouy session is another vouy version. Run the vouy that started the session, or restart the session with this one.")
+            return UNAVAILABLE
+        }
+        lost => {
+            Err.println("{P} the connection to vouy was lost ({if lost is Malformed { "MalformedReply" } else { "ConnectionLost" }}). The call may have run; check its effect before running it again.")
+            return FAILED
+        }
+    }
+    let named = match request { Run { tool, .. } | Describe(tool) => tool.as_str(), List(text) | Search(text) => text.as_str() }
+    let subject = safe_text(named, usize.MAX).text
+    match header.status.as_str() {
+        "ok" => {
+            let output = Fs.standard(Output) else { return FAILED }
+            defer Fs.close(move output)
+            Fs.write_all(output, body) else { return FAILED }
+            if request is Run { .. } && !Proc.on_terminal(1) { Err.println("{P} {shape_summary(str.from_utf8_lossy(body))}") }
+            0
+        }
+        "tool_error" => { Err.print("{P} {subject} returned an error:\n{safe_lines(body)}"); TOOL_ERROR }
+        "failed" => { Err.print("{P} {safe_lines(body)}"); if header.is_too_large { TOO_LARGE } else { FAILED } }
+        "denied" => { Err.print("{P} {subject} did not run. {safe_lines(body)}"); DENIED }
+        _ => {
+            Err.print("{P} {safe_lines(body)}")
+            match header.reason.as_str() { "busy" => BUSY, "malformed" | "too_large" => MISUSED, _ => UNAVAILABLE }
+        }
+    }
+}
+
+test "words become a request or say what is missing" {
+    expect read_request(["mcp_a_b"])? == Run { tool: "mcp_a_b", arguments: None }
+    expect read_request(["mcp_a_b", "-"])? == Run { tool: "mcp_a_b", arguments: Some("-") }
+    expect read_request(["search", "open", "issues"])? == Search("open issues")
+    expect read_request(["list", "a"])? == List("a") && read_request(["help", "a"])? == Describe("a")
+    for (line, wanted) in [("list", "one server NAME"), ("search", "a QUERY"), ("help a b", "one TOOL"), ("t 1 x", "at most one JSON argument")] {
+        let words: Vec<str> = line.split(" ").collect()
+        expect try read_request(words) is Err(why) && why.contains(wanted)
+    }
+    expect try read_request([]) is Err(_)
+}
+
+test "a request is one line of JSON" {
+    let line = request_line("ab", Search("say \"hi\"\n"), "")
+    expect line == "\{\"v\":1,\"token\":\"ab\",\"op\":\"search\",\"query\":\"say \\\"hi\\\"\\n\"\}\n"
+    expect request_line("ab", Run { tool: "t", arguments: None }, "\{\"a\":1\}").contains("\"op\":\"call\",\"tool\":\"t\",\"arguments\":\{\"a\":1\}\}")
+}
+
+test "a reply header is checked" {
+    let good = read_header("\{\"v\":1,\"status\":\"refused\",\"reason\":\"busy\",\"bytes\":9\}")?
+    expect good == Header { status: "refused", reason: "busy", is_too_large: false, bytes: 9 }
+    expect try read_header("\{\"v\":2,\"status\":\"ok\",\"bytes\":0\}") is Err(OtherVersion)
+    for bad in ["", "[]", "\{\"v\":1\}", "\{\"v\":1,\"status\":\"maybe\",\"bytes\":0\}", "\{\"v\":1,\"status\":\"ok\",\"bytes\":-1\}", "\{\"v\":1,\"status\":\"ok\",\"bytes\":99999999999\}"] { expect try read_header(bad) is Err(Malformed) }
+}

@@ -1,0 +1,372 @@
+use mcp.letters.is_letter
+
+const MOST_BYTES: usize = 512
+const MOST_DEPTH: usize = 64
+const MOST_STEPS: usize = 2048
+const MOST_REPEAT: usize = 1024
+const MOST_WORK: usize = 100000
+
+pub enum PatternTrouble { NotValid, TooLarge }
+
+@derive(Clone)
+struct Class {
+    negated: bool = false
+    digit: bool = false
+    word: bool = false
+    space: bool = false
+    not_space: bool = false
+    letter: bool = false
+    ranges: Vec<(u32, u32)> = []
+}
+
+@derive(Clone)
+enum Step {
+    One(u32)
+    Any
+    Within(usize)
+    Split(i32, i32)
+    Jump(i32)
+    Start
+    End
+}
+
+pub struct Shape {
+    steps: Vec<Step> = []
+    classes: Vec<Class> = []
+}
+
+struct Reader {
+    letters: Vec<u32>
+    at: usize = 0
+    depth: usize = 0
+    classes: Vec<Class> = []
+}
+
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 0x20 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+fn is_digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+fn is_word(c: u32) -> bool { is_digit(c) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 }
+
+impl Class {
+    fn has(self, c: u32) -> bool {
+        let found = (self.letter && is_letter(c)) || (self.digit && is_digit(c)) || (self.word && is_word(c)) || (self.space && is_space(c)) || (self.not_space && !is_space(c)) || self.ranges.iter().any(|r| c >= r.0 && c <= r.1)
+        found != self.negated
+    }
+}
+
+fn checked(all: Vec<Step>) -> Vec<Step>
+    needs Alloc
+    fails PatternTrouble
+{
+    if all.len > MOST_STEPS { fail TooLarge }
+    all.clone()
+}
+
+impl Reader {
+    fn look(self) -> u32 { if self.at < self.letters.len { self.letters[self.at] } else { 0xffff_ffff } }
+    fn take(mut self, c: char) -> bool {
+        if self.look() != c as u32 { return false }
+        self.at += 1
+        true
+    }
+    fn either(mut self) -> Vec<Step>
+        needs Alloc
+        fails PatternTrouble
+    {
+        var whole = self.sequence()?
+        while self.take('|') {
+            let other = self.sequence()?
+            var joined: Vec<Step> = [Split(1, whole.len as i32 + 2)]
+            joined.extend(whole)
+            joined.push(Jump(other.len as i32 + 1))
+            joined.extend(other)
+            whole = checked(joined)?
+        }
+        whole
+    }
+    fn sequence(mut self) -> Vec<Step>
+        needs Alloc
+        fails PatternTrouble
+    {
+        var all: Vec<Step> = []
+        while self.at < self.letters.len && self.look() != '|' as u32 && self.look() != ')' as u32 {
+            all.extend(self.repeated()?)
+            if all.len > MOST_STEPS { fail TooLarge }
+        }
+        all
+    }
+    fn count(mut self) -> usize
+        fails PatternTrouble
+    {
+        let from = self.at
+        var n = 0usize
+        while is_digit(self.look()) {
+            n = n * 10 + (self.look() - 48) as usize
+            if n > MOST_REPEAT { fail TooLarge }
+            self.at += 1
+        }
+        if self.at == from { fail NotValid }
+        n
+    }
+    fn is_repeat(self) -> bool { [42u32, 43, 63, 123].contains(self.look()) }
+    fn repeated(mut self) -> Vec<Step>
+        needs Alloc
+        fails PatternTrouble
+    {
+        let is_edge = self.look() == '^' as u32 || self.look() == '$' as u32
+        let inner = self.atom()?
+        if !self.is_repeat() { return inner }
+        if is_edge { fail NotValid }
+        var least = 0usize
+        var most: Option<usize> = None
+        if self.take('+') { least = 1 } else if self.take('?') { most = Some(1) } else if self.take('\{') {
+            least = self.count()?
+            most = Some(least)
+            if !self.take('\}') {
+                if !self.take(',') { fail NotValid }
+                most = None
+                if !self.take('\}') {
+                    most = Some(self.count()?)
+                    if !self.take('\}') { fail NotValid }
+                }
+            }
+        } else { self.at += 1 }
+        if most is Some(m) && m < least { fail NotValid }
+        self.take('?')
+        if self.is_repeat() { fail NotValid }
+        var all: Vec<Step> = []
+        for _ in 0..least {
+            all.extend(inner)
+            if all.len > MOST_STEPS { fail TooLarge }
+        }
+        match most {
+            Some(m) => for _ in least..m {
+                all.push(Split(1, inner.len as i32 + 1))
+                all.extend(inner)
+                if all.len > MOST_STEPS { fail TooLarge }
+            }
+            None => {
+                all.push(Split(1, inner.len as i32 + 2))
+                all.extend(inner)
+                all.push(Jump(0 - inner.len as i32 - 1))
+            }
+        }
+        checked(all)?
+    }
+    fn within(mut self, move class: Class) -> Vec<Step>
+        needs Alloc
+    {
+        self.classes.push(move class)
+        [Within(self.classes.len - 1)]
+    }
+    fn atom(mut self) -> Vec<Step>
+        needs Alloc
+        fails PatternTrouble
+    {
+        let c = self.look()
+        self.at += 1
+        if c == '^' as u32 { return [Start] }
+        if c == '$' as u32 { return [End] }
+        if c == '.' as u32 { return [Any] }
+        if c == '(' as u32 {
+            if self.look() == '?' as u32 { fail NotValid }
+            if self.depth >= MOST_DEPTH { fail TooLarge }
+            self.depth += 1
+            let inside = self.either()?
+            self.depth -= 1
+            if !self.take(')') { fail NotValid }
+            return inside
+        }
+        if c == '[' as u32 { return self.class()? }
+        if c == '\\' as u32 { return self.escape()? }
+        if [41u32, 93, 125, 124, 42, 43, 63, 123].contains(c) { fail NotValid }
+        [One(c)]
+    }
+    fn hex(mut self, digits: usize) -> u32
+        fails PatternTrouble
+    {
+        var n = 0u32
+        for _ in 0..digits {
+            let c = char.from_u32(self.look()) else { fail NotValid }
+            let d = c.digit(16) else { fail NotValid }
+            n = n * 16 + d as u32
+            self.at += 1
+        }
+        if char.from_u32(n) is None { fail NotValid }
+        n
+    }
+    fn plain_escape(mut self, c: u32, in_class: bool) -> u32
+        fails PatternTrouble
+    {
+        match char.from_u32(c).or(' ') {
+            'n' => 10
+            'r' => 13
+            't' => 9
+            'f' => 12
+            'v' => 11
+            'x' => self.hex(2)?
+            'u' => {
+                if in_class || !self.take('\{') { return self.hex(4)? }
+                var length = 0usize
+                while self.at + length < self.letters.len && self.letters[self.at + length] != '\}' as u32 { length += 1 }
+                if length == 0 || length > 6 { fail NotValid }
+                let n = self.hex(length)?
+                if !self.take('\}') { fail NotValid }
+                n
+            }
+            '0' => {
+                if is_digit(self.look()) { fail NotValid }
+                0
+            }
+            '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '\{' | '\}' | '|' | '/' => c
+            '-' => {
+                if !in_class { fail NotValid }
+                c
+            }
+            _ => fail NotValid
+        }
+    }
+    fn escape(mut self) -> Vec<Step>
+        needs Alloc
+        fails PatternTrouble
+    {
+        if self.at >= self.letters.len { fail NotValid }
+        let c = self.look()
+        self.at += 1
+        match char.from_u32(c).or(' ') {
+            'd' => self.within(Class { digit: true })
+            'D' => self.within(Class { digit: true, negated: true })
+            'w' => self.within(Class { word: true })
+            'W' => self.within(Class { word: true, negated: true })
+            's' => self.within(Class { space: true })
+            'S' => self.within(Class { space: true, negated: true })
+            'p' | 'P' => {
+                if !self.take('\{') { fail NotValid }
+                var name: String = ""
+                while self.at < self.letters.len && self.look() != '\}' as u32 {
+                    name.push(char.from_u32(self.look()).or(' '))
+                    self.at += 1
+                }
+                if !self.take('\}') || !(name == "Letter" || name == "L") { fail NotValid }
+                self.within(Class { letter: true, negated: c == 'P' as u32 })
+            }
+            _ => [One(self.plain_escape(c, false)?)]
+        }
+    }
+    fn class_part(mut self, mut class: Class) -> Option<u32>
+        fails PatternTrouble
+    {
+        if self.at >= self.letters.len { fail NotValid }
+        let c = self.look()
+        self.at += 1
+        if c != '\\' as u32 { return Some(c) }
+        if self.at >= self.letters.len { fail NotValid }
+        let e = self.look()
+        self.at += 1
+        match char.from_u32(e).or(' ') {
+            'd' => { class.digit = true; None }
+            'w' => { class.word = true; None }
+            's' => { class.space = true; None }
+            'S' => { class.not_space = true; None }
+            _ => Some(self.plain_escape(e, true)?)
+        }
+    }
+    fn is_range(self) -> bool { self.look() == '-' as u32 && self.at + 1 < self.letters.len && self.letters[self.at + 1] != ']' as u32 }
+    fn class(mut self) -> Vec<Step>
+        needs Alloc
+        fails PatternTrouble
+    {
+        var class = Class { negated: self.take('^') }
+        var is_first = true
+        loop {
+            if self.at >= self.letters.len { fail NotValid }
+            if !is_first && self.take(']') { return self.within(move class) }
+            is_first = false
+            let low = self.class_part(mut class)? else {
+                if self.is_range() { fail NotValid }
+                continue
+            }
+            if self.is_range() {
+                self.at += 1
+                let high = self.class_part(mut class)? else { fail NotValid }
+                if high < low { fail NotValid }
+                class.ranges.push((low, high))
+            } else { class.ranges.push((low, low)) }
+            if class.ranges.len > MOST_STEPS { fail TooLarge }
+        }
+    }
+}
+
+pub fn read_shape(pattern: str) -> Shape
+    needs Alloc
+    fails PatternTrouble
+{
+    if pattern.len > MOST_BYTES { fail TooLarge }
+    var letters: Vec<u32> = []
+    for c in pattern.chars() { letters.push(c as u32) }
+    var reader = Reader { move letters }
+    let steps = reader.either()?
+    if reader.at != reader.letters.len { fail NotValid }
+    Shape { move steps, classes: reader.classes.clone() }
+}
+
+impl Shape {
+    pub fn fits(self, text: str) -> bool
+        needs Alloc
+        fails PatternTrouble
+    {
+        var letters: Vec<u32> = []
+        for c in text.chars() { letters.push(c as u32) }
+        let end = self.steps.len
+        var current: Vec<usize> = []
+        var work = 0usize
+        for at in 0..=letters.len {
+            var waiting: Vec<usize> = [0]
+            for s in current { waiting.push(s) }
+            var marks: Vec<bool> = []
+            marks.resize(end + 1, false)
+            var next: Vec<usize> = []
+            while waiting.pop() is Some(s) {
+                if s >= end { return true }
+                if marks[s] { continue }
+                marks[s] = true
+                work += 1
+                if work > MOST_WORK { fail TooLarge }
+                match self.steps[s] {
+                    Split(a, b) => { waiting.push((s as i64 + a as i64) as usize); waiting.push((s as i64 + b as i64) as usize) }
+                    Jump(a) => waiting.push((s as i64 + a as i64) as usize)
+                    Start => if at == 0 { waiting.push(s + 1) }
+                    End => if at == letters.len { waiting.push(s + 1) }
+                    One(c) => if at < letters.len && letters[at] == c { next.push(s + 1) }
+                    Any => if at < letters.len && ![10u32, 13, 0x2028, 0x2029].contains(letters[at]) { next.push(s + 1) }
+                    Within(i) => if at < letters.len && self.classes[i].has(letters[at]) { next.push(s + 1) }
+                }
+            }
+            current = move next
+        }
+        false
+    }
+}
+
+test "patterns find what they say" {
+    for (pattern, text, wanted) in [
+        ("^[A-Z]\{2,4\}-\\d+$", "AB-12", true), ("^[A-Z]\{2,4\}-\\d+$", "ABCDE-1", false), ("b|cd", "xcdx", true), ("^(a|b)*$", "abba", true), ("^(a|b)*$", "abca", false),
+        ("^a\{3\}$", "aa", false), ("^a\{2,\}$", "aaaa", true), ("[^x]", "x", false), ("^\\p\{L\}+$", "hé", true), ("^.$", "\n", false), ("", "", true), ("^\\u0041\\x42$", "AB", true), ("a+?b", "aab", true), ("[\\s-]", "a-b", true)
+    ] {
+        let shape = read_shape(pattern) else { panic("pattern {pattern}") }
+        if (shape.fits(text) else { false }) != wanted { panic("pattern {pattern} text {text}") }
+    }
+}
+
+test "patterns that vouy does not take" {
+    for pattern in ["(", ")", "a**", "^*", "(?:a)", "\\b", "\\1", "[z-a]", "[a", "a\{", "a\{3,2\}", "\\q", "[\\d-z]"] {
+        if try read_shape(pattern) is Ok(_) { panic("pattern {pattern}") }
+    }
+    expect try read_shape("a".repeat(513)) is Err(TooLarge)
+    expect try read_shape("(a\{1000\})\{1000\}") is Err(TooLarge)
+    let slow = read_shape("(a|aa|a?)*b")?
+    expect try slow.fits("a".repeat(60000)) is Err(TooLarge)
+}

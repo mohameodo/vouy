@@ -277,6 +277,77 @@ pub fn shown_result(server: str, tool: str, result: Tree, cap: usize) -> ToolOut
     ToolOutput { text: cut_envelope(server, tool, shown, whole.len, cap), failed, move pictures }
 }
 
+fn wrapped_text(structured: Tree) -> Option<str> {
+    if structured.members().len != 1 { return None }
+    structured.text_at("result")
+}
+
+fn text_line(text: str) -> String
+    needs Alloc
+{
+    let shown = model_text(text)
+    if shown.ends_with("\n") { shown } else { "{shown}\n" }
+}
+
+fn text_lines(items: [Tree]) -> Option<String>
+    needs Alloc
+{
+    var out: String = ""
+    var any = false
+    for item in items {
+        if item.text_at("text") is Some(text) {
+            any = true
+            out.push_str(text_line(text))
+        }
+    }
+    if any { Some(move out) } else { None }
+}
+
+pub fn command_data(tool: str, result: Tree, most: usize) -> ToolOutput
+    needs Alloc
+{
+    if deeper_than(result, MOST_DEPTH) { return refused("MCP protocol failure: the server's reply is nested deeper than vouy accepts ({MOST_DEPTH} levels)") }
+    if check_result(result) is Some(problem) { return refused("MCP protocol failure: {problem}") }
+    let failed = result.truth_at("isError").or(false)
+    let content = if result.get("content") is Some(list) { list.items() } else { [] }
+    var structured: Option<Tree> = None
+    if result.get("structuredContent") is Some(s) { if !s.is_nothing() { structured = Some(s.clone()) } }
+    var data: String = ""
+    if structured is Some(s) {
+        data = if wrapped_text(s) is Some(text) { text_line(text) } else { "{safe(s).compact()}\n" }
+    }
+    let texts = if structured is None || data.len > most { text_lines(content) } else { None }
+    if texts is Some(lines) { data = lines.clone() } else if structured is None {
+        var items: Vec<Tree> = []
+        for item in content { items.push(safe(without_media(item))) }
+        var all: Vec<Member> = [Member { name: "content".to_string(), value: Items(move items) }]
+        if result.get("structuredContent") is Some(_) { all.push(Member { name: "structuredContent".to_string(), value: Nothing }) }
+        all.push(Member { name: "isError".to_string(), value: Truth(failed) })
+        data = "{Tree.Members(move all).compact()}\n"
+    }
+    if data.len > most {
+        let size: String = if most >= 1048576 && most % 1048576 == 0 { "{most / 1048576} MiB" } else if most >= 1024 && most % 1024 == 0 { "{most / 1024} KiB" } else { "{most} bytes" }
+        return ToolOutput { text: "{tool} ran and returned more than {size}, over the {size} vouy takes from one call; nothing was saved. Ask the tool for less, such as one page.", failed: true, command_result: Some("too_large") }
+    }
+    ToolOutput { text: move data, failed, command_result: Some(if failed { "tool_error" } else { "ok" }) }
+}
+
+test "a command gets just the data" {
+    for (text, wanted, status) in [
+        (r#"{"content":[{"type":"text","text":"a"},{"type":"text","text":"b\n"}]}"#, "a\nb\n", "ok"),
+        (r#"{"content":[{"type":"text","text":"x"}],"structuredContent":{"n":1.50}}"#, "\{\"n\":1.50\}\n", "ok"),
+        (r#"{"content":[],"structuredContent":{"result":"plain"}}"#, "plain\n", "ok"),
+        (r#"{"content":[{"type":"text","text":"bad"}],"isError":true}"#, "bad\n", "tool_error"),
+        (r#"{"content":[]}"#, "\{\"content\":[],\"isError\":false\}\n", "ok"),
+        (r#"{"content":[{"type":"text","text":"fits"}],"structuredContent":{"long":"0123456789012345678901234567890123456789"}}"#, "fits\n", "ok")
+    ] {
+        let out = command_data("t", read_tree(text)?, 40)
+        expect out.text == wanted && out.command_result == Some(status.to_string())
+    }
+    let long = command_data("t", read_tree("\{\"content\":[\{\"type\":\"text\",\"text\":\"{"x".repeat(2000)}\"\}]\}")?, 1024)
+    expect long.command_result == Some("too_large") && long.text.starts_with("t ran and returned more than 1 KiB, over the 1 KiB vouy takes")
+}
+
 pub fn shown_error(tool: str, error: Tree, cap: usize) -> ToolOutput
     needs Alloc
 {

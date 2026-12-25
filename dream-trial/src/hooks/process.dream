@@ -1,4 +1,6 @@
 @trusted
+use windows.process.end_family
+use std.intrinsics.on_windows
 use std.os.File
 use std.os.IoError
 use std.process.{Child, Ending, Environment}
@@ -47,6 +49,10 @@ fn start_error_name(cause: IoError) -> String
 }
 
 fn kill_group(id: u32) {
+    if on_windows() {
+        end_family(id)
+        return
+    }
     let _ = sys.tell_process(id as usize, true, 9)
 }
 

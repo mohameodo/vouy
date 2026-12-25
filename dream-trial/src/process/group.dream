@@ -1,5 +1,8 @@
 @trusted
 
+use windows.process.{end_family, end_process, family_lives, process_lives, effort_on_windows}
+use std.intrinsics.on_windows
+use core.system.{is_mac, mac_seats, mac_spent}
 use std.os.File
 use std.sys
 
@@ -8,15 +11,23 @@ pub const TERMINATE: i32 = 15
 
 pub fn signal_group(leader: u32, signal: i32) -> bool {
     if leader <= 1 || signal <= 0 { return false }
+    if on_windows() { return end_family(leader) }
     sys.tell_process(leader as usize, true, signal as usize) == 0
 }
 
-pub fn group_lives(leader: u32) -> bool { leader > 1 && sys.tell_process(leader as usize, true, 0) == 0 }
+pub fn group_lives(leader: u32) -> bool {
+    if on_windows() { return family_lives(leader) }
+    leader > 1 && sys.tell_process(leader as usize, true, 0) == 0
+}
 
-pub fn is_alive(process: u32) -> bool { process > 1 && sys.tell_process(process as usize, false, 0) == 0 }
+pub fn is_alive(process: u32) -> bool {
+    if on_windows() { return process_lives(process) }
+    process > 1 && sys.tell_process(process as usize, false, 0) == 0
+}
 
 pub fn signal_process(process: u32, signal: i32) -> bool {
     if process <= 1 || signal <= 0 { return false }
+    if on_windows() { return end_process(process) }
     sys.tell_process(process as usize, false, signal as usize) == 0
 }
 
@@ -44,7 +55,7 @@ fn running_in(line: str) -> Running? {
             1 => found.parent = word.to_u32()?
             2 => found.group = word.to_u32()?
             3 => found.session = word.to_u32()?
-            11 | 12 => found.ticks +|= word.to_u64()?
+            11..=14 => found.ticks +|= word.to_u64()?
             _ => {}
         }
     }
@@ -55,6 +66,10 @@ pub fn all_running() -> Vec<Running>
     needs Alloc, Fs
 {
     var all: Vec<Running> = []
+    if is_mac() {
+        for seat in mac_seats() { all.push(Running { id: seat.id, parent: seat.parent, group: seat.group, session: seat.session, ticks: 0 }) }
+        return all
+    }
     let names = Fs.list("/proc") else { return all }
     for name in names {
         if name.to_u32() is None { continue }
@@ -86,9 +101,45 @@ pub fn family_of(leader: u32) -> Vec<Running>
     family
 }
 
+@derive(Clone, Debug, Default, Eq)
+pub struct Effort {
+    pub ticks: u64 = 0
+    pub written: u64 = 0
+}
+
+fn written_in(text: str) -> u64 {
+    for line in text.split('\n') { if line.strip_prefix("write_bytes:") is Some(rest) { return rest.trim().to_u64().or(0) } }
+    0
+}
+
+pub fn effort_of(leader: u32) -> Effort
+    needs Alloc, Fs
+{
+    var sum = Effort {}
+    if on_windows() {
+        let (ticks, written) = effort_on_windows(leader)
+        return Effort { ticks, written }
+    }
+    for one in family_of(leader) {
+        if is_mac() {
+            let spent = mac_spent(one.id)
+            sum.ticks +|= spent.ticks
+            sum.written +|= spent.written
+            continue
+        }
+        sum.ticks +|= one.ticks
+        if try Fs.read_text("/proc/{one.id}/io") is Ok(text) { sum.written +|= written_in(text) }
+    }
+    sum
+}
+
 pub fn signal_family(leader: u32, signal: i32)
     needs Alloc, Fs
 {
+    if on_windows() {
+        signal_group(leader, signal)
+        return
+    }
     let family = family_of(leader)
     signal_group(leader, signal)
     for one in family { if one.group != leader { signal_process(one.id, signal) } }
@@ -98,6 +149,7 @@ test "a process line with spaces and brackets in the name is read" {
     let found = running_in("77 (a ) b) S 5 6 7 0 -1 4194304 1 2 3 4 11 22 0 0") else { panic("not read") }
     expect found.id == 77 && found.parent == 5 && found.group == 6 && found.session == 7 && found.ticks == 33
     expect running_in("nonsense") is None
+    expect written_in("rchar: 5\nwrite_bytes: 4096\ncancelled_write_bytes: 7\n") == 4096 && written_in("rchar: 5") == 0
 }
 
 test "the first process and nothing are never signalled" {

@@ -1,3 +1,4 @@
+use windows.place.{forward, has_odd_name, is_here, is_rooted}
 use core.conversation.Picture
 use json.tree.{Tree, read_tree}
 
@@ -66,7 +67,9 @@ pub fn file_of(uri: str) -> String?
             at += 1
         }
     }
-    let path = String.from_utf8(move bytes)?
+    let named = String.from_utf8(move bytes)?
+    let path = if is_here() { forward(named[1..]) } else { named }
+    if is_here() && (!is_rooted(path) || has_odd_name(path) || path.starts_with("//")) { return None }
     if path.split('/').any(|part| part == "..") { return None }
     Some(move path)
 }

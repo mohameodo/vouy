@@ -1,3 +1,6 @@
+use windows.programs.find_on_windows
+use windows.place.is_here
+use core.system.own_program
 use cli.arguments.{Flag, Item, Reader, closest, shown}
 use config.access.has_key
 use config.connections.Auth
@@ -400,7 +403,7 @@ fn check_install(mut report: Report, seat: Seat)
     needs Alloc, Env, Fs
 {
     report.fine("install", "workspace", "using workspace {seat.workspace}")
-    let own = Fs.real_path("/proc/self/exe") else {
+    let own = Fs.real_path(own_program()) else {
         report.warn("install", "install", "vouy {seat.version}; vouy could not find its own binary", "reinstall vouy from https://vo.uy, then run vouy doctor install again")
         return
     }
@@ -480,6 +483,7 @@ fn check_config(mut report: Report, seat: Seat, start: Start)
 fn find_program(name: str) -> Option<String>
     needs Alloc, Env, Fs
 {
+    if is_here() { return find_on_windows(name, Env.get("PATH").or("")) }
     if is_absolute(name) { return if Fs.exists(name) && !Fs.is_dir(name) { Some(name.to_string()) } else { None } }
     for folder in Env.get("PATH").or("").split(":") {
         if !is_absolute(folder) { continue }

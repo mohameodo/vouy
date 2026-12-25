@@ -1,3 +1,4 @@
+use core.system.{is_mac, mac_seat}
 use process.group.{TERMINATE, is_alive, signal_group, signal_process}
 use std.task.Cancelled
 use std.time.{Duration, millis, seconds}
@@ -10,6 +11,10 @@ struct Place { parent: u32, group: u32 }
 fn place_of(process: u32) -> Option<Place>
     needs Alloc, Fs
 {
+    if is_mac() {
+        let seat = mac_seat(process)?
+        return Some(Place { parent: seat.parent, group: seat.group })
+    }
     let line = Fs.read_text("/proc/{process}/stat") else { return None }
     let (_, tail) = line.rsplit_once(')')?
     let words: Vec<str> = tail.trim().split(' ').collect()

@@ -1,0 +1,172 @@
+@trusted
+
+use windows.process.program_on_windows
+use std.intrinsics.{addr_of_mut, c_call, on_macos, on_windows, slice_ptr}
+
+const MOST_PATH: usize = 4096
+const MOST_PROCESSES: usize = 16384
+const ABOUT_PROCESS: usize = 3
+const ABOUT_PROCESS_BYTES: usize = 136
+const EFFORT_KIND: usize = 2
+const ENDED: u32 = 5
+const NAME_ROOM: usize = 256
+const TEN_MILLISECONDS: u64 = 10000000
+const ONLY_IN_CLOUD: u32 = 0x40000000
+
+@derive(Clone, Debug, Default, Eq)
+pub struct Seat {
+    pub id: u32 = 0
+    pub parent: u32 = 0
+    pub group: u32 = 0
+    pub session: u32 = 0
+}
+
+@derive(Clone, Debug, Default, Eq)
+pub struct Spent {
+    pub ticks: u64 = 0
+    pub written: u64 = 0
+}
+
+pub fn is_mac() -> bool { on_macos() }
+
+pub fn system_tag() -> str { if on_macos() { "macos" } else if on_windows() { "windows" } else { "linux" } }
+
+fn text_until_zero(bytes: [u8]) -> str { str.from_utf8(bytes[..bytes.find(0).or(bytes.len)]).or("") }
+
+pub fn own_program() -> String
+    needs Alloc, Fs
+{
+    if on_windows() { return program_on_windows() }
+    if on_macos() {
+        var room = [0u8; MOST_PATH]
+        var size = [MOST_PATH as u32, 0]
+        if c_call("_NSGetExecutablePath", addr_of_mut(mut room).address(), addr_of_mut(mut size).address(), 0, 0, 0, 0) as i32 != 0 { return "" }
+        let called = text_until_zero(room)
+        return Fs.real_path(called) else { called.to_string() }
+    }
+    Fs.read_link("/proc/self/exe") else { "" }
+}
+
+fn seat_in(id: u32, words: [u32]) -> Seat? {
+    if words.len < 34 || words[3] != id || words[1] == ENDED { return None }
+    Some(Seat { id, parent: words[4], group: words[25] })
+}
+
+pub fn mac_seat(id: u32) -> Seat? {
+    if !on_macos() || id == 0 || id > i32.MAX as u32 { return None }
+    var words = [0u32; 34]
+    let filled = c_call("proc_pidinfo", id as usize, ABOUT_PROCESS, 0, addr_of_mut(mut words).address(), ABOUT_PROCESS_BYTES, 0) as i32
+    if filled != ABOUT_PROCESS_BYTES as i32 { return None }
+    var seat = seat_in(id, words)?
+    let session = c_call("getsid", id as usize, 0, 0, 0, 0, 0) as i32
+    if session > 0 { seat.session = session as u32 }
+    Some(seat)
+}
+
+pub fn mac_seats() -> Vec<Seat>
+    needs Alloc
+{
+    var all: Vec<Seat> = []
+    if !on_macos() { return all }
+    var ids: Vec<i32> = [0; MOST_PROCESSES]
+    let count = c_call("proc_listallpids", addr_of_mut(mut ids[0]).address(), MOST_PROCESSES * 4, 0, 0, 0, 0) as i32
+    if count <= 0 { return all }
+    for id in ids[..min(count as usize, MOST_PROCESSES)] {
+        if id <= 0 { continue }
+        if mac_seat(id as u32) is Some(seat) { all.push(seat) }
+    }
+    all
+}
+
+fn spent_in(words: [u64], numer: u32, denom: u32) -> Spent {
+    if words.len < 20 { return Spent {} }
+    let raw = words[2] +| words[3] +| words[12] +| words[13]
+    let nanos = if denom == 0 { raw } else { (raw / denom as u64).checked_mul(numer as u64).or(u64.MAX) }
+    Spent { ticks: nanos / TEN_MILLISECONDS, written: words[19] }
+}
+
+pub fn mac_spent(id: u32) -> Spent {
+    if !on_macos() || id == 0 || id > i32.MAX as u32 { return Spent {} }
+    var words = [0u64; 64]
+    if c_call("proc_pid_rusage", id as usize, EFFORT_KIND, addr_of_mut(mut words).address(), 0, 0, 0) as i32 != 0 { return Spent {} }
+    var clock = [0u32; 2]
+    if c_call("mach_timebase_info", addr_of_mut(mut clock).address(), 0, 0, 0, 0, 0) as i32 != 0 { clock = [1, 1] }
+    spent_in(words, clock[0], clock[1])
+}
+
+fn system_words(names: [u8]) -> String
+    needs Alloc
+{
+    if names.len < 3 * NAME_ROOM { return "Darwin" }
+    let kind = text_until_zero(names[..NAME_ROOM])
+    let release = text_until_zero(names[2 * NAME_ROOM..3 * NAME_ROOM])
+    if release.is_empty() { kind.to_string() } else { "{kind} {release}" }
+}
+
+fn names_of_system(mut into: [u8; 2048]) -> bool {
+    c_call("uname", addr_of_mut(mut into).address(), 0, 0, 0, 0, 0) as i32 == 0
+}
+
+pub fn mac_name() -> String
+    needs Alloc
+{
+    if !on_macos() { return "" }
+    var names = [0u8; 2048]
+    if names_of_system(mut names) { system_words(names) } else { "Darwin" }
+}
+
+pub fn access_advice() -> str {
+    if on_macos() {
+        "Do not retry this path unchanged or propose a symlink. vouy permissions cannot override the operating system. If the path is in a protected folder such as Desktop, Documents, or Downloads, ask the user to grant the terminal app Files and Folders or Full Disk Access. Otherwise, ask the user to correct OS filesystem permissions or move/copy the project to an accessible location."
+    } else {
+        "Do not retry this path unchanged or propose a symlink. vouy permissions cannot override the operating system. Ask the user to correct OS filesystem permissions or move/copy the project to an accessible location."
+    }
+}
+
+pub fn is_only_in_cloud(path: str) -> bool
+    needs Alloc
+{
+    if !on_macos() { return false }
+    var facts = [0u32; 64]
+    let name: String = "{path}\0"
+    if c_call("lstat", slice_ptr(name.bytes()).address(), addr_of_mut(mut facts).address(), 0, 0, 0, 0) as i32 != 0 { return false }
+    facts[29] & ONLY_IN_CLOUD != 0
+}
+
+test "the record of a process is read at the places of the system" {
+    var words = [0u32; 34]
+    words[1] = 2
+    words[3] = 77
+    words[4] = 5
+    words[25] = 6
+    expect seat_in(77, words) == Some(Seat { id: 77, parent: 5, group: 6 })
+    expect seat_in(78, words) is None && seat_in(77, words[..20]) is None
+    words[1] = ENDED
+    expect seat_in(77, words) is None
+}
+
+test "effort counts own and ended children in steps of ten milliseconds" {
+    var words = [0u64; 20]
+    words[2] = 240000
+    words[3] = 240000
+    words[12] = 240000
+    words[13] = 240000
+    words[19] = 4096
+    expect spent_in(words, 125, 3) == Spent { ticks: 4, written: 4096 }
+    expect spent_in(words, 1, 0).ticks == 0 && spent_in(words[..3], 1, 1) == Spent {}
+    words[2] = u64.MAX
+    expect spent_in(words, u32.MAX, 1).ticks == u64.MAX / TEN_MILLISECONDS
+}
+
+test "the name of the system is its kind and release" {
+    var names = [0u8; 1280]
+    for (i, b) in "Darwin".bytes().iter().enumerate() { names[i] = b }
+    expect system_words(names) == "Darwin"
+    for (i, b) in "24.6.0".bytes().iter().enumerate() { names[512 + i] = b }
+    expect system_words(names) == "Darwin 24.6.0" && system_words([]) == "Darwin"
+}
+
+test "this program is known" {
+    expect !own_program().is_empty()
+    expect mac_seats().is_empty() == !is_mac()
+}

@@ -14,7 +14,7 @@ pub fn new_shelf() -> Shelf
 {
     let room: Channel<Vec<u8>> = Channel.new(1)
     let turn: Channel<bool> = Channel.new(1)
-    let bytes: Vec<u8> = [0u8; 1].repeat(ROOM)
+    let bytes: Vec<u8> = [0u8; ROOM]
     room.send(move bytes) else {}
     turn.send(true) else {}
     Shelf { move room, move turn }

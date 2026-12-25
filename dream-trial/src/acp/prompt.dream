@@ -1,9 +1,11 @@
+use windows.place.{forward, has_odd_name, is_rooted, is_strange_share, split_root}
 use agents.profiles.allows_tool
 use permissions.decide.hidden
 use provider.built_in.BuiltIn
 use tools.web.search
 use acp.cell.Cell
 use acp.client.Client
+use acp.command_calls.{Agent, Calls, answer_calls, new_calls}
 use acp.compacting.{Squeeze, squeezer}
 use acp.gate.{Doorman, Grants, Lent, Pool, doorman_memory}
 use acp.nursery.Base
@@ -11,7 +13,9 @@ use acp.host_tools.HostTool
 use acp.review.{ReviewBench, Reviews, review_panel}
 use acp.slash.SlashHost
 use acp.updates
+use acp.updates.TextEnd
 use acp.wire.{Post, ToApp, ToWire, Wire, refuse_text, respond_text}
+use agent.effort_updates.takes_updates
 use agent.compaction.{failure_text, thinking_note}
 use agent.compaction_checkpoint.saved_runtime_context
 use agent.context
@@ -27,9 +31,10 @@ use agent.record_search.SearchedRecords
 use agent.rule_stamp.stamped
 use agent.route.{Keys, OnRoute, Route, ask_text, settle}
 use agent.talk
-use agent.talk.{InTalk, Steer, Talk}
+use agent.talk.{InTalk, first_time, Steer, Talk}
 use agent.title.{TitleGate, clean_title, local_title, recent_title_request, title_request, wants_model_title}
-use agent.turn.{Stop, TurnEnd, TurnJob, run_turn, stop_name, total_usage}
+use agent.sight.{KnownPicture, count_pictures, learn, side_limit, told_pictures}
+use agent.turn.{Stop, TurnEnd, TurnJob, message_id, run_turn, say, stop_name, total_usage}
 use json.tree.read_tree
 use core.conversation.{ToolCall, Item, ModelRequest, Picture, TokenUsage, ToolDefinition}
 use core.toolkit.{ToolFace, ToolPicture}
@@ -50,7 +55,7 @@ use session.replay.NoteSource
 use std.task.{Cancelled, Channel, Task}
 use std.time.{Time, seconds}
 use tools.registry.{Workshop, behind_faces}
-use tools.result.{Records, save_pictures}
+use tools.result.Records
 use tools.web.pages.PageCache
 
 pub const INVALID_REQUEST: i64 = -32600
@@ -91,6 +96,7 @@ pub struct Frame {
     pub runtime: RuntimeState = RuntimeState {}
     pub facts: Option<Facts> = None
     pub skills: Option<Vec<String>> = None
+    pub pictures: Vec<KnownPicture> = []
 }
 
 impl Frame {
@@ -114,6 +120,7 @@ pub struct Hall {
 pub struct Common {
     pub hub: Hub
     pub base: Cell<Option<Base>>
+    pub calls: Calls
 }
 
 pub struct Seat {
@@ -135,7 +142,7 @@ impl Hall {
     pub fn new(most_events: usize) -> Hall
         needs Alloc, Io
     {
-        Hall { wire: Wire.open(), events: Channel.new(max(1, most_events)), seat: Seat.new(), common: Common { hub: new_hub(), base: Cell.of(None) }, lent: Cell.of([]) }
+        Hall { wire: Wire.open(), events: Channel.new(max(1, most_events)), seat: Seat.new(), common: Common { hub: new_hub(), base: Cell.of(None), calls: new_calls() }, lent: Cell.of([]) }
     }
 }
 
@@ -205,6 +212,8 @@ struct Plain {
     folder: String
     child: view Option<ChildPart>
     search: bool = false
+    talk: view Cell<Talk>
+    efforts: Option<[String]> = None
 }
 
 fn shown_mode(mode: Mode) -> context.PermissionMode {
@@ -215,17 +224,11 @@ fn shown_mode(mode: Mode) -> context.PermissionMode {
     }
 }
 
-fn without_pictures(item: Item, folder: str) -> Item
-    needs Alloc, Fs
+fn without_pictures(item: Item) -> Item
+    needs Alloc
 {
     if item is Result { call_id, name, text, failed, pictures } && !pictures.is_empty() {
-        var kept: Vec<ToolPicture> = []
-        for p in pictures { kept.push(ToolPicture { media_type: p.media_type.clone(), base64: p.base64.clone() }) }
-        let saved: String = match try save_pictures(folder, kept) {
-            Ok(handle) => "Saved images: {handle}. Use read_tool_result with this handle to load them again.\n"
-            Err(_) => ""
-        }
-        return Result { call_id: call_id.clone(), name: name.clone(), text: "{NO_PICTURES}\n{saved}{text}", failed, pictures: [] }
+        return Result { call_id: call_id.clone(), name: name.clone(), text: "{NO_PICTURES}\n{text}", failed, pictures: [] }
     }
     item.clone()
 }
@@ -266,19 +269,33 @@ impl Outline for Plain {
             }
             all = context.system_items(stable, frozen, context.effort_of(self.effort).guidance(), self.child is None)
         }
-        for item in items {
+        let most_side = side_limit(count_pictures(items))
+        var seen = self.frame.look(|f| f.pictures.clone())
+        var next_picture = 1usize
+        let (anchor, updates): (Option<String>, Vec<(usize, String)>) = if self.efforts is Some(listed) {
+            let (first, marks) = self.talk.look(|t| talk.effort_marks(t, listed, if self.effort.is_empty() { "auto" } else { self.effort }))
+            (Some(move first), move marks)
+        } else { (None, []) }
+        var placed: Vec<(usize, String)> = []
+        for (at, item) in items.iter().enumerate() {
+            for (place, level) in updates { if place == at { placed.push((all.len, level.clone())) } }
+            if item is User { text, pictures } && !pictures.is_empty() {
+                all.push(told_pictures(text, pictures, next_picture, self.pictures, most_side, self.folder, mut seen))
+                next_picture += pictures.len
+                continue
+            }
             if item is Result { call_id, name, text, failed, .. } && name == "subagent" && text.contains(",\"subagents\":[") {
                 all.push(Result { call_id: call_id.clone(), name: name.clone(), text: without_names(text), failed, pictures: [] })
                 continue
             }
-            all.push(if self.pictures { item.clone() } else { without_pictures(item, self.folder) })
+            all.push(if self.pictures { item.clone() } else { without_pictures(item) })
         }
         var tools: Vec<ToolDefinition> = []
         for face in faces { tools.push(ToolDefinition { name: face.name.clone(), description: face.description.clone(), schema: face.schema.clone() }) }
         var most = self.most
         if greeting && !(most is Some(limit) && limit < context.GREETING_MAX_TOKENS) { most = Some(context.GREETING_MAX_TOKENS) }
         let effort: Option<String> = if self.effort == "auto" || self.effort.is_empty() { None } else { Some(self.effort.to_string()) }
-        ModelRequest { model: self.model.to_string(), items: move all, move tools, move effort, max_output_tokens: most, cache_marks: move marks, search: self.search && !greeting }
+        ModelRequest { model: self.model.to_string(), items: move all, move tools, move effort, max_output_tokens: most, cache_marks: move marks, search: self.search && !greeting, starts_turn: self.child is None, effort_anchor: move anchor, effort_updates: move placed }
     }
 }
 
@@ -312,7 +329,9 @@ fn reached_path(workspace: str, call: ToolCall) -> Option<RuleTarget>
         _ => return None
     }
     if named.trim().is_empty() { return None }
-    let whole: String = if named.starts_with("/") { named.to_string() } else { "{workspace}/{named}" }
+    let place = forward(named)
+    if has_odd_name(place) || is_strange_share(place, workspace) { return None }
+    let whole: String = if is_rooted(place) { place.clone() } else { "{workspace}/{place}" }
     let folder = !call.name.ends_with("_file")
     let real = Fs.real_path(whole) else {
         if call.name != "write_file" { return None }
@@ -324,11 +343,12 @@ fn reached_path(workspace: str, call: ToolCall) -> Option<RuleTarget>
 fn normal_path(path: str) -> String
     needs Alloc
 {
+    let (top, below) = split_root(path)
     var parts: Vec<str> = []
-    for part in path.split("/") {
+    for part in below.split("/") {
         if part == ".." { parts.pop() } else if !part.is_empty() && part != "." { parts.push(part) }
     }
-    "/{parts.join("/")}"
+    "{if top.is_empty() { "/" } else { top }}{parts.join("/")}"
 }
 
 test "a path without dots" {
@@ -372,7 +392,8 @@ impl News for Newsman {
             }
         }
         let session: String = self.talk.look(|t| if t.session is Some(session) { session.id.clone() } else { "" })
-        for notice in rules.notices { tell(session, "warning", notice) }
+        var end = TextEnd.OpenLine
+        for notice in rules.notices { tell_once(self.talk, session, notice, mut end) }
         let sources = stamped(rules.delivered)
         self.frame.with(|mut f| {
             let replaces = !rules.content.is_empty() && rules.delivered.iter().any(|one| f.replaced.contains(one))
@@ -436,6 +457,12 @@ fn tell(session: str, tone: str, text: str)
     if !text.is_empty() && Client.wants_notices() { Client.update(session, updates.notice(tone, text)) }
 }
 
+fn tell_once(talk: view Cell<Talk>, session: str, text: str, mut end: TextEnd)
+    needs Alloc, Io, Client
+{
+    if talk.with(|mut t| first_time(mut t, text)) { say(session, "info", text, mut end) }
+}
+
 fn tell_trouble(hall: Hall, session: str)
     needs Alloc, Io, Client
 {
@@ -464,11 +491,13 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
     let hash = entries_hash(entries)
     let fresh = !seat.frame.look(|f| f.ready)
     var notes: Vec<String> = []
+    var end = TextEnd.Empty
     if fresh {
+        var menu_notes: Vec<String> = []
         let kept = seat.talk.look(|t| t.menu.clone())
         let menu: String = if kept is Some((text, _)) { text.clone() } else {
             let made = menu_message(known, servers, behind, job.route.window, job.skills)
-            for notice in made.notices { tell(job.session, "info", notice) }
+            for notice in made.notices { menu_notes.push(notice.clone()) }
             made.menu.clone()
         }
         let menu_hash = if kept is Some((_, own)) { own } else { hash }
@@ -480,7 +509,9 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
         let (frozen, known_update) = seat.talk.look(|t| (t.runtime.clone(), t.runtime_update.clone()))
         provide RuleGate = WorkspaceOnly {}
         let rules = gather_rules(RuleQuery { workspace: job.workspace.clone(), home: Some(job.home.clone()), vouy_home: Some(job.root.clone()) })
-        for notice in rules.notices { tell(job.session, "warning", notice) }
+        for notice in rules.notices { tell_once(seat.talk, job.session, notice, mut end) }
+        tell_once(seat.talk, job.session, catalog.diagnostic_summary(known.diagnostics), mut end)
+        for notice in menu_notes { tell_once(seat.talk, job.session, notice, mut end) }
         seat.frame.with(|mut f| {
             f.ready = true
             f.menu = menu.clone()
@@ -520,9 +551,8 @@ fn prepare(seat: Seat, common: Common, job: Job, text: str)
     })
     if explicit_section(known, text, job.skills.loads) is Some(section) {
         notes.push(section.text.clone())
-        tell(job.session, "info", section.summary)
-        tell(job.session, "warning", section.diagnostic)
-        tell(job.session, "info", section.notice)
+        tell_once(seat.talk, job.session, section.notice.trim(), mut end)
+        tell_once(seat.talk, job.session, section.diagnostic.trim(), mut end)
     }
     if !notes.is_empty() { seat.talk.with(|mut t| {
         talk.add_to_prompt(mut t, notes.join("\n\n"))
@@ -543,7 +573,7 @@ pub fn prompt_task(hall: Hall, number: usize, mut job: Job)
             let known = catalog.load(job.workspace, job.home, "{job.root}/skills", job.skills.links)
             provide CommandHost = SlashHost { workspace: job.workspace, options }
             let text = commands.answer(name, rest, known.skills)
-            Client.update(job.session, updates.agent_text("slash-{number}", text))
+            Client.update(job.session, updates.agent_text(message_id(), text))
             Post.put(respond_text(job.id, updates.prompt_result("end_turn", TokenUsage {})))
         }
         Turn(turn) => run_turn_job(hall, job, turn)?
@@ -555,10 +585,9 @@ pub fn prompt_task(hall: Hall, number: usize, mut job: Job)
 fn small_model(job: Job) -> str from job { if job.route.connection.title_model is Some(own) { own } else { job.model } }
 
 fn remark(session: str, tone: str, text: str)
-    needs Alloc, Client, Clock
+    needs Alloc, Client, Rand
 {
-    let now = Clock.time()
-    if Client.wants_notices() { Client.update(session, updates.notice(tone, text)) } else { Client.update(session, updates.agent_text("note-{now.seconds}-{now.nanos}", text)) }
+    if Client.wants_notices() { Client.update(session, updates.notice(tone, text)) } else { Client.update(session, updates.agent_text(message_id(), text)) }
 }
 
 fn compact_job(hall: Hall, job: Job)
@@ -584,7 +613,7 @@ fn compact_job(hall: Hall, job: Job)
     match try press.by_command() {
         Ok(_) => {
             renew_runtime(hall.seat)
-            Post.put(respond_text(job.id, updates.prompt_result("end_turn", TokenUsage {})))
+            Post.put(respond_text(job.id, updates.prompt_result("end_turn", hall.seat.talk.look(|t| t.squeezed.clone()))))
         }
         Err(trouble) => Post.put(refuse_text(job.id, if trouble is NothingOld { INVALID_REQUEST } else { INTERNAL }, failure_text(trouble)))
     }
@@ -599,7 +628,7 @@ fn renew_runtime(seat: Seat)
 }
 
 fn rename_job(hall: Hall, job: Job, given: str)
-    needs Alloc, Io, Fs, Env, Clock, Net, Keys
+    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Keys
     fails Cancelled
 {
     provide Post = ToWire { wire: hall.wire }
@@ -656,14 +685,22 @@ fn run_turn_job(hall: Hall, job: Job, turn: TurnJob)
 {
     provide Post = ToWire { wire: hall.wire }
     provide Client = ToApp { wire: hall.wire }
+    if !job.pictures.is_empty() && !job.route.pictures {
+        hall.seat.talk.with(|mut t| talk.drop_turn(mut t))
+        Post.put(refuse_text(job.id, INVALID_PARAMS, "Image prompts are unavailable for the selected model"))
+        return
+    }
     match drive(hall.seat, hall.common, job, turn)? {
         Stopped { stop, usage, dropped } => {
             let said = hall.seat.talk.look(|t| t.fault.clone())
-            if dropped && !said.is_empty() { Client.update(job.session, updates.agent_text("refusal-{hall.seat.talk.look(|t| t.starts.len)}", said)) }
+            if dropped && !said.is_empty() { Client.update(job.session, updates.agent_text(message_id(), said)) }
+            let is_kept = hall.seat.talk.look(|t| talk.kept_after_failure(t))
             hall.seat.talk.with(|mut t| if dropped { talk.drop_turn(mut t) } else { talk.finish(mut t, usage) })
             tell_trouble(hall, job.session)
-            Client.update(job.session, title_text(hall, if dropped { "" } else { job.text }, !job.pictures.is_empty()))
-            Post.put(respond_text(job.id, updates.prompt_result(stop_name(stop), usage)))
+            Client.update(job.session, title_text(hall, if dropped && !is_kept { "" } else { job.text }, !job.pictures.is_empty()))
+            let used = hall.seat.talk.look(|t| t.context_used)
+            if used > 0 && turn.window is Some(size) { Client.update(job.session, updates.usage_window(used, size)) }
+            Post.put(respond_text(job.id, updates.prompt_result(if dropped && is_kept { "end_turn" } else { stop_name(stop) }, usage)))
         }
         Failed => {
             let detail = hall.seat.talk.look(|t| t.fault.clone())
@@ -735,6 +772,15 @@ pub fn settle_job(mut job: Job)
     if job.work is Turn(mut turn) { turn.window = window }
 }
 
+fn learn_pictures(seat: Seat)
+    needs Alloc, Io
+{
+    let items = seat.talk.look(|t| t.items.clone())
+    var seen = seat.frame.look(|f| f.pictures.clone())
+    for item in items { if item is User { pictures, .. } { learn(mut seen, pictures) } }
+    seat.frame.with(|mut f| f.pictures = seen.clone())
+}
+
 fn opening_skills(seat: Seat, job: Job) -> SkillRules
     needs Alloc, Io
 {
@@ -742,6 +788,28 @@ fn opening_skills(seat: Seat, job: Job) -> SkillRules
     rules.known = seat.frame.look(|f| f.skills.clone())
     rules
 }
+
+fn answer_commands(seat: Seat, common: Common, job: Job, man: Doorman)
+    needs Alloc, Bench, Book, Client, Env, Fs, Io, Net, Grants, Pool, Hooks, Keys, Rand, Clock, Shells, Team
+    fails Cancelled
+{
+    let panel: Cell<ReviewBench> = Cell.of(ReviewBench {})
+    let judge = if job.route.connection.reviewer_model is Some(own) { own.as_str() } else { job.model.as_str() }
+    provide Reviews = review_panel(panel, job.route, judge, job.child)
+    answer_calls(common.calls, job.session, man)?
+}
+
+fn agent_of(job: Job, policy: Policy) -> Agent
+    needs Alloc
+{
+    Agent {
+        owner: job.session.clone(), served: job.served_by().to_string(), with_profile: job.profile, policy: policy.clone(),
+        profile: if job.child is Some(own) { Some(own.profile.clone()) } else { None },
+        workspace: job.workspace.clone(), home: job.home.clone(), guarded: job.guarded.clone(), folders: job.folders.clone()
+    }
+}
+
+fn sends_efforts(job: Job) -> bool { job.route.built is Some(Gateway) && takes_updates(job.model) }
 
 pub fn drive(seat: Seat, common: Common, job: Job, asked: TurnJob) -> TurnEnd
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
@@ -751,6 +819,7 @@ pub fn drive(seat: Seat, common: Common, job: Job, asked: TurnJob) -> TurnEnd
     let told = start_prompt(hooks, job.session, seat.chat, job.text, job.child is None, job.resumed)?
     if told.blocked is Some(_) { return Stopped { stop: Refusal, usage: TokenUsage {}, dropped: true } }
     if told.prompt is Some(text) { seat.talk.with(|mut t| talk.change_prompt(mut t, text)) }
+    if sends_efforts(job) { seat.talk.with(|mut t| talk.note_effort(mut t, job.route.efforts, if job.effort.is_empty() { "auto" } else { job.effort })) }
     if job.bare { prepare_bare(seat, job) } else if !asked.greeting { prepare(seat, common, job, job.text)? }
     var turn = TurnJob { session: asked.session.clone(), greeting: asked.greeting, most_steps: asked.most_steps, asks_served: asked.asks_served, window: asked.window, context: asked.context.clone() }
     turn.context.skills = opening_skills(seat, job)
@@ -764,13 +833,23 @@ pub fn drive(seat: Seat, common: Common, job: Job, asked: TurnJob) -> TurnEnd
     let panel: Cell<ReviewBench> = Cell.of(ReviewBench {})
     let judge = if job.route.connection.reviewer_model is Some(own) { own.as_str() } else { job.model.as_str() }
     provide Reviews = review_panel(panel, job.route, judge, job.child)
-    provide Gate = Doorman { session: job.session, workspace: job.workspace, home: job.home, guarded: job.guarded, host: job.host, agent: if job.child is Some(own) { own.agent.as_str() } else { "" }, folders: job.folders, context: turn.context, has_person: job.surface != Surface.Ask }
-    provide Outline = Plain { model: job.model, effort: job.effort, most: job.route.max_output, terminal: job.terminal, instructions: job.instructions, client: job.client, frame: seat.frame, system: job.system.clone(), bare: job.bare, start_context: seat.chat.look(|c| c.context.clone()), pictures: job.route.pictures, folder: turn.context.session_folder.clone(), child: job.child, search: may_search(seat, job) }
+    let man = Doorman { session: job.session, workspace: job.workspace, home: job.home, guarded: job.guarded, host: job.host, agent: if job.child is Some(own) { own.agent.as_str() } else { "" }, folders: job.folders, context: turn.context, has_person: job.surface != Surface.Ask }
+    provide Gate = man
+    if job.route.pictures { learn_pictures(seat) }
+    provide Outline = Plain { model: job.model, effort: job.effort, most: job.route.max_output, terminal: job.terminal, instructions: job.instructions, client: job.client, frame: seat.frame, system: job.system.clone(), bare: job.bare, start_context: seat.chat.look(|c| c.context.clone()), pictures: job.route.pictures, folder: turn.context.session_folder.clone(), child: job.child, search: may_search(seat, job), talk: seat.talk, efforts: if sends_efforts(job) { Some(job.route.efforts) } else { None } }
     provide Runtime = Measured {}
     provide News = Newsman { frame: seat.frame, talk: seat.talk }
     provide Model = OnRoute { route: job.route, session: job.session }
     let (menu, hash) = seat.frame.look(|f| (f.menu.clone(), f.hash))
     provide Room = squeezer(seat.talk, job.route, job.model, job.session, job.percent, menu, hash)
+    common.calls.begin_turn(agent_of(job, Grants.policy()))
+    Shells.show_door(job.session, !job.bare && !shelf.known()?.servers.is_empty())
+    defer common.calls.end_turn(job.session, Grants.policy())
+    let commands = Io.spawn(|| answer_commands(seat, common, job, man)?)
+    defer {
+        Io.cancel(commands)
+        Io.wait(move commands) else {}
+    }
     let named: Channel<bool> = Channel.new(1)
     var titles: Vec<Task<(), Cancelled>> = []
     defer for task in move titles {

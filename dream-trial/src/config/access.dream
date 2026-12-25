@@ -1,3 +1,5 @@
+use std.os.OsEnv
+use windows.programs.ready_words
 use config.connections.{Auth, Connection, HeaderSlot, Timeouts, header_problem}
 use config.keep.{Shelf, new_shelf}
 use config.tree.{Node, empty_group, read_tree, text_node, write_tree}
@@ -130,8 +132,11 @@ fn ask_helper(arguments: [String], folder: str, limit_ms: i64) -> String
     needs Alloc, Io, Proc, Fs
     fails HelperTrouble
 {
-    var words: Vec<str> = []
-    for word in arguments { words.push(word) }
+    var asked: Vec<str> = []
+    for word in arguments { asked.push(word) }
+    let system = OsEnv {}
+    let ready = ready_words(asked, system.get("PATH").or("")) catch { _ => fail said("the helper could not be run: FileNotFound") }
+    let words: Vec<str> = ready.iter().map(|w| w.as_str()).collect()
     let ended = match try launch(Launch { command: words, folder, limit: millis(limit_ms), most_bytes: MOST_OUTPUT }) {
         Ok(done) => move done
         Err(NotStarted(e)) => {

@@ -1,3 +1,5 @@
+use windows.process.minutes_from_utc
+use windows.place.is_here
 const ZONE_BYTES: u64 = 262144
 
 fn part_of(data: [u8], at: usize, size: usize) -> Option<[u8]> {
@@ -142,6 +144,7 @@ pub fn local_offset(seconds: i64) -> i64
 {
     let named = Env.get("TZ").or("")
     let name = named.strip_prefix(":").or(named)
+    if name.is_empty() && is_here() { return minutes_from_utc(seconds) as i64 * 60 }
     if name.is_empty() { return zone_file("/etc/localtime", seconds).or(0) }
     if name.starts_with("/") { return zone_file(name, seconds).or(0) }
     if !name.contains("..") && zone_file("/usr/share/zoneinfo/{name}", seconds) is Some(offset) { return offset }

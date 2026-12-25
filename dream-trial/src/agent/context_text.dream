@@ -1,3 +1,4 @@
+use windows.place.is_rooted
 pub fn write_scalar(mut out: String, text: str)
     needs Alloc
 {
@@ -97,7 +98,7 @@ pub fn path_inside(root: str, path: str) -> bool {
 }
 
 pub fn shown_path(workspace: str, path: str) -> str {
-    if workspace.len <= 1 || !workspace.starts_with("/") || !path_inside(workspace, path) { return path }
+    if workspace.len <= 1 || !is_rooted(workspace) || !path_inside(workspace, path) { return path }
     let rest = path.strip_prefix(workspace) else { return path }
     let inner = rest.strip_prefix("/") else { rest }
     if inner.is_empty() { "." } else { inner }

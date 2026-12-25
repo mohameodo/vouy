@@ -182,11 +182,12 @@ pub fn plain_failure(fault: str) -> String
 {
     let rest = fault.strip_prefix("HTTP ") else { return fault.to_string() }
     let (status, body) = rest.split_once(':') else { return "API request failed · {fault}" }
-    let tree = read_tree(body.trim()) else { return "API request failed · HTTP {status} · {body.trim()}" }
+    let head = if status == "401" || status == "403" { "API access denied" } else { "API request failed" }
+    let tree = read_tree(body.trim()) else { return "{head} · HTTP {status} · {body.trim()}" }
     let words: str = if tree.get("error") is Some(error) { error.text_at("message").or(error.text().or("")) } else { tree.text_at("message").or("") }
     let kind: str = if tree.get("error") is Some(error) { error.text_at("type").or("") } else { "" }
-    if !words.is_empty() && !kind.is_empty() { return "API request failed · HTTP {status} · {kind}: {words}" }
-    if words.is_empty() { "API request failed · HTTP {status}" } else { "API request failed · HTTP {status} · {words}" }
+    if !words.is_empty() && !kind.is_empty() { return "{head} · HTTP {status} · {kind}: {words}" }
+    if words.is_empty() { "{head} · HTTP {status}" } else { "{head} · HTTP {status} · {words}" }
 }
 
 test "a refused request is told in one line" {

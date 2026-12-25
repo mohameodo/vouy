@@ -1,0 +1,373 @@
+use json.tree.{Tree, quoted, read_tree}
+use permissions.safe.safe_text
+use skills.escape.unscalar
+
+const MOST_NAME: usize = 256
+const MOST_PROBLEM: usize = 1024
+const MOST_LINE: usize = 160
+const MOST_HELP: usize = 2000
+const MOST_ARGUMENT: usize = 200
+const MOST_ARGUMENTS: usize = 64
+const WIDEST_NAME: usize = 40
+const MOST_TYPE_DEPTH: usize = 3
+const MOST_KEYS: usize = 12
+const MOST_CHOICES: usize = 12
+const MOST_LITERAL: usize = 40
+const MOST_ITEMS_TYPE: usize = 512
+const MOST_SHAPE: usize = 1500
+const MOST_SHAPE_DEPTH: usize = 8
+const MOST_HINTS: usize = 8
+const LONGEST_HINT: usize = 32
+const MOST_JSON_DEPTH: usize = 128
+
+pub struct Page {
+    pub lines: String = ""
+    pub count: usize = 0
+    pub next: Option<String> = None
+    pub problem: Option<String> = None
+}
+
+fn problem_of(page: Tree) -> Option<String>
+    needs Alloc
+{
+    if page.get("authentication_required") is Some(need) && need.is_object() {
+        let server = need.text_at("server").or("this server")
+        if need.truth_at("interactive") == Some(false) && need.text_at("environment") is Some(variable) { return Some("MCP server '{server}' needs {if variable.is_empty() { "a variable" } else { variable }} set before vouy starts.") }
+        return Some("MCP server '{server}' needs a login.")
+    }
+    if page.text_at("error") is Some(text) { return Some(text.to_string()) }
+    if page.text_at("state") == Some("server_not_found") { return Some("No MCP server by that name is available to this agent.") }
+    let reasons = page.get("unavailable") else { return None }
+    var all: Vec<String> = []
+    for r in reasons.items() { if r.text() is Some(text) { all.push(text.to_string()) } }
+    if all.is_empty() { None } else { Some(all.join(" ")) }
+}
+
+pub fn read_page(text: str) -> Option<Page>
+    needs Alloc
+{
+    let tree = try read_tree(text) else { return None }
+    let tools = tree.get("tools")?
+    if !tools.is_list() { return None }
+    var page = Page {}
+    for tool in tools.items() {
+        let name = tool.text_at("name").or("")
+        if name.is_empty() { continue }
+        page.lines.push_str("{safe_text(unscalar(name), MOST_NAME).text}\t{safe_text(unscalar(tool.text_at("description").or("")), MOST_LINE).text}\n")
+        page.count += 1
+    }
+    if tree.text_at("next_cursor") is Some(cursor) && !cursor.is_empty() { page.next = Some(cursor.to_string()) }
+    if page.count == 0 && problem_of(tree) is Some(why) { page.problem = Some(safe_text(unscalar(why), MOST_PROBLEM).text.clone()) }
+    Some(move page)
+}
+
+fn put_literal(mut out: String, value: Tree)
+    needs Alloc
+{
+    out.push_str(safe_text(value.compact(), MOST_LITERAL).text)
+}
+
+fn put_key(mut out: String, key: str)
+    needs Alloc
+{
+    let is_plain = !key.is_empty() && key.bytes().iter().all(|b| b.is_alnum() || b == b'_' || b == b'-' || b == b'$')
+    if is_plain { out.push_str(key) } else { out.push_str(quoted(safe_text(key, 128).text)) }
+}
+
+fn is_required(schema: Tree, key: str) -> bool {
+    let list = schema.get("required") else { return false }
+    list.is_list() && list.items().iter().any(|one| one.text() == Some(key))
+}
+
+fn put_type(mut out: String, schema: Tree, depth: usize)
+    needs Alloc
+{
+    if !schema.is_object() { out.push_str("any"); return }
+    if schema.get("const") is Some(value) { put_literal(mut out, value); return }
+    if schema.get("enum") is Some(list) && !list.items().is_empty() {
+        for (i, one) in list.items().iter().enumerate() {
+            if i == MOST_CHOICES { out.push_str(" | …"); return }
+            if i > 0 { out.push_str(" | ") }
+            put_literal(mut out, one)
+        }
+        return
+    }
+    for name in ["anyOf", "oneOf"] {
+        let list = schema.get(name) else { continue }
+        if list.items().is_empty() { continue }
+        for (i, one) in list.items().iter().enumerate() {
+            if i == MOST_CHOICES { out.push_str(" | …"); return }
+            if i > 0 { out.push_str(" | ") }
+            if depth > MOST_TYPE_DEPTH + 2 { out.push_str("any") } else { put_type(mut out, one, depth + 1) }
+        }
+        return
+    }
+    if schema.get("type") is Some(kind) {
+        if kind.text() is Some(name) { put_named(mut out, schema, name, depth); return }
+        if !kind.items().is_empty() {
+            for (i, one) in kind.items().iter().enumerate() {
+                if i > 0 { out.push_str(" | ") }
+                put_named(mut out, schema, one.text().or("any"), depth)
+            }
+            return
+        }
+    }
+    if schema.get("properties") is Some(_) { put_named(mut out, schema, "object", depth); return }
+    if schema.get("items") is Some(_) { put_named(mut out, schema, "array", depth); return }
+    out.push_str("any")
+}
+
+fn put_named(mut out: String, schema: Tree, name: str, depth: usize)
+    needs Alloc
+{
+    if name == "array" {
+        let items = schema.get("items") else { out.push_str("any[]"); return }
+        if depth >= MOST_TYPE_DEPTH { out.push_str("any[]"); return }
+        var inner: String = ""
+        put_type(mut inner, items, depth + 1)
+        if inner.len > MOST_ITEMS_TYPE { out.push_str("any[]"); return }
+        if inner.contains(" | ") { out.push_str("({inner})[]") } else { out.push_str("{inner}[]") }
+        return
+    }
+    if name == "object" {
+        let properties = schema.get("properties") else { out.push_str("object"); return }
+        if properties.members().is_empty() || depth >= MOST_TYPE_DEPTH { out.push_str("object"); return }
+        out.push('\{')
+        for (i, m) in properties.members().iter().enumerate() {
+            if i > 0 { out.push_str(", ") }
+            if i == MOST_KEYS { out.push('…'); break }
+            put_key(mut out, m.name)
+            out.push_str(if is_required(schema, m.name) { ": " } else { "?: " })
+            put_type(mut out, m.value, depth + 1)
+        }
+        out.push('\}')
+        return
+    }
+    out.push_str(if ["string", "number", "integer", "boolean", "null"].contains(name) { name } else { "any" })
+}
+
+fn put_description(mut out: String, text: str)
+    needs Alloc
+{
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+    var left = MOST_HELP
+    let lines: Vec<str> = trimmed.split("\n").collect()
+    for (i, line) in lines.iter().enumerate() {
+        let shown = safe_text(line, left)
+        out.push_str("{shown.text}\n")
+        if !shown.whole { return }
+        left = left -| (shown.text.len + 1)
+        if left == 0 && i + 1 < lines.len { out.push_str("...\n"); return }
+    }
+}
+
+pub fn help_text(name: str, description: str, schema: str) -> Option<String>
+    needs Alloc
+{
+    let tree = try read_tree(schema) else { return None }
+    var out: String = "{safe_text(name, MOST_NAME).text}\n"
+    put_description(mut out, description)
+    let properties = tree.get("properties") else { return Some("{out}\nArguments: none; pass \{\} or nothing.\n") }
+    if properties.members().is_empty() { return Some("{out}\nArguments: none; pass \{\} or nothing.\n") }
+    out.push_str("\nArguments, as one JSON object:\n")
+    var lines: Vec<String> = []
+    var widest = 0usize
+    for m in properties.members() {
+        if lines.len == MOST_ARGUMENTS { break }
+        var line: String = ""
+        put_key(mut line, m.name)
+        line.push_str(if is_required(tree, m.name) { ": " } else { "?: " })
+        put_type(mut line, m.value, 0)
+        widest = max(widest, line.len)
+        lines.push(move line)
+    }
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str("  {line}")
+        let words = properties.members()[i].value.text_at("description").or("")
+        if !words.trim().is_empty() { out.push_str("{" ".repeat(min(widest, WIDEST_NAME) -| line.len + 2)}{safe_text(words, MOST_ARGUMENT).text}") }
+        out.push('\n')
+    }
+    if properties.members().len > MOST_ARGUMENTS { out.push_str("  … and {properties.members().len - MOST_ARGUMENTS} more\n") }
+    Some(move out)
+}
+
+pub fn too_deep(text: str, most: usize) -> bool {
+    var depth = 0usize
+    var in_text = false
+    var is_escaped = false
+    for b in text.bytes() {
+        if in_text {
+            if is_escaped { is_escaped = false } else if b == b'\\' { is_escaped = true } else if b == b'"' { in_text = false }
+            continue
+        }
+        if b == b'"' { in_text = true }
+        if b == b'[' || b == b'\{' {
+            depth += 1
+            if depth > most { return true }
+        }
+        if b == b']' || b == b'\}' { depth = depth -| 1 }
+    }
+    false
+}
+
+struct Shape {
+    text: String = ""
+    is_whole: bool = true
+}
+
+impl Shape {
+    fn put(mut self, text: str)
+        needs Alloc
+    {
+        if !self.is_whole { return }
+        let room = MOST_SHAPE - self.text.len
+        if text.len <= room { self.text.push_str(text); return }
+        self.is_whole = false
+        var end = room
+        while end > 0 && !text.is_boundary(end) { end -= 1 }
+        self.text.push_str(text[..end])
+    }
+    fn put_field(mut self, key: str)
+        needs Alloc
+    {
+        let is_plain = !key.is_empty() && !key.bytes().iter().any(|b| b < 32 || b == 127 || b"\"\\,:\{\}[]|".contains(b))
+        if is_plain { self.put(key) } else { self.put(quoted(key)) }
+    }
+    fn describe(mut self, value: Tree, depth: usize, items: [Tree])
+        needs Alloc
+    {
+        if !self.is_whole { return }
+        if depth >= MOST_SHAPE_DEPTH { self.put("…"); return }
+        match value {
+            Nothing => self.put("null")
+            Truth(_) => self.put("boolean")
+            Number(_) => self.put("number")
+            Text(_) => self.put("string")
+            Items(all) => {
+                if all.is_empty() { self.put("[]"); return }
+                self.put("[{all.len} × ")
+                self.describe(all[0], depth + 1, all)
+                self.put("]")
+            }
+            Members(all) => {
+                self.put("\{")
+                for (i, m) in all.iter().enumerate() {
+                    if !self.is_whole { return }
+                    if i > 0 { self.put(", ") }
+                    self.put_field(m.name)
+                    if hints(items, m.name) is Some(values) {
+                        var quoted_ones: Vec<String> = []
+                        for v in values { quoted_ones.push(quoted(v)) }
+                        self.put(": {quoted_ones.join("|")}")
+                    } else if depth < 2 {
+                        self.put(": ")
+                        self.describe(m.value, depth + 1, [])
+                    }
+                }
+                self.put("\}")
+            }
+        }
+    }
+}
+
+fn hints(items: [Tree], key: str) -> Option<Vec<String>>
+    needs Alloc
+{
+    var known: Vec<String> = []
+    var seen = 0usize
+    for item in items {
+        if !item.is_object() { continue }
+        let field = item.get(key) else { continue }
+        if field.is_nothing() { continue }
+        let text = field.text()?
+        if text.len > LONGEST_HINT { return None }
+        seen += 1
+        if known.iter().any(|k| k == text) { continue }
+        if known.len == MOST_HINTS { return None }
+        known.push(text.to_string())
+    }
+    if known.is_empty() || known.len >= seen { None } else { Some(move known) }
+}
+
+pub fn shape_summary(text: str) -> String
+    needs Alloc
+{
+    if text.is_empty() { return "wrote 0 bytes" }
+    if too_deep(text, MOST_JSON_DEPTH) { return "wrote {text.len} bytes, nested more than {MOST_JSON_DEPTH} levels deep" }
+    let tree = try read_tree(text) else {
+        let lines = text.bytes().iter().filter(|b| b == b'\n').count() + (if text.ends_with("\n") { 0 } else { 1 })
+        return "wrote {text.len} bytes of text in {lines} lines"
+    }
+    var shape = Shape {}
+    shape.describe(tree, 0, [])
+    "wrote {text.len} bytes of JSON: {shape.text}{if shape.is_whole { "" } else { "…" }}"
+}
+
+pub fn safe_lines(bytes: [u8]) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var at = 0usize
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == b'\r' && at + 1 < bytes.len && bytes[at + 1] == b'\n' { at += 1; continue }
+        if b == b'\n' || b == b'\t' { out.push(b as char); at += 1; continue }
+        if b < 32 || b == 127 { out.push_str("\\x{b:02x}"); at += 1; continue }
+        let width = if b < 128 { 1 } else if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+        let piece = if at + width <= bytes.len { str.from_utf8(bytes[at..at + width]) } else { None }
+        if piece is Some(text) {
+            let code = text.chars().next().or(' ') as u32
+            if code >= 128 && code < 160 { out.push_str("\\u\{{code:04x}\}") } else { out.push_str(text) }
+            at += width
+            continue
+        }
+        out.push_str("\\x{b:02x}")
+        at += 1
+    }
+    if !out.ends_with("\n") { out.push('\n') }
+    out
+}
+
+test "help shows each argument with its type" {
+    let schema = r#"{"type":"object","properties":{"team":{"type":"string","description":"The team."},"state":{"enum":["open","done"]},"tags":{"type":"array","items":{"type":["string","null"]}},"at":{"type":"object","properties":{"id":{"type":"integer"},"deep":{"type":"object","properties":{"x":{"properties":{"y":{"type":"object","properties":{"z":{}}}}}}}},"required":["id"]},"odd key":{"const":3},"any":true},"required":["team"]}"#
+    expect help_text("mcp_a_b", "First\nSecond\x1b", schema)? == "mcp_a_b\nFirst\nSecond\\x1b\n\nArguments, as one JSON object:\n  team: string                              The team.\n  state?: \"open\" | \"done\"\n  tags?: (string | null)[]\n  at?: \{id: integer, deep?: \{x?: \{y?: object\}\}\}\n  \"odd key\"?: 3\n  any?: any\n"
+    expect help_text("n", "", r#"{"type":"object"}"#)? == "n\n\nArguments: none; pass \{\} or nothing.\n"
+    expect help_text("n", "", "\{") is None
+}
+
+test "a page becomes lines or a reason" {
+    let page = read_page(r#"{"tools":[{"name":"a","description":"x &lt;y&gt;\nz"},{"name":""}],"next_cursor":"c"}"#)?
+    expect page.lines == "a\tx <y>\\x0az\n" && page.count == 1 && page.next == Some("c")
+    for (text, wanted) in [
+        (r#"{"tools":[],"state":"server_not_found"}"#, "No MCP server by that name is available to this agent."),
+        (r#"{"tools":[],"authentication_required":{"server":"s","interactive":false,"environment":"KEY"}}"#, "MCP server 's' needs KEY set before vouy starts."),
+        (r#"{"tools":[],"unavailable":["one","two"]}"#, "one two")
+    ] { expect read_page(text)?.problem == Some(wanted.to_string()) }
+    expect read_page("[]") is None
+}
+
+test "a summary tells the shape and hides values" {
+    for (text, wanted) in [
+        ("", "wrote 0 bytes"), ("a\nb", "wrote 3 bytes of text in 2 lines"), ("a\nb\n", "wrote 4 bytes of text in 2 lines"), ("[]", "wrote 2 bytes of JSON: []"),
+        (r#"[{"id":"1","state":"open"},{"id":"2","state":"open"}]"#, "wrote 53 bytes of JSON: [2 × \{id: string, state: \"open\"\}]"),
+        (r#"{"a":{"b":{"c":1}},"x:y":null}"#, "wrote 30 bytes of JSON: \{a: \{b: \{c\}\}, \"x:y\": null\}"),
+        (r#"[[[[[[[[[1]]]]]]]]]"#, "wrote 19 bytes of JSON: [1 × [1 × [1 × [1 × [1 × [1 × [1 × [1 × …]]]]]]]]")
+    ] { if shape_summary(text) != wanted { panic("{text} -> {shape_summary(text)}") } }
+    expect shape_summary("[".repeat(300)) == "wrote 300 bytes, nested more than 128 levels deep"
+    var fields: Vec<String> = []
+    for i in 0..400 { fields.push("\"key{i}\":1") }
+    let wide: String = "\{{fields.join(",")}\}"
+    expect shape_summary(wide).ends_with("…")
+}
+
+test "text of a server cannot act on a terminal" {
+    expect safe_lines(b"a\r\nb\rc\x1b[0m\t\xff\xc2\x9b") == "a\nb\\x0dc\\x1b[0m\t\\xff\\u\{009b\}\n"
+}
+
+test "any text is safe to show"(text: String, bytes: Vec<u8>) {
+    let _ = shape_summary(text)
+    let _ = help_text("n", text, text)
+    let _ = read_page(text)
+    expect !safe_lines(bytes).contains("\x1b")
+}

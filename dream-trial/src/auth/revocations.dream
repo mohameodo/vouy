@@ -1,3 +1,6 @@
+use windows.place.is_here
+use core.system.is_mac
+use process.group
 use auth.storage.{Hold, StoreFault, delete_secret, open_folder, read_secret, take_hold, write_secret}
 use json.tree.{Tree, quoted, read_tree}
 use std.os.IoError
@@ -86,6 +89,7 @@ fn is_alive(lease: Lease, now: i64) -> bool
     needs Fs
 {
     if lease.until_ms <= now || lease.pid <= 0 { return false }
+    if is_mac() || is_here() { return lease.pid <= i32.MAX as i64 && group.is_alive(lease.pid as u32) }
     if !Fs.is_dir("/proc/self") { return true }
     Fs.is_dir("/proc/{lease.pid}")
 }

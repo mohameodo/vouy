@@ -1,3 +1,4 @@
+use core.system.access_advice
 use core.toolkit.{Location, Need, ToolContext, ToolFace, ToolOutput, ToolPicture, done, refused}
 use json.tree.quoted
 use std.checksum.to_base64
@@ -97,7 +98,7 @@ fn io_trouble(error: IoError, path: str) -> String
     needs Alloc
 {
     let name = match error {
-        PermissionDenied => return failure("Operating system denied filesystem access", path, "AccessDenied", "Do not retry this path unchanged or propose a symlink. vouy permissions cannot override the operating system. Ask the user to correct OS filesystem permissions or move/copy the project to an accessible location.", false)
+        PermissionDenied => return failure("Operating system denied filesystem access", path, "AccessDenied", access_advice(), false)
         IsADirectory => return not_regular(path)
         NotFound => "FileNotFound"
         NotADirectory => "NotDir"

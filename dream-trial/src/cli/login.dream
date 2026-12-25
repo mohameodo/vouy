@@ -1,3 +1,5 @@
+use windows.process.echo_on_windows
+use windows.place.is_here
 use auth.access.{Login, has_login, send_kept}
 use auth.browser.{read_typed, sign_in}
 use auth.fake.{Asked, FakeWeb}
@@ -142,6 +144,7 @@ fn google_email(folder: str) -> String
 fn set_echo(on: bool) -> bool
     needs Proc, Alloc
 {
+    if is_here() { return echo_on_windows(on) }
     let child = Proc.start(["stty", if on { "echo" } else { "-echo" }], out: Nothing, err: Nothing) else { return false }
     let ended = Proc.wait(move child) else { return false }
     ended.is_good()

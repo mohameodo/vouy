@@ -1,6 +1,7 @@
 use acp.cell.Cell
 use acp.client.Client
 use acp.updates
+use agent.bound_thinking.{binds_thinking, provider_compacts}
 use agent.compaction.{CompactRequest, CompactSigns, compact, compact_choice}
 use agent.compaction_checkpoint.ToolboxMenu
 use agent.compaction_notes.{CompactTrouble, NoteAnswer, NotePrompt, NoteWriter}
@@ -13,7 +14,8 @@ use agent.record_store.{RecordShelf, TalkRecords, TalkShelf, note_records}
 use agent.route.{Keys, Route, ask_text}
 use agent.talk
 use agent.talk.Talk
-use core.conversation.{Item, ModelRequest}
+use agent.turn.total_usage
+use core.conversation.{Item, ModelRequest, TokenUsage}
 use std.task.Cancelled
 
 const NOTES_SECONDS: i64 = 600
@@ -34,10 +36,11 @@ pub fn squeezer(talk: view Cell<Talk>, route: view Route, model: str, session: s
 
 struct ByModel {
     route: view Route
+    used: mut TokenUsage
 }
 
 impl NoteWriter for ByModel {
-    fn write_notes(self, prompt: NotePrompt) -> NoteAnswer
+    fn write_notes(mut self, prompt: NotePrompt) -> NoteAnswer
         needs Alloc, Keys, Net, Io, Env
         fails Cancelled
     {
@@ -48,6 +51,7 @@ impl NoteWriter for ByModel {
             max_output_tokens: self.route.max_output
         }
         let said = ask_text(self.route, request, NOTES_SECONDS)?
+        self.used = total_usage(self.used, said.usage)
         if said.overflow { return TooLong }
         if said.cut { return Incomplete }
         match said.text { Some(text) => Notes(text.clone()), None => Failed }
@@ -88,8 +92,9 @@ impl Squeeze {
         fails CompactTrouble
     {
         let (turns, summary, count) = self.talk.look(|t| (talk.past_turns(t), t.summary.clone(), t.compactions))
+        var spent = TokenUsage {}
         let made = {
-            provide NoteWriter = ByModel { route: self.route }
+            provide NoteWriter = ByModel { route: self.route, used: mut spent }
             provide RecordShelf = TalkShelf { talk: self.talk }
             provide Records = TalkRecords { talk: self.talk }
             compact(CompactRequest {
@@ -99,13 +104,18 @@ impl Squeeze {
                 count,
                 size: size.clone(),
                 model: self.model.to_string(),
+                keeps_none: self.route.built is Some(Gateway) && provider_compacts(self.model),
+                binds_thinking: binds_thinking(self.model),
                 toolbox: Some("toolbox"),
                 toolbox_menu: if self.menu.is_empty() { None } else { Some(ToolboxMenu { text: self.menu.to_string(), entries_hash: self.hash }) }
             })?
         }
         let saved = self.talk.with(|mut t| {
             note_records(mut t)
-            try talk.adopt(mut t, made, running) is Ok(_)
+            let is_saved = try talk.adopt(mut t, made, running) is Ok(_)
+            t.squeezed = spent.clone()
+            talk.count_squeeze(mut t)
+            is_saved
         })
         if !saved { fail Unsaved }
         Hooks.compacted(if running { "auto" } else { "manual" }, made.removed_turns, made.summary.len) else { fail Stopped }

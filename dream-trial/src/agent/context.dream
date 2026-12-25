@@ -1,3 +1,9 @@
+use windows.process.system_version
+use windows.place.{is_here, shell_syntax}
+use core.system.{is_mac, mac_name}
+use process.startup
+use process.startup.usable_shell
+use std.users.{OsUsers, Users}
 use std.fmt.Fmt
 use std.time.Time
 use agent.context_git.git_facts
@@ -93,6 +99,8 @@ pub struct TurnFacts {
 fn system_name() -> String
     needs Alloc, Fs
 {
+    if is_mac() { return mac_name() }
+    if is_here() { return "Windows {system_version()}" }
     let kind = Fs.read_text("/proc/sys/kernel/ostype") catch { _ => "Linux".to_string() }
     let release = Fs.read_text("/proc/sys/kernel/osrelease") catch { _ => "".to_string() }
     if trimmed(release).is_empty() { return trimmed(kind).to_string() }
@@ -102,6 +110,10 @@ fn system_name() -> String
 fn login_shell() -> Option<String>
     needs Alloc, Fs
 {
+    if is_mac() || is_here() {
+        provide Users = OsUsers {}
+        return usable_shell(startup.login_shell())
+    }
     let me = try Fs.info("/proc/self") else { return None }
     let users = try Fs.read_text("/etc/passwd") else { return None }
     for line in users.lines() {
@@ -137,7 +149,8 @@ pub fn turn_context(facts: TurnFacts) -> String
     }
     let home = Env.get("HOME") else { "(unknown)" }
     let git = git_facts(facts.workspace)
-    var out: String = "<vouy-turn-context>\nvouy_version: {facts.version}\nvouy_channel: {facts.channel}\nworkspace_root: {scalar(place)}\ncurrent_directory: {scalar(place)}\noperating_system: {system_name()}\nshell_path: {scalar(shell)}\ndate_utc: {date_text(Clock.time())}\n"
+    let syntax: String = if shell_syntax(shell).is_empty() { "" } else { "shell_syntax: {shell_syntax(shell)}\n" }
+    var out: String = "<vouy-turn-context>\nvouy_version: {facts.version}\nvouy_channel: {facts.channel}\nworkspace_root: {scalar(place)}\ncurrent_directory: {scalar(place)}\noperating_system: {system_name()}\nshell_path: {scalar(shell)}\n{syntax}date_utc: {date_text(Clock.time())}\n"
     if !facts.model.is_empty() { out.push_str("model: {scalar(facts.model)}\n") }
     out.push_str("home_directory: {scalar(home)}\n")
     if git.branch is Some(branch) { out.push_str("git_branch: {scalar(branch)}\n") }

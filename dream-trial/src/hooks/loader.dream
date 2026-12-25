@@ -1,3 +1,4 @@
+use windows.place.private_mode
 use hooks.config.{Hook, HookFile, Layer, ParseOptions, parse_file}
 use hooks.trust.{FileState, OTHERS_CAN_WRITE, Origin, Store, StoreTrouble, hooks_sha, is_of_repository, load_store, trust_path}
 use std.os.{FileKind, IoError}
@@ -82,7 +83,7 @@ fn read_hook_file(path: str, private: bool) -> Given
     }
     if info.kind != FileKind.Regular { return Refused("is not a regular file") }
     if info.size > FILE_BYTES { return Refused("is larger than 1 MiB; vouy ignores it") }
-    if private && info.mode & OTHERS_CAN_WRITE != 0 {
+    if private && private_mode(info.mode) & OTHERS_CAN_WRITE != 0 {
         return Refused("other users can write this file; vouy ignores it until you run chmod go-w on it")
     }
     let bytes = Fs.load(path) catch {

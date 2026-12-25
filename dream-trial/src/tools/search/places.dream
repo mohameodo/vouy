@@ -1,3 +1,5 @@
+use windows.place.{has_odd_name, is_here, is_rooted, is_strange_share}
+use core.system.access_advice
 use core.toolkit.{ToolOutput, refused}
 use json.tree.quoted
 use std.os.{FileKind, IoError}
@@ -44,7 +46,8 @@ pub fn error_name(error: IoError) -> str {
 }
 
 pub fn is_inside(root: str, path: str) -> bool {
-    if root == "/" || path == root { return true }
+    if path == root { return true }
+    if root.ends_with("/") { return path.starts_with(root) }
     path.starts_with(root) && path.bytes().at(root.len) == Some(b'/')
 }
 
@@ -52,7 +55,7 @@ fn real(path: str) -> String
     needs Alloc, Fs
     fails PlaceError
 {
-    if path.contains("\0") { fail InvalidPath }
+    if path.contains("\0") || has_odd_name(path) { fail InvalidPath }
     Fs.real_path(path) catch { e => fail Failed(e) }
 }
 
@@ -70,6 +73,7 @@ pub fn resolve_inside(root: str, path: str) -> String
     let asked = path.trim()
     if asked == "" { fail InvalidPath }
     if root == "" { fail NoWorkspace }
+    if is_strange_share(asked, root) { fail Outside }
     let whole = resolved(root, asked)
     if !is_inside(root, whole) { fail Outside }
     let found = real(whole)?
@@ -82,14 +86,15 @@ pub fn resolve_anywhere(root: str, home: str, path: str) -> String
     fails PlaceError
 {
     let asked = path.trim()
-    if asked == "" { fail InvalidPath }
+    if asked == "" || is_strange_share(asked, root) { fail InvalidPath }
     if asked.starts_with("~") {
         if asked.len > 1 && !asked.starts_with("~/") { fail InvalidPath }
         if home == "" { fail HomeNotSet }
-        if !home.starts_with("/") { fail InvalidPath }
+        if !is_rooted(home) { fail InvalidPath }
         return real(resolved(home, if asked.len > 2 { asked[2..] } else { "." }))?
     }
-    if asked.starts_with("/") { return real(resolved("/", asked))? }
+    if is_rooted(asked) { return real(resolved("/", asked))? }
+    if is_here() && (asked.starts_with("/") || asked.starts_with("\\")) { fail InvalidPath }
     if root == "" { fail NoWorkspace }
     let whole = resolved(root, asked)
     let found = real(whole)?
@@ -100,7 +105,7 @@ pub fn resolve_anywhere(root: str, home: str, path: str) -> String
 pub fn relative(root: str, path: str) -> str {
     if root == "" || !is_inside(root, path) { return path }
     if path == root { return "" }
-    if root == "/" { path[1..] } else { path[root.len + 1..] }
+    if root.ends_with("/") { path[root.len..] } else { path[root.len + 1..] }
 }
 
 pub fn shown_path(root: str, path: str) -> str {
@@ -111,7 +116,7 @@ pub fn shown_path(root: str, path: str) -> str {
 pub fn denied(tool: str, path: str) -> ToolOutput
     needs Alloc
 {
-    let suggestion = "Do not retry this path unchanged or propose a symlink. vouy permissions cannot override the operating system. Ask the user to correct OS filesystem permissions or move/copy the project to an accessible location."
+    let suggestion = access_advice()
     refused("\{\"error\":\{\"type\":\"tool_execution_failed\",\"tool_name\":{quoted(tool)},\"message\":\"Operating system denied filesystem access\",\"details\":\{\"path\":{quoted(path)},\"error\":\"AccessDenied\"\},\"suggestion\":{quoted(suggestion)}\}\}")
 }
 

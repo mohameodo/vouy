@@ -1,0 +1,86 @@
+use core.toolkit.{ToolOutput, refused}
+use json.tree.{Member, Tree, read_tree}
+use mcp.form.{Mode, is_readable, mode_of}
+use std.task.Cancelled
+
+const MOST_ASKS: usize = 16
+
+@derive(Clone, Json)
+pub struct Question {
+    pub number: usize = 0
+    pub server: String = ""
+    pub protocol: String = ""
+    pub asks: Vec<String> = []
+}
+
+pub struct Round {
+    pub state: Option<String> = None
+    pub keys: Vec<String> = []
+    pub asks: Vec<String> = []
+}
+
+pub enum Rounds {
+    Malformed
+    Undeclared
+    Ready(Round)
+}
+
+pub service Asker {
+    fn answer(question: Question) -> Vec<String>
+        needs Alloc
+        fails Cancelled
+    fn opened(number: usize)
+        needs Alloc
+    fn done(answered: bool)
+        needs Alloc
+}
+
+pub struct NobodyAsked {}
+
+impl Asker for NobodyAsked {
+    fn answer(self, question: Question) -> Vec<String> { [] }
+    fn opened(self, number: usize) {}
+    fn done(self, answered: bool) {}
+}
+
+pub fn read_round(result: Tree, asks: str) -> Rounds
+    needs Alloc
+{
+    var round = Round {}
+    if result.get("requestState") is Some(state) {
+        let text = state.text() else { return Malformed }
+        round.state = Some(text.to_string())
+    }
+    var undeclared = false
+    var unreadable = false
+    if result.get("inputRequests") is Some(all) {
+        if !all.is_object() || all.members().len > MOST_ASKS { return Malformed }
+        for m in all.members() {
+            if !m.value.is_object() || round.keys.iter().any(|k| k == m.name) { return Malformed }
+            let method = m.value.text_at("method").or("")
+            if !["elicitation/create", "sampling/createMessage", "roots/list"].contains(method) { return Malformed }
+            round.keys.push(m.name.clone())
+            let params = if m.value.get("params") is Some(p) { p.clone() } else { Members([]) }
+            let word = if params.text_at("mode") == Some("url") { "url" } else { "form" }
+            if method != "elicitation/create" || !asks.split(" ").any(|w| w == word) { undeclared = true; continue }
+            if !is_readable(params) { unreadable = true }
+            round.asks.push(params.compact())
+        }
+    }
+    if round.state is None && round.keys.is_empty() { return Malformed }
+    if unreadable { return Malformed }
+    if undeclared { return Undeclared }
+    Ready(move round)
+}
+
+test "rounds are read" {
+    let form = r#"{"method":"elicitation/create","params":{"message":"m","requestedSchema":{"type":"object","properties":{}}}}"#
+    for (text, asks, wanted) in [
+        ("\{\"inputRequests\":\{\"a\":{form}\},\"requestState\":\"s\"\}", "form", 'r'), ("\{\"inputRequests\":\{\"a\":{form}\}\}", "url", 'u'), ("\{\"requestState\":\"s\"\}", "", 'r'),
+        ("\{\}", "form", 'm'), ("\{\"requestState\":4\}", "form", 'm'), ("\{\"inputRequests\":\{\"a\":\{\"method\":\"x\"\}\}\}", "form", 'm'),
+        ("\{\"inputRequests\":\{\"a\":\{\"method\":\"roots/list\"\}\}\}", "form url", 'u'), ("\{\"inputRequests\":\{\"a\":{form},\"a\":{form}\}\}", "form", 'm')
+    ] {
+        let got = match read_round(read_tree(text)?, asks) { Malformed => 'm', Undeclared => 'u', Ready(_) => 'r' }
+        if got != wanted { panic("{text} {got}") }
+    }
+}

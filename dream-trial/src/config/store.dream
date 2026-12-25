@@ -1,3 +1,4 @@
+use windows.place.{is_here, is_rooted}
 use config.connections.model_id_fault
 use config.effort.parse_effort
 use config.home.{Home, home_from}
@@ -334,7 +335,7 @@ fn open_workspace(mut root: Node, workspace: str)
     needs Alloc
     fails StoreError
 {
-    if workspace.is_empty() || !workspace.starts_with("/") || workspace.len > 4096 { fail BadChange }
+    if workspace.is_empty() || !is_rooted(workspace) || workspace.len > 4096 { fail BadChange }
     if root.get("workspaces") is Some(all) { if !all.is_group() { fail BadChange } } else { root.set("workspaces", empty_group()) }
     if group_at(mut root, "workspaces") is Some(mut all) {
         if all.get(workspace) is Some(entry) { if !entry.is_group() { fail BadChange } } else { all.set(workspace, empty_group()) }
@@ -455,7 +456,7 @@ fn change_folders(mut entry: Node, change: Change) -> bool
     var changed = false
     match change {
         AddFolder { folder, .. } => {
-            if !folder.starts_with("/") || folder.contains("\0") || folder.len > 4096 { fail BadChange }
+            if !is_rooted(folder) || folder.contains("\0") || folder.len > 4096 { fail BadChange }
             for known in folders.iter() { if known == folder { return false } }
             if folders.len >= MOST_FOLDERS { fail TooManyFolders }
             folders.push(folder.clone())
@@ -615,7 +616,7 @@ fn folders_fit(node: Node) -> bool {
     if !(node is List(_)) || node.items().len > MOST_FOLDERS { return false }
     for (i, item) in node.items().iter().enumerate() {
         let folder = item.text() else { return false }
-        if !folder.starts_with("/") { return false }
+        if !is_rooted(folder) { return false }
         for earlier in node.items()[..i] { if earlier.text() == Some(folder) { return false } }
     }
     true
@@ -679,7 +680,7 @@ fn read_primary(path: str) -> Option<String>
     }
     if !(info.kind is Regular) || info.links != 1 { fail Unsafe }
     if info.size > MOST_BYTES as u64 { fail TooLarge }
-    if info.mode & 0o777 != 0o600 { Fs.set_mode(path, 0o600) else { fail NotPrivate } }
+    if !is_here() && info.mode & 0o777 != 0o600 { Fs.set_mode(path, 0o600) else { fail NotPrivate } }
     let bytes = Fs.load(path)?
     let text = String.from_utf8(move bytes) else { fail NotJson }
     Some(move text)

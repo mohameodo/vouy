@@ -6,7 +6,8 @@ use acp.updates
 use agents.team.{ChildRunner, Team, TeamWatch, new_team, serve_team}
 use hooks.event.Surface
 use acp.cell.Cell
-use acp.client.{Client, Reply}
+use acp.client.{Client, NO_PERSON, Reply}
+use acp.command_calls.keep_door
 use acp.prompt.{Hall, Job, Work, drive}
 use acp.server.{Place, provider_json, rules_of}
 use acp.wire.Wire
@@ -18,14 +19,19 @@ use provider.built_in.{built_in, has_ticket, wanted_source}
 use provider.presets.no_credential_text
 use agent.talk
 use agent.talk.Talk
-use agent.turn.{TurnEnd, TurnJob}
-use cli.ask.{AskEnd, AskJob, AskWatch}
+use agent.turn.{Stop, TurnEnd, TurnJob, limit_note}
+use cli.ask.{AgentUse, AskEnd, AskJob, AskWatch}
 use config.access.has_key
+use config.store.{Change, change_settings}
+use config.tree.Node
+use cli.arguments.shown
+use session.files.load_plain
+use session.log.load
 use config.options.{Choice, first_choice}
-use config.settings.{is_built_in, load_settings, no_model_message}
-use core.conversation.Picture
-use core.toolkit.ToolContext
-use json.tree.{Tree, read_tree}
+use config.settings.{is_built_in, load_settings, override_settings, no_model_message}
+use core.conversation.{Picture, TokenUsage}
+use core.toolkit.{ToolContext, ToolOutput}
+use json.tree.{Member, Tree, quoted, read_tree}
 use mcp.hub
 use mcp.hub.SessionSetup
 use mcp.post.new_hub
@@ -40,6 +46,7 @@ use session.store.{Host, Store}
 use std.checksum.to_base64
 use std.os.IoError
 use std.task.{Cancelled, Channel}
+use std.users.Users
 use tools.files.picture.media_type
 use tools.registry.{behind_names, front_names}
 use tools.web.pages.PageCache
@@ -50,15 +57,91 @@ struct Seen {
     blocked: bool = false
     steps: i64 = 0
     spoke: bool = false
+    is_ruled: bool = false
+    is_over: bool = false
 }
 
-struct ToPrinter { seen: view Cell<Seen> }
+struct Settled {
+    id: String = ""
+    output: String = ""
+    command_result: String = ""
+}
+
+struct ToPrinter {
+    seen: view Cell<Seen>
+    last: view Cell<Settled>
+    agents: view Cell<Vec<AgentUse>>
+    session: view str
+    is_auto: bool
+}
 
 fn first_of(tree: Tree, names: [str]) -> String
     needs Alloc
 {
     for name in names { if tree.text_at(name) is Some(text) { return text.to_string() } }
     ""
+}
+
+fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let first = a else { return b }
+    let second = b else { return a }
+    Some(first +| second)
+}
+
+fn both(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    TokenUsage { input: sum(a.input, b.input), cached_input: sum(a.cached_input, b.cached_input), cache_write: sum(a.cache_write, b.cache_write), output: sum(a.output, b.output), reasoning: sum(a.reasoning, b.reasoning) }
+}
+
+const PREVIEW_BYTES: usize = 120
+
+fn preview_of(text: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    var cut: usize = 0
+    var waits = false
+    for c in text.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            waits = !out.is_empty()
+            continue
+        }
+        var one: String = if waits { " " } else { "" }
+        waits = false
+        one.push(c)
+        let seen = shown(one)
+        if out.len +| seen.len > PREVIEW_BYTES {
+            out.truncate(cut)
+            out.push_str("...")
+            return out
+        }
+        out.push_str(seen)
+        if out.len <= PREVIEW_BYTES - 3 { cut = out.len }
+    }
+    out
+}
+
+fn agent_words(call: Tree) -> String
+    needs Alloc
+{
+    let name = call.text_at("agent").or("")
+    match call.text_at("action").or("") {
+        "message" => {
+            let said = call.text_at("message") else { return "Managing subagent" }
+            if name.is_empty() { return "Managing subagent" }
+            let words = preview_of(said)
+            if words.is_empty() { "{name} working" } else { "{name} working · {words}" }
+        }
+        "status" => if name.is_empty() { "checking subagents" } else { "checking {name}" }
+        "wait" => "waiting for subagents"
+        "stop" => if name.is_empty() { "Managing subagent" } else { "stopping {name}" }
+        "close" => {
+            if !name.is_empty() { return "closing {name}" }
+            var names: Vec<String> = []
+            if call.get("agents") is Some(Items(agents)) { for agent in agents { if agent is Text(one) { names.push(one.clone()) } } }
+            if names.is_empty() { "Managing subagent" } else { "closing {names.join(", ")}" }
+        }
+        _ => "Managing subagent"
+    }
 }
 
 pub fn activity(name: str, arguments: str) -> (String, String)
@@ -77,7 +160,7 @@ pub fn activity(name: str, arguments: str) -> (String, String)
         "read_tool_result" => return ("Opening earlier tool call", "earlier tool call")
         "update_plan" => return ("Planning plan", "")
         "toolbox" => return ("Using a skill or tool", "")
-        "subagent" => return ("Using a subagent", "")
+        "subagent" => return (agent_words(if tree.get("request") is Some(inner) { inner.clone() } else { tree.clone() }), "")
         other => return if other.starts_with("mcp_") { ("Using {other}", "") } else { ("Trying a tool vouy doesn't have: {other}", "") }
     }
     let target: String = match name {
@@ -86,6 +169,7 @@ pub fn activity(name: str, arguments: str) -> (String, String)
         "shell" => first_of(tree, ["command"])
         _ => path
     }
+    if target.is_empty() && name == "read_file" { return ("Reading file", "") }
     ("{verb} {target}", target.clone())
 }
 
@@ -93,8 +177,11 @@ fn start_tool(seen: Cell<Seen>, update: Tree)
     needs Alloc, Io, AskWatch
 {
         let name = update.text_at("name").or("")
-        if name == "ask_user_question" { return }
         let arguments: String = if update.get("rawInput") is Some(input) { input.compact() } else { "\{\}" }
+        if name == "ask_user_question" {
+            AskWatch.asked(update.text_at("toolCallId").or(""), name, arguments)
+            return
+        }
         let (title, target) = activity(name, arguments)
         seen.with(|mut s| {
             s.steps += 1
@@ -121,12 +208,15 @@ impl Client for ToPrinter {
     {
         let tree = read_tree(params) else { return Reply.Closed }
         let call = tree.get("toolCall") else { return Reply.Closed }
-        if call.get("_meta") is Some(_) { return Reply.Error("\{\"code\":-32601,\"message\":\"no person\"\}") }
+        if call.get("_meta") is Some(_) { return Reply.Error(NO_PERSON.to_string()) }
         let name = call.text_at("name").or("")
         let arguments: String = if call.get("rawInput") is Some(input) { input.compact() } else { "\{\}" }
         let (title, _) = activity(name, arguments)
-        self.seen.with(|mut s| s.blocked = true)
-        AskWatch.blocked(call.text_at("toolCallId").or(""), name, title, arguments)
+        let by_rule = self.seen.with(|mut s| {
+            s.blocked = true
+            s.is_ruled
+        })
+        AskWatch.blocked(call.text_at("toolCallId").or(""), name, title, arguments, self.is_auto, by_rule)
         Reply.Closed
     }
     fn notify(self, method: str, params: str)
@@ -135,10 +225,16 @@ impl Client for ToPrinter {
     fn update(self, session: str, update: str)
         needs Alloc, Io, Err, AskWatch
     {
+        if session != self.session { return }
         let tree = read_tree(update) else { return }
         match tree.text_at("sessionUpdate").or("") {
             "agent_message_chunk" => {
                 let text = text_of(tree)
+                if self.seen.look(|s| s.is_over) { return }
+                if text == limit_note(MaxRequests) || text == limit_note(InputLimit) {
+                    self.seen.with(|mut s| s.is_over = true)
+                    return
+                }
                 self.seen.with(|mut s| s.spoke = !text.is_empty())
                 AskWatch.text(text)
             }
@@ -147,19 +243,52 @@ impl Client for ToPrinter {
                 let status = tree.text_at("status").or("")
                 let text = text_of(tree)
                 let shown = if status == "failed" && text.contains("\"type\":\"tool_permission_denied\"") { "denied" } else { status }
-                if status == "completed" || status == "failed" { AskWatch.tool_ended(tree.text_at("toolCallId").or(""), shown, text) }
+                let id = tree.text_at("toolCallId").or("")
+                if status.is_empty() { AskWatch.command_text(text) }
+                if status == "completed" || status == "failed" {
+                    let (output, command_result): (String, String) = self.last.look(|s| if s.id == id { (s.output.clone(), s.command_result.clone()) } else { (text.clone(), "") })
+                    AskWatch.tool_ended(id, shown, text, output, command_result)
+                }
             }
             "notice" => {
                 let text = tree.text_at("title").or("")
                 if text.starts_with("The reply reached ") || text.starts_with("The model stopped ") { Err.println(text) } else { AskWatch.notice("system", if tree.text_at("severity") == Some("warning") { "warning" } else { "neutral" }, text) }
             }
             "session_info_update" => {
-                if tree.get("_meta") is Some(meta) && meta.get("vouy") is Some(own) && own.get("modelResponseRecovery") is Some(note) && note.text_at("message") is Some(text) { AskWatch.notice("system", "neutral", text) }
+                if tree.get("_meta") is Some(meta) && meta.get("vouy") is Some(own) && own.get("modelResponseRecovery") is Some(note) {
+                    var kept: Vec<Member> = []
+                    for one in note.members() { if one.name != "message" { kept.push(one.clone()) } }
+                    AskWatch.recovery(Tree.Members(move kept).compact())
+                    if note.text_at("message") is Some(text) { AskWatch.notice("system", "neutral", text) }
+                }
             }
             _ => {}
         }
     }
     fn wants_notices(self) -> bool { true }
+    fn settled(self, id: str, output: ToolOutput)
+        needs Alloc, Io
+    {
+        self.last.with(|mut s| s = Settled { id: id.to_string(), output: output.text.clone(), command_result: output.command_result.clone().or("") })
+    }
+    fn ruled(self)
+        needs Io
+    {
+        self.seen.with(|mut s| s.is_ruled = true)
+    }
+    fn spent(self, agent: str, session: str, usage: TokenUsage)
+        needs Alloc, Io
+    {
+        self.agents.with(|mut kept| {
+            for mut known in kept.iter_mut() {
+                if known.session == session {
+                    known.usage = both(known.usage, usage)
+                    return
+                }
+            }
+            kept.push(AgentUse { name: agent.to_string(), session: session.to_string(), usage: usage.clone() })
+        })
+    }
 }
 
 fn stopped(code: i32, error: str, message: str) -> AskEnd
@@ -190,12 +319,13 @@ fn load_pictures(paths: [String]) -> Option<Vec<Picture>>
     Some(move all)
 }
 
-fn limits(settings: view Vec<Rule>, read_only: bool) -> Vec<Rule>
+fn limits(settings: view Vec<Rule>, read_only: bool, is_saved: bool) -> Vec<Rule>
     needs Alloc
 {
     var rules: Vec<Rule> = []
     for rule in settings { rules.push(rule.clone()) }
     if read_only { for name in READ_ONLY { rules.push(Rule { permission: name.to_string(), pattern: "*", action: Deny }) } }
+    if !is_saved { rules.push(Rule { permission: "subagent", pattern: "*", action: Deny }) }
     rules
 }
 
@@ -209,26 +339,86 @@ fn open_talk(ask: AskJob, place: Place, provider: str, model: str) -> Talk
         let session = store.open(id, Host.Ask)?
         return revive(move session, provider, model)?
     }
-    Talk { session: Some(store.create(ask.workspace, Host.Ask)?) }
+    var made = store.create(ask.workspace, Host.Ask)?
+    made.set("permissions", EMPTY_RULES)?
+    Talk { session: Some(move made) }
 }
 
 fn whole(count: Option<u64>) -> Option<i64> { Some(count? as i64) }
 
-pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
-    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, AskWatch, Err
+fn enter_folder(ask: AskJob, place: Place) -> (AskJob, Option<Choice>)
+    needs Alloc, Err, Fs
+{
+    var job = ask.clone()
+    let id = ask.resume.clone() else { return (move job, None) }
+    let store = Store.at(place.home.home, place.pid)
+    let loaded = load(load_plain("{store.folder(id)}/log.jsonl") else { return (move job, None) }) else { return (move job, None) }
+    let saved = loaded.state.setting("workspace").or(loaded.identity.workspace.as_str())
+    if !saved.is_empty() && saved != ask.workspace {
+        if try Fs.info(saved) is Ok(info) && info.kind == Directory {
+            job.workspace = saved.to_string()
+            Err.println("vouy ask: working in {shown(saved)}, this session's folder")
+        } else {
+            Err.println("vouy ask: {shown(saved)} no longer exists · this session now works in {shown(ask.workspace)}")
+        }
+    }
+    let prefs = read_tree(loaded.state.setting("prefs").or("")) else { return (move job, None) }
+    (move job, saved_choice(prefs))
+}
+
+fn saved_choice(prefs: Tree) -> Option<Choice>
+    needs Alloc
+{
+    let provider = prefs.get("provider")?
+    let name = provider.text().or(provider.text_at("name").or(""))
+    if name.is_empty() { return None }
+    Some(Choice { provider: name.to_string(), model: prefs.text_at("model")?.to_string(), effort: prefs.text_at("effort").or("auto").to_string(), mode: "", fast: prefs.truth_at("fast_mode").or(false) })
+}
+
+fn refused_code(text: str) -> str {
+    if text.starts_with("VOUY_MAX_AGENT_STEPS ") { "InvalidMaxAgentStepsOverride" } else { "InvalidSettings" }
+}
+
+fn auth_failure(source: str) -> String
+    needs Alloc
+{
+    "\{\"source\":{quoted(source)},\"reason\":\"http_unauthorized\",\"http_status\":401\}"
+}
+
+pub fn run_ask(asked: AskJob, place: Place) -> AskEnd
+    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, AskWatch, Err, Users
     fails Cancelled
 {
-    let settings = load_settings(place.home, ask.workspace) catch { e => return stopped(1, "InvalidSettings", "{e}") }
+    let (ask, before) = enter_folder(asked, place)
+    var settings = load_settings(place.home, ask.workspace) catch { e => return stopped(1, if e is UnknownProvider { .. } { "UnknownConfiguredProvider" } else { "InvalidSettings" }, "{e}") }
+    var changes: Vec<(String, Node)> = []
+    for one in ask.settings { changes.push((one.key.clone(), one.value.clone())) }
+    override_settings(mut settings, changes)
+    if settings.refused is Some(text) {
+        for note in settings.notes { if !note.contains(" has a value vouy can't use; ") { Err.println("vouy: {note}") } }
+        return AskEnd { exit_code: 1, error: refused_code(text).to_string(), note: "vouy: {text}" }
+    }
     for note in settings.notes { Err.println("vouy: {note}") }
-    if settings.refused is Some(text) { return stopped(1, "InvalidSettings", text) }
-    let provider: String = match ask.provider { Some(name) => name.clone(), None => settings.provider.clone() }
+    if !ask.provider_order.is_empty() { settings.provider_order = ask.provider_order.clone() }
+    if ask.provider_strict is Some(on) { settings.provider_strict = on }
+    let wants_ultrafast = ask.ultrafast.or(ask.settings.iter().any(|s| s.key == "ultrafast_mode" && s.value.flag() == Some(true)))
+    let provider: String = if ask.provider is Some(name) { name.clone() } else if before is Some(choice) && ask.model is None { choice.provider.clone() } else { settings.provider.clone() }
+    settings.provider = provider.clone()
     let own = built_in(provider)
     let connection = settings.connection(provider)
-    if own is None && connection is None { return stopped(2, "InvalidAskArgs", "unknown provider {provider}; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.vouy/settings.json or an installed mod") }
-    let first = first_choice(settings)
-    let model: String = if ask.model is Some(name) { name.clone() } else if first is Some(choice) { choice.model.clone() } else { return stopped(1, "MissingModel", no_model_message(provider)) }
-    if ask.effort is Some(effort) && connection is Some(one) && !one.effort_names(model).contains(effort) { return stopped(2, "InvalidAskArgs", "Reasoning effort is unavailable for the active model") }
-    if own is Some(one) && !has_ticket(one, place.home.root, wanted_source(settings)) { return stopped(1, "MissingCredentials", no_credential_text(provider)) }
+    if own is None && connection is None { return stopped(if ask.provider is Some(_) { 2 } else { 1 }, "UnknownConfiguredProvider", "unknown provider {provider}; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.vouy/settings.json or an installed mod") }
+    var first = first_choice(settings)
+    if before is Some(choice) && first is Some(mut own) {
+        own.model = choice.model.clone()
+        own.effort = choice.effort.clone()
+        own.fast = choice.fast
+    }
+    let model: String = if ask.model is Some(name) { name.clone() } else if first is Some(choice) { choice.model.clone() } else { return stopped(1, match provider.as_str() { "codex" => "CodexModelNotSelected", "grok" => "GrokModelNotSelected", _ => "ConfiguredModelNotSelected" }, no_model_message(provider)) }
+    if ask.fast is Some(on) && first is Some(mut own) { own.fast = on }
+    if ask.ultrafast is Some(on) && first is Some(mut own) { own.ultrafast = on }
+    if wants_ultrafast && (own is None || provider != "gateway") { return AskEnd { exit_code: 1, model: model.clone(), error: "UltrafastUnavailable", note: "vouy: ultrafast unavailable" } }
+    if ask.effort is Some(effort) && effort != "auto" && connection is Some(one) && !one.effort_names(model).contains(effort) { return stopped(2, "UnavailableReasoningEffort", "Reasoning effort is unavailable for the active model") }
+    if own is Some(one) && !has_ticket(one, place.home.root, wanted_source(settings)) { return stopped(1, "MissingCredentials", if provider == "google" { "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected." } else { no_credential_text(provider) }) }
     if connection is Some(one) && !has_key(one) { return stopped(1, "MissingCredentials", "Configured provider authentication is unavailable") }
     let effort: String = if ask.effort is Some(own) { own.clone() } else if first is Some(choice) { choice.effort.clone() } else { "auto" }
     let mode = Mode.read(if ask.permission is Some(own) { own } else if first is Some(choice) { choice.mode } else { "auto" }).or(Mode.Auto)
@@ -236,11 +426,12 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     if own is Some(_) {
         if first is Some(choice) { route.ride(choice.fast, choice.ultrafast, "") }
         settle(mut route, model)?
-        if ask.effort is Some(effort) && !route.efforts.contains(effort) { return stopped(2, "InvalidAskArgs", "Reasoning effort is unavailable for the active model") }
+        if wants_ultrafast && !route.ultrafast { return AskEnd { exit_code: 1, model: model.clone(), error: "UltrafastUnavailable", note: "vouy: ultrafast unavailable" } }
+        if ask.effort is Some(effort) && effort != "auto" && !route.efforts.contains(effort) { return stopped(2, "UnavailableReasoningEffort", "Reasoning effort is unavailable for the active model") }
     }
     let saved_rules = rules_of(settings) catch { No { message, .. } => return stopped(1, "InvalidSettings", message) }
     let read_only = Env.get("VOUY_READ_ONLY") == Some("1")
-    let policy = Policy { mode, rules: limits(saved_rules, read_only), can_ask: true }
+    let policy = Policy { mode, rules: limits(saved_rules, read_only, ask.save), can_ask: true }
     let hall = Hall.new(4)
     hall.seat.policy.with(|mut p| p = policy.clone())
     let opened = open_talk(ask, place, provider, model) catch {
@@ -257,18 +448,23 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     })
     defer hall.seat.talk.with(|mut t| talk.close(mut t))
     let saved_text: String = hall.seat.talk.look(|t| if t.session is Some(own) && own.setting("permissions") is Some(text) { text.to_string() } else { EMPTY_RULES.to_string() })
-    let saved = read_saved(saved_text) catch { _ => return stopped(1, "SessionFailed", "the saved permission rules could not be read") }
+    let saved = read_saved(saved_text) catch { _ => return stopped(1, "InvalidPermissionState", "invalid permission state") }
     hall.seat.policy.with(|mut p| p.saved = saved.clone())
     let pictures = load_pictures(ask.pictures) else { return stopped(1, "InvalidImage", "an image could not be read") }
     let id: String = hall.seat.talk.look(|t| if t.session is Some(session) { session.id.clone() } else { "" })
     let resumed = ask.resume is Some(_)
-    let greeting = !ask.bare && context.is_greeting(ask.prompt, hall.seat.talk.look(|t| t.items.iter().any(|i| i is Call(_))), !pictures.is_empty(), resumed)
-    if mode == Full { Err.println("Full access enabled: vouy permission checks disabled") }
+    let greeting = !ask.bare && context.is_greeting(ask.prompt, hall.seat.talk.look(|t| t.items.iter().any(|i| i is Call(_))), !pictures.is_empty(), false)
+    if mode == Full && !settings.switch("yolo_acknowledged") {
+        Err.println("Full access enabled: vouy permission checks disabled")
+        change_settings(place.home, [Change.Put { path: "yolo_acknowledged", value: Node.Flag(true) }]) else {}
+    }
     AskWatch.started(id, model, provider)
     let started = hall.seat.talk.with(|mut t| try talk.begin(mut t, ask.prompt, pictures.clone()))
     if started is Err(e) { return stopped(1, "SessionFailed", "The prompt could not be saved: {e}") }
     let seen: Cell<Seen> = Cell.of(Seen {})
-    provide Client = ToPrinter { seen }
+    let last: Cell<Settled> = Cell.of(Settled {})
+    let agents: Cell<Vec<AgentUse>> = Cell.of([])
+    provide Client = ToPrinter { seen, last, agents, session: id, is_auto: mode == Mode.Auto }
     let servers = Io.spawn(|| hub.keep(hall.common.hub, place.home.root, "0.0.20")?)
     defer {
         Io.cancel(servers)
@@ -291,7 +487,7 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
         window: route.window,
         context: ToolContext {
             workspace: ask.workspace.clone(), folder: ask.workspace.clone(), home: place.home.home.clone(), data_folder: root.clone(),
-            session_folder: if id.is_empty() { "" } else { "{root}/sessions/v2/{id}" }, session_id: id.clone(), call_id: ""
+            session_folder: if id.is_empty() { "" } else { "{root}/sessions/v2/{id}" }, session_id: id.clone(), call_id: "", command_timeout_ms: match ask.command_seconds { Some(seconds) => Some(seconds * 1000), None => None }
         }
     }
     let job = Job {
@@ -305,9 +501,13 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     provide TeamWatch = Watcher { hall }
     provide Team = new_team()
     let ends: Cell<Vec<(String, ChildEnd)>> = Cell.of([])
-    let cut: Cell<Vec<(String, Talk)>> = Cell.of([])
-    provide Crib = Cribs { hall, place, ends, cut }
+    provide Crib = Cribs { hall, place, ends }
     provide ChildRunner = Nursery { place }
+    let door = Io.spawn(|| keep_door(hall.common.calls, hall.common.hub)?)
+    defer {
+        Io.cancel(door)
+        Io.wait(move door) else {}
+    }
     let team = Io.spawn(|| serve_team()?)
     defer {
         Io.cancel(team)
@@ -319,6 +519,7 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
     let (blocked, steps, spoke) = seen.look(|s| (s.blocked, s.steps, s.spoke))
     Shells.close_owner(id)
     var end = AskEnd { model: model.clone(), session: id.clone(), steps }
+    agents.with(|mut kept| for one in kept.iter() { end.agents.push(one.clone()) })
     match ended {
         Ok(Stopped { stop, usage, dropped }) => {
             hall.seat.talk.with(|mut t| if dropped { talk.drop_turn(mut t) } else { talk.finish(mut t, usage) })
@@ -328,7 +529,12 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
             end.cache_write_tokens = whole(usage.cache_write)
             if dropped {
                 end.exit_code = 1
-                end.message = updates.plain_failure(hall.seat.talk.look(|t| t.fault.clone()))
+                let fault = hall.seat.talk.look(|t| t.fault.clone())
+                end.message = updates.plain_failure(fault)
+                if fault.strip_suffix(" authentication failed · HTTP 401") is Some(source) { end.auth_failure = auth_failure(source) }
+            } else if stop is InputLimit || stop is MaxRequests {
+                end.exit_code = 1
+                Err.println(limit_note(stop))
             } else if stop is EndTurn && !spoke && steps > 0 {
                 Err.print("Done.")
             }
@@ -353,4 +559,13 @@ pub fn run_ask(ask: AskJob, place: Place) -> AskEnd
 test "a call is told in plain words" {
     expect activity("shell", "\{\"action\":\"run\",\"command\":\"ls\"\}") == ("Running ls", "ls")
     expect activity("nope", "\{\}").0 == "Trying a tool vouy doesn't have: nope"
+}
+
+test "a call of the subagent tool is told in words" {
+    let words = |call: str| activity("subagent", call).0
+    expect words("\{\"action\":\"message\",\"agent\":\"helper\",\"message\":\"look  at\\nit\"\}") == "helper working · look at it"
+    expect words("\{\"action\":\"status\"\}") == "checking subagents" && words("\{\"action\":\"dance\"\}") == "Managing subagent"
+    expect words("\{\"action\":\"close\",\"agents\":[\"a\",\"b\"]\}") == "closing a, b"
+    let long = preview_of("a".repeat(200))
+    expect long.len == 120 && long.ends_with("a...") && preview_of("a".repeat(120)).len == 120
 }

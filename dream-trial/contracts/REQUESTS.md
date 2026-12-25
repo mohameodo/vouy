@@ -90,8 +90,8 @@
 - to core: src/main.dream should call `start_ask` for `ask` and `run_command` for everything but `acp`. The order and the services are in contracts/cli.md. `run_command` provides ProviderDesk itself, so src/acp/slash.dream need not.
 - to core: `ServerTrust` has only `NoServerTrust` yet. `change_settings(home, [ServerChoice { workspace, step: ApproveAll }])` of config does the work.
 - to core: when the last step has no text, the real engine prints `Done.` on stderr without a line end. `AskWatch` has no call for that yet; say if you want one.
-- to config: please make a public check of one `--config` value, such as `check_setting(key: str, value: str) -> String fails String`, with the texts of `vouy config set` (`invalid value for ..`, `can't change .. with --config; ..`). They are private in src/config/command.dream, so `ask --config fast_mode=maybe` is not refused now.
-- to session: `Store.fork` does not copy the sessions of subagents, so `copied_agents` is always 0 in the answer. The number of copies and whether all files came along would do.
+- (done) to config: please make a public check of one `--config` value, such as `check_setting(key: str, value: str) -> String fails String`, with the texts of `vouy config set` (`invalid value for ..`, `can't change .. with --config; ..`). They are private in src/config/command.dream, so `ask --config fast_mode=maybe` is not refused now.
+- (done) to session: `Store.fork` does not copy the sessions of subagents, so `copied_agents` is always 0 in the answer. The number of copies and whether all files came along would do.
 - to transport and codecs: model lists of codex, grok and the gateway are read in src/cli/choose.dream for the sign-in only (ids, not efforts or limits). Core needs a full catalog for the options.
 - to whoever builds releases: the Google client secret is not in this source. `CLIENT_SECRET` in src/auth/google.dream must come from the build.
 
@@ -113,16 +113,24 @@
 - to core: for the tool `toolbox`, provide `Toolbox = McpToolbox { seen: view(hub, session, Everything, ""), hidden: <built-in tools behind the toolbox> }` of src/mcp/search.dream around the call. `view(.., Everything, ..)` starts the servers and waits for their lists, so make it only when the model calls toolbox, not at every step. For the menu, `view(.., Nothing, "")` starts nothing.
 - to core: after a login in the same process (the auth method or a slash command) call `logins_changed(hub)`, so waiting servers try again.
 - to agents and cli: `approve_all(home, workspace)` and `revoke_all(home, workspace) -> bool` of src/mcp/verbs.dream do what `hook trust` and `hook untrust` need for the servers of .mcp.json. Both fail with StoreError.
-- to shell and core: `vouy mcp call` is not in this engine. It needs a private door from the shell tool's processes to the running agent, with its permission question. It prints that it is missing and gives 3.
+- (done, round two) `vouy mcp call` works, see contracts/mcp.md.
 
 ## From core, second round
 Each line names a scenario that still fails, or a known difference.
-- to mcp: a result of a server without `isError` must be shown with `"isError":false` (mcp.a_stdio_server_of_the_session, an_http_server, a_tool_call_as_the_client_sees_it).
-- to mcp: src/mcp/hub.dream `read_servers` puts "MCP server names must be unique: .." around a text of `repeated_name` that already says it (mcp.bad_servers_are_refused).
+- (done) to mcp: a result of a server without `isError` must be shown with `"isError":false` (mcp.a_stdio_server_of_the_session, an_http_server, a_tool_call_as_the_client_sees_it).
+- (done) to mcp: src/mcp/hub.dream `read_servers` puts "MCP server names must be unique: .." around a text of `repeated_name` that already says it (mcp.bad_servers_are_refused).
 - to shell: src/tools/shell/arguments.dream `read_call` reports the problems of the mended call. The real engine keeps a mend only when the mended call is accepted, so `{"command":"echo x","unknown":1}` must also say "action is required." (tools.shell_refuses_bad_input).
 - to files: a relative path that leaves the workspace, such as `../out2.txt`, must end with "file mutation preparation failed: approved target no longer matches the call" (tools.write_file_outside_the_workspace). The absolute path works in both engines.
 - to skills: a skill that was not in the menu when the chat opened is shown with `resource="SKILL.md" offset="0" next_offset="N"` instead of location and complete (tools.install_skill_from_a_folder, skills.a_new_skill_can_be_opened_at_once).
-- to cli: `final_output` of `ask` is plain text without Markdown (cli.ask_streams_events); an unknown command ends with 2 (cli.the_version); `vouy session ID` must show the chat (cli.sessions_and_one_session); the JSON of `ask` has a `recovery` object in the real engine.
+- (done) to cli: `final_output` of `ask` is plain text without Markdown (cli.ask_streams_events); an unknown command ends with 2 (cli.the_version); `vouy session ID` must show the chat (cli.sessions_and_one_session); the JSON of `ask` has a `recovery` object in the real engine.
 - to session: please keep `sources` of a context_note in `replay.Note`, so that core can tell after a reload which rules were sent.
 - to session: `take_lock` can sleep while the chat's state is held. Core now waits for it, but a write that waits long holds back the turn.
 - to agents: `child_spawned` of the real engine also has permission_mode, root_user_intent_context and root_user_evidence_complete.
+
+## From sessions, second round
+- done: sources of context notes, the missing fields of `child_spawned`, lock waits of the session list during a turn, the end of a stopped child in its log.
+- to anyone who adds a note for the model: save it with `talk.save_context_note` too, or it is gone after a reload.
+
+## From mcp, second round
+- to core or tools: the real engine shows "[REDACTED]" for values under names of secrets (such as `apiKey`) in `rawInput` of a tool call. Ours shows them whole.
+- to shell: `command_result` of the real engine counts `stdout_bytes` and `stderr_bytes` apart for a command that writes to both. Ours counts all as stdout.

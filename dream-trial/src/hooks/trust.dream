@@ -1,3 +1,4 @@
+use windows.place.{is_rooted, private_mode, split_root}
 use std.os.File
 use hooks.config.{Hook, Layer, hex}
 use hooks.strict.read_strict_bytes
@@ -296,7 +297,7 @@ pub fn load_store(path: str) -> Store
         _ => fail Unreadable
     }
     if now.kind != FileKind.Regular || !now.is_same_file(before) { fail Unreadable }
-    if now.mode & OTHERS_CAN_WRITE != 0 { fail Unsafe }
+    if private_mode(now.mode) & OTHERS_CAN_WRITE != 0 { fail Unsafe }
     if now.size > FILE_BYTES { fail Invalid }
     let bytes = Fs.read_bytes(file) catch {
         _ => fail Unreadable
@@ -414,14 +415,14 @@ fn without_slashes(path: str) -> str {
 
 fn holds(root: str, inside: str) -> bool {
     if root.is_empty() || inside.is_empty() { return false }
-    if root == "/" { return inside.starts_with("/") }
+    if root.ends_with("/") { return inside.starts_with(root) }
     if root == inside { return true }
     inside.starts_with(root) && inside.bytes().at(root.len) == Some(b'/')
 }
 
 pub fn folder_refusal(folder: str, home: str, profile: str) -> Option<FolderRefusal> {
     let place = without_slashes(folder)
-    if place == "/" { return Some(FilesystemRoot) }
+    if split_root(place).1.is_empty() && is_rooted("{place}/") { return Some(FilesystemRoot) }
     let home = without_slashes(home)
     if place != home && holds(place, home) { return Some(ParentOfHome) }
     if holds(without_slashes(profile), place) { return Some(InsideProfile) }

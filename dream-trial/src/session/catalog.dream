@@ -450,3 +450,15 @@ test "pages of the list go on where the last one ended" {
     expect second.rows[0].id == "c" && second.rows[1].id == "d" && second.next is None
     expect page_of(rows.clone_all(), Some("/other"), 2, None).rows.is_empty()
 }
+
+test "a busy list is left for later" {
+    let root = Fs.create_temporary_dir("catalog")?
+    defer Fs.remove_all(root) else {}
+    provide Io = TaskIo.new()
+    expect append(root, put_line(sample("a", 5)))
+    let held = take_lock(join(root, "index.lock"), 0, 1)? else { panic("free") }
+    expect !append(root, put_line(sample("b", 6)), 2)
+    free_lock(held, false)
+    expect append(root, put_line(sample("b", 6)), 0)
+    expect read_index(Fs.load(join(root, "index.jsonl"))?).rows.len == 2
+}

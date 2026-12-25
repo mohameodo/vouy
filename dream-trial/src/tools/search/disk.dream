@@ -1,3 +1,4 @@
+use windows.place.{forward, is_rooted, split_root}
 use std.os.{FileKind, Info, IoError}
 
 pub enum Read {
@@ -15,7 +16,7 @@ pub enum Refusal {
 pub fn read_bounded(path: str, most: usize, follow: bool) -> Read
     needs Alloc, Fs
 {
-    if !path.starts_with("/") { return Read.Unavailable("relative_path") }
+    if !is_rooted(path) { return Read.Unavailable("relative_path") }
     let bytes = read_regular(path, most, follow) catch {
         Failed(IoError.NotFound) | Failed(IoError.NotADirectory) => return Read.Missing
         TooLarge => return Read.Unavailable("too_large")
@@ -68,15 +69,19 @@ pub fn joined(folder: str, name: str) -> String
 pub fn parent_of(path: str) -> Option<str> {
     if path == "/" || path == "" { return None }
     let slash = path.rfind("/") else { return None }
-    if slash == 0 { Some("/") } else { Some(path[..slash]) }
+    let top = split_root(path).0
+    if top == path { return None }
+    if slash < top.len { Some(top) } else { Some(path[..slash]) }
 }
 
 pub fn resolved(base: str, path: str) -> String
     needs Alloc
 {
-    let whole: String = if path.starts_with("/") { path.to_string() } else { "{base}/{path}" }
+    let asked = forward(path)
+    let whole: String = if is_rooted(asked) { asked.clone() } else { "{base}/{asked}" }
+    let (top, below) = split_root(whole)
     var parts: Vec<str> = []
-    for part in whole.split("/") {
+    for part in below.split("/") {
         if part == "" || part == "." { continue }
         if part == ".." {
             parts.pop()
@@ -84,7 +89,7 @@ pub fn resolved(base: str, path: str) -> String
         }
         parts.push(part)
     }
-    "/{parts.join("/")}"
+    "{top}{parts.join("/")}"
 }
 
 test "a bounded read tells missing, too large and not regular apart" {

@@ -39,6 +39,10 @@ pub struct ModelRequest {
     pub required_tool: Option<String> = None
     pub cache_marks: Vec<usize> = []
     pub search: bool = false
+    pub starts_turn: bool = false
+    pub most_input: Option<u64> = None
+    pub effort_anchor: Option<String> = None
+    pub effort_updates: Vec<(usize, String)> = []
 }
 
 @derive(Clone, Debug)

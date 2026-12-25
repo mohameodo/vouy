@@ -1,3 +1,5 @@
+use windows.programs.values_for_programs
+use windows.place.is_rooted
 use json.tree.{Member, Tree, read_tree}
 use mcp.url.{UrlProblem, check_endpoint, parts_of, without_end_slashes}
 
@@ -53,6 +55,7 @@ pub struct ServerSpec {
     pub missing: String = ""
     pub workspace: String = ""
     pub idle_ms: i64 = 0
+    pub asks: String = ""
 }
 
 @derive(Clone, Debug, Eq)
@@ -673,7 +676,7 @@ fn read_editor_server(server: Tree) -> ServerSpec
     let given_command = server.get("command") else { fail wrong("Each stdio MCP server requires command") }
     let command = given_command.text().or("")
     if command.is_empty() { fail wrong("MCP server command must be a non-empty string") }
-    if !command.starts_with('/') { fail wrong("MCP server command must be an absolute executable path") }
+    if !is_rooted(command) { fail wrong("MCP server command must be an absolute executable path") }
     let args = server.get("args") else { fail wrong("Each stdio MCP server requires args") }
     let env = server.get("env") else { fail wrong("Each stdio MCP server requires env") }
     it.command = command.to_string()
@@ -743,6 +746,7 @@ pub fn resolve(mut spec: ServerSpec, workspace: str, user_home: str)
                 if !value.starts_with("()") && !spec.environment.iter().any(|e| e.name == name) { all.push(Pair { name: name.to_string(), value: value.to_string() }) }
             }
         }
+        for (name, value) in values_for_programs() { if !spec.environment.iter().any(|e| e.name.eq_ignore_case(name)) { all.push(Pair { name: name.clone(), value: value.clone() }) } }
         for e in spec.environment { if !all.iter().any(|o| o.name == e.name) { all.push(e.clone()) } }
         spec.environment = move all
         return

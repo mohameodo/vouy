@@ -1,3 +1,5 @@
+use windows.place.{forward, is_rooted}
+use core.conversation.TokenUsage
 use acp.cell.Cell
 use cli.arguments.{Flag, Item, Reader, asks_help, closest, shown}
 use cli.mask.{MOST_TEXT, cut_text, mask_text, shown_arguments}
@@ -5,7 +7,7 @@ use config.command.read_setting
 use config.home.{Home, find_home}
 use config.keys.{current_path, describe_unknown, unknown_part}
 use config.tree.Node
-use json.tree.quoted
+use json.tree.{Tree, quoted, read_tree}
 use session.catalog.list
 use session.files.valid_id
 use session.store.Store
@@ -90,9 +92,19 @@ pub service AskWatch {
     fn started(session: str, model: str, provider: str)
     fn text(text: str)
     fn tool_started(call: str, name: str, title: str, target: str, arguments: str)
-    fn tool_ended(call: str, status: str, output: str)
+    fn asked(call: str, name: str, arguments: str)
+    fn command_text(text: str)
+    fn tool_ended(call: str, status: str, shown: str, output: str, command_result: str)
     fn notice(topic: str, tone: str, text: str)
-    fn blocked(call: str, name: str, title: str, arguments: str)
+    fn recovery(note: str)
+    fn blocked(call: str, name: str, title: str, arguments: str, is_auto: bool, by_rule: bool)
+}
+
+@derive(Clone, Debug)
+pub struct AgentUse {
+    pub name: String
+    pub session: String
+    pub usage: TokenUsage
 }
 
 @derive(Clone, Debug)
@@ -107,6 +119,7 @@ pub struct AskEnd {
     pub output_tokens: Option<i64> = None
     pub cache_read_tokens: Option<i64> = None
     pub cache_write_tokens: Option<i64> = None
+    pub agents: Vec<AgentUse> = []
     pub error: String = ""
     pub message: String = ""
     pub note: String = ""
@@ -125,6 +138,9 @@ struct Ran {
     output: String = ""
     bytes: usize = 0
     is_cut: bool = false
+    command_result: String = ""
+    question: String = ""
+    is_silent: bool = false
 }
 
 struct Page {
@@ -133,7 +149,9 @@ struct Page {
     model_spoke: bool = false
     gap: bool = false
     line_open: bool = false
+    err_open: bool = false
     notices: String = ""
+    recovery: String = ""
     calls: Vec<Ran> = []
 }
 
@@ -165,7 +183,7 @@ fn count(value: Option<i64>) -> String
     if value is Some(number) { "{number}" } else { "null" }
 }
 
-pub fn write_result(form: Form, end: AskEnd, output: str, answer: str, calls: str, notices: str, is_partial: bool) -> String
+pub fn write_result(form: Form, end: AskEnd, output: str, answer: str, calls: str, notices: str, is_partial: bool, recovery: str = "") -> String
     needs Alloc
 {
     var out: String = if form == Events { "\{\"type\":\"result\"," } else { "\{" }
@@ -177,8 +195,21 @@ pub fn write_result(form: Form, end: AskEnd, output: str, answer: str, calls: st
     if end.cache_read_tokens is Some(tokens) { out.push_str(",\"cache_read_tokens\":{tokens}") }
     if end.cache_write_tokens is Some(tokens) { out.push_str(",\"cache_write_tokens\":{tokens}") }
     out.push_str("\}")
+    if !end.agents.is_empty() {
+        let shown = |value: Option<u64>| if value is Some(number) { "{number}" } else { "null" }
+        out.push_str(",\"subagents\":[")
+        for (at, agent) in end.agents.iter().enumerate() {
+            if at > 0 { out.push(',') }
+            out.push_str("\{\"name\":{quoted(agent.name)},\"id\":{quoted(agent.session)},\"usage\":\{\"input_tokens\":{shown(agent.usage.input)},\"output_tokens\":{shown(agent.usage.output)}")
+            if agent.usage.cached_input is Some(tokens) { out.push_str(",\"cache_read_tokens\":{tokens}") }
+            if agent.usage.cache_write is Some(tokens) { out.push_str(",\"cache_write_tokens\":{tokens}") }
+            out.push_str("\}\}")
+        }
+        out.push(']')
+    }
     if !end.error.is_empty() { out.push_str(",\"error\":{quoted(end.error)}") }
     if !end.auth_failure.is_empty() { out.push_str(",\"auth_failure\":{end.auth_failure}") }
+    if !recovery.is_empty() { out.push_str(",\"recovery\":{recovery}") }
     if is_partial { out.push_str(",\"partial\":true") }
     out.push_str(",\"notices\":[{notices}]\}\n")
     out
@@ -189,7 +220,94 @@ fn write_call(ran: Ran) -> String
 {
     let status = if ran.status == "completed" { "success" } else { "error" }
     let took = (ran.ended_ms - ran.started_ms).max(0)
-    "\{\"name\":{quoted(ran.name)},\"status\":\"{status}\",\"call_id\":{quoted(ran.call)},\"arguments\":{ran.arguments},\"started_at\":{iso(ran.started_ms)},\"ended_at\":{iso(ran.ended_ms)},\"duration_ms\":{took},\"result\":\{\"text\":{quoted(ran.output)},\"bytes\":{ran.bytes},\"truncated\":{ran.is_cut}\}\}"
+    "\{\"name\":{quoted(ran.name)},\"status\":\"{status}\",\"call_id\":{quoted(ran.call)},\"arguments\":{ran.arguments},\"started_at\":{iso(ran.started_ms)},\"ended_at\":{iso(ran.ended_ms)},\"duration_ms\":{took},\"result\":\{\"text\":{quoted(ran.output)},\"bytes\":{ran.bytes},\"truncated\":{ran.is_cut}\}{call_extras(ran)}\}"
+}
+
+fn is_safe_code(code: str) -> bool {
+    if code.is_empty() || code.len > 64 { return false }
+    for byte in code.bytes() { if !byte.is_alnum() && byte != b'_' && byte != b'-' { return false } }
+    true
+}
+
+fn command_code(tree: Tree) -> str {
+    if tree.truth_at("termination_indeterminate") == Some(true) { return "termination_indeterminate" }
+    if tree.truth_at("output_incomplete") == Some(true) { return "output_incomplete" }
+    if tree.truth_at("timed_out") == Some(true) { return "timeout" }
+    if tree.get("signal") is Some(signal) && !(signal is Nothing) { return "signal" }
+    if tree.whole_at("exit_code") is Some(code) && code != 0 { return "nonzero_exit" }
+    "command_failed"
+}
+
+fn shell_code(output: str) -> String
+    needs Alloc
+{
+    if try read_tree(output) is Ok(tree) && tree.get("error") is Some(error) && error.text_at("tool") == Some("shell") && error.text_at("code") is Some(code) && is_safe_code(code) { return code.to_string() }
+    "tool_failed"
+}
+
+fn shell_action(arguments: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "" }
+    let action = tree.text_at("action").or("")
+    if ["run", "interact", "stop"].contains(action) { action.to_string() } else { "" }
+}
+
+fn call_extras(ran: Ran) -> String
+    needs Alloc
+{
+    var out: String = ""
+    if ran.name == "shell" && ran.status != "completed" {
+        let action = shell_action(ran.arguments)
+        if !action.is_empty() { out.push_str(",\"action\":{quoted(action)}") }
+        let (category, code): (str, String) = if ran.status == "denied" {
+            ("rejected", "rejected")
+        } else if !ran.command_result.is_empty() {
+            ("command_failed", if try read_tree(ran.command_result) is Ok(tree) { command_code(tree).to_string() } else { "command_failed" })
+        } else {
+            ("tool_failed", shell_code(ran.output))
+        }
+        out.push_str(",\"error\":\{\"category\":\"{category}\",\"code\":{quoted(code)}\}")
+    }
+    if !ran.command_result.is_empty() { out.push_str(",\"command_result\":{ran.command_result}") }
+    if !ran.question.is_empty() { out.push_str(",\"question\":{quoted(ran.question)}") }
+    move out
+}
+
+fn question_text(arguments: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(arguments) else { return "" }
+    let questions = tree.get("questions") else { return "" }
+    if questions is Items(all) && all.len > 0 && all[0].text_at("question") is Some(text) {
+        let words = text.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        return str.from_utf8_prefix(words.bytes()[..words.len.min(256)]).to_string()
+    }
+    ""
+}
+
+pub fn plain_answer(text: str) -> String
+    needs Alloc
+{
+    for line in text.lines() {
+        let start = line.trim_start()
+        if start.starts_with("```") || start.starts_with("~~~") { return text.to_string() }
+    }
+    var out: String = ""
+    for c in text.chars() { if c != '*' && c != '`' { out.push(c) } }
+    out.trim().to_string()
+}
+
+fn ended_label(status: str, title: str, command_result: str) -> String
+    needs Alloc
+{
+    if command_result.is_empty() || status == "completed" { return "" }
+    let tree = read_tree(command_result) else { return "" }
+    if tree.truth_at("output_incomplete") == Some(true) { return "Output capture failed: {title}" }
+    if tree.truth_at("timed_out") == Some(true) { return "Timed out: {title}" }
+    if tree.whole_at("signal") is Some(signal) { return "Signaled {signal}: {title}" }
+    if tree.whole_at("exit_code") is Some(code) { return "Exited {code}: {title}" }
+    ""
 }
 
 fn status_error(status: str, title: str, output: str) -> String
@@ -198,6 +316,7 @@ fn status_error(status: str, title: str, output: str) -> String
     match status {
         "completed" => ""
         "denied" => ",\"error\":{quoted("Denied: {title}")}"
+        _ if title.starts_with("Trying a tool vouy doesn't have: ") => ",\"error\":{quoted("Failed: {title}")}"
         _ => ",\"error\":{quoted("Failed: {title}: {output}")}"
     }
 }
@@ -218,7 +337,19 @@ impl AskPrinter {
             open
         })
         if split { let _ = Out.flush(); Err.println("") }
+        self.close_command()
         Err.println(text)
+    }
+
+    fn close_command(self)
+        needs Err, Io
+    {
+        let open = self.page.with(|mut page| {
+            let open = page.err_open
+            page.err_open = false
+            open
+        })
+        if open { Err.println("") }
     }
 
     fn event(self, line: str)
@@ -233,8 +364,8 @@ impl AskPrinter {
         needs Out, Err, Io, Alloc
     {
         if end.interrupted { return 130 }
-        if !end.note.is_empty() { self.tell(end.note) }
-        if !end.message.is_empty() && self.form != Json || !end.message.is_empty() && end.error.is_empty() { self.tell("vouy ask: {end.message}") }
+        if !end.note.is_empty() && self.form != Json { self.tell(end.note) }
+        if !end.message.is_empty() && (self.form != Json || end.error.is_empty() || end.error == "MissingCredentials") { self.tell(if self.form == Raw && end.error == "InvalidPermissionState" { "vouy: {end.message}" } else { "vouy ask: {end.message}" }) }
         if self.form == Raw {
             let _ = Out.flush()
             return end.exit_code
@@ -251,8 +382,8 @@ impl AskPrinter {
                 if !output.is_empty() && !output.ends_with("\n") { output.push_str("\n") }
                 output.push_str("{end.message}\n")
             }
-            let answer = if end.exit_code == 0 { page.answer.trim_end() } else { "" }
-            write_result(self.form, end, output, answer, calls, page.notices, end.exit_code != 0 && page.model_spoke && answer.is_empty())
+            let answer: String = if end.exit_code == 0 { plain_answer(page.answer) } else { "" }
+            write_result(self.form, end, output, answer, calls, page.notices, end.exit_code != 0 && page.model_spoke && answer.is_empty(), page.recovery)
         })
         Out.print(line)
         let _ = Out.flush()
@@ -310,14 +441,34 @@ impl AskWatch for Showing {
         if !title.is_empty() { self.printer.tell(shown(title)) }
     }
 
-    fn tool_ended(self, call: str, status: str, output: str)
-        needs Clock, Alloc, Io, Out
+    fn asked(self, call: str, name: str, arguments: str)
+        needs Clock, Alloc, Io
     {
+        let started_ms = now_ms()
+        self.printer.page.with(|mut page| {
+            page.gap = true
+            page.calls.push(Ran { call: call.to_string(), name: name.to_string(), title: "", arguments: shown_arguments(arguments), started_ms, is_silent: true, question: question_text(arguments) })
+        })
+    }
+
+    fn command_text(self, text: str)
+        needs Io, Err
+    {
+        if text.is_empty() { return }
+        Err.print(text)
+        self.printer.page.with(|mut page| page.err_open = !text.ends_with("\n"))
+    }
+
+    fn tool_ended(self, call: str, status: str, shown: str, output: str, command_result: str)
+        needs Clock, Alloc, Io, Out, Err
+    {
+        self.printer.close_command()
         let ended_ms = now_ms()
         let masked = mask_text(output)
         let kept = cut_text(masked, MOST_TEXT)
         let line = self.printer.page.with(|mut page| {
             page.gap = true
+            page.recovery = ""
             for i in 0..page.calls.len {
                 if page.calls[i].call != call || !page.calls[i].status.is_empty() { continue }
                 page.calls[i].ended_ms = ended_ms
@@ -325,8 +476,12 @@ impl AskWatch for Showing {
                 page.calls[i].output = kept.to_string()
                 page.calls[i].bytes = output.len
                 page.calls[i].is_cut = kept.len < masked.len
+                page.calls[i].command_result = command_result.to_string()
+                if page.calls[i].is_silent { return "" }
+                let label = ended_label(status, page.calls[i].title, command_result)
+                let trouble: String = if label.is_empty() { status_error(status, page.calls[i].title, cut_text(mask_text(shown), MOST_TEXT)) } else { ",\"error\":{quoted(label)}" }
                 let took = (ended_ms - page.calls[i].started_ms).max(0)
-                return "\{\"type\":\"tool_end\",\"call_id\":{quoted(call)},\"name\":{quoted(page.calls[i].name)},\"status\":{quoted(status)}{status_error(status, page.calls[i].title, kept)},\"ended_at\":{iso(ended_ms)},\"duration_ms\":{took}\}"
+                return "\{\"type\":\"tool_end\",\"call_id\":{quoted(call)},\"name\":{quoted(page.calls[i].name)},\"status\":{quoted(status)}{trouble},\"ended_at\":{iso(ended_ms)},\"duration_ms\":{took}\}"
             }
             ""
         })
@@ -343,19 +498,37 @@ impl AskWatch for Showing {
         self.printer.tell("[notice] {shown(text)}")
     }
 
-    fn blocked(self, call: str, name: str, title: str, arguments: str)
+    fn recovery(self, note: str)
+        needs Io, Alloc
+    {
+        self.printer.page.with(|mut page| page.recovery = note.to_string())
+    }
+
+    fn blocked(self, call: str, name: str, title: str, arguments: str, is_auto: bool, by_rule: bool)
         needs Clock, Io, Alloc, Err, Out
     {
         let now = now_ms()
-        self.printer.page.with(|mut page| {
-            page.calls.push(Ran {
-                call: call.to_string(), name: name.to_string(), title: title.to_string(), arguments: shown_arguments(arguments), started_ms: now, ended_ms: now,
-                status: "failed", output: "Permission required", bytes: 19,
-            })
+        let line = self.printer.page.with(|mut page| {
+            var at = page.calls.len
+            for i in 0..page.calls.len { if page.calls[i].call == call && page.calls[i].status.is_empty() { at = i } }
+            if at == page.calls.len { page.calls.push(Ran { call: call.to_string(), name: name.to_string(), title: title.to_string(), arguments: shown_arguments(arguments), started_ms: now }) }
+            page.calls[at].ended_ms = now
+            page.calls[at].status = "denied"
+            page.calls[at].output = "Permission required"
+            page.calls[at].bytes = 19
+            let took = (now - page.calls[at].started_ms).max(0)
+            "\{\"type\":\"tool_end\",\"call_id\":{quoted(call)},\"name\":{quoted(name)},\"status\":\"denied\",\"error\":\"NonInteractivePermissionRequired\",\"ended_at\":{iso(now)},\"duration_ms\":{took}\}"
         })
-        self.printer.tell("vouy ask: this action needs your approval, and vouy ask can't ask you")
+        self.printer.event(line)
+        self.printer.tell(if by_rule { "vouy ask: a permission rule asks before this action, and vouy ask can't ask you" } else { "vouy ask: this action needs your approval, and vouy ask can't ask you" })
         self.printer.tell("vouy ask: blocked action: {shown(title)}")
-        self.printer.tell("vouy ask: rerun with --auto to let the safety review check this exact action, or approve it in an interactive vouy session")
+        self.printer.tell(if by_rule {
+            "vouy ask: to allow it, approve it in an interactive vouy session, or add a narrow permission rule that allows it"
+        } else if is_auto {
+            "vouy ask: the safety review needs a person to approve this action; approve it in an interactive vouy session, or add a narrow permission rule that allows it"
+        } else {
+            "vouy ask: rerun with --auto to let the safety review check this exact action, or approve it in an interactive vouy session"
+        })
     }
 }
 
@@ -431,6 +604,7 @@ fn one_setting(home: Home, text: str) -> Setting
     if key.is_empty() { fail bad("--config needs key=value, such as --config fast_mode=on") }
     let path = current_path(key)
     if unknown_part(key) is Some(part) { fail bad(describe_unknown(part)) }
+    if path == "theme" && text.len > at + 1 { return Setting { key: "theme", value: Node.Text(text[at + 1..].to_string()) } }
     let value = read_setting(home, path, text[at + 1..]) catch { why => fail bad(why) }
     Setting { key: path.to_string(), move value }
 }
@@ -561,7 +735,7 @@ fn check_picture(path: str, workspace: str)
     needs Alloc, Fs
     fails Wrong
 {
-    let place: String = if path.starts_with("/") { path.to_string() } else { join(workspace, path) }
+    let place: String = if is_rooted(forward(path)) { forward(path) } else { join(workspace, forward(path)) }
     let refuse = |code: str, why: str| Wrong { code: "{code}: {path}", text: "failed to attach image {quoted(path)}: {why}", status: 1, usage: false }
     if path.is_empty() { fail refuse("InvalidPath", "InvalidPath") }
     let info = Fs.info(place) catch {
@@ -587,8 +761,10 @@ fn find_session(asked: str, workspace: str) -> String
         if rows.rows.is_empty() { fail missing_session("NoSavedSessions", "no saved sessions") }
         return rows.rows[0].id.clone()
     }
+    let named = forward(asked)
+    let asked = named.as_str()
     var id = asked
-    if asked.starts_with("/") {
+    if is_rooted(asked) {
         var end = asked.len
         while end > 1 && asked.bytes()[end - 1] == b'/' { end -= 1 }
         let folder = asked[..end]
@@ -719,7 +895,7 @@ fn play(form: Form, quiet: bool, bare: bool) -> (String, String)
             AskWatch.text("Let me ")
             AskWatch.text("look.")
             AskWatch.tool_started("c1", "read_file", "Reading a.txt", "a.txt", "\{\"path\":\"a.txt\"\}")
-            AskWatch.tool_ended("c1", "completed", "one")
+            AskWatch.tool_ended("c1", "completed", "one", "one", "")
             AskWatch.text("Two lines.")
         }
         let _ = printer.finish(AskEnd { model: "m", session: "s1", steps: 1 })
@@ -738,4 +914,32 @@ test "events hold text only in a bare run, with the gap between steps" {
     let (bare, _) = play(Events, false, true)
     expect bare.contains("\{\"type\":\"text\",\"text\":\"\\n\\n\"\}\n\{\"type\":\"text\",\"text\":\"Two lines.\"\}\n")
     for line in bare.lines() { expect line.starts_with("\{\"type\":") && line.ends_with("\}") }
+}
+
+test "the last answer loses its marks unless it holds a code fence" {
+    expect plain_answer(" **Hello** `x`\n\n") == "Hello x"
+    expect plain_answer("```\na * b\n```") == "```\na * b\n```"
+    expect plain_answer("  ~~~zig\n*\n~~~\n") == "  ~~~zig\n*\n~~~\n"
+}
+
+test "a failed command says why in the call record" {
+    let ran = Ran { call: "c", name: "shell", title: "Running x", arguments: r#"{"action":"run","command":"x"}"#, started_ms: 0, status: "failed", command_result: r#"{"exit_code":3,"signal":null,"timed_out":false}"# }
+    expect call_extras(ran) == r#","action":"run","error":{"category":"command_failed","code":"nonzero_exit"},"command_result":{"exit_code":3,"signal":null,"timed_out":false}"#
+    let refused = Ran { call: "c", name: "shell", title: "Running x", arguments: r#"{"action":"run","command":"x"}"#, started_ms: 0, status: "denied" }
+    expect call_extras(refused) == r#","action":"run","error":{"category":"rejected","code":"rejected"}"#
+    let broken = Ran { call: "c", name: "shell", title: "Running x", arguments: "\{\}", started_ms: 0, status: "failed", output: r#"{"error":{"tool":"shell","code":"bad_folder"}}"# }
+    expect call_extras(broken) == r#","error":{"category":"tool_failed","code":"bad_folder"}"#
+    expect shell_code(r#"{"error":{"tool":"shell","code":"not safe"}}"#) == "tool_failed"
+}
+
+test "a failed command is told by how it ended" {
+    expect ended_label("failed", "Running x", r#"{"exit_code":3}"#) == "Exited 3: Running x"
+    expect ended_label("failed", "Running x", r#"{"exit_code":null,"signal":9}"#) == "Signaled 9: Running x"
+    expect ended_label("failed", "Running x", r#"{"timed_out":true,"signal":9}"#) == "Timed out: Running x"
+    expect ended_label("completed", "Running x", r#"{"exit_code":0}"#) == ""
+}
+
+test "the first question is kept for the record" {
+    expect question_text(r#"{"questions":[{"question":"  Which one? "},{"question":"b"}]}"#) == "Which one?"
+    expect question_text("\{\}") == ""
 }

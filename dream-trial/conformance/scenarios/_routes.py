@@ -20,6 +20,7 @@ GATEWAY_MODELS = [
     {"id": "google/gemini-4-carbon", "type": "language", "owned_by": "google", "released": 381, "context_window": 1048576, "max_tokens": 65536, "tags": ["tool-use", "vision"]},
     {"id": "xai/grok-4.5", "type": "language", "owned_by": "xai", "released": 200, "context_window": 256000, "max_tokens": 32000, "tags": ["tool-use"], "pricing": {"fast": {"input": "1"}}},
     {"id": "alibaba/qwen-4", "type": "language", "owned_by": "alibaba", "released": 100, "context_window": 128000, "max_tokens": 8192, "tags": ["tool-use"]},
+    {"id": "openai/gpt-6-sol", "type": "language", "owned_by": "openai", "released": 290, "name": "GPT-6 Sol", "context_window": 400000, "max_tokens": 128000, "tags": ["tool-use", "reasoning", "vision"], "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}]},
     {"id": "openai/gpt-5-mini", "type": "language", "owned_by": "openai", "released": 90, "context_window": 128000, "max_tokens": 128000, "tags": ["tool-use"]},
     {"id": "zai/glm-5.2", "type": "language", "owned_by": "zai", "released": 120, "context_window": 200000, "max_tokens": 32000, "tags": ["tool-use"]},
     {"id": "zai/glm-5.2-fast", "type": "language", "owned_by": "zai", "released": 121, "fast_variant_of": "zai/glm-5.2", "tags": ["tool-use"]},

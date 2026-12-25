@@ -1,0 +1,160 @@
+use windows.place.is_here
+use std.checksum.to_hex
+use std.net.Listener
+use std.os.{File, FileKind, IoError}
+use std.users.Users
+
+const PREFIX: str = "vouy-mcp-"
+const NAME_BYTES: usize = 8
+const SOCKET: str = "s"
+const LIVE: str = "live"
+const MOST_BASE: usize = 60
+
+pub struct DoorFolder {
+    pub path: String
+    pub live: File
+    pub listener: Listener
+}
+
+impl DoorFolder {
+    pub fn socket(self) -> String
+        needs Alloc
+    {
+        "{self.path}/{SOCKET}"
+    }
+}
+
+fn is_door_name(name: str) -> bool {
+    let rest = name.strip_prefix(PREFIX) else { return false }
+    rest.len == NAME_BYTES * 2 && rest.bytes().iter().all(|b| b.is_digit() || (b >= b'a' && b <= b'f'))
+}
+
+fn base_folder() -> String
+    needs Alloc, Env
+{
+    let given = Env.get("TMPDIR") else { "/tmp" }
+    var base = given
+    while base.strip_suffix("/") is Some(rest) { base = rest }
+    if base.starts_with("/") && base.len < MOST_BASE { base.to_string() } else { "/tmp" }
+}
+
+fn clear(path: str) -> bool
+    needs Alloc, Fs
+{
+    Fs.remove("{path}/{SOCKET}") else { return false }
+    Fs.remove("{path}/{LIVE}") else { return false }
+    Fs.remove_dir(path) else { return false }
+    true
+}
+
+fn sweep_folder(path: str, me: u32) -> bool
+    needs Alloc, Fs
+{
+    let folder = Fs.link_info(path) else { return false }
+    if folder.kind != FileKind.Directory || folder.owner != me || folder.mode & 0o077 != 0 { return false }
+    let socket = Fs.link_info("{path}/{SOCKET}") else { return false }
+    if socket.kind != FileKind.Special { return false }
+    let before = Fs.link_info("{path}/{LIVE}") else { return false }
+    if before.kind != FileKind.Regular || before.links != 1 { return false }
+    let live = Fs.open("{path}/{LIVE}") else { return false }
+    defer Fs.close(move live)
+    let opened = Fs.info_of(live) else { return false }
+    if !opened.is_same_file(before) { return false }
+    let is_free = Fs.try_lock(live) else { return false }
+    is_free && clear(path)
+}
+
+pub fn sweep(base: str, me: u32) -> usize
+    needs Alloc, Fs
+{
+    var removed = 0usize
+    for entry in Fs.entries(base) else { [] } { if is_door_name(entry.name) && sweep_folder("{base}/{entry.name}", me) { removed += 1 } }
+    removed
+}
+
+fn random_name() -> String
+    needs Alloc, Fs
+    fails IoError
+{
+    let source = Fs.open("/dev/urandom")?
+    defer Fs.close(move source)
+    var bytes = [0u8; NAME_BYTES]
+    if Fs.read(source, mut bytes)? != NAME_BYTES { fail UnexpectedEnd }
+    "{PREFIX}{to_hex(bytes)}"
+}
+
+pub fn open_folder_in(base: str, me: u32) -> DoorFolder
+    needs Alloc, Fs, Net
+    fails IoError
+{
+    let _ = sweep(base, me)
+    let path: String = "{base}/{random_name()?}"
+    Fs.create_dir(path)?
+    Fs.set_mode(path, 0o700)?
+    let info = Fs.link_info(path)?
+    if info.kind != FileKind.Directory || info.owner != me { fail PermissionDenied }
+    let live = Fs.open_with("{path}/{LIVE}", CreateNew, 0o600)?
+    let is_mine = Fs.try_lock(live) else { false }
+    if is_mine {
+        match try Net.listen_at("{path}/{SOCKET}") {
+            Ok(listener) => return DoorFolder { move path, move live, move listener }
+            Err(_) => {}
+        }
+    }
+    Fs.remove("{path}/{LIVE}") else {}
+    Fs.close(move live)
+    Fs.remove_dir(path) else {}
+    fail Busy
+}
+
+pub fn open_folder() -> DoorFolder
+    needs Alloc, Env, Fs, Net, Users
+    fails IoError
+{
+    if is_here() { fail NotSupported }
+    open_folder_in(base_folder(), Users.me())?
+}
+
+pub fn close_folder(move door: DoorFolder)
+    needs Alloc, Fs, Net
+{
+    let DoorFolder { path, live, listener } = move door
+    Net.unlisten(move listener)
+    Fs.remove("{path}/{SOCKET}") else {}
+    Fs.remove("{path}/{LIVE}") else {}
+    Fs.close(move live)
+    Fs.remove_dir(path) else {}
+}
+
+test "a door's folder is private and goes when it closes" {
+    use std.users.Users
+    Fs.with_temporary_dir(|base| {
+        let door = open_folder_in(base, Users.me())?
+        let path = door.path.clone()
+        let modes: Vec<u32> = [path.clone(), "{path}/live"].iter().map(|p| match try Fs.link_info(p) { Ok(info) => info.mode & 0o777, Err(_) => 0 }).collect()
+        let is_socket = try Fs.link_info(door.socket()) is Ok(info) && info.kind == FileKind.Special
+        let swept = sweep(base, Users.me())
+        close_folder(move door)
+        expect modes[0] == 0o700 && modes[1] == 0o600 && is_socket && swept == 0
+        expect !Fs.exists(path)
+    })?
+}
+
+test "folders of vouys that were killed are swept and others stay" {
+    use std.users.Users
+    Fs.with_temporary_dir(|base| {
+        let door = open_folder_in(base, Users.me())?
+        let path = door.path.clone()
+        let DoorFolder { live, listener, .. } = move door
+        let moved = try Fs.rename("{path}/s", "{path}/kept")
+        Net.unlisten(move listener)
+        Fs.close(move live)
+        moved?
+        Fs.rename("{path}/kept", "{path}/s")?
+        Fs.create_dir("{base}/vouy-mcp-0123456789abcdef")?
+        Fs.create_dir("{base}/vouy-mcp-other")?
+        expect sweep(base, Users.me() + 1) == 0
+        expect sweep(base, Users.me()) == 1
+        expect !Fs.exists(path) && Fs.exists("{base}/vouy-mcp-0123456789abcdef") && Fs.exists("{base}/vouy-mcp-other")
+    })?
+}

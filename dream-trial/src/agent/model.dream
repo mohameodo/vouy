@@ -11,8 +11,9 @@ use tools.files.change.ShownChange
 
 pub enum ModelEnd {
     Whole
-    Refused { text: String, too_long: bool }
+    Refused { text: String, too_long: bool, keeps_turn: bool = false }
     Broken { name: String, text: String }
+    OverInput
 }
 
 @derive(Clone, Debug)
@@ -102,9 +103,11 @@ pub service Book {
     fn steer() -> bool
     fn called(note: CallNote)
     fn fault(name: str)
+    fn keep()
     fn failed(name: str, arguments: str) -> u32
     fn retries(more: usize) -> usize
     fn served(name: str) -> bool
+    fn is_news(text: str) -> bool
 }
 
 pub struct Carried {

@@ -85,10 +85,16 @@ fn results_of(items: [Item]) -> Vec<PriorResult>
     out
 }
 
-fn told_once(request: ModelRequest) -> ModelRequest
+const PENDING_CALL: str = "Tool call has not executed; it is pending permission review."
+
+fn told_once(request: ModelRequest, shows_call: bool) -> ModelRequest
     needs Alloc
 {
     var out = request.clone()
+    if shows_call {
+        for i in 0..out.items.len { if out.items[i] is Result { call_id, name, .. } { out.items[i] = Item.Result { call_id: call_id.clone(), name: name.clone(), text: PENDING_CALL.to_string(), failed: false, pictures: [] } } }
+        return out
+    }
     out.items = []
     for item in request.items { if !(item is Call(_)) && !(item is Result { .. }) { out.items.push(item.clone()) } }
     out
@@ -162,7 +168,7 @@ impl Reviews for Panel {
         }
         var turn = self.bench.with(|mut b| replace(mut b.turn, ReviewTurn {}))
         let route = self.route
-        let result = try review_in_turn(mut turn, job, |request: ModelRequest| ask_model(route, told_once(request))?)
+        let result = try review_in_turn(mut turn, job, |request: ModelRequest| ask_model(route, told_once(request, route.built is Some(_)))?)
         self.bench.with(|mut b| {
             b.turn = move turn
             if result is Ok(outcome) { b.outcome = outcome.clone() }

@@ -1,3 +1,4 @@
+use windows.place.{is_here, last_part}
 use json.tree.{Member, Tree, quoted, read_tree}
 use tools.files.repair.{Contract, contract_of, repair_with, slot, whole_text}
 
@@ -156,7 +157,7 @@ fn mend_folder(mut all: Vec<Member>) -> bool
 }
 
 fn is_shell_program(word: str) -> bool {
-    let base = if word.rsplit_once('/') is Some((_, last)) { last } else { word }
+    let base = if is_here() { last_part(word) } else if word.rsplit_once('/') is Some((_, last)) { last } else { word }
     SHELL_PROGRAMS.iter().any(|p| base.eq_ignore_case(p))
 }
 

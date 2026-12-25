@@ -1,0 +1,201 @@
+use std.os.{File, FileKind, IoError, OsEnv, OsFs}
+use windows.place.{backward, drive_folder, forward, is_here, is_rooted, last_part}
+
+const ENDINGS: [str; 4] = [".com", ".exe", ".bat", ".cmd"]
+const UNSAFE: str = "\"%&|<>^()!\r\n\0"
+
+pub struct Values {
+    pub home: str
+}
+
+impl Env for Values {
+    fn get(self, name: str) -> Option<str> {
+        if name == "HOME" && !self.home.is_empty() { return Some(self.home) }
+        let system = OsEnv {}
+        system.get(name)
+    }
+    fn all(self) -> Iter<(str, str)> {
+        let system = OsEnv {}
+        for pair in system.all() { yield pair }
+    }
+}
+
+pub fn home_from(values: [(str, str)]) -> String
+    needs Alloc
+{
+    let value = |name: str| values.iter().find(|v| v.0 == name).map(|v| v.1)
+    for name in ["HOME", "USERPROFILE"] { if drive_folder(value(name)) is Some(found) && found.len > 2 { return move found } }
+    let parts: String = "{value("HOMEDRIVE").or("")}{value("HOMEPATH").or("")}"
+    if drive_folder(Some(parts)) is Some(found) && found.len > 2 { return move found }
+    ""
+}
+
+pub fn home_folder() -> String
+    needs Alloc
+{
+    if !is_here() { return "" }
+    let system = OsEnv {}
+    var values: Vec<(str, str)> = []
+    for name in ["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"] { if system.get(name) is Some(value) { values.push((name, value)) } }
+    home_from(values)
+}
+
+pub fn system_folder() -> String
+    needs Alloc
+{
+    let system = OsEnv {}
+    drive_folder(system.get("SystemRoot")).or("C:/Windows")
+}
+
+pub fn own_shell() -> String
+    needs Alloc
+{
+    provide Fs = OsFs {}
+    let system = OsEnv {}
+    if drive_folder(system.get("ProgramFiles")) is Some(folder) {
+        let new: String = "{folder}/PowerShell/7/pwsh.exe"
+        if Fs.exists(new) { return move new }
+    }
+    "{system_folder()}/System32/WindowsPowerShell/v1.0/powershell.exe"
+}
+
+pub fn git_program() -> Option<String>
+    needs Alloc, Fs
+{
+    let system = OsEnv {}
+    var places: Vec<String> = ["C:/Program Files/Git/cmd/git.exe", "C:/Program Files/Git/bin/git.exe"]
+    if drive_folder(system.get("ProgramFiles")) is Some(folder) { places.push("{folder}/Git/cmd/git.exe") }
+    if drive_folder(system.get("LOCALAPPDATA")) is Some(folder) { places.push("{folder}/Programs/Git/cmd/git.exe") }
+    for place in places { if try Fs.info(place) is Ok(info) && info.kind == FileKind.Regular { return Some(place.clone()) } }
+    None
+}
+
+pub fn git_system_file() -> String
+    needs Alloc, Fs
+{
+    let program = git_program() else { return "C:/Program Files/Git/etc/gitconfig" }
+    let folder = program.strip_suffix("/cmd/git.exe").or(program.strip_suffix("/bin/git.exe").or("C:/Program Files/Git"))
+    "{folder}/etc/gitconfig"
+}
+
+const GIT_NEEDS: [str; 9] = ["SystemRoot", "SystemDrive", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ProgramData", "TEMP", "TMP", "LOCALAPPDATA"]
+const PROGRAM_NEEDS: [str; 21] = [
+    "SystemRoot", "SystemDrive", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "ProgramData", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA", "ProgramFiles",
+    "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "COMSPEC", "PATHEXT", "USERNAME", "USERDOMAIN", "COMPUTERNAME", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"
+]
+
+fn values_of(names: [str]) -> Vec<(String, String)>
+    needs Alloc
+{
+    var all: Vec<(String, String)> = []
+    if !is_here() { return all }
+    let system = OsEnv {}
+    for name in names { if system.get(name) is Some(value) { all.push((name.to_string(), value.to_string())) } }
+    all
+}
+
+pub fn values_for_git() -> Vec<(String, String)>
+    needs Alloc
+{
+    values_of(GIT_NEEDS)
+}
+
+pub fn values_for_programs() -> Vec<(String, String)>
+    needs Alloc
+{
+    values_of(PROGRAM_NEEDS)
+}
+
+fn has_ending(name: str) -> bool {
+    for ending in ENDINGS { if name.len > ending.len && name.is_boundary(name.len - ending.len) && name[name.len - ending.len..].eq_ignore_case(ending) { return true } }
+    false
+}
+
+fn found_at(place: str) -> Option<String>
+    needs Alloc, Fs
+{
+    if has_ending(place) { return if is_file(place) { Some(place.to_string()) } else { None } }
+    for ending in ENDINGS {
+        let full: String = "{place}{ending}"
+        if is_file(full) { return Some(move full) }
+    }
+    None
+}
+
+fn is_file(place: str) -> bool
+    needs Fs
+{
+    match try Fs.info(place) {
+        Ok(info) => info.kind == FileKind.Regular
+        Err(_) => false
+    }
+}
+
+pub fn find_on_windows(name: str, path: str) -> Option<String>
+    needs Alloc, Fs
+{
+    let clean = forward(name)
+    if is_rooted(clean) { return found_at(clean) }
+    if clean.is_empty() || clean.contains("/") || clean.contains(":") { return None }
+    for folder in path.split(';') {
+        let place = forward(folder.trim().trim_matches(|c| c == '"'))
+        if !is_rooted(place) { continue }
+        if found_at("{place}{if place.ends_with("/") { "" } else { "/" }}{clean}") is Some(found) { return Some(move found) }
+    }
+    None
+}
+
+fn is_batch(program: str) -> bool {
+    let name = last_part(program)
+    name.len > 4 && name.is_boundary(name.len - 4) && (name[name.len - 4..].eq_ignore_case(".cmd") || name[name.len - 4..].eq_ignore_case(".bat"))
+}
+
+pub fn batch_words(system: str, program: str, words: [str]) -> Option<Vec<String>>
+    needs Alloc
+{
+    var all: Vec<String> = [backward("{system}/System32/cmd.exe"), "/d", "/v:off", "/c", "call", backward(program)]
+    for b in program.bytes() { if b != b'(' && b != b')' && UNSAFE.bytes().contains(b) { return None } }
+    for word in words {
+        for b in word.bytes() { if UNSAFE.bytes().contains(b) { return None } }
+        all.push(word.to_string())
+    }
+    Some(move all)
+}
+
+pub fn ready_words(words: [str], path: str) -> Vec<String>
+    needs Alloc, Fs
+    fails IoError
+{
+    var all: Vec<String> = []
+    if !is_here() || words.is_empty() {
+        for word in words { all.push(word.to_string()) }
+        return all
+    }
+    let program = find_on_windows(words[0], path) else { fail NotFound }
+    if is_batch(program) { return batch_words(system_folder(), program, words[1..]) else { fail PermissionDenied } }
+    all.push(backward(program))
+    for word in words[1..] { all.push(word.to_string()) }
+    all
+}
+
+pub fn open_input() -> File
+    needs Fs
+    fails IoError
+{
+    if is_here() { Fs.standard(Input)? } else { Fs.open("/dev/stdin")? }
+}
+
+test "the home folder comes from HOME, then the profile, then the drive and path" {
+    expect home_from([("HOME", "D:\\h"), ("USERPROFILE", "C:\\Users\\a")]) == "D:/h"
+    expect home_from([("HOME", "/home/a"), ("USERPROFILE", "c:\\Users\\a\\")]) == "C:/Users/a"
+    expect home_from([("HOMEDRIVE", "C:"), ("HOMEPATH", "\\Users\\b")]) == "C:/Users/b"
+    expect home_from([]) == "" && home_from([("USERPROFILE", "C:\\")]) == ""
+}
+
+test "a batch file never gets words that cmd reads in another way" {
+    let good = batch_words("C:/Windows", "C:/Program Files/nodejs/npx.cmd", ["-y", "@scope/server", "a b"])?
+    expect good[0] == "C:\\Windows\\System32\\cmd.exe" && good[4] == "call" && good[5] == "C:\\Program Files\\nodejs\\npx.cmd" && good[8] == "a b"
+    expect batch_words("C:/Windows", "C:/Program Files (x86)/n/npm.cmd", []) is Some(_) && batch_words("C:/Windows", "C:/a&b/n.cmd", []) is None
+    for word in ["a&calc", "%PATH%", "a\"b", "a|b", "a>b", "a^b", "(a", "!x!", "a\nb"] { expect batch_words("C:/Windows", "C:/a.cmd", [word]) is None }
+    expect is_batch("C:/a/npx.CMD") && is_batch("C:\\a.bat") && !is_batch("C:/a.exe") && has_ending("a.EXE") && !has_ending("npx")
+}

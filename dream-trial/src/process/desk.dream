@@ -1,12 +1,15 @@
+use std.rand.system_random
+use windows.place.is_here
 use acp.cell.Cell
-use process.group.{KILL, TERMINATE, family_of, file_of, group_lives, ignore_broken_pipes, number_of, signal_family, signal_group}
+use process.group.{Effort, KILL, TERMINATE, effort_of, file_of, group_lives, ignore_broken_pipes, number_of, signal_family, signal_group}
 use process.replay.{Spool, random_hex}
 use process.screen.Screen
 use process.startup.{
     REPLAY_FAILED, Snapshot, capture, chosen_shell, command_environment, failure_notice, login_shell, plain_command, screen_script,
     snapshot_command, snapshot_environment, snapshot_script, stamp_of, usable_shell
 }
-use std.checksum.to_base64
+use std.checksum.{to_base64, to_hex}
+use std.seal.is_equal_in_constant_time
 use std.os.IoError
 use std.process.{Child, Ending, Environment}
 use std.rand.Rand
@@ -24,7 +27,9 @@ const SETTLE_LIMIT: Duration = seconds(5)
 const DRAIN_LIMIT: Duration = seconds(1)
 const LEAVE_TIME: Duration = millis(40)
 const STEP: Duration = millis(15)
-const SAMPLE_EVERY: Duration = seconds(10)
+const QUIET_LIMIT: u64 = 120000
+const DOOR_STEPS: u32 = 500
+const SHORTEST_QUIET_LIMIT: u64 = 100
 const GUARD: str = file_text! { "src/process/guard.txt" }
 
 @derive(Clone, Debug, Eq)
@@ -69,7 +74,9 @@ pub struct Seen {
     pub ran: u64 = 0
     pub quiet: u64 = 0
     pub has_times: bool = false
+    pub is_long_quiet: bool = false
     pub uses_processor: bool = false
+    pub writes_files: bool = false
     pub command: String = ""
     pub folder: String = ""
     pub total: u64 = 0
@@ -80,7 +87,6 @@ pub service Shells {
     fn find(owner: str, id: str) -> Option<u32>
     fn is_over(number: u32) -> bool
     fn is_on_screen(number: u32) -> bool
-    fn quiet_time(number: u32) -> u64
     fn watch(number: u32, is_watched: bool)
     fn take_fresh(number: u32, mut into: Vec<u8>)
         needs Alloc
@@ -96,6 +102,17 @@ pub service Shells {
     fn close_owner(session: str)
     fn login() -> String
         needs Alloc
+    fn holder(token: str) -> Option<String>
+        needs Alloc
+    {
+        None
+    }
+    fn await_door()
+        fails Cancelled
+    {
+    }
+    fn open_door(path: str) {}
+    fn show_door(owner: str, may_see: bool) {}
     fn serve()
         fails Cancelled
 }
@@ -132,8 +149,10 @@ struct Entry {
     wants_kill: bool = false
     is_forgotten: bool = false
     is_incomplete: bool = false
-    uses_processor: bool = false
+    process: u32 = 0
+    effort: Option<Effort> = None
     is_watched: bool = false
+    token: String = ""
 }
 
 impl Entry {
@@ -224,6 +243,7 @@ struct Book {
     entries: Vec<Entry> = []
     next_number: u32 = 0
     next_id: u32 = 0
+    quiet_limit: u64 = QUIET_LIMIT
 }
 
 struct Guarded {
@@ -231,7 +251,18 @@ struct Guarded {
     is_new: bool
 }
 
+@derive(Clone, Debug, Eq)
+enum Door {
+    Unserved
+    Closed
+    Asked
+    Open(String)
+}
+
 pub struct Desk {
+    door: Cell<Door>
+    knocks: Channel<bool>
+    guests: Cell<Vec<String>>
     book: Cell<Book>
     startup: Cell<Startup>
     orders: Channel<u32>
@@ -244,7 +275,7 @@ pub fn new_desk() -> Desk
 {
     ignore_broken_pipes()
     Desk {
-        book: Cell.of(Book {}), startup: Cell.of(Startup {}), orders: Channel.new(256), guarded: Channel.new(256),
+        door: Cell.of(Unserved), knocks: Channel.new(1), guests: Cell.of([]), book: Cell.of(Book {}), startup: Cell.of(Startup {}), orders: Channel.new(256), guarded: Channel.new(256),
         login: login_shell()
     }
 }
@@ -313,12 +344,6 @@ impl Shells for Desk {
     {
         self.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].on_screen } else { false })
     }
-    fn quiet_time(self, number: u32) -> u64
-        needs Io
-    {
-        let now = Io.now()
-        self.book.with(|mut book| if find_entry(book, number) is Some(i) { millis_between(book.entries[i].printed, now) } else { 0 })
-    }
     fn watch(self, number: u32, is_watched: bool)
         needs Io
     {
@@ -335,10 +360,11 @@ impl Shells for Desk {
         })
     }
     fn observe(self, number: u32) -> Seen
-        needs Alloc, Io
+        needs Alloc, Io, Fs
     {
         let now = Io.now()
         var seen = Seen {}
+        var process = 0u32
         self.book.with(|mut book| {
             let i = find_entry(book, number) else { return }
             let total = book.entries[i].total
@@ -351,7 +377,6 @@ impl Shells for Desk {
             seen.total = total
             seen.incomplete = book.entries[i].is_incomplete
             seen.truncated = book.entries[i].was_cut
-            seen.uses_processor = book.entries[i].uses_processor
             if book.entries[i].screen is Some(screen) && book.entries[i].waiting.contains(27) {
                 screen.put_text(mut seen.output)
             } else {
@@ -369,6 +394,8 @@ impl Shells for Desk {
                 seen.has_times = !seen.on_screen
                 seen.ran = millis_between(book.entries[i].started, now)
                 seen.quiet = millis_between(book.entries[i].printed, now)
+                seen.is_long_quiet = seen.has_times && seen.quiet >= book.quiet_limit
+                process = book.entries[i].process
             } else {
                 seen.handle.push_str(book.entries[i].handle)
                 seen.has_times = !seen.on_screen && book.entries[i].ending is Some(_)
@@ -377,6 +404,16 @@ impl Shells for Desk {
             seen.retained = book.entries[i].is_published
             if !seen.retained { let _ = book.entries.remove(i) }
         })
+        if seen.is_long_quiet && process > 0 {
+            let effort = effort_of(process)
+            change(self, number, |mut e| {
+                if e.effort is Some(before) {
+                    seen.uses_processor = effort.ticks > before.ticks
+                    seen.writes_files = effort.written > before.written
+                }
+                e.effort = Some(effort.clone())
+            })
+        }
         seen
     }
     fn peek(self, number: u32) -> Seen
@@ -434,6 +471,7 @@ impl Shells for Desk {
     fn close_owner(self, session: str)
         needs Io
     {
+        self.guests.with(|mut all| all.retain(|g| g != session))
         self.book.with(|mut book| {
             book.entries.retain(|e| !e.is_over() || e.owner != session)
             for mut e in mut book.entries {
@@ -450,6 +488,39 @@ impl Shells for Desk {
     {
         self.login.clone()
     }
+    fn holder(self, token: str) -> Option<String>
+        needs Alloc, Io
+    {
+        self.book.look(|book| {
+            var found: Option<String> = None
+            for e in book.entries {
+                let same = !e.token.is_empty() && is_equal_in_constant_time(e.token.bytes(), token.bytes())
+                if same && !e.is_over() && !e.is_forgotten { found = Some(e.owner.clone()) }
+            }
+            found
+        })
+    }
+    fn await_door(self)
+        needs Io
+        fails Cancelled
+    {
+        self.door.with(|mut d| if d is Unserved { d = Closed })
+        let _ = self.knocks.receive()?
+    }
+    fn open_door(self, path: str)
+        needs Alloc, Io
+    {
+        let next = if path.is_empty() { Door.Unserved } else { Door.Open(path.to_string()) }
+        self.door.with(|mut d| d = next.clone())
+    }
+    fn show_door(self, owner: str, may_see: bool)
+        needs Alloc, Io
+    {
+        self.guests.with(|mut all| {
+            all.retain(|g| g != owner)
+            if may_see { all.push(owner.to_string()) }
+        })
+    }
     fn serve(self)
         needs Alloc, Io, Proc, Fs, Env, Rand
         fails Cancelled
@@ -458,12 +529,21 @@ impl Shells for Desk {
     }
 }
 
+fn may_see_door(desk: view Desk, owner: str) -> bool
+    needs Io
+{
+    desk.guests.look(|all| all.iter().any(|g| g == owner))
+}
+
 fn millis_between(from: Instant, to: Instant) -> u64 { max(to.since(from).as_millis(), 0) as u64 }
 
 fn serve_all(desk: view Desk)
     needs Alloc, Io, Proc, Fs, Env, Rand
     fails Cancelled
 {
+    if (Env.get("VOUY_TEST_SHELL_QUIET_NOTICE_MS") else { "" }).to_u64() is Some(limit) && limit >= SHORTEST_QUIET_LIMIT && limit <= QUIET_LIMIT {
+        desk.book.with(|mut book| book.quiet_limit = limit)
+    }
     Io.scope |mut tasks| {
         tasks.spawn(|| stand_guard(desk)?)
         while desk.orders.receive()? is Some(number) { tasks.spawn(move || host(desk, number)?) }
@@ -474,6 +554,10 @@ fn stand_guard(desk: view Desk)
     needs Alloc, Io, Proc, Fs
     fails Cancelled
 {
+    if is_here() {
+        while desk.guarded.receive()? is Some(_) {}
+        return
+    }
     let first = desk.guarded.receive()? else { return }
     let started = try Proc.start(["/bin/sh", "-c", GUARD], input: Piped, out: Nothing, err: Nothing, folder: "/",
         environment: Only([("PATH", "/usr/bin:/bin")]), group: Detached)
@@ -590,11 +674,68 @@ fn snapshot_for(desk: view Desk, shell: str, reload: bool) -> Option<Snapshot>
     Some(move taken)
 }
 
+fn door_path(desk: view Desk) -> String
+    needs Alloc, Io
+    fails Cancelled
+{
+    var waited = 0u32
+    loop {
+        let (state, is_first) = desk.door.with(|mut d| {
+            let is_first = d is Closed
+            if is_first { d = Asked }
+            (d.clone(), is_first)
+        })
+        if is_first { desk.knocks.send(true) else {} }
+        match state {
+            Open(path) => return path.clone()
+            Unserved => return ""
+            _ => {}
+        }
+        if waited >= DOOR_STEPS {
+            desk.door.with(|mut d| if d is Asked { d = Unserved })
+            return ""
+        }
+        waited += 1
+        Io.sleep(millis(2))?
+    }
+}
+
+fn new_token() -> Option<String>
+    needs Alloc, Fs
+{
+    if is_here() {
+        var letters = [0u8; 32]
+        system_random(mut letters)
+        return Some(to_hex(letters))
+    }
+    let source = Fs.open("/dev/urandom") else { return None }
+    defer Fs.close(move source)
+    var bytes = [0u8; 32]
+    var filled = 0usize
+    while filled < bytes.len {
+        let count = Fs.read(source, mut bytes[filled..]) else { return None }
+        if count == 0 { return None }
+        filled += count
+    }
+    Some(to_hex(bytes))
+}
+
+fn add_door(desk: view Desk, number: u32, path: str, mut variables: Vec<(String, String)>)
+    needs Alloc, Io, Fs
+{
+    if path.is_empty() { return }
+    let token = new_token() else { return }
+    change(desk, number, |mut e| e.token = token.clone())
+    variables.push(("VOUY_MCP_CALL_SOCKET", path.to_string()))
+    variables.push(("VOUY_MCP_CALL_TOKEN", token.clone()))
+}
+
 fn plan_for(desk: view Desk, job: Job, shell: str) -> Plan
     needs Alloc, Io, Proc, Fs, Env, Rand
     fails Cancelled
 {
-    if !job.on_screen && !job.is_clean {
+    if is_here() && job.on_screen { return Plan { words: plain_command(shell, job.is_clean, true, job.command), variables: command_environment(job.owner) } }
+    if !job.on_screen && !job.is_clean && !is_here() {
         if snapshot_for(desk, shell, job.reload)? is Some(snapshot) {
             let nonce = random_hex(16)
             return Plan {
@@ -630,16 +771,20 @@ fn host(desk: view Desk, number: u32)
         end_entry(desk, number, NotStarted, None, "UnsupportedShell", "")
         return
     }
-    let plan = plan_for(desk, job, shell)?
+    let path = if may_see_door(desk, job.owner) { door_path(desk)? } else { "" }
+    var plan = plan_for(desk, job, shell)?
     if plan.words.is_empty() {
         end_entry(desk, number, NotStarted, None, "CommandStartFailed", "")
         return
     }
+    add_door(desk, number, path, mut plan.variables)
     let must_repeat = try run_child(desk, number, job, plan)
     if !plan.place.is_empty() { Fs.remove_all(plan.place) else {} }
     if !must_repeat? { return }
     note_failure(desk, "{shell}:{stamp_of(shell)}", "the captured state could not be restored")
-    let _ = run_child(desk, number, job, full_plan(job, shell))?
+    var again = full_plan(job, shell)
+    add_door(desk, number, path, mut again.variables)
+    let _ = run_child(desk, number, job, again)?
 }
 
 struct Outcome {
@@ -669,7 +814,6 @@ fn run_child(desk: view Desk, number: u32, job: Job, plan: Plan) -> bool
     let id = child.id()
     desk.guarded.send(Guarded { id, is_new: true }) else {}
     let begun = Io.now()
-    change(desk, number, |mut e| { e.started = begun; e.printed = begun })
     var spool = Spool.new(job.session_folder)
     var outcome = Outcome {}
     if plan.script is Some(script) {
@@ -737,18 +881,9 @@ fn keep_piece(desk: view Desk, number: u32, bytes: [u8], mut spool: Spool)
     desk.book.with(|mut book| {
         let i = find_entry(book, number) else { return }
         book.entries[i].printed = now
-        book.entries[i].uses_processor = false
         book.entries[i].keep_output(bytes)
         if book.entries[i].screen is Some(mut screen) { screen.put(bytes) }
     })
-}
-
-fn ticks_of(leader: u32) -> u64
-    needs Alloc, Fs
-{
-    var sum = 0u64
-    for one in family_of(leader) { sum +|= one.ticks }
-    sum
 }
 
 fn tend(desk: view Desk, number: u32, job: Job, mut child: Child, mut spool: Spool, begun: Instant) -> Outcome
@@ -762,8 +897,8 @@ fn tend(desk: view Desk, number: u32, job: Job, mut child: Child, mut spool: Spo
     var clear_at = begun
     var asked_at: Instant? = None
     var killed_at: Instant? = None
-    var sampled_at = begun
-    var ticks = 0u64
+    var sampled_at: Instant? = None
+    change(desk, number, |mut e| e.process = id)
     loop {
         var got = 0usize
         let is_behind = desk.book.with(|mut book| {
@@ -831,12 +966,11 @@ fn tend(desk: view Desk, number: u32, job: Job, mut child: Child, mut spool: Spo
             signal_family(id, KILL)
             killed_at = Some(now)
         }
-        if now >= sampled_at.after(SAMPLE_EVERY) {
-            sampled_at = now
-            let next = ticks_of(id)
-            let grew = next > ticks
-            ticks = next
-            change(desk, number, |mut e| e.uses_processor = grew)
+        let (printed, limit) = desk.book.with(|mut book| (if find_entry(book, number) is Some(i) { book.entries[i].printed } else { now }, book.quiet_limit))
+        if !job.on_screen && sampled_at != Some(printed) && millis_between(printed, now) >= limit / 2 {
+            sampled_at = Some(printed)
+            let effort = effort_of(id)
+            change(desk, number, |mut e| e.effort = Some(effort.clone()))
         }
     }
 }

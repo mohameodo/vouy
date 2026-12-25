@@ -1,3 +1,4 @@
+use core.scan.blanks
 use core.digest.Sha256
 use std.checksum.to_hex
 use std.json.Json
@@ -14,7 +15,21 @@ pub struct Estimator {
 
 impl Estimator {
     pub fn consume(mut self, text: str) {
-        for byte in text.bytes() {
+        var rest = text.bytes()
+        while rest.len >= 32 {
+            var found = blanks(Simd.load(rest))
+            var from = 0u64
+            while found != 0 {
+                let at = found.trailing_zeros() as u64
+                self.settled = self.settled +| span_tokens(self.open_bytes +| (at - from))
+                self.open_bytes = 0
+                from = at + 1
+                found &= found - 1
+            }
+            self.open_bytes = self.open_bytes +| (32 - from)
+            rest = rest[32..]
+        }
+        for byte in rest {
             if is_blank(byte) {
                 self.settled = self.settled +| span_tokens(self.open_bytes)
                 self.open_bytes = 0

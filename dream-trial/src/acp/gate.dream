@@ -22,6 +22,7 @@ use process.desk.Shells
 use std.task.Cancelled
 use core.digest.sha256
 use std.checksum.to_hex
+use tools.files.change.ShownChange
 use tools.shell.shell.{command_name, is_terminal, runs_plain, typed_into}
 
 const CHECK_ALLOWED: str = "The parent's check allowed this call."
@@ -141,6 +142,11 @@ pub fn ask_person(session: str, agent: str, ask: ParentAsk) -> Checked
         return Allowed
     }
     var card = card_of(id, ask.tool, ask.arguments)
+    if !ask.server.is_empty() {
+        card.server = ask.server.clone()
+        card.tool = ask.server_tool.clone()
+        card.title = ask.server_tool.clone()
+    }
     card.title = "{agent}: {card.title}"
     Client.update(session, updates.tool_started(card))
     let question = Question { session_id: session.to_string(), call_id: id.clone(), tool: ask.tool.clone(), title: ask.label.clone(), kind: card.kind.clone(), arguments: ask.arguments.clone(), explanation: ask.explanation.clone() }
@@ -190,6 +196,7 @@ impl Doorman {
     {
         let is_shell = call.name == "shell" && need is RunCommand { .. }
         let clean = is_shell && runs_plain(call.arguments)
+        let change: Option<ShownChange> = if need is WriteFile { .. } { Bench.change(self.context, call.name, call.arguments) } else { None }
         Case {
             tool: call.name.clone(),
             need: need.clone(),
@@ -202,7 +209,8 @@ impl Doorman {
             background: is_shell && !(clean && policy.mode == Mode.Auto),
             names_clear: clean,
             terminal_name: if need is RunCommand { command, .. } && is_shell && is_terminal(call.arguments) { Some(command_name(call.arguments, command)) } else { None },
-            file_key: if !policy.saved.is_empty() && need is WriteFile { .. } && Bench.change(self.context, call.name, call.arguments) is Some(change) { Some(change.key.clone()) } else { None },
+            changes_nothing: if change is Some(own) { own.is_same } else { false },
+            file_key: if change is Some(own) { Some(own.key.clone()) } else { None },
             hook: wish.clone()
         }
     }
@@ -226,6 +234,12 @@ impl Doorman {
             change: if case.need is WriteFile { .. } { Bench.change(self.context, call.name, call.arguments) } else { None }
         }
     }
+}
+
+pub fn server_case(workspace: str, home: str, guarded: Vec<String>, folders: Vec<String>, tool: str, arguments: str, need: Need) -> Case
+    needs Alloc
+{
+    Case { tool: tool.to_string(), need: need.clone(), arguments: arguments.to_string(), level: builtin_level(tool), workspace: workspace.to_string(), home: home.to_string(), guarded: guarded.clone(), folders: folders.clone() }
 }
 
 fn ended_text(id: str) -> String
@@ -281,7 +295,7 @@ impl Gate for Doorman {
         let title: String = if card.server.is_empty() { question_title(call.name, need) } else { question_words(card.server, card.tool) }
         if !self.agent.is_empty() {
             Pool.lend("subagent:{self.agent}:{call.id}", grants)
-            return match ask_parent(self.session, ParentAsk { label: move title, tool: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), explanation: why.clone() })? {
+            return match ask_parent(self.session, ParentAsk { label: move title, tool: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), explanation: why.clone(), server: card.server.clone(), server_tool: card.tool.clone() })? {
                 Allowed => admitted(call, None)
                 Denied { reason } => Refuse { text: denied_text(call.name, User), feedback: reason.clone(), retry: false }
             }
@@ -296,6 +310,7 @@ impl Gate for Doorman {
             explanation: move why
         }
         Hooks.waiting("permission_prompt", "vouy needs your permission to continue")?
+        if question.explanation is None && decide(case, Policy { mode: Mode.Auto, can_ask: true, ..policy }) is Ask { .. } { Client.ruled() }
         let answer = ask_client(question) else { fail Cancelled {} }
         match answer {
             Once => admitted(call, None)

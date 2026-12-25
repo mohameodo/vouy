@@ -1,0 +1,87 @@
+use config.effort.effective_effort
+use json.tree.read_tree
+
+const FIRST_MAJOR: u32 = 6
+const USUAL: str = "medium"
+
+@derive(Clone, Debug, Eq)
+pub struct TurnEffort {
+    pub turn: u64
+    pub asked: String
+    pub update: Option<String> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub struct EffortPlan {
+    pub anchor: String
+    pub update: Option<String> = None
+}
+
+pub fn takes_updates(model: str) -> bool {
+    let Some(rest) = model.strip_prefix("openai/gpt-") else { return false }
+    let bytes = rest.bytes()
+    var end: usize = 0
+    while end < bytes.len && bytes[end] >= b'0' && bytes[end] <= b'9' { end += 1 }
+    rest[..end].to_u32() is Some(major) && major >= FIRST_MAJOR
+}
+
+fn runs_at(listed: [String], named: str) -> String
+    needs Alloc
+{
+    let level = effective_effort(named, listed)
+    if level == "auto" { USUAL.to_string() } else { level }
+}
+
+pub fn plan_effort(earlier: [TurnEffort], listed: [String], asked: str) -> EffortPlan
+    needs Alloc
+{
+    let anchor: String = if earlier.first() is Some(first) { first.asked.clone() } else { asked.to_string() }
+    var now = runs_at(listed, anchor)
+    for one in earlier { if one.update is Some(level) && listed.contains(level) { now = level.clone() } }
+    let wanted: String = if asked == "auto" { USUAL.to_string() } else { effective_effort(asked, listed) }
+    let update: Option<String> = if wanted == "auto" || wanted == now || !listed.contains(wanted) { None } else { Some(move wanted) }
+    EffortPlan { move anchor, move update }
+}
+
+pub fn refuses_updates(detail: str) -> bool
+    needs Alloc
+{
+    let tree = read_tree(detail) else { return false }
+    let Some(error) = tree.get("error") else { return false }
+    if error.text_at("type") != Some("AI_UnsupportedFunctionalityError") { return false }
+    if error.text_at("message") == Some("Configuration updates are only supported by GPT-6 and later models") { return true }
+    let Some(more) = error.get("param") else { return false }
+    more.text_at("functionality") == Some("Message-level reasoningEffortUpdate")
+}
+
+test "only the refusal of effort updates counts" {
+    expect refuses_updates(r#"{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"AI_UnsupportedFunctionalityError"}}"#)
+    expect refuses_updates(r#"{"error":{"message":"No.","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"Message-level reasoningEffortUpdate"}}}"#)
+    expect !refuses_updates(r#"{"error":{"message":"No.","type":"AI_UnsupportedFunctionalityError","param":{"functionality":"image input"}}}"#)
+    expect !refuses_updates(r#"{"error":{"message":"Configuration updates are only supported by GPT-6 and later models","type":"other"}}"#)
+    expect !refuses_updates("oops")
+}
+
+fn sent(asked: str, update: Option<str>) -> TurnEffort
+    needs Alloc
+{
+    TurnEffort { turn: 1, asked: asked.to_string(), update: match update { Some(level) => Some(level.to_string()), None => None } }
+}
+
+test "only GPT-6 and later on the gateway take effort changes as messages" {
+    for model in ["openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-40"] { expect takes_updates(model) }
+    for model in ["openai/gpt-5.6-sol", "gpt-6-sol", "anthropic/claude-opus-6", "openai/gpt-oss", "openai/gpt-", "openai/gpt-99999999999999999999"] { expect !takes_updates(model) }
+}
+
+test "a turn sends an update when the model does not run at its effort" {
+    let listed: [String] = ["low", "medium", "high"]
+    expect plan_effort([], listed, "high") == EffortPlan { anchor: "high" }
+    expect plan_effort([sent("high", None)], listed, "low") == EffortPlan { anchor: "high", update: Some("low") }
+    expect plan_effort([sent("high", None), sent("low", Some("low"))], listed, "low") == EffortPlan { anchor: "high" }
+    expect plan_effort([sent("high", None)], listed, "auto") == EffortPlan { anchor: "high", update: Some("medium") }
+    expect plan_effort([sent("auto", None)], listed, "medium") == EffortPlan { anchor: "auto" }
+    expect plan_effort([sent("high", None)], listed, "max") == EffortPlan { anchor: "high" }
+    expect plan_effort([sent("low", None)], listed, "max") == EffortPlan { anchor: "low", update: Some("high") }
+    expect plan_effort([sent("low", None), sent("max", Some("max"))], listed, "low") == EffortPlan { anchor: "low" }
+    expect plan_effort([sent("low", None)], [], "high") == EffortPlan { anchor: "low" }
+}

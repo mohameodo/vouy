@@ -1,3 +1,4 @@
+use windows.place.{is_here, private_mode}
 use auth.encoding.base64_url
 use std.os.{File, FileKind, IoError}
 use std.path.join
@@ -72,7 +73,7 @@ pub fn open_folder(folder: str, create: bool) -> bool
     }
     let info = Fs.link_info(folder) else { fail Unavailable }
     if info.mode & 0o200 == 0 { fail Unavailable }
-    if info.mode & 0o777 != 0o700 { Fs.set_mode(folder, 0o700) else { fail Unavailable } }
+    if !is_here() && info.mode & 0o777 != 0o700 { Fs.set_mode(folder, 0o700) else { fail Unavailable } }
     true
 }
 
@@ -97,7 +98,7 @@ fn read_once(path: str, limit: usize) -> Option<Option<String>>
         NotFound => return Some(None)
         _ => fail Unavailable
     }
-    if seen.kind != Regular || seen.mode & 0o077 != 0 { fail Insecure }
+    if seen.kind != Regular || private_mode(seen.mode) & 0o077 != 0 { fail Insecure }
     let file = Fs.open(path) catch {
         NotFound => return None
         _ => fail Unavailable
@@ -105,7 +106,7 @@ fn read_once(path: str, limit: usize) -> Option<Option<String>>
     defer Fs.close(move file)
     let info = Fs.info_of(file) else { fail Unavailable }
     if info.links == 0 || !info.is_same_file(seen) { return None }
-    if info.kind != Regular || info.links != 1 || info.mode & 0o077 != 0 { fail Insecure }
+    if info.kind != Regular || info.links != 1 || private_mode(info.mode) & 0o077 != 0 { fail Insecure }
     Some(Some(read_opened(file, limit)?))
 }
 
@@ -128,7 +129,7 @@ pub fn check_writable(folder: str, name: str)
         NotFound => return
         _ => fail Unavailable
     }
-    if info.kind != Regular || info.links != 1 || info.mode & 0o777 != 0o600 { fail Unavailable }
+    if info.kind != Regular || info.links != 1 || !is_here() && info.mode & 0o777 != 0o600 { fail Unavailable }
 }
 
 pub fn write_secret(folder: str, name: str, text: str)

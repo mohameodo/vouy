@@ -1,5 +1,6 @@
 use core.conversation.{Item, ModelRequest, StreamEvent, ToolCall, ToolDefinition}
 use core.digest.Sha256
+use core.scan.{plain_end, quote_or_escape}
 
 pub const MAX_JSON_DEPTH: usize = 64
 pub const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024
@@ -18,6 +19,7 @@ pub enum CodecError {
     InvalidProviderPrompt
     InvalidModel
     UnsupportedProviderOption
+    UltrafastProviderRestricted
     UnsupportedGoogleThinkingLevel
     InvalidProviderState
     ProviderStateTooLarge
@@ -106,6 +108,8 @@ pub struct CodecOptions {
     pub ultrafast: bool = false
     pub caching: PromptCaching = PromptCaching.Off
     pub search_tool: Option<String> = None
+    pub provider_order: Vec<String> = []
+    pub provider_strict: bool = false
 }
 
 @derive(Clone, Debug)
@@ -138,11 +142,8 @@ pub fn nests_too_deep(text: str) -> bool {
     while at < bytes.len {
         let byte = bytes[at]
         if byte == b'"' {
-            at += 1
-            while at < bytes.len && bytes[at] != b'"' {
-                if bytes[at] == b'\\' { at += 1 }
-                at += 1
-            }
+            at = quote_or_escape(bytes, at + 1)
+            while at < bytes.len && bytes[at] != b'"' { at = quote_or_escape(bytes, at + 2) }
         } else if byte == b'\{' || byte == b'[' {
             if depth == MAX_JSON_DEPTH { return true }
             depth += 1
@@ -233,7 +234,7 @@ impl Scanner {
                 return out
             }
             if byte != b'\\' {
-                self.at += 1
+                self.at = plain_end(self.text.bytes(), self.at + 1)
                 continue
             }
             out.push_str(self.text[from..self.at])
@@ -341,10 +342,11 @@ pub fn put_text(mut out: String, text: str)
     out.push('"')
     let bytes = text.bytes()
     var from = 0usize
-    for at in 0..bytes.len {
-        let byte = bytes[at]
-        if byte >= 0x20 && byte != b'"' && byte != b'\\' { continue }
+    loop {
+        let at = plain_end(bytes, from)
         out.push_str(text[from..at])
+        if at >= bytes.len { break }
+        let byte = bytes[at]
         from = at + 1
         if byte == b'"' {
             out.push_str("\\\"")
@@ -366,7 +368,6 @@ pub fn put_text(mut out: String, text: str)
             out.push(HEX.bytes()[(byte & 15) as usize] as char)
         }
     }
-    out.push_str(text[from..])
     out.push('"')
 }
 

@@ -1,3 +1,4 @@
+use windows.place.is_here
 use cli.arguments.{Flag, Item, Reader, asks_help, closest, shown}
 use cli.ask.{AskJob, Wrong, take_choice}
 use cli.command.{ELSEWHERE, KNOWN}
@@ -32,14 +33,14 @@ fn flag_of(name: str) -> Option<Flag> {
     None
 }
 
-fn refuse(text: str) -> Front
+fn refuse(text: str) -> Front from Alloc
     needs Alloc, Err
 {
     Err.println("vouy: {text}")
     Front.Stop(2)
 }
 
-fn refuse_with_usage(text: str) -> Front
+fn refuse_with_usage(text: str) -> Front from Alloc
     needs Alloc, Err
 {
     Err.println("vouy: {text}\n{USAGE}")
@@ -194,7 +195,7 @@ pub struct LaunchValues {
 impl Env for LaunchValues {
     fn get(self, name: str) -> Option<str> {
         for (key, value) in self.chosen { if key == name { return Some(value) } }
-        for (key, value) in self.base { if key == name { return Some(value) } }
+        for (key, value) in self.base { if key == name || is_here() && key.eq_ignore_case(name) { return Some(value) } }
         None
     }
     fn all(self) -> Iter<(str, str)> {

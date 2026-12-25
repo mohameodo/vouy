@@ -1,3 +1,4 @@
+use windows.programs.open_input
 use auth.browser.{read_line_from, show_page}
 use auth.encoding.{form, is_loopback_url, pair}
 use auth.fault.AuthError
@@ -253,7 +254,7 @@ fn wait_for_tokens(url: str, client_id: str, device: Device, can_open: bool) -> 
 fn press_enter() -> bool
     needs Fs, Alloc
 {
-    let input = Fs.open("/dev/stdin") else { return false }
+    let input = open_input() else { return false }
     defer Fs.close(move input)
     try read_line_from(input, 4096) is Ok(Some(_))
 }
@@ -346,7 +347,7 @@ fn choose_team(folder: str, teams: [Team]) -> Option<usize>
         list.push_str("  {i + 1}. {team.name} ({team.slug}){mark}{default}\n")
     }
     Out.print(list)
-    let input = Fs.open("/dev/stdin") else { return Some(usual) }
+    let input = open_input() else { return Some(usual) }
     defer Fs.close(move input)
     var held: Vec<u8> = []
     loop {

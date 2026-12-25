@@ -1,6 +1,7 @@
 use core.toolkit.{Need, Progress, ToolFace, ToolOutput, ToolPicture, refused}
+use mcp.asks.{Asker, Question}
 use mcp.config.{Pair, ServerSpec, load_files, read_editor_servers, repeated_name, resolve}
-use mcp.host.{Reply, Report, login_text, run_host, send_final, unavailable_text}
+use mcp.host.{FOR_COMMAND, Reply, Report, login_text, run_host, send_final, unavailable_text}
 use mcp.names.{alias, permission_name}
 use mcp.post.{GUARD_PIPE, Hub, Letter, MOST_CALLS, signal_group}
 use mcp.transport.guard_servers
@@ -23,6 +24,7 @@ pub struct SessionSetup {
     pub home: String
     pub user_home: String
     pub servers: String = ""
+    pub asks: String = ""
     pub reserved: Vec<String> = []
 }
 
@@ -282,7 +284,7 @@ fn route_call(mut desk: Desk, places: Vec<Place>, letter: Letter)
         if target is Some((key, tool)) {
             if place_at(places, key) is Some(at) {
                 desk.routes[min(letter.ticket, MOST_CALLS - 1)] = key
-                desk.hub.push(places[at].inbox, Letter { kind: Call, ticket: letter.ticket, limit: letter.limit, a: desk.hub.pack(tool), b: desk.hub.pack(name), c: letter.c })
+                desk.hub.push(places[at].inbox, Letter { kind: Call, ticket: letter.ticket, count: letter.count, limit: letter.limit, a: desk.hub.pack(tool), b: desk.hub.pack(name), c: letter.c })
                 true
             } else { false }
         } else { false }
@@ -350,6 +352,11 @@ fn take(mut desk: Desk, mut places: Vec<Place>, letter: Letter)
         }
         Call => route_call(mut desk, places, letter)
         Cancel => cancel_ticket(mut desk, places, letter.ticket)
+        Answered => {
+            let key = desk.routes[min(letter.ticket, MOST_CALLS - 1)]
+            let at = place_at(places, key) else { letter.free(); return }
+            desk.hub.push(places[at].inbox, letter)
+        }
         Note => {
             let text = letter.a.open()
             let at = place_at(places, letter.key) else { return }
@@ -443,6 +450,7 @@ pub fn read_servers(setup: SessionSetup) -> Vec<ServerSpec>
     for mut s in all.iter_mut() {
         s.workspace = setup.workspace.clone()
         resolve(mut s, setup.workspace, setup.user_home)
+        s.asks = setup.asks.clone()
         s.idle_ms = Env.get("VOUY_TEST_MCP_IDLE_MS").or("0").to_i64().or(0)
     }
     move all
@@ -553,27 +561,61 @@ pub fn tools_for_model(hub: Hub, session: str) -> Vec<ToolFace>
     move out
 }
 
-pub fn call(hub: Hub, session: str, tool: str, arguments: str, cap: usize) -> ToolOutput
-    needs Alloc, Io, Progress
+fn hear_others(hub: Hub, ticket: usize, number: i64, mut held: Vec<Letter>)
+    needs Alloc, Asker, Io, Progress
     fails Cancelled
 {
-    let ticket = hub.take_ticket()?
-    hub.post(Letter { kind: Call, ticket, limit: cap, a: hub.pack(session), b: hub.pack(tool), c: hub.pack(arguments) })
-    var is_done = false
-    defer { if is_done { hub.give_ticket(ticket) } else { hub.post(Letter { kind: Cancel, ticket }) } }
     loop {
-        let got = hub.wait_reply(ticket)? else { is_done = true; return refused("the MCP hub is not running") }
+        let got = hub.wait_reply(ticket)? else { return }
         if got.kind is Progress {
             let text = got.a.open()
             Progress.output(text)
             continue
         }
+        if got.kind is Opened { Asker.opened(got.count as usize); continue }
+        held.push(got)
+        if got.kind is Final || (got.kind is Withdrawn && got.count == number) { return }
+    }
+}
+
+pub fn call(hub: Hub, session: str, tool: str, arguments: str, cap: usize, for_command: bool = false) -> ToolOutput
+    needs Alloc, Asker, Io, Progress
+    fails Cancelled
+{
+    let ticket = hub.take_ticket()?
+    hub.post(Letter { kind: Call, ticket, count: if for_command { FOR_COMMAND } else { 0 }, limit: cap, a: hub.pack(session), b: hub.pack(tool), c: hub.pack(arguments) })
+    var is_done = false
+    defer { if is_done { hub.give_ticket(ticket) } else { hub.post(Letter { kind: Cancel, ticket }) } }
+    var held: Vec<Letter> = []
+    loop {
+        let next = if held.is_empty() { hub.wait_reply(ticket)? } else { Some(held.remove(0)) }
+        let got = next else { is_done = true; return refused("the MCP hub is not running") }
+        if got.kind is Progress {
+            let text = got.a.open()
+            Progress.output(text)
+            continue
+        }
+        if got.kind is Opened { Asker.opened(got.count as usize); continue }
+        if got.kind is Withdrawn { continue }
+        if got.kind is Ask {
+            let text = got.a.open()
+            let question = parse<Question>(text) else { Question {} }
+            let answers = Io.race(|| Asker.answer(question)?, || {
+                hear_others(hub, ticket, got.count, mut held)?
+                []
+            })?
+            if !held.iter().any(|l| l.kind is Final || (l.kind is Withdrawn && l.count == got.count)) {
+                hub.post(Letter { kind: Answered, ticket, count: got.count, a: hub.pack(answers.to_json()) })
+            }
+            continue
+        }
         is_done = true
+        Asker.done(got.count == 1)
         let text = got.a.open()
         let reply = parse<Reply>(text) else { return refused("MCP protocol failure: InvalidEnvelope") }
         var pictures: Vec<ToolPicture> = []
         for p in reply.pictures { pictures.push(ToolPicture { media_type: p.name.clone(), base64: p.value.clone() }) }
-        return ToolOutput { text: reply.text.clone(), failed: reply.failed, move pictures }
+        return ToolOutput { text: reply.text.clone(), failed: reply.failed, move pictures, command_result: if reply.outcome.is_empty() { None } else { Some(reply.outcome.clone()) } }
     }
 }
 

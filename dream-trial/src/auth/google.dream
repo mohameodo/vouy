@@ -1,3 +1,4 @@
+use windows.programs.open_input
 use auth.browser.{port_of, read_line_from, show_page, wait_for_ever}
 use auth.callback.{Landing, open_listener, serve_callback}
 use auth.dpop.{ProofClaims, ProofKey, code_id, new_key, read_key}
@@ -232,7 +233,7 @@ fn by_hand(attempt: Attempt, folder: str) -> String
     needs Web, Fs, Io, Clock, Proc, Out, Alloc
     fails AuthError
 {
-    let input = Fs.open("/dev/stdin") else { wait_for_ever()? }
+    let input = open_input() else { wait_for_ever()? }
     defer Fs.close(move input)
     var held: Vec<u8> = []
     loop {

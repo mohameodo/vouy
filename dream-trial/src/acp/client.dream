@@ -1,3 +1,8 @@
+use core.conversation.TokenUsage
+use core.toolkit.ToolOutput
+
+pub const NO_PERSON: str = r#"{"code":-32601,"message":"no person"}"#
+
 pub enum Reply {
     Result(String)
     Error(String)
@@ -14,4 +19,7 @@ pub service Client {
     fn update(session: str, update: str)
         needs Alloc
     fn wants_notices() -> bool
+    fn settled(id: str, output: ToolOutput) {}
+    fn ruled() {}
+    fn spent(agent: str, session: str, usage: TokenUsage) {}
 }

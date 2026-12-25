@@ -1,5 +1,7 @@
+use acp.cell.Cell
 use acp.client.Client
 use acp.host_tools.{HostTool, call_host_tool}
+use acp.server_questions.{AppAsker, Notes}
 use acp.updates.Card
 use agents.desk.refusal_of
 use agents.profiles.{Profile, allows_tool}
@@ -10,6 +12,7 @@ use agent.model.{Bench, Carried}
 use core.toolkit.{Need, Progress, ToolContext, ToolFace, ToolOutput, refused}
 use json.tree.{Tree, read_tree}
 use acp.servers.{ServerTool, Shelf}
+use mcp.asks.Asker
 use mcp.hub
 use permissions.decide.hidden
 use process.desk.Shells
@@ -30,6 +33,7 @@ use tools.shell.shell
 use tools.toolbox
 use tools.toolbox.Toolbox
 use tools.web.fetch
+use tools.web.search_card
 use tools.web.pages.PageCache
 
 macro tool_table(input: Tokens) -> Code
@@ -229,6 +233,7 @@ pub fn card_of(id: str, name: str, arguments: str) -> Card
         if toolbox.carried_call(arguments) is Some(carried) { return card_of(id, carried.name, carried.arguments) }
         return Card { id: id.to_string(), name: name.to_string(), title: toolbox.title(arguments), kind: "other", input: arguments.to_string(), internal: true }
     }
+    if search_card.is_provider_search(name) { return Card { id: id.to_string(), name: "web_search", title: search_card.title(arguments), kind: "search", input: arguments.to_string() } }
     let face = built_face(name)
     let (usual, kind): (str, str) = match face { Some(known) => (known.title, known.kind), None => (name, "other") }
     if name == "read_tool_result" { return Card { id: id.to_string(), name: name.to_string(), title: result.title(arguments), kind: kind.to_string(), input: arguments.to_string(), internal: true } }
@@ -334,7 +339,7 @@ impl Bench for Workshop {
         fails Cancelled
     {
         if self.host_tool(name) is Some(tool) {
-            return match call_host_tool(context.session_id, tool.name, context.call_id, arguments, self.most_result) {
+            return match call_host_tool(context.session_id, tool.name, context.call_id, arguments, self.most_result, tool.schema) {
                 Answered(output) => move output
                 Stopped => fail Cancelled {}
             }
@@ -351,6 +356,8 @@ impl Bench for Workshop {
         if self.child is Some(_) { Team.doing(context.session_id, Some(name)) }
         defer if self.child is Some(_) { Team.doing(context.session_id, None) }
         var output = if self.seen_server(name) is Some(_) {
+            let notes = Cell.of(Notes {})
+            provide Asker = AppAsker { hub: self.shelf.hub, session: self.shelf.session, call: context.call_id, notes }
             hub.call(self.shelf.hub, self.shelf.session, name, arguments, self.most_result)?
         } else {
             let wanted: Option<String> = if name == "toolbox" { server_wanted(arguments) } else { None }

@@ -1,0 +1,69 @@
+#!/bin/sh
+here=$(dirname "$(readlink -f "$0")")
+unset ARGV0 VOUY_HOME VOUY_ENGINE VOUY_APP
+
+say() {
+    echo "$1" >&2
+    command -v notify-send >/dev/null 2>&1 && notify-send "Vouy Dream" "$1" 2>/dev/null
+}
+
+if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+    say "Vouy Dream needs a processor with AVX2. This one does not have it."
+    exit 1
+fi
+
+if [ -f "$HOME/.vouy-dream-home" ]; then
+    data=$HOME
+else
+    case "${XDG_DATA_HOME:-}" in
+        /*) data=$XDG_DATA_HOME/vouy-dream ;;
+        *) data=$HOME/.local/share/vouy-dream ;;
+    esac
+    data=${VOUY_DREAM_HOME:-$data}
+    if ! mkdir -p "$data" || ! data=$(cd "$data" && pwd -P); then
+        say "Vouy Dream could not make its data folder: $data"
+        exit 1
+    fi
+    if [ "$data" = "$(cd "$HOME" && pwd -P)" ]; then
+        say "Vouy Dream needs a data folder of its own. Choose another folder than your home folder."
+        exit 1
+    fi
+    if [ ! -f "$data/.vouy-dream-home" ]; then
+        chmod 700 "$data"
+        if [ ! -e "$data/.gitconfig" ]; then
+            {
+                git config --file "$data/.gitconfig" --add include.path "$HOME/.config/git/config"
+                git config --file "$data/.gitconfig" --add include.path "$HOME/.gitconfig"
+            } 2>/dev/null
+        fi
+        mkdir -p "$data/.config"
+        [ -e "$data/.config/systemd" ] || echo "This file keeps the trial away from the background service of your real Vouy." > "$data/.config/systemd"
+        echo "Data of Vouy Dream. Delete this whole folder to remove it." > "$data/.vouy-dream-home"
+    fi
+    if [ -z "${XAUTHORITY:-}" ] && [ -f "$HOME/.Xauthority" ]; then export XAUTHORITY="$HOME/.Xauthority"; fi
+fi
+
+export HOME="$data"
+unset VOUY_DREAM_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
+export VOUY_BIN="$here/usr/bin/vouy" VOUY_AUTO_UPGRADE=0 VOUY_DISABLE_KEYCHAIN=1 VOUY_SITE=http://127.0.0.1:9
+
+if [ "$#" -gt 0 ]; then
+    exec 9<&0
+    "$here/usr/bin/vouy" "$@" <&9 9<&- &
+    child=$!
+    trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+    while :; do
+        wait "$child"
+        code=$?
+        kill -0 "$child" 2>/dev/null || exit "$code"
+    done
+fi
+
+start=$data/.vouy-dream-start
+mkdir -p "$start"
+read -r open 2>/dev/null < "$start/open" || open=
+[ -O "$open/usr/bin/vouy" ] || echo "$here" > "$start/open"
+echo "${APPIMAGE:-$here/AppRun}" > "$start/file"
+cp "$here/usr/share/vouy-dream/again.sh" "$start/.again.$$" && mv -f "$start/.again.$$" "$start/vouy"
+export APPIMAGE="$start/vouy"
+exec "$here/usr/bin/vouy-app" --gui

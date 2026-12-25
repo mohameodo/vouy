@@ -1,3 +1,4 @@
+use windows.place.{has_same_words_in_powershell, is_here}
 use json.tree.{Tree, read_tree}
 
 const PATH_PERMISSIONS: [str; 4] = ["edit", "read", "glob", "grep"]
@@ -164,11 +165,12 @@ fn is_assignment(command: str) -> bool {
 }
 
 pub fn is_static(command: str, wildcards: bool) -> bool {
-    if command == "" || is_assignment(command) { return false }
+    if command == "" || is_assignment(command) || is_here() && !has_same_words_in_powershell(command) { return false }
     var quoted = false
     var last_blank = true
     var started = false
     for b in command.bytes() {
+        if b >= 128 && is_here() { return false }
         if quoted {
             if b == 0 || b == b'\r' || b == b'\n' { return false }
             if b == b'\'' { quoted = false }

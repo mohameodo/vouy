@@ -1,6 +1,7 @@
 use core.conversation.{FinishReason, StreamEvent}
 use http.{Call, ClientSettings, Connection, HttpError, Response, Url}
 use provider.codec_parts.masked
+use provider.gemini_errors.google_failure
 use provider.failure.{
     Codec, CodecTrouble, Failure, MOST_ERROR_BYTES, codec_failure, http_failure, io_failure,
     network_failure, provider_failure, reply_failure, safe_detail, setup_failure, trouble
@@ -47,7 +48,12 @@ pub struct Endpoint {
     pub stall_ms: i64 = 600000
     pub whole_ms: Option<i64> = None
     pub trust_problem: Option<String> = None
+    pub wording: Wording = Wording.Plain
+    pub open_headers: bool = false
 }
+
+@derive(Clone, Debug, Eq)
+pub enum Wording { Plain, GoogleKey, GooglePlan }
 
 pub struct Trust {
     pub roots: Roots
@@ -316,12 +322,17 @@ impl Net for ThroughProxy {
     fn lookup(self, name: str) -> Vec<Ip> needs Net, Alloc fails IoError { Net.lookup(name)? }
 }
 
+impl Endpoint {
+    fn tells_all(self, name: str) -> bool { name.eq_ignore_case("x-initiator") || name.eq_ignore_case("copilot-vision-request") || self.open_headers && !name.eq_ignore_case("x-goog-api-key") }
+}
+
 struct Plan {
     url: Url
     method: str
     accept: str
     headers: Vec<(String, String)>
     secrets: Vec<String>
+    wording: Wording
 }
 
 fn check_token(authorization: str)
@@ -353,9 +364,9 @@ fn plan(endpoint: Endpoint, method: str, accept: str, has_body: bool) -> Plan
     if has_body && !gives(endpoint.headers, "content-type") { headers.push(("content-type", "application/json")) }
     for (name, value) in endpoint.headers {
         headers.push((name.clone(), value.clone()))
-        if !name.eq_ignore_case("anthropic-version") { secrets.push(value.clone()) }
+        if !name.eq_ignore_case("anthropic-version") && !endpoint.tells_all(name) { secrets.push(value.clone()) }
     }
-    Plan { move url, method, accept, move headers, move secrets }
+    Plan { move url, method, accept, move headers, move secrets, wording: endpoint.wording.clone() }
 }
 
 fn opening_failure(error: IoError) -> Failure
@@ -491,6 +502,10 @@ fn answered_failure(mut connection: Connection, response: Response, plan: Plan) 
     fails Cancelled, Failure
 {
     let body = whole_body(mut connection, response, MOST_ERROR_BYTES, SHORT_REPLY_MS)?
+    if plan.wording != Plain {
+        let text: String = if body is Some(bytes) { str.from_utf8_lossy(bytes).to_string() } else { "" }
+        return google_failure(response.status, text, retry_after(response), plan.wording == GooglePlan, plan.secrets)
+    }
     let detail = if body is Some(bytes) { safe_detail(bytes, plan.secrets) } else { "Provider error response exceeded the local limit" }
     http_failure(response.status, detail, retry_after(response))
 }

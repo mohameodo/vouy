@@ -5,6 +5,7 @@ use session.fold.{Reason, Record}
 use session.journal.{begin_turn, CallRecord, Compaction, drop_turn, finish_turn, handle_hash, interrupt_turn, note_running, Opening, Reply, ReplaySource, save_compaction, save_steering, save_step}
 use session.lines.{Fields, fields_of}
 use session.log.{Entry, entry_at, load, Loaded}
+use tools.result.{load_pictures, picture_trouble}
 use session.store.{Host, is_hash, Session, Store}
 use core.digest.sha256
 use std.checksum.{to_base64, to_hex}
@@ -52,6 +53,7 @@ pub struct SavedResult {
     pub failed: bool
     pub feedback: Vec<String> = []
     pub picture_handle: Option<String> = None
+    pub pictures: Vec<Picture> = []
     pub at_ms: u64 = 0
     pub shown: String
     pub record: Option<Tree> = None
@@ -107,6 +109,7 @@ pub struct Turn {
     pub runtime_context: Vec<String> = []
     pub toolbox_menu: Option<(String, u64)> = None
     pub toolbox_noted: Option<(u64, u64)> = None
+    pub effort: Option<(String, Option<String>)> = None
     pub open_call: Option<ToolCall> = None
     pub reply: String = ""
     pub replay: Option<SavedReplay> = None
@@ -213,12 +216,20 @@ fn result_of(folder: str, tree: Tree) -> Option<SavedResult>
         text = LOST_RESULT.to_string()
         if handle_hash(handle) is Some(hash) && blob_of(folder, hash) is Some(bytes) && str.from_utf8(bytes) is Some(whole) { text = whole.to_string() }
     }
+    let shown = text.clone()
+    var pictures: Vec<Picture> = []
+    if tree.text_at("tool_image_handle") is Some(name) {
+        match try load_pictures(folder, name) {
+            Ok(loaded) => for one in loaded { pictures.push(Picture { media_type: one.media_type.clone(), base64: one.base64.clone() }) }
+            Err(why) => text = "[Stored tool image unavailable: {picture_trouble(why)}]\n{text}"
+        }
+    }
     var feedback: Vec<String> = []
     if tree.get("permission_feedback") is Some(list) {
         for one in list.items() { if one.text() is Some(words) { feedback.push(words.to_string()) } }
     }
     Some(SavedResult {
-        call_id: tree.text_at("call_id")?.to_string(), name: tree.text_at("tool_name")?.to_string(), shown: text.clone(), move text,
+        call_id: tree.text_at("call_id")?.to_string(), name: tree.text_at("tool_name")?.to_string(), move shown, move text, move pictures,
         failed: tree.text_at("status") != Some("success"), move feedback,
         picture_handle: tree.text_at("tool_image_handle").map(|t| t.to_string()), at_ms: count_at(tree, "created_at_ms"),
     })
@@ -324,6 +335,7 @@ impl Builder {
             "runtime_context" => true
             "toolbox_menu" => true
             "toolbox_noted" => true
+            "turn_effort" => true
             "author" => true
             "turn_continued" => true
             "superseded" => true
@@ -333,7 +345,7 @@ impl Builder {
         }
         if kind == "file_review" && self.keeps_records && item_data(folder, fields) is Some(review) { self.note_review(review) }
         if !known { return true }
-        let Some(data) = item_data(folder, fields) else { return kind == "author" || kind == "toolbox_menu" || kind == "toolbox_noted" || kind == "runtime_context" }
+        let Some(data) = item_data(folder, fields) else { return kind == "author" || kind == "toolbox_menu" || kind == "toolbox_noted" || kind == "turn_effort" || kind == "runtime_context" }
         match kind {
             "user" => {
                 self.begun = true
@@ -384,6 +396,7 @@ impl Builder {
                 let hash = if fields.raw("data") is Some(raw) { hash_at(raw) } else { 0 }
                 self.turn.toolbox_menu = Some((text_at(data, "text"), hash))
             }
+            "turn_effort" => if data.text_at("effort") is Some(asked) { self.turn.effort = Some((asked.to_string(), data.text_at("update").map(|t| t.to_string()))) }
             "toolbox_noted" => {
                 let hash = if fields.raw("data") is Some(raw) { hash_at(raw) } else { 0 }
                 self.turn.toolbox_noted = Some((hash, max(0, data.whole_at("compaction_count").or(0)) as u64))
@@ -738,7 +751,7 @@ fn work_items(mut items: Vec<Item>, turn: Turn, reader: Reader)
         say(mut items, step.text.clone().or(""), step.replay, reader)
         for call in step.calls { items.push(Call(call.clone())) }
         for result in step.results {
-            items.push(Result { call_id: result.call_id.clone(), name: result.name.clone(), text: result.text.clone(), failed: result.failed, pictures: [] })
+            items.push(Result { call_id: result.call_id.clone(), name: result.name.clone(), text: result.text.clone(), failed: result.failed, pictures: result.pictures.clone() })
         }
         for result in step.results {
             for words in result.feedback { say_user(mut items, words, []) }

@@ -1,3 +1,5 @@
+use windows.programs.git_system_file
+use windows.place.{forward, is_here, is_rooted}
 use tools.search.disk.{joined, parent_of, read_bounded}
 use tools.search.ignore.same
 use tools.search.repository.{Found, Layout, current_branch, discover, make_repository}
@@ -251,7 +253,8 @@ pub fn places_from_environment(home: str, layout: Option<Layout>) -> Places
     if home != "" { places.home = Some(home.to_string()) }
     if Env.get("XDG_CONFIG_HOME") is Some(xdg) && xdg != "" { places.xdg = Some(xdg.to_string()) }
     if Env.get("GIT_CONFIG_GLOBAL") is Some(path) { places.global = Some(path.to_string()) }
-    if Env.get("GIT_CONFIG_SYSTEM") is Some(path) { places.system = Some(path.to_string()) }
+    if is_here() { places.system = Some(git_system_file()) }
+    if Env.get("GIT_CONFIG_SYSTEM") is Some(path) && !(is_here() && path.is_empty()) { places.system = Some(forward(path)) }
     if Env.get("GIT_CONFIG_NOSYSTEM") is Some(value) { places.no_system = as_truth(Some(value)).or(false) }
     if layout is Some(found) {
         places.real_git_dir = (try Fs.real_path(found.git_dir)).ok()
@@ -327,7 +330,7 @@ impl Loader {
         needs Alloc
     {
         let expanded = self.expand(raw)?
-        if expanded.starts_with("/") { return Some(move expanded) }
+        if is_rooted(expanded) { return Some(move expanded) }
         Some(joined(parent_of(from)?, expanded))
     }
 
@@ -365,7 +368,7 @@ impl Loader {
             let folder = parent_of(real) else { return false }
             literal = folder.len + 1
             pattern = "{folder}{pattern[1..]}"
-        } else if !pattern.starts_with("/") {
+        } else if !is_rooted(pattern) {
             pattern = "**/{pattern}"
         }
         if pattern.ends_with("/") { pattern.push_str("**") }
@@ -512,7 +515,7 @@ pub fn ignore_settings(loaded: Loaded, places: Places) -> IgnoreSettings
         let raw = value_of(loaded.entries[at].entry).or("")
         if raw.strip_prefix("~/") is Some(rest) {
             if places.home is Some(home) { settings.excludes_file = Some(joined(home, rest)) }
-        } else if raw.starts_with("/") {
+        } else if is_rooted(raw) {
             settings.excludes_file = Some(raw.to_string())
         } else if raw != "" && places.layout is Some(layout) {
             settings.excludes_file = Some(joined(layout.worktree, raw))

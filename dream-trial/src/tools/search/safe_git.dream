@@ -1,3 +1,5 @@
+use windows.programs.{git_program, git_system_file, system_folder, values_for_git}
+use windows.place.{backward, is_here}
 use std.time.Duration
 use std.os.{FileKind, IoError}
 use std.process.{Ending, Environment, Group, Stream}
@@ -36,7 +38,7 @@ pub enum GitFailure {
 }
 
 fn set_environment() -> Vec<(String, String)>
-    needs Alloc, Env
+    needs Alloc, Env, Fs
 {
     var all: Vec<(String, String)> = []
     for (name, value) in [
@@ -46,6 +48,13 @@ fn set_environment() -> Vec<(String, String)>
     ] { all.push((name.to_string(), value.to_string())) }
     for name in INHERITED {
         if Env.get(name) is Some(value) { all.push((name.to_string(), value.to_string())) }
+    }
+    if is_here() {
+        all.retain(|v| v.0 != "PATH" && v.0 != "GIT_CONFIG_SYSTEM")
+        all.push(("PATH", backward("{system_folder()}/System32")))
+        all.push(("GIT_CONFIG_SYSTEM", Env.get("GIT_CONFIG_SYSTEM").or("").to_string()))
+        if all[all.len - 1].1.is_empty() { all[all.len - 1].1 = git_system_file() }
+        for (name, value) in values_for_git() { all.push((name.clone(), value.clone())) }
     }
     all
 }
@@ -98,11 +107,12 @@ pub fn run_git(command: [str], folder: str, limit: Duration, most: usize) -> Vec
     done else { fail Late }
 }
 
-fn program() -> Option<str>
+fn program() -> Option<String>
     needs Fs, Alloc
 {
+    if is_here() { return git_program() }
     for place in PLACES {
-        if try Fs.info(place) is Ok(info) && info.kind == FileKind.Regular { return Some(place) }
+        if try Fs.info(place) is Ok(info) && info.kind == FileKind.Regular { return Some(place.to_string()) }
     }
     None
 }
@@ -172,7 +182,7 @@ pub fn prepare(folder: str, home: str, limit: Duration) -> ReadyGit
             options.push("filter.{name}.{action}=")
         }
     }
-    let version = run_git([program, "--version"], "/", limit, MOST_PROBE) catch {
+    let version = run_git([program.as_str(), "--version"], "/", limit, MOST_PROBE) catch {
         Cancelled => fail Stopped
         e => fail refusal_of(e, Unsafe)
     }
@@ -180,7 +190,7 @@ pub fn prepare(folder: str, home: str, limit: Duration) -> ReadyGit
     if !new_enough { fail TooOld }
     var ready = ReadyGit { program: program.to_string(), folder: folder.to_string(), git_dir: move git_dir, move options }
     ready.check_repository(limit)?
-    let listing = run_git([program, "--no-pager", "config", "-z", "--name-only", "--list"], folder, limit, MOST_CONFIG) catch {
+    let listing = run_git([program.as_str(), "--no-pager", "config", "-z", "--name-only", "--list"], folder, limit, MOST_CONFIG) catch {
         Cancelled => fail Stopped
         e => fail refusal_of(e, Unsafe)
     }

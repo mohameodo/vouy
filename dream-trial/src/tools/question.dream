@@ -1,5 +1,5 @@
 use tools.trouble.failed_with
-use acp.client.{Client, Reply}
+use acp.client.{Client, Reply, NO_PERSON}
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use json.tree.{Tree, quoted, read_tree}
 use tools.web.words.{inline_safe, put_safe, terminal_safe, text_as_tree, trimmed}
@@ -56,7 +56,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     for (i, question) in questions.iter().enumerate() {
         let reply = match Client.request("session/request_permission", request_of(context, question, i, questions.len)) {
             Result(text) => text
-            Error(_) => return done(CANCELLED)
+            Error(text) => return done(if text == NO_PERSON { NOT_AVAILABLE } else { CANCELLED })
             Full => return failed_with("ask_user_question failed: PermissionRequestAlreadyPending", "PermissionRequestAlreadyPending")
             Cancelled | Closed => fail Cancelled
         }

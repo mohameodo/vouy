@@ -1,0 +1,111 @@
+use core.conversation.{Item, Picture}
+use core.digest.sha256
+use std.checksum.{from_base64, to_hex}
+use std.os.Fs
+use std.path.join
+use json.tree.quoted
+use tools.files.picture.{dimensions, largest_encoded, largest_side}
+
+const MANY_PICTURES: usize = 20
+const SIDE_OF_MANY: u32 = 2000
+const EDGE: usize = 96
+const NO_WAY: str = "this model does not accept inline images and no vision fallback is available. Ask the user to describe it or switch to a vision-capable model if you need it."
+
+@derive(Clone, Debug)
+pub struct KnownPicture {
+    size: usize
+    edges: String
+    hash: String
+    sides: Option<(u32, u32)>
+}
+
+fn edges_of(text: str) -> String
+    needs Alloc
+{
+    if text.len <= EDGE * 2 { return text.to_string() }
+    let head = text.bytes()[..EDGE]
+    let tail = text.bytes()[text.len - EDGE..]
+    "{str.from_utf8_lossy(head)}{str.from_utf8_lossy(tail)}"
+}
+
+fn known_picture(mut known: Vec<KnownPicture>, picture: Picture) -> KnownPicture
+    needs Alloc
+{
+    let edges = edges_of(picture.base64)
+    for one in known { if one.size == picture.base64.len && one.edges == edges { return one.clone() } }
+    let bytes: Vec<u8> = from_base64(picture.base64) else { [] }
+    let made = KnownPicture { size: picture.base64.len, move edges, hash: to_hex(sha256(bytes)), sides: dimensions(bytes) }
+    known.push(made.clone())
+    made
+}
+
+pub fn learn(mut known: Vec<KnownPicture>, pictures: [Picture])
+    needs Alloc
+{
+    for picture in pictures { let _ = known_picture(mut known, picture) }
+}
+
+fn ending(media_type: str) -> str {
+    match media_type {
+        "image/png" => " ending in .png"
+        "image/jpeg" => " ending in .jpg"
+        "image/gif" => " ending in .gif"
+        "image/webp" => " ending in .webp"
+        _ => ""
+    }
+}
+
+fn fits(picture: Picture, found: KnownPicture, most_side: u32) -> bool {
+    found.sides is Some((width, height)) && width <= most_side && height <= most_side && picture.base64.len <= largest_encoded()
+}
+
+pub fn count_pictures(items: [Item]) -> usize {
+    var count = 0usize
+    for item in items { match item { User { pictures, .. } => count += pictures.len, Result { pictures, .. } => count += pictures.len, _ => {} } }
+    count
+}
+
+pub fn side_limit(count: usize) -> u32 { if count > MANY_PICTURES { SIDE_OF_MANY } else { largest_side() } }
+
+pub fn told_pictures(text: str, pictures: [Picture], first: usize, sees: bool, most_side: u32, folder: str, mut known: Vec<KnownPicture>) -> Item
+    needs Alloc, Fs
+{
+    if pictures.is_empty() { return User { text: text.to_string(), pictures: [] } }
+    var notes: String = ""
+    var withheld: String = ""
+    var kept: Vec<Picture> = []
+    for (i, picture) in pictures.iter().enumerate() {
+        let id = first + i
+        if !sees {
+            withheld.push_str("[Image #{id} was not sent with this request: {NO_WAY}]\n")
+            continue
+        }
+        let found = known_picture(mut known, picture)
+        let place: String = if folder.is_empty() { "" } else { join(join(folder, "blobs"), found.hash) }
+        let is_saved = !place.is_empty() && Fs.exists(place)
+        if fits(picture, found, most_side) {
+            if is_saved { notes.push_str("[Image #{id} ({picture.media_type}) is saved at {quoted(place)}.]\n") }
+            kept.push(picture.clone())
+            continue
+        }
+        withheld.push_str(if found.sides is Some((width, height)) {
+            "[Image #{id} not sent: {picture.media_type} is {width}x{height} pixels. This request permits at most {most_side} per side and 5 MiB encoded per image. "
+        } else { "[Image #{id} not sent: its dimensions could not be verified. " })
+        withheld.push_str(if is_saved {
+            "The original is saved at {place}. Use an available image tool to save a smaller copy to a new file{ending(picture.media_type)}, then read_file the copy. If no image tool is available, ask the user before installing one.]\n"
+        } else { "No local image file is available; ask the user for a smaller copy.]\n" })
+    }
+    User { text: "{notes}{withheld}{text}", pictures: move kept }
+}
+
+const DOT: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+test "a picture is sent, withheld or explained" {
+    var known: Vec<KnownPicture> = []
+    let dot = Picture { media_type: "image/png", base64: DOT.to_string() }
+    expect told_pictures("look", [dot.clone()], 1, true, 8000, "", mut known) is User { text, pictures } && text == "look" && pictures.len == 1
+    expect known.len == 1 && known[0].sides == Some((1, 1))
+    expect told_pictures("look", [dot.clone(), dot.clone()], 4, false, 8000, "", mut known) is User { text, pictures } && pictures.is_empty() && text == "[Image #4 was not sent with this request: {NO_WAY}]\n[Image #5 was not sent with this request: {NO_WAY}]\nlook"
+    expect told_pictures("look", [dot.clone()], 1, true, 0, "", mut known) is User { text, pictures } && pictures.is_empty() && text == "[Image #1 not sent: image/png is 1x1 pixels. This request permits at most 0 per side and 5 MiB encoded per image. No local image file is available; ask the user for a smaller copy.]\nlook"
+    expect known.len == 1 && side_limit(20) == 8000 && side_limit(21) == 2000
+}

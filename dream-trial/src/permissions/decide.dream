@@ -1,3 +1,4 @@
+use windows.place.{is_here, reads_the_same_in_powershell}
 use core.toolkit.Need
 use json.tree.{Member, Tree}
 use permissions.ask.Reason
@@ -36,6 +37,7 @@ pub struct Case {
     pub names_clear: bool = false
     pub terminal_name: Option<String> = None
     pub file_key: Option<Vec<u8>> = None
+    pub changes_nothing: bool = false
 }
 
 @derive(Clone, Debug)
@@ -75,6 +77,16 @@ impl Told {
 fn yes() -> Verdict { Verdict.Allow { command: None } }
 
 fn no(reason: Reason) -> Verdict { Verdict.Deny { reason } }
+
+fn reads_freely(case: Case, policy: Policy, root: str, full: str) -> bool
+    needs Alloc
+{
+    match rule_among(policy.rules, "read_file", shown_path(root, full), Some(full)) {
+        Some(Deny) => false
+        Some(Ask) => granted(policy.grants, "read_file", full)
+        _ => true
+    }
+}
 
 fn asking(policy: Policy, move grants: Vec<Grant>) -> Verdict {
     if policy.can_ask { Verdict.Ask { move grants } } else { no(NobodyToAsk) }
@@ -194,7 +206,7 @@ fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdi
     told.hear(rule_for(policy.rules, "shell", command), has_grant)
     if case.tool != "shell" && rule_for(policy.rules, case.tool, command) is Some(action) && action != Action.Allow { told.hear(Some(action), has_grant) }
     if settled(case, policy, told, grants, command) is Some(verdict) { return verdict }
-    if plain && !case.background && is_absolute(folder) {
+    if plain && !case.background && !is_here() && is_absolute(folder) {
         let git: Option<SafeGit> = if command.contains("git") { match try safe_git(folder, case.home) {
             Ok(safe) => Some(move safe)
             Err(_) => None
@@ -206,7 +218,7 @@ fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdi
         }
     }
     if policy.mode != Mode.Auto { return asking(policy, move grants) }
-    if plain && case.names_clear && is_reversible(command, case.background) { return yes() }
+    if plain && case.names_clear && (!is_here() || reads_the_same_in_powershell(command)) && is_reversible(command, case.background) { return yes() }
     Verdict.Review { move grants }
 }
 
@@ -237,11 +249,13 @@ fn judge_write(case: Case, policy: Policy, path: str) -> Verdict
     let inside = is_inside(root, full)
     let folder = if inside { root.as_str() } else { all[all.len - 1].as_str() }
     let grants = path_grants(case.tool, inside, folder)
+    let open_to_read = reads_freely(case, policy, root, full) || is_absent(full)
+    if case.changes_nothing && case.hook != HookWish.Ask && !told.denied && !(kept_answer(case, policy, full) is Denied) { return if open_to_read { yes() } else { asking(policy, move grants) } }
     if settled(case, policy, told, grants, full) is Some(verdict) { return verdict }
     if policy.mode != Mode.Auto { return asking(policy, move grants) }
     var reachable = inside || is_absent(full)
     for f in case.folders { if resolved(f) is Some(more) && is_inside(more, full) { reachable = true } }
-    if reachable && !is_sensitive(full) { return yes() }
+    if reachable && open_to_read && !is_sensitive(full) { return yes() }
     Verdict.Review { move grants }
 }
 
@@ -335,12 +349,14 @@ pub fn decide(case: Case, policy: Policy) -> Verdict
 pub fn is_waved_through(case: Case, policy: Policy) -> bool
     needs Alloc, Fs, Env
 {
-    if policy.mode == Mode.Full { return decide(case, policy) is Allow { .. } }
+    var full = case.clone()
+    full.changes_nothing = false
+    if policy.mode == Mode.Full { return decide(full, policy) is Allow { .. } }
     var strict = policy.clone()
     strict.mode = Mode.Ask
     strict.can_ask = true
     strict.saved = []
-    decide(case, strict) is Allow { .. }
+    decide(full, strict) is Allow { .. }
 }
 
 pub fn with_command(arguments: str, command: str) -> Option<String>
@@ -635,6 +651,28 @@ test "the hardened text gives the same output as the command" {
             if decide(case, policy_of(Auto, [])) is Allow { command: Some(line) } {
                 expect sh(line, top)? == sh(command, top)?
             } else { expect command == "runs directly" }
+        }
+    })?
+}
+
+test "a write that changes nothing needs no answer unless the file may not be read" {
+    Fs.with_temporary_dir(|dir| {
+        Fs.write_text("{dir}/.zshrc", "a")?
+        var case = Case { tool: "write_file", need: WriteFile { path: "{dir}/.zshrc" }, arguments: "\{\}", workspace: dir.to_string(), home: "/none", level: Level.Review, changes_nothing: true }
+        for mode in [Mode.Ask, Mode.Auto] {
+            var policy = Policy { mode, can_ask: true }
+            expect decide(case, policy) is Allow { .. }
+            for (action, answer) in [(Action.Ask, false), (Action.Deny, false), (Action.Allow, true)] {
+                policy.rules = [Rule { permission: "read_file", pattern: "*", action }]
+                expect (decide(case, policy) is Allow { .. }) == answer
+                expect answer || decide(case, policy) is Ask { .. }
+            }
+            policy.rules = [Rule { permission: "write_file", pattern: "*", action: Action.Deny }]
+            expect decide(case, policy) is Deny { .. }
+            policy.rules = []
+            case.hook = HookWish.Ask
+            expect decide(case, policy) is Ask { .. }
+            case.hook = HookWish.Silent
         }
     })?
 }

@@ -31,6 +31,7 @@ pub enum Stop {
     EndTurn
     MaxTokens
     MaxRequests
+    InputLimit
     Refusal
 }
 
@@ -52,12 +53,12 @@ pub fn stop_name(stop: Stop) -> str {
     match stop {
         EndTurn => "end_turn"
         MaxTokens => "max_tokens"
-        MaxRequests => "max_turn_requests"
+        MaxRequests | InputLimit => "max_turn_requests"
         Refusal => "refusal"
     }
 }
 
-fn message_id() -> String
+pub fn message_id() -> String
     needs Alloc, Rand
 {
     var out: String = ""
@@ -88,6 +89,7 @@ struct Heard {
     shown: usize = 0
     first_ms: Option<i64> = None
     is_sent: bool = false
+    asked_tokens: u64 = 0
 }
 
 struct Watch {
@@ -141,6 +143,7 @@ impl Hear for Listener {
         needs Book
     {
         self.heard.is_sent = true
+        self.heard.asked_tokens = self.heard.asked_tokens +| cost.tokens
         Book.sending(cost, seed)
     }
     fn retry(self, retry: Retry)
@@ -318,7 +321,9 @@ impl Progress for ToCard {
         needs Alloc, Client
     {
         keep_said(self.said, text)
-        if !text.is_empty() { Client.update(self.session, updates.tool_output(self.id, text)) }
+        if text.is_empty() { return }
+        provide Alloc = Arena.new(text.len + 4096)
+        Client.update(self.session, updates.tool_output(self.id, text))
     }
 }
 
@@ -332,6 +337,7 @@ pub fn shown_text(output: ToolOutput) -> str {
 fn end_card(session: str, id: str, name: str, output: ToolOutput)
     needs Alloc, Client
 {
+    Client.settled(id, output)
     if name == "shell" && try read_tree(output.text) is Ok(result) && result.text_at("output_delta") is Some(delta) {
         let note: String = if result.text_at("notice") is Some(text) { "{text}\n" } else { "" }
         let short = if delta.len <= PREVIEW_BYTES { delta } else { str.from_utf8_prefix(delta.bytes()[..PREVIEW_BYTES]) }
@@ -517,7 +523,8 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
         fail Cancelled
     }
     end_card(job.session, call.id, call.name, output)
-    if Client.wants_notices() { for text in output.notices { Client.update(job.session, updates.notice("info", text)) } }
+    var end = TextEnd.OpenLine
+    for text in output.notices { if Book.is_news(text) { say(job.session, "info", text, mut end) } }
     count_failure(call, mut output)
     let told = Hooks.after(plan.moment, output.text, output.failed)?
     if told.output is Some(text) {
@@ -551,6 +558,7 @@ struct Progressing {
     raised: Option<u64> = None
     nudged: bool = false
     served_told: bool = false
+    input_left: Option<u64> = None
     stops: u32 = 0
     stop_done: bool = false
     end: TextEnd = TextEnd.Empty
@@ -629,6 +637,9 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     let faces: Vec<ToolFace> = if job.greeting { [] } else { Bench.faces() }
     var request = Outline.request(job.greeting, items, faces)
     if state.raised is Some(limit) { request.max_output_tokens = Some(limit) }
+    request.most_input = state.input_left
+    let starts_turn = step == 0 && request.starts_turn
+    request.starts_turn = starts_turn
     if !job.greeting {
         match Room.fit(request, state.overflow)? {
             Fine => {}
@@ -638,6 +649,8 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
                 let limit = request.max_output_tokens
                 request = Outline.request(job.greeting, items, faces)
                 request.max_output_tokens = limit
+                request.most_input = state.input_left
+                request.starts_turn = starts_turn
             }
             Stuck(trouble) => {
                 Book.fault(failure_text(trouble))
@@ -662,16 +675,19 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
             fail Cancelled {}
         }
     }
+    if state.input_left is Some(left) { state.input_left = Some(left -| heard.asked_tokens) }
+    if end is OverInput { return Over(InputLimit) }
     if end is Whole { Book.called(heard.note(clock.millis(), None)) }
     Hooks.answered(request.model, if end is Whole { "completed" } else { "failed" }, heard.usage)?
-    if heard.usage.input is Some(input) && job.window is Some(size) { Client.update(job.session, updates.usage_window(input +| heard.usage.output.or(0), size)) }
+    if heard.usage.input is Some(input) && heard.usage.output is Some(output) && input +| output > 0 && job.window is Some(size) { Client.update(job.session, updates.usage_window(input +| output, size)) }
     match end {
-        Refused { text, too_long } => {
+        Refused { text, too_long, keeps_turn } => {
             if too_long && !job.greeting && !state.overflow_used {
                 state.overflow = true
                 state.overflow_used = true
                 return Again
             }
+            if keeps_turn { Book.keep() }
             Book.fault(text)
             return Dropped
         }
@@ -679,7 +695,7 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
             Book.fault(name)
             return Broke
         }
-        Whole => {}
+        Whole | OverInput => {}
     }
     state.overflow_used = false
     if heard.usage.input is Some(input) { Room.counted(input) }
@@ -802,11 +818,35 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     if step_left { Again } else { Over(MaxRequests) }
 }
 
+pub fn limit_note(stop: Stop) -> str {
+    match stop {
+        MaxRequests => "Agent step limit reached; continue with a follow-up prompt if needed."
+        InputLimit => "Estimated input limit reached. Reduce the context or adjust the limit in Agent & Runtime."
+        _ => ""
+    }
+}
+
+fn tell_limit(session: str, stop: Stop)
+    needs Alloc, Client, Rand, Book
+{
+    let note = limit_note(stop)
+    if note.is_empty() { return }
+    let id = message_id()
+    Client.update(session, updates.agent_text(id, note))
+    Client.update(session, updates.agent_text(id, "\n"))
+    Book.step(DoneStep { text: note.to_string(), reasoning: "", replay: None, calls: [] })
+}
+
+fn input_limit(text: Option<str>) -> Option<u64> {
+    let most = text?.to_int<u64>(10)?
+    if most == 0 { None } else { Some(most) }
+}
+
 pub fn run_turn(job: TurnJob) -> TurnEnd
     needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, News, Outline, Room, Net, Env
     fails Cancelled
 {
-    var state = Progressing {}
+    var state = Progressing { input_left: input_limit(Env.get("VOUY_TURN_INPUT_LIMIT")) }
     var step = 0usize
     loop {
         Io.yield()?
@@ -817,9 +857,17 @@ pub fn run_turn(job: TurnJob) -> TurnEnd
         step += 1
         match next {
             Again => {}
-            Over(stop) => return Stopped { stop, usage: state.usage, dropped: false }
+            Over(stop) => {
+                tell_limit(job.session, stop)
+                return Stopped { stop, usage: state.usage, dropped: false }
+            }
             Dropped => return Stopped { stop: Refusal, usage: state.usage, dropped: true }
             Broke => return TurnEnd.Failed
         }
     }
+}
+
+test "a limit is told in words and read from the environment" {
+    expect limit_note(MaxRequests).starts_with("Agent step limit reached") && limit_note(InputLimit).starts_with("Estimated input limit") && limit_note(EndTurn) == ""
+    expect input_limit(Some("100")) == Some(100) && input_limit(Some("0")) is None && input_limit(Some("many")) is None && input_limit(None) is None
 }

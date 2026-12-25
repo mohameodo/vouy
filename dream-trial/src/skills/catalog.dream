@@ -243,7 +243,7 @@ fn real_folder(path: str, authority: Option<String>, extra: [String]) -> String
     real
 }
 
-fn root_is_missing(path: str) -> bool
+fn root_is_missing(path: str, mut folders: Set<String>) -> bool
     needs Alloc, Fs
 {
     if !is_absolute(path) { return false }
@@ -252,12 +252,17 @@ fn root_is_missing(path: str) -> bool
         if part.is_empty() { continue }
         if part == "." || part == ".." { return false }
         let next = join(at, part)
+        if folders.contains(next) {
+            at = move next
+            continue
+        }
         match try Fs.link_info(next) {
             Err(NotFound) => { return true }
             Err(_) => { return false }
             Ok(info) => { if info.kind != Directory { return false } }
         }
-        at = next.clone()
+        folders.insert(next.clone())
+        at = move next
     }
     false
 }
@@ -413,13 +418,13 @@ fn note_root(mut catalog: Catalog, root: Root)
     catalog.diagnostics.push(Diagnostic { path: root.path.clone(), source: root.source.clone(), whole_root: true, cause: Unreadable })
 }
 
-fn read_root(mut catalog: Catalog, mut seen: Set<String>, root: Root)
+fn read_root(mut catalog: Catalog, mut seen: Set<String>, mut folders: Set<String>, root: Root)
     needs Alloc, Fs
 {
     let folder = match try real_folder(root.path, root.authority, catalog.authorities) {
         Ok(real) => real
         Err(_) => {
-            if !root_is_missing(root.path) { note_root(mut catalog, root) }
+            if !root_is_missing(root.path, mut folders) { note_root(mut catalog, root) }
             return
         }
     }
@@ -444,7 +449,8 @@ pub fn load(workspace: str, home: str, managed: str, configured: [String] = [], 
 {
     var catalog = Catalog { authorities: read_authorities(configured) }
     var seen: Set<String> = Set.new()
-    for root in list_roots(workspace, home, managed, mods) { read_root(mut catalog, mut seen, root) }
+    var folders: Set<String> = Set.new()
+    for root in list_roots(workspace, home, managed, mods) { read_root(mut catalog, mut seen, mut folders, root) }
     catalog.number(workspace)
     catalog
 }

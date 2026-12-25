@@ -1,0 +1,48 @@
+use std.simd.scan
+
+fn ends_plain(bytes: Simd<u8, 32>) -> Simd<u8, 32> {
+    bytes.lanes_lt(Simd.splat(0x20)) | bytes.lanes_eq(Simd.splat(b'"')) | bytes.lanes_eq(Simd.splat(b'\\'))
+}
+
+fn ends_inside(bytes: Simd<u8, 32>) -> Simd<u8, 32> {
+    bytes.lanes_eq(Simd.splat(b'"')) | bytes.lanes_eq(Simd.splat(b'\\'))
+}
+
+fn is_blank(bytes: Simd<u8, 32>) -> Simd<u8, 32> {
+    bytes.lanes_eq(Simd.splat(b' ')) | (bytes - Simd.splat(9)).lanes_lt(Simd.splat(5))
+}
+
+pub fn plain_end(bytes: [u8], from: usize) -> usize {
+    if from >= bytes.len { return bytes.len }
+    min(scan(bytes, from, |x| ends_plain(x)), bytes.len)
+}
+
+pub fn quote_or_escape(bytes: [u8], from: usize) -> usize {
+    if from >= bytes.len { return bytes.len }
+    min(scan(bytes, from, |x| ends_inside(x)), bytes.len)
+}
+
+pub fn blanks(bytes: Simd<u8, 32>) -> u32 { is_blank(bytes).mask() }
+
+test "both scans stop where a walk over the bytes stops" {
+    var text: Vec<u8> = []
+    for i in 0..700usize { text.push((i * 73 % 256) as u8) }
+    var calm: Vec<u8> = [b'a'; 300]
+    calm[210] = b'\\'
+    for bytes in [text.as_slice(), calm.as_slice(), "".bytes(), "\"".bytes()] {
+        for from in 0..bytes.len + 1 {
+            var plain = from
+            while plain < bytes.len && bytes[plain] >= 0x20 && bytes[plain] != b'"' && bytes[plain] != b'\\' { plain += 1 }
+            expect plain_end(bytes, from) == plain
+            var inside = from
+            while inside < bytes.len && bytes[inside] != b'"' && bytes[inside] != b'\\' { inside += 1 }
+            expect quote_or_escape(bytes, from) == inside
+        }
+    }
+}
+
+test "blanks are marked" {
+    var all = [b'x'; 32]
+    for (i, byte) in [b' ', 8, 9, 10, 11, 12, 13, 14, 0, 255, 137].iter().enumerate() { all[i] = byte }
+    expect blanks(Simd.load(all)) == 0b1111101
+}

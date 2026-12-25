@@ -6,7 +6,7 @@ cd "$here"
 mkdir -p out
 fresh="out/.fresh.$$"
 trap 'rm -f "$fresh"' EXIT
-"$dream" build ${QUICK:-"-O"} -o "$fresh" src/main.dream
+"$dream" build ${QUICK:--O --small} -o "$fresh" src/main.dream
 mv -f "$fresh" out/vouy-dream
 "$dream" build -O -o "$fresh" launcher/main.dream
 mv -f "$fresh" out/vouy

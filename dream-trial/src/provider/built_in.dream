@@ -11,7 +11,7 @@ use provider.codec_parts.Node
 use provider.failure.Failure
 use provider.gateway_catalog.{infos, picker_order, read_gateway}
 use provider.gemini
-use provider.http.{Endpoint, Reply, ask_once}
+use provider.http.{Endpoint, Reply, Wording, ask_once}
 use provider.plan_catalog.{CODEX_REVIEWER, GOOGLE_DEFAULT, GOOGLE_SMALL, google_models, google_table, read_codex, read_google_page, read_grok}
 use provider.presets.no_credential_text
 use std.address.Address
@@ -293,7 +293,7 @@ pub fn chat_endpoint(one: BuiltIn, ticket: Ticket, model: str, caller: Caller) -
     fails AuthError
 {
     let url = chat_url(one, ticket.source == GooglePlan)?
-    var made = Endpoint { move url, connection: one.id().to_string(), user_agent: AGENT.to_string(), authorization: Some("Bearer {ticket.token}"), first_response_ms: 3600000 }
+    var made = Endpoint { move url, connection: one.id().to_string(), user_agent: AGENT.to_string(), authorization: Some("Bearer {ticket.token}"), first_response_ms: 3600000, open_headers: true }
     match one {
         Gateway => {
             add(mut made.headers, "http-referer", "https://github.com/woozlit/vouy")
@@ -331,6 +331,7 @@ pub fn chat_endpoint(one: BuiltIn, ticket: Ticket, model: str, caller: Caller) -
         }
         Google => {
             made.stall_ms = 3600000
+            made.wording = if ticket.source == GeminiKey { Wording.GoogleKey } else { Wording.GooglePlan }
             if ticket.source == GeminiKey {
                 made.authorization = None
                 add(mut made.headers, "x-goog-api-key", ticket.token)

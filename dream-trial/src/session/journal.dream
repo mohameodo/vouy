@@ -41,6 +41,8 @@ pub struct Opening {
     pub toolbox_menu: Option<(String, u64)> = None
     pub runtime_context: Vec<String> = []
     pub input: Option<u64> = None
+    pub author: Option<String> = None
+    pub work_id: Option<String> = None
 }
 
 @derive(Clone, Debug)
@@ -278,8 +280,9 @@ pub fn begin_turn(mut session: Session, opening: Opening) -> u64
         images.push_str("\{\"id\":{i + 1},\"path\":{quoted(path)},\"media_type\":{quoted(picture.media_type)},\"blob\":\"{hash}\"\}")
     }
     images.push(']')
-    let user: String = "\{\"text\":{quoted(opening.text)},\"images\":{images},\"work_id\":null\}"
+    let user: String = "\{\"text\":{quoted(opening.text)},\"images\":{images},\"work_id\":{text_or_null(opening.work_id)}\}"
     records.push(item(mut session, "user", user)?)
+    if opening.author is Some(by) { records.push(item(mut session, "author", "\{\"by\":{quoted(by)}\}")?) }
     if opening.input is Some(id) { records.push(Record.InputDelivered { id }) }
     if opening.toolbox_menu is Some((text, hash)) {
         records.push(item(mut session, "toolbox_menu", "\{\"text\":{quoted(text)},\"entries_hash\":{hash}\}")?)
@@ -400,7 +403,7 @@ pub fn note_running(mut session: Session, reply: Reply, calls: [ToolCall])
     fails StoreTrouble
 {
     var records: Vec<Record> = []
-    if !reply.text.is_empty() { records.push(item(mut session, "assistant_running", assistant_data(reply))?) }
+    if !reply.text.is_empty() { records.push(item(mut session, "assistant_running", assistant_data(Reply { text: reply.text.clone() }))?) }
     for call in calls { records.push(item(mut session, "tool_running", call_data(call))?) }
     session.write(records)?
 }
@@ -532,6 +535,14 @@ pub fn save_compaction(mut session: Session, made: Compaction)
 {
     let data: String = "\{\"summary\":{quoted(made.summary)},\"removed_turn_count\":{made.removed_turns},\"compaction_count\":{made.count},\"keep_from_turn\":{number_or_null(made.keep_from_turn)},\"keep_tool_steps\":{made.keep_steps},\"keep_steering\":{made.keep_steering}\}"
     session.write([Record.Compacted { move data, in_parts: made.turn_in_parts }])?
+}
+
+pub fn save_effort(mut session: Session, asked: str, update: Option<str>)
+    needs Alloc, Fs, Io, Clock, Rand
+    fails StoreTrouble
+{
+    let more: String = if update is Some(level) { ",\"update\":{quoted(level)}" } else { "" }
+    session.write([item(mut session, "turn_effort", "\{\"effort\":{quoted(asked)}{more}\}")?])?
 }
 
 pub fn set_prefs(mut session: Session, provider: str, model: str, effort: str, fast: bool)

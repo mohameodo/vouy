@@ -1,3 +1,5 @@
+use windows.programs.own_shell
+use windows.place.{is_here, powershell_hint}
 use json.tree.quoted
 use process.desk.{Phase, Seen}
 
@@ -65,6 +67,10 @@ pub fn retry_advice(code: Option<i32>, output: str, is_whole: bool) -> str?
 {
     let status = code?
     if status == 0 { return None }
+    if is_here() {
+        let hint = powershell_hint(own_shell(), output)
+        if !hint.is_empty() { return Some(hint) }
+    }
     if parse_advice(output, is_whole) is Some(advice) { return Some(advice) }
     if has_usage(output) { Some(USAGE) } else { None }
 }
@@ -147,16 +153,21 @@ pub fn command_result(seen: Seen) -> Option<String>
 
 pub struct Extra {
     pub accepted: Option<usize> = None
-    pub quiet_notice: bool = false
     pub notice: str = ""
 }
 
-pub fn quiet_text(quiet: u64, is_active: bool) -> String
+pub fn quiet_text(quiet: u64, uses_processor: bool, writes_files: bool) -> String
     needs Alloc
 {
     let minutes = quiet / 60000
     let time: String = if minutes > 0 { "{minutes} min" } else { "{quiet / 1000} s" }
-    if is_active { "No output for {time}, still active (using CPU)." } else { "No output for {time}. {QUIET_CHECK}" }
+    let work = match (uses_processor, writes_files) {
+        (true, true) => "using CPU and writing files"
+        (true, false) => "using CPU"
+        (false, true) => "writing files"
+        (false, false) => return "No output for {time}. {QUIET_CHECK}"
+    }
+    "No output for {time}, still active ({work})."
 }
 
 fn text_field(mut out: String, name: str, value: str)
@@ -190,7 +201,7 @@ fn layout(seen: Seen, extra: Extra, advice: str, output: [u8], truncated: bool, 
             out.push_str("\"duration_ms\":{seen.ran},")
         }
     }
-    if extra.quiet_notice { text_field(mut out, "quiet_notice", quiet_text(seen.quiet, seen.uses_processor)) }
+    if seen.is_long_quiet { text_field(mut out, "quiet_notice", quiet_text(seen.quiet, seen.uses_processor, seen.writes_files)) }
     if extra.accepted is Some(count) { out.push_str("\"accepted_bytes\":{count},") }
     if !seen.trouble.is_empty() { text_field(mut out, "error", seen.trouble) }
     if !advice.is_empty() { text_field(mut out, "retry_guidance", advice) }
@@ -214,7 +225,7 @@ pub fn report(seen: Seen, extra: Extra) -> String
     } else if seen.phase == Completed {
         advice = retry_advice(seen.code, text, seen.is_whole).or("")
     }
-    let bare = Extra { accepted: extra.accepted, quiet_notice: extra.quiet_notice }
+    let bare = Extra { accepted: extra.accepted }
     let whole = layout(seen, bare, advice, bytes, seen.truncated, !is_safe(bytes))
     if whole.len <= MOST_RESULT_BYTES { return layout(seen, extra, advice, bytes, seen.truncated, !is_safe(bytes)) }
     var low = 0usize
@@ -292,8 +303,8 @@ test "advice names the shell that could not read the command" {
 }
 
 test "a quiet command gets the check" {
-    expect quiet_text(125000, false).starts_with("No output for 2 min. Check whether")
-    expect quiet_text(5000, true) == "No output for 5 s, still active (using CPU)."
+    expect quiet_text(125000, false, false).starts_with("No output for 2 min. Check whether")
+    expect quiet_text(5000, true, false) == "No output for 5 s, still active (using CPU)."
 }
 
 test "a stop is only bad when the end is unknown" {

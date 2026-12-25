@@ -1,5 +1,7 @@
 @trusted
 
+use std.intrinsics.on_windows
+use windows.process.{end_family, family_lives}
 use std.alloc.{Heap, in_heap, take_bytes}
 use std.intrinsics.{align_of, int_to_ptr, size_of, slice_from_raw}
 use std.sys
@@ -55,6 +57,10 @@ pub enum Kind {
     Timer
     Signed
     Look
+    Ask
+    Answered
+    Withdrawn
+    Opened
 }
 
 pub struct Letter {
@@ -83,6 +89,7 @@ struct Boxes {
     replies: Vec<Channel<Letter>>
     pipes: Vec<Channel<Letter>>
     free: Channel<usize>
+    numbers: Channel<usize>
 }
 
 pub struct Hub {
@@ -110,9 +117,11 @@ pub fn new_hub() -> Hub
         replies.push(Channel.new(16))
         free.send(i) else {}
     }
+    let numbers: Channel<usize> = Channel.new(2)
+    numbers.send(1) else {}
     for _ in 0usize..MOST_PIPES { pipes.push(Channel.new(64)) }
     let place = Alloc.alloc(size_of<Boxes>(), align_of<Boxes>()).cast<Boxes>()
-    place.store(Boxes { inbox: Channel.new(512), move replies, move pipes, move free })
+    place.store(Boxes { inbox: Channel.new(512), move replies, move pipes, move free, move numbers })
     Hub { heap, at: place.address() }
 }
 
@@ -203,6 +212,13 @@ impl Hub {
     {
         self.boxes().free.receive()?.or(0)
     }
+    pub fn next_number(self) -> usize
+        needs Io
+    {
+        let n = self.boxes().numbers.receive_now().or(1)
+        self.boxes().numbers.send(n + 1) else {}
+        n
+    }
     pub fn give_ticket(self, ticket: usize)
         needs Io
     {
@@ -215,6 +231,7 @@ impl Hub {
 
 pub fn signal_group(leader: u32, signal: i32) -> bool {
     if leader <= 1 || signal < 0 { return false }
+    if on_windows() { return if signal == 0 { family_lives(leader) } else { end_family(leader) } }
     sys.tell_process(leader as usize, true, signal as usize) == 0
 }
 

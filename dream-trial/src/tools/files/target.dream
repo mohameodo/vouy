@@ -1,3 +1,4 @@
+use windows.place.{forward, has_odd_name, is_here, is_rooted, is_strange_share, split_root}
 use core.toolkit.ToolContext
 use std.os.{FileKind, Info, IoError}
 use std.path.{file_name, is_absolute, join, normalize, parent}
@@ -112,15 +113,16 @@ pub fn asked_path(context: ToolContext, root: str, given: str) -> Asked
     needs Alloc
     fails PathError
 {
-    let clean = trimmed_path(given)
+    let clean = forward(trimmed_path(given))
     if clean.is_empty() || clean.contains('\0') { fail BadPath }
+    if is_here() && (has_odd_name(clean) || is_strange_share(clean, root) || clean.starts_with("/") && !is_rooted(clean)) { fail BadPath }
     if clean.starts_with("~") {
         if clean.len > 1 && !clean.starts_with("~/") { fail BadPath }
         if context.home.is_empty() { fail HomeNotSet }
         if !is_absolute(context.home) { fail BadPath }
         return Asked { path: normalize("{context.home}/{clean[1..]}"), external: true }
     }
-    if is_absolute(clean) { return Asked { path: normalize(clean), external: true } }
+    if is_rooted(clean) { return Asked { path: normalize(clean), external: true } }
     let path = normalize("{root}/{clean}")
     let external = !is_inside(root, path)
     Asked { move path, external }
@@ -157,11 +159,13 @@ pub fn writable(context: ToolContext, root: str, given: str, must_exist: bool) -
     var links = 0usize
     loop {
         if pending.len >= MOST_PATH_BYTES { fail BadPath }
-        let parts: Vec<str> = pending.split('/').filter(|p| !p.is_empty()).collect()
+        let (top, below) = split_root(pending)
+        if top.is_empty() { fail BadPath }
+        let parts: Vec<str> = below.split('/').filter(|p| !p.is_empty()).collect()
         if parts.is_empty() { fail BadPath }
         if parts.len > MOST_PARTS { fail TooManyParts }
-        var here: String = "/"
-        var folders: Vec<Folder> = [Folder { path: "/", info: Some(Fs.link_info("/") catch { e => fail path_error(e) }) }]
+        var here: String = top.to_string()
+        var folders: Vec<Folder> = [Folder { path: top.to_string(), info: Some(Fs.info(top) catch { e => fail path_error(e) }) }]
         var again: Option<String> = None
         var missing = false
         var last: Option<Info> = None
@@ -177,8 +181,9 @@ pub fn writable(context: ToolContext, root: str, given: str, must_exist: bool) -
                 if info.kind == Link {
                     links += 1
                     if links > MOST_LINKS { fail LinkLoop }
-                    let to = Fs.read_link(full) catch { e => fail path_error(e) }
-                    let base = if is_absolute(to) { to } else { join(here, to) }
+                    let to = forward(Fs.read_link(full) catch { e => fail path_error(e) })
+                    if is_here() && (has_odd_name(to) || is_strange_share(to, root)) { fail BadPath }
+                    let base = if is_rooted(to) { to.clone() } else { join(here, to) }
                     again = Some(normalize("{base}/{parts[i + 1..].join("/")}"))
                     break
                 }

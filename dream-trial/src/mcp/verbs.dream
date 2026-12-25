@@ -2,6 +2,7 @@ use cli.arguments.{Flag, Item, Reader, closest}
 use config.home.Home
 use config.store.{Change, ServerStep, StoreError, change_settings}
 use json.tree.quoted
+use mcp.call_client.{Request, read_request, run_call}
 use mcp.config.{Pair, ServerSpec, load_files}
 use mcp.credentials.{CredentialFault, find, forget, key_of, why_gone}
 use mcp.dropped.{error_text, row_words}
@@ -39,7 +40,7 @@ enum Verb {
     Logout(String)
     Approve(Option<String>)
     Reject(String)
-    Call
+    Call(Request)
 }
 
 @derive(Clone, Debug, Eq)
@@ -103,6 +104,7 @@ fn read_verb(words: [str]) -> Verb
     let rest = words[1..]
     let dash = rest.iter().position(|w| w == "--").or(rest.len)
     if rest[..dash].iter().any(|w| is_help(w)) { return Help(verb.to_string()) }
+    if verb == "call" { return Call(read_request(rest) catch { why => fail misuse(verb, why) }) }
     let flags = flags_of(verb)
     var reader = Reader { words: rest[..dash], flags }
     var names: Vec<String> = []
@@ -156,7 +158,6 @@ fn read_verb(words: [str]) -> Verb
             if pair_flag == "--env" { fail misuse(verb, "--env is for stdio servers; use --header for HTTP.") }
             return Add { move name, project, entry: Address { move url, headers: move pairs }, login: !on.contains("--no-login") }
         }
-        "call" => return Call
         "approve" => {
             let all = on.contains("--all")
             if all && !names.is_empty() { fail misuse(verb, "{P} approve takes a NAME or --all, not both.") }
@@ -661,7 +662,7 @@ pub fn run_mcp(words: [str], setup: McpSetup) -> i32
         Logout(name) => run_logout(setup, name)
         Approve(name) => run_trust(setup, name, false)
         Reject(name) => run_trust(setup, Some(name.clone()), true)
-        Call => { Err.println("{P} call isn't in this engine yet."); 3 }
+        Call(request) => run_call(request)
     }
 }
 

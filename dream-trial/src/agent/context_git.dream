@@ -1,3 +1,5 @@
+use windows.place.is_here
+use windows.place.{has_odd_name, is_rooted}
 use std.path.join
 use std.time.Instant
 use agent.context_text.{head_of, trimmed}
@@ -41,7 +43,7 @@ fn small_text(path: str, most: u64) -> Option<String>
 fn placed(base: str, path: str) -> String
     needs Alloc
 {
-    if path.starts_with("/") { path.to_string() } else { join(base, path) }
+    if is_rooted(path) { path.to_string() } else { join(base, path) }
 }
 
 fn git_folder(workspace: str) -> Option<String>
@@ -138,8 +140,10 @@ fn number_at(bytes: [u8], at: usize, count: usize) -> Option<u32> {
     Some(value)
 }
 
-fn safe_index_path(path: str) -> bool {
-    if path.is_empty() || path.starts_with("/") { return false }
+fn safe_index_path(path: str) -> bool
+    needs Alloc
+{
+    if path.is_empty() || path.starts_with("/") || is_here() && (path.contains("\\") || has_odd_name(path)) { return false }
     for part in path.split('/') { if part.is_empty() || part == "." || part == ".." { return false } }
     true
 }

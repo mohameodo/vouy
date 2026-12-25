@@ -2,6 +2,7 @@ use config.access.{Access, AccessError, open_access, refuse_token}
 use config.connections.{Auth, Connection, ModelFacts, Protocol, model_id_fault}
 use config.keep.{Shelf, new_shelf}
 use config.tree.{Node, put_string, read_tree}
+use provider.copilot.{AUTO_MODEL, serves}
 use provider.failure.Failure
 use provider.http.{Endpoint, Reply, ask_once}
 use provider.presets.route_name
@@ -113,6 +114,7 @@ pub fn declared_models(connection: Connection) -> Vec<ModelInfo>
 {
     var out: Vec<ModelInfo> = []
     for facts in connection.models.iter() { if !facts.id.is_empty() { out.push(info(connection, facts.id)) } }
+    if connection.declared(AUTO_MODEL) is None && serves(connection.base_url, connection.auth is Command { .. }) { out.push(info(connection, AUTO_MODEL)) }
     out
 }
 

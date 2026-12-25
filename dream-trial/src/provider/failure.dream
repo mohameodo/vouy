@@ -77,6 +77,7 @@ pub struct Failure {
     pub retry_after_s: Option<u64> = None
     pub status_cause: Option<String> = None
     pub login: String = ""
+    pub wrong_account: bool = false
 }
 
 impl Display for Failure {

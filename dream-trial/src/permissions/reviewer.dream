@@ -47,7 +47,7 @@ pub struct ReviewTurn {
 enum Said {
     Clear { note: String }
     Caution { note: String, category: String, cited: String }
-    Broken
+    Broken { cause: String }
 }
 
 fn escaped(text: str) -> String
@@ -101,14 +101,16 @@ fn cut(text: str, most: usize) -> str {
 fn read_reply(calls: [ToolCall]) -> Said
     needs Alloc
 {
-    if calls.len != 1 || calls[0].name != REVIEW_TOOL { return Broken }
-    let tree = strict_tree(calls[0].arguments) else { return Broken }
+    if calls.len != 1 { return Broken { cause: "completion_tool_call_count" } }
+    if calls[0].name != REVIEW_TOOL { return Broken { cause: "completion_tool_name" } }
+    let tree = strict_tree(calls[0].arguments) else { return Broken { cause: "completion_argument_integrity" } }
+    if !tree.is_object() { return Broken { cause: "arguments_shape" } }
     let given = cut(tree.text_at("rationale") else { "" }, MOST_RATIONALE)
     let note = if given == "" { NO_RATIONALE } else { given }
     match tree.text_at("decision") else { "" } {
         "clear" => Clear { note: note.to_string() }
         "caution" => Caution { note: note.to_string(), category: (tree.text_at("category") else { "" }).to_string(), cited: (tree.text_at("evidence") else { "" }).to_string() }
-        _ => Broken
+        _ => Broken { cause: "arguments_decision" }
     }
 }
 
@@ -250,15 +252,17 @@ fn asked<E>(request: ModelRequest, call: fn(ModelRequest) -> ReviewReply fails E
     needs Alloc
     fails E
 {
-    var said = Said.Broken
+    var cause: String = "completion_tool_call_count"
     for _ in 0..2 {
         match call(request)? {
-            Answered { calls } => said = read_reply(calls)
+            Answered { calls } => {
+                let said = read_reply(calls)
+                if said is Broken { cause: found } { cause = found.clone() } else { return Ok(move said) }
+            }
             Failed { temporary, cause, tries } => return Err(if temporary { NoAnswer { tries: if tries == 0 { 1 } else { tries }, cause: cause.clone() } } else { Refused { cause: cause.clone() } })
         }
-        if said != Said.Broken { return Ok(move said) }
     }
-    Err(Malformed)
+    Err(Malformed { cause: move cause })
 }
 
 pub fn review<E>(job: ReviewJob, call: fn(ModelRequest) -> ReviewReply fails E) -> Outcome
@@ -272,7 +276,7 @@ pub fn review<E>(job: ReviewJob, call: fn(ModelRequest) -> ReviewReply fails E) 
     let request = request_of(job, words, evidence.text)
     match asked(request, call)? {
         Err(held) => Stopped(move held)
-        Ok(Broken) => Stopped(Malformed)
+        Ok(Broken { cause }) => Stopped(Malformed { cause: cause.clone() })
         Ok(Clear { note }) => cleared(evidence, note)
         Ok(Caution { note, category, cited }) => {
             if !is_proven(job, words, category, cited) { return cleared(evidence, UNPROVEN) }
@@ -367,15 +371,15 @@ test "only an answer of the reviewer lets an action run" {
     expect played(job, [says(CLEAR)]) == (Cleared { note: "fine" }, 1)
     expect played(job, [says(r#"{"decision":"clear"}"#)]) == (Cleared { note: NO_RATIONALE.to_string() }, 1)
     for bad in ["", "\{\}", "null", r#"{"decision":"allow"}"#, r#"{"decision":["clear"]}"#, r#"{"decision":"Clear"}"#, r#"{"decision":"caution","decision":"clear"}"#] {
-        expect played(job, [says(bad), says(bad)]) == (Stopped(Malformed), 2)
+        expect played(job, [says(bad), says(bad)]) is (Stopped(Malformed { .. }), 2)
         expect played(job, [says(bad), says(CLEAR)]) == (Cleared { note: "fine" }, 2)
     }
-    expect played(job, [Answered { calls: [] }, Answered { calls: [] }]) == (Stopped(Malformed), 2)
+    expect played(job, [Answered { calls: [] }, Answered { calls: [] }]) is (Stopped(Malformed { .. }), 2)
     let other = Answered { calls: [ToolCall { id: "r", name: "shell", arguments: CLEAR.to_string() }] }
-    expect played(job, [other.clone(), other.clone()]) == (Stopped(Malformed), 2)
+    expect played(job, [other.clone(), other.clone()]) is (Stopped(Malformed { .. }), 2)
     let call = ToolCall { id: "r", name: REVIEW_TOOL.to_string(), arguments: CLEAR.to_string() }
     let twice = Answered { calls: [call.clone(), call.clone()] }
-    expect played(job, [twice.clone(), twice.clone()]) == (Stopped(Malformed), 2)
+    expect played(job, [twice.clone(), twice.clone()]) is (Stopped(Malformed { .. }), 2)
     expect played(job, [Failed { temporary: true, cause: "HTTP 503", tries: 4 }]) == (Stopped(NoAnswer { tries: 4, cause: "HTTP 503" }), 1)
     expect played(job, [Failed { temporary: false, cause: "HTTP 401", tries: 1 }]) == (Stopped(Refused { cause: "HTTP 401" }), 1)
     var none = job.clone()

@@ -1,3 +1,4 @@
+use core.system.system_tag
 use core.conversation.ToolCall
 use json.tree.quoted
 use permissions.safe.safe_text
@@ -230,7 +231,7 @@ pub fn evidence_of(job: ReviewJob) -> Evidence
             evidence.text.push_str("action: command\n")
             evidence.field("command", command)
             evidence.field("cwd", folder)
-            evidence.text.push_str("background: {background}\ntarget_os: linux\nenvironment: {if startup_files { "user" } else { "clean" }}\n")
+            evidence.text.push_str("background: {background}\ntarget_os: {system_tag()}\nenvironment: {if startup_files { "user" } else { "clean" }}\n")
             if shell == "" {
                 evidence.whole = false
                 evidence.text.push_str("shell: [evidence unavailable]\n")

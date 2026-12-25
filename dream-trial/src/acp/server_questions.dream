@@ -1,0 +1,148 @@
+use acp.cell.Cell
+use acp.client.Client
+use acp.updates
+use json.tree.{Tree, read_tree}
+use mcp.asks.{Asker, Question}
+use mcp.form.{Era, Wrong, clean_answer, declined_words, shown_question}
+use mcp.post.Hub
+use std.task.Cancelled
+use std.time.seconds
+
+const MOST_WAIT_S: i64 = 600
+
+@derive(Clone)
+struct Opening {
+    number: usize = 0
+    link: usize = 0
+    is_new: bool = false
+    is_done: bool = false
+}
+
+pub struct Notes {
+    openings: [Opening; 32] = [Opening {}; 32]
+    told: bool = false
+}
+
+pub struct AppAsker {
+    pub hub: view Hub
+    pub session: str
+    pub call: str
+    pub notes: view Cell<Notes>
+}
+
+fn era_of(protocol: str) -> Era {
+    if protocol >= "2026" { return New }
+    if protocol >= "2025-11" { return November }
+    June
+}
+
+fn tell_opened(link: usize)
+    needs Alloc, Client
+{
+    Client.notify("elicitation/complete", "\{\"elicitationId\":\"vouy-{link}\"\}")
+}
+
+pub fn modes_of(abilities: Tree) -> String
+    needs Alloc
+{
+    let given = abilities.get("elicitation") else { return "" }
+    var modes: Vec<String> = []
+    for mode in ["form", "url"] { if given.get(mode) is Some(one) && !one.is_nothing() { modes.push(mode.to_string()) } }
+    modes.join(" ")
+}
+
+impl AppAsker {
+    fn one(self, question: Question, text: str, era: Era) -> Option<String>
+        needs Alloc, Client, Io
+        fails Wrong
+    {
+        let params = read_tree(text) else { fail Wrong.NotAForm }
+        let link = self.hub.next_number()
+        let shown = shown_question(params, era, question.server, self.session, self.call, "vouy-{link}")?
+        let reply = Io.within(seconds(MOST_WAIT_S), || Client.request("elicitation/create", shown.params)) else { return None }
+        let came = reply else { fail Wrong.TooLate }
+        let answer = match came {
+            Result(given) => clean_answer(params, era, given)?
+            Error(_) => fail Wrong.NotHere
+            Full => fail Wrong.NotShown
+            Cancelled | Closed => return None
+        }
+        if shown.mode is Link && answer.contains("\"accept\"") {
+            let came_early = self.notes.with(|mut n| {
+                for i in 0..n.openings.len {
+                    let is_early = n.openings[i].number == question.number && n.openings[i].link == 0
+                    if n.openings[i].number != 0 && !is_early { continue }
+                    n.openings[i] = Opening { number: question.number, link, is_new: era is New, is_done: is_early }
+                    return is_early
+                }
+                false
+            })
+            if came_early { tell_opened(link) }
+        }
+        Some(move answer)
+    }
+    fn decline(self, server: str, why: Wrong)
+        needs Alloc, Client, Clock, Io
+    {
+        let was_told = self.notes.with(|mut n| { let old = n.told; n.told = true; old })
+        if was_told { return }
+        let text = "MCP server '{server}' asked for input, and vouy declined it: {declined_words(why)}."
+        let now = Clock.time()
+        if Client.wants_notices() { Client.update(self.session, updates.notice("info", text)) } else { Client.update(self.session, updates.agent_text("note-{now.seconds}-{now.nanos}", text)) }
+    }
+}
+
+impl Asker for AppAsker {
+    fn answer(self, question: Question) -> Vec<String>
+        needs Alloc, Client, Clock, Io
+        fails Cancelled
+    {
+        let era = era_of(question.protocol)
+        var all: Vec<String> = []
+        var is_cancelled = false
+        for text in question.asks {
+            if is_cancelled { all.push("\{\"action\":\"cancel\"\}"); continue }
+            match try self.one(question, text, era) {
+                Ok(None) => fail Cancelled {}
+                Ok(Some(answer)) => {
+                    if answer == "\{\"action\":\"cancel\"\}" { is_cancelled = true }
+                    all.push(answer.clone())
+                }
+                Err(why) => { self.decline(question.server, why); return [] }
+            }
+        }
+        move all
+    }
+    fn opened(self, number: usize)
+        needs Alloc, Client, Io
+    {
+        let link: Option<usize> = self.notes.with(|mut n| {
+            for i in 0..n.openings.len {
+                if n.openings[i].number == 0 { n.openings[i].number = number; return None }
+                if n.openings[i].number != number { continue }
+                if n.openings[i].is_done || n.openings[i].link == 0 { return None }
+                n.openings[i].is_done = true
+                return Some(n.openings[i].link)
+            }
+            None
+        })
+        if link is Some(n) { tell_opened(n) }
+    }
+    fn done(self, answered: bool)
+        needs Alloc, Client, Io
+    {
+        if !answered { return }
+        let known = self.notes.with(|mut n| {
+            let old = n.openings.clone()
+            for i in 0..n.openings.len { if n.openings[i].is_new { n.openings[i].is_done = true } }
+            old
+        })
+        for one in known { if one.is_new && !one.is_done { tell_opened(one.link) } }
+    }
+}
+
+test "the modes that an app offers" {
+    for (text, wanted) in [("\{\}", ""), ("\{\"elicitation\":\{\}\}", ""), ("\{\"elicitation\":\{\"form\":\{\},\"url\":null\}\}", "form"), ("\{\"elicitation\":\{\"form\":\{\},\"url\":\{\}\}\}", "form url")] {
+        expect modes_of(read_tree(text)?) == wanted
+    }
+}

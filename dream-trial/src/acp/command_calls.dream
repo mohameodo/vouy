@@ -1,0 +1,714 @@
+use acp.cell.Cell
+use acp.client.{Client, Reply}
+use acp.review.Reviews
+use acp.gate.{Doorman, Grants, Pool, server_case}
+use acp.server_questions.{AppAsker, Notes}
+use acp.servers.{ServerTool, Shelf}
+use acp.updates
+use acp.updates.Card
+use agent.hooking.Hooks
+use agent.model.{Bench, Book, Gate}
+use agents.profiles.{Profile, allows_tool}
+use agents.team.Team
+use core.conversation.ToolCall
+use core.toolkit.{Progress, Silent, ToolOutput}
+use hooks.moments.ToolMoment
+use json.tree.{Tree, read_tree}
+use mcp.asks.Asker
+use mcp.call_client.{MOST_ARGUMENT_DEPTH, MOST_DATA, MOST_REQUEST, Request, VERSION}
+use mcp.call_texts.{help_text, read_page, too_deep}
+use mcp.door_folder.{close_folder, open_folder}
+use mcp.hub
+use mcp.post.Hub
+use mcp.search.{search_page, why_no_tools}
+use permissions.ask.{denied_text, read_answer}
+use permissions.decide.{HookWish, Policy, decide}
+use permissions.safe.safe_text
+use process.desk.Shells
+use skills.escape.unscalar
+use std.net.{Listener, Socket}
+use std.task.{Cancelled, Channel}
+use std.time.{Duration, millis, seconds}
+use std.users.Users
+use tools.registry.built_face
+use tools.toolbox.ServerSearch
+
+const MOST_OPEN: usize = 64
+const MOST_RUNNING: usize = 16
+const MOST_AGENTS: usize = 64
+const MOST_PAGES: usize = 100
+const PAGE_LIMIT: usize = 20
+const PAGE_BYTES: usize = 262144
+const USUAL_WAIT_MS: u64 = 120000
+const REQUEST_LIMIT: Duration = seconds(10)
+const REPLY_STALL: Duration = seconds(30)
+const STEP: Duration = millis(20)
+
+const ENDED: str = "The session or run that started this command has ended, so vouy can't check this call for it. Nothing ran."
+const NOT_STARTED: str = "This command was not started by vouy's shell tool, or it has ended."
+const OTHER_VERSION: str = "This vouy mcp call is from another vouy version than the running session. Run the vouy that started the session, or restart the session with this one."
+const MALFORMED: str = "The request was not an vouy mcp call request. Send requests with the vouy that started the session."
+const LARGE_REQUEST: str = "The request is over 1 MiB. Pass smaller arguments."
+const STARTED_CARD: str = "Allowed. The command's vouy mcp call runs."
+const REFUSED_CARD: str = "Refused. The command's vouy mcp call runs nothing."
+const TURN_OVER_CARD: str = "The turn ended before an answer. The command's vouy mcp call asks again in the next turn."
+
+@derive(Clone)
+pub struct Agent {
+    pub owner: String
+    pub served: String
+    pub with_profile: bool
+    pub policy: Policy
+    pub profile: Option<Profile>
+    pub workspace: String
+    pub home: String
+    pub guarded: Vec<String>
+    pub folders: Vec<String>
+    pub turn: u64 = 0
+    pub in_turn: bool = false
+    pub bell: usize = 0
+    pub stopped: bool = false
+}
+
+@derive(Clone)
+enum Answer {
+    Waiting
+    Taken
+    Allowed
+    Refused(String)
+    Dropped
+}
+
+@derive(Clone)
+struct Ask {
+    number: u64
+    owner: String
+    tool: String
+    arguments: String
+    answer: Answer
+}
+
+struct Ledger {
+    agents: Vec<Agent> = []
+    asks: Vec<Ask> = []
+    next_number: u64 = 0
+    open: usize = 0
+    line: Vec<u64> = []
+}
+
+pub struct Calls {
+    ledger: Cell<Ledger>
+    bells: Vec<Channel<bool>>
+}
+
+pub fn new_calls() -> Calls
+    needs Alloc, Io
+{
+    var bells: Vec<Channel<bool>> = []
+    for _ in 0..MOST_AGENTS { bells.push(Channel.new(1)) }
+    Calls { ledger: Cell.of(Ledger {}), move bells }
+}
+
+impl Calls {
+    pub fn begin_turn(self, move agent: Agent)
+        needs Alloc, Io
+    {
+        var one = move agent
+        self.ledger.with(|mut l| {
+            one.in_turn = true
+            one.turn = 1
+            if l.agents.iter().position(|a| a.owner == one.owner) is Some(at) {
+                one.turn = l.agents[at].turn + 1
+                one.bell = l.agents[at].bell
+                l.agents[at] = one.clone()
+                return
+            }
+            if l.agents.len >= MOST_AGENTS {
+                let at = l.agents.iter().position(|a| !a.in_turn).or(0)
+                one.bell = l.agents[at].bell
+                let _ = l.agents.remove(at)
+            } else { one.bell = l.agents.len }
+            l.agents.push(one.clone())
+        })
+    }
+    pub fn end_turn(self, owner: str, policy: Policy)
+        needs Alloc, Io
+    {
+        self.ledger.with(|mut l| {
+            for mut a in mut l.agents {
+                if a.owner == owner {
+                    a.in_turn = false
+                    a.policy = policy.clone()
+                }
+            }
+            for mut a in mut l.asks { if a.owner == owner && a.answer is Taken { a.answer = Waiting } }
+        })
+    }
+    pub fn stop(self, owner: str)
+        needs Io
+    {
+        self.ledger.with(|mut l| for mut a in mut l.agents { if a.owner == owner && a.in_turn { a.stopped = true } })
+    }
+    fn agent(self, owner: str) -> Option<Agent>
+        needs Alloc, Io
+    {
+        self.ledger.look(|l| {
+            for a in l.agents { if a.owner == owner { return Some(a.clone()) } }
+            None
+        })
+    }
+    fn ring(self, owner: str)
+        needs Alloc, Io
+    {
+        let agent = self.agent(owner) else { return }
+        if self.bells[agent.bell].len() == 0 { self.bells[agent.bell].send(true) else {} }
+    }
+    fn is_stopped(self, owner: str) -> bool
+        needs Io
+    {
+        self.ledger.look(|l| l.agents.iter().any(|a| a.owner == owner && a.stopped))
+    }
+    fn next_ask(self, owner: str) -> Option<Ask>
+        needs Alloc, Io
+    {
+        self.ledger.with(|mut l| {
+            let at = l.asks.iter().position(|a| a.owner == owner && a.answer is Waiting)?
+            l.asks[at].answer = Taken
+            Some(l.asks[at].clone())
+        })
+    }
+    fn answer(self, number: u64, answer: Answer)
+        needs Alloc, Io
+    {
+        self.ledger.with(|mut l| for mut a in mut l.asks { if a.number == number { a.answer = answer.clone() } })
+    }
+    fn drop_question(self, number: u64)
+        needs Io
+    {
+        self.ledger.with(|mut l| for mut a in mut l.asks { if a.number == number { a.answer = Dropped } })
+    }
+    fn is_wanted(self, number: u64) -> bool
+        needs Io
+    {
+        self.ledger.look(|l| l.asks.iter().any(|a| a.number == number))
+    }
+    fn drop_ask(self, number: u64)
+        needs Io
+    {
+        self.ledger.with(|mut l| l.asks.retain(|a| a.number != number))
+    }
+    fn leave_line(self, number: u64)
+        needs Io
+    {
+        self.ledger.with(|mut l| l.line.retain(|n| n != number))
+    }
+}
+
+struct Shy {
+    calls: view Calls
+    number: u64
+    card: Card
+    session: str
+}
+
+impl Client for Shy {
+    fn request(self, method: str, params: str) -> Reply
+        needs Alloc, Client, Io
+    {
+        if method != "session/request_permission" { return Client.request(method, params) }
+        Client.update(self.session, updates.tool_started(self.card))
+        let reply = Client.request(method, params)
+        let (failed, text) = match reply {
+            Result(said) => {
+                let answer = read_answer(said)
+                if answer is Once || answer is Session { (false, STARTED_CARD) } else { (true, REFUSED_CARD) }
+            }
+            Cancelled if self.calls.is_stopped(self.session) => {
+                self.calls.drop_question(self.number)
+                (true, REFUSED_CARD)
+            }
+            Cancelled | Closed => (true, TURN_OVER_CARD)
+            _ => (true, REFUSED_CARD)
+        }
+        Client.update(self.session, updates.tool_ended(self.card.id, failed, text))
+        move reply
+    }
+    fn notify(self, method: str, params: str)
+        needs Alloc, Client
+    {
+        Client.notify(method, params)
+    }
+    fn update(self, session: str, update: str)
+        needs Alloc, Client
+    {
+        Client.update(session, update)
+    }
+    fn wants_notices(self) -> bool
+        needs Client
+    {
+        Client.wants_notices()
+    }
+    fn settled(self, id: str, output: ToolOutput)
+        needs Client
+    {
+        Client.settled(id, output)
+    }
+    fn ruled(self)
+        needs Client
+    {
+        Client.ruled()
+    }
+}
+
+fn plain_denial(text: str) -> String
+    needs Alloc
+{
+    let tree = try read_tree(text) else { return text.to_string() }
+    let error = tree.get("error") else { return text.to_string() }
+    let message = error.text_at("message").or("Permission denied")
+    let advice = error.text_at("advice").or("")
+    let step = error.text_at("suggestion").or("")
+    if advice.is_empty() { "{message}. {step}" } else { "{message}: {advice} {step}" }
+}
+
+fn settle_ask(calls: Calls, session: str, ask: Ask, turn: u64, man: Doorman)
+    needs Alloc, Bench, Book, Client, Env, Fs, Io, Net, Grants, Pool, Hooks, Reviews, Shells, Team
+    fails Cancelled
+{
+    let call = ToolCall { id: if man.agent.is_empty() { "vouy-mcp-call-{ask.number}-turn-{turn}" } else { "vouy-mcp-call-{ask.number}" }, name: ask.tool.clone(), arguments: ask.arguments.clone() }
+    let need = Bench.need(man.context, call.name, call.arguments)
+    let moment = ToolMoment { name: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), is_mcp: true }
+    provide Client = Shy { calls, number: ask.number, card: Bench.card(call.id, call.name, call.arguments), session }
+    provide Gate = man
+    let admission = Io.race(
+        || Some(Gate.admit(call, need, HookWish.Silent, moment)?),
+        || {
+            while calls.is_wanted(ask.number) { Io.sleep(STEP)? }
+            None
+        }
+    )?
+    Io.yield()?
+    match admission {
+        Some(Run { .. }) => calls.answer(ask.number, Allowed)
+        Some(Refuse { text, feedback, .. }) => calls.answer(ask.number, Refused(if feedback is Some(words) { words.clone() } else { plain_denial(text) }))
+        None => {}
+    }
+}
+
+pub fn answer_calls(calls: Calls, owner: str, man: Doorman)
+    needs Alloc, Bench, Book, Client, Env, Fs, Io, Net, Grants, Pool, Hooks, Reviews, Shells, Team
+    fails Cancelled
+{
+    let agent = calls.agent(owner) else { return }
+    loop {
+        while calls.next_ask(owner) is Some(ask) { settle_ask(calls, owner, ask, agent.turn, man)? }
+        let _ = calls.bells[agent.bell].receive()? else { return }
+    }
+}
+
+struct Said {
+    status: String
+    reason: String = ""
+    is_too_large: bool = false
+    text: String
+}
+
+fn refusal(reason: str, text: str) -> Said
+    needs Alloc
+{
+    Said { status: "refused", reason: reason.to_string(), text: text.to_string() }
+}
+
+fn failure(text: str) -> Said
+    needs Alloc
+{
+    Said { status: "failed", text: text.to_string() }
+}
+
+enum Way {
+    Free
+    Denied(String)
+    NoTurn
+    NoAgent
+}
+
+pub fn wait_words(ms: u64) -> String
+    needs Alloc
+{
+    if ms % 60000 == 0 { return "{ms / 60000} minute{if ms == 60000 { "" } else { "s" }}" }
+    if ms % 1000 == 0 { "{ms / 1000} s" } else { "{ms} ms" }
+}
+
+fn wait_from(name: str) -> u64
+    needs Alloc, Env
+{
+    let given = Env.get(name) else { return USUAL_WAIT_MS }
+    let ms = given.to_u64() else { return USUAL_WAIT_MS }
+    if ms > 0 && ms <= u32.MAX as u64 { ms } else { USUAL_WAIT_MS }
+}
+
+struct Asked {
+    version: i64
+    token: String
+    request: Request
+}
+
+fn read_asked(line: str) -> Option<Asked>
+    needs Alloc
+{
+    if too_deep(line, MOST_ARGUMENT_DEPTH + 1) { return None }
+    let tree = try read_tree(line) else { return None }
+    let version = tree.whole_at("v")?
+    let token = tree.text_at("token")?
+    if version < 0 { return None }
+    fn field(tree: Tree, name: str) -> Option<String>
+        needs Alloc
+    {
+        let text = tree.text_at(name)?
+        if text.is_empty() { None } else { Some(text.to_string()) }
+    }
+    let request: Request = match tree.text_at("op")? {
+        "call" => {
+            let arguments = tree.get("arguments")?
+            if !arguments.is_object() { return None }
+            Run { tool: field(tree, "tool")?, arguments: Some(arguments.compact()) }
+        }
+        "list" => List(field(tree, "server")?)
+        "search" => Search(field(tree, "query")?)
+        "help" => Describe(field(tree, "tool")?)
+        _ => return None
+    }
+    Some(Asked { version, token: token.to_string(), move request })
+}
+
+struct Keeper {
+    calls: view Calls
+    hub: Hub
+    room_ms: u64
+    turn_ms: u64
+}
+
+enum Resolved {
+    Known(ServerTool)
+    Unknown(String)
+}
+
+fn resolve(hub: Hub, agent: Agent, name: str) -> Resolved
+    needs Alloc, Io
+    fails Cancelled
+{
+    let shown = safe_text(name, usize.MAX).text
+    if built_face(name) is Some(_) { return Unknown("{shown} is a built-in tool; vouy mcp call runs MCP tools only.") }
+    let missing: String = "No MCP tool named {shown} is available to this agent. Find tool names with vouy mcp call search."
+    if agent.profile is Some(profile) { if !allows_tool(profile, name, []) { return Unknown(move missing) } }
+    let shelf = Shelf { hub, session: agent.served, with_profile: agent.with_profile, policy: agent.policy.clone() }
+    if shelf.find(name)? is Some(found) { return Known(found.clone()) }
+    for s in shelf.known()?.servers {
+        if !name.starts_with("mcp_{s.name.replace(".", "_")}_") { continue }
+        if why_no_tools(s) is Some(why) { return Unknown(safe_text(unscalar(why), usize.MAX).text.clone()) }
+    }
+    Unknown(move missing)
+}
+
+fn look_up(hub: Hub, agent: Agent, request: Request) -> Said
+    needs Alloc, Io
+    fails Cancelled
+{
+    let (text, server) = match request {
+        Describe(name) | Run { tool: name, .. } => {
+            return match resolve(hub, agent, name)? {
+                Unknown(why) => failure(why)
+                Known(found) => match help_text(name, unscalar(found.description), found.schema) {
+                    Some(help) => Said { status: "ok", text: help.clone() }
+                    None => failure("The schema of {safe_text(name, usize.MAX).text} could not be read.")
+                }
+            }
+        }
+        List(name) => ("", Some(name.clone()))
+        Search(query) => (query.as_str(), None)
+    }
+    let shelf = Shelf { hub, session: agent.served, with_profile: agent.with_profile, policy: agent.policy.clone() }
+    var seen = shelf.awake(server.clone().or(""))?
+    if agent.profile is Some(profile) { for mut s in mut seen.servers { s.report.tools.retain(|t| allows_tool(profile, t.alias, [])) } }
+    var out: String = ""
+    var cursor: Option<String> = None
+    for _ in 0..MOST_PAGES {
+        let raw = search_page(seen, ServerSearch { query: text.to_string(), server: server.clone(), limit: PAGE_LIMIT, cursor: cursor.clone(), most_bytes: PAGE_BYTES })
+        let page = read_page(raw) else { return failure("The MCP search returned a page vouy could not read.") }
+        out.push_str(page.lines)
+        if page.problem is Some(why) && out.is_empty() { return failure(why) }
+        if server is None || page.count == 0 || page.next is None { break }
+        cursor = page.next.clone()
+        Io.yield()?
+    }
+    Said { status: "ok", text: move out }
+}
+
+fn first_check(agent: Agent, post: Hub, tool: str, arguments: str) -> Option<Way>
+    needs Alloc, Env, Fs, Io
+    fails Cancelled
+{
+    let need = hub.need_for(post, agent.served, tool, arguments)?
+    match decide(server_case(agent.workspace, agent.home, agent.guarded, agent.folders, tool, arguments, need), agent.policy) {
+        Allow { .. } => Some(Free)
+        Deny { reason } => Some(Denied(plain_denial(denied_text(tool, reason))))
+        _ => None
+    }
+}
+
+fn may_run(keeper: Keeper, owner: str, number: u64, tool: str, arguments: str) -> Way
+    needs Alloc, Env, Fs, Io
+    fails Cancelled
+{
+    let first = keeper.calls.agent(owner) else { return Denied(ENDED.to_string()) }
+    if resolve(keeper.hub, first, tool)? is Unknown(why) { return Denied(why.clone()) }
+    if first_check(first, keeper.hub, tool, arguments)? is Some(way) { return move way }
+    keeper.calls.ledger.with(|mut l| l.asks.push(Ask { number, owner: owner.to_string(), tool: tool.to_string(), arguments: arguments.to_string(), answer: Waiting }))
+    defer keeper.calls.drop_ask(number)
+    keeper.calls.ring(owner)
+    var waited = 0u64
+    loop {
+        let answer = keeper.calls.ledger.look(|l| {
+            for a in l.asks { if a.number == number { return a.answer.clone() } }
+            Answer.Waiting
+        })
+        match answer {
+            Allowed => return Free
+            Refused(why) => return Denied(why.clone())
+            Dropped => return Denied(plain_denial(denied_text(tool, User)))
+            _ => {}
+        }
+        let agent = keeper.calls.agent(owner) else { return NoAgent }
+        if !agent.in_turn {
+            if waited >= keeper.turn_ms { return NoTurn }
+            waited += STEP.as_millis() as u64
+        }
+        Io.sleep(STEP)?
+    }
+}
+
+fn enter(keeper: Keeper, number: u64) -> bool
+    needs Alloc, Io
+    fails Cancelled
+{
+    keeper.calls.ledger.with(|mut l| l.line.push(number))
+    var waited = 0u64
+    loop {
+        if keeper.calls.ledger.look(|l| l.line.iter().take(MOST_RUNNING).any(|n| n == number)) { return true }
+        if waited >= keeper.room_ms { return false }
+        waited += STEP.as_millis() as u64
+        Io.sleep(STEP)?
+    }
+}
+
+fn serve_request(keeper: Keeper, owner: str, number: u64, request: Request) -> Said
+    needs Alloc, Client, Clock, Env, Fs, Io
+    fails Cancelled
+{
+    let (tool, arguments) = match request { Run { tool, arguments } => (tool.clone(), arguments.clone().or("\{\}")), _ => ("", "") }
+    let is_call = request is Run { .. }
+    if is_call {
+        match may_run(keeper, owner, number, tool, arguments)? {
+            Free => {}
+            Denied(why) => return Said { status: "denied", text: move why }
+            NoTurn => return refusal("unauthorized", "This call needs a person's approval, and the agent that ran this command had no turn in {wait_words(keeper.turn_ms)} to ask. Nothing ran; run it again while the agent works on a prompt.")
+            NoAgent => return refusal("closed", "The session or run that started this command ended while the call waited for a turn of its agent. Nothing ran.")
+        }
+    }
+    defer keeper.calls.leave_line(number)
+    if !enter(keeper, number)? { return refusal("busy", "vouy already runs {MOST_RUNNING} vouy mcp call requests at once in this process, and this one waited {wait_words(keeper.room_ms)} for one to finish. Nothing ran; run it again when they finish.") }
+    let agent = keeper.calls.agent(owner) else { return failure(ENDED) }
+    if !is_call { return look_up(keeper.hub, agent, request)? }
+    let notes = Cell.of(Notes {})
+    let id: String = "vouy-mcp-call-{number}"
+    provide Asker = AppAsker { hub: keeper.hub, session: agent.served, call: id, notes }
+    provide Progress = Silent {}
+    let output = hub.call(keeper.hub, agent.served, tool, arguments, MOST_DATA, true)?
+    let outcome = output.command_result.clone().or("failed")
+    match outcome.as_str() {
+        "ok" => Said { status: "ok", text: output.text.clone() }
+        "tool_error" => Said { status: "tool_error", text: output.text.clone() }
+        "too_large" => Said { status: "failed", is_too_large: true, text: output.text.clone() }
+        _ => failure(output.text)
+    }
+}
+
+enum Heard {
+    Line(String)
+    TooLong
+    Silence
+    Gone
+}
+
+fn hear(socket: Socket) -> Heard
+    needs Alloc, Io, Net
+    fails Cancelled
+{
+    let heard = Io.within(REQUEST_LIMIT, || {
+        var got: Vec<u8> = []
+        var piece = [0u8; 16384]
+        loop {
+            let count = Net.read(socket, mut piece) else { return Heard.Gone }
+            if count == 0 { return Heard.Gone }
+            let from = got.len
+            got.extend(piece[..count])
+            if got[from..].iter().position(|b| b == b'\n') is Some(at) {
+                if from + at > MOST_REQUEST { return Heard.TooLong }
+                return Heard.Line(str.from_utf8_lossy(got[..from + at]).to_string())
+            }
+            if got.len > MOST_REQUEST { return Heard.TooLong }
+        }
+    })?
+    heard.or(Heard.Silence)
+}
+
+fn say(socket: Socket, said: Said)
+    needs Alloc, Io, Net
+    fails Cancelled
+{
+    let reason: String = if said.reason.is_empty() { "" } else { ",\"reason\":\"{said.reason}\"" }
+    let large = if said.is_too_large { ",\"too_large\":true" } else { "" }
+    let head: String = "\{\"v\":{VERSION},\"status\":\"{said.status}\"{reason}{large},\"bytes\":{said.text.len}\}\n{said.text}"
+    let bytes = head.bytes()
+    var at = 0usize
+    while at < bytes.len {
+        let end = min(bytes.len, at + 65536)
+        let sent = Io.within(REPLY_STALL, || try Net.write_all(socket, bytes[at..end]) is Ok(_))?
+        if sent != Some(true) { return }
+        at = end
+    }
+}
+
+fn wait_for_leaving(socket: Socket)
+    needs Alloc, Io, Net
+    fails Cancelled
+{
+    var piece = [0u8; 256]
+    loop {
+        let count = Net.read(socket, mut piece) else { break }
+        if count == 0 { break }
+    }
+    Io.yield()?
+}
+
+fn serve_client(keeper: Keeper, move socket: Socket)
+    needs Alloc, Client, Clock, Env, Fs, Io, Net, Shells
+    fails Cancelled
+{
+    defer {
+        Net.close(move socket)
+        keeper.calls.ledger.with(|mut l| l.open = l.open -| 1)
+    }
+    let line = match hear(socket)? {
+        Line(text) => move text
+        TooLong => { say(socket, refusal("too_large", LARGE_REQUEST))?; return }
+        Silence => { say(socket, refusal("malformed", MALFORMED))?; return }
+        Gone => return
+    }
+    let asked = read_asked(line) else { say(socket, refusal("malformed", MALFORMED))?; return }
+    let owner = Shells.holder(asked.token) else { say(socket, refusal("unauthorized", NOT_STARTED))?; return }
+    if asked.version != VERSION { say(socket, refusal("unsupported_version", OTHER_VERSION))?; return }
+    let number = keeper.calls.ledger.with(|mut l| {
+        l.next_number += 1
+        l.next_number - 1
+    })
+    let said = Io.race(
+        || Some(serve_request(keeper, owner, number, asked.request)?),
+        || Io.race(
+            || {
+                wait_for_leaving(socket)?
+                None
+            },
+            || {
+                while Shells.holder(asked.token) is Some(_) { Io.sleep(millis(100))? }
+                Some(refusal("closed", "The command that ran this call ended while the call waited. The tool may have run."))
+            }
+        )?
+    )?
+    if said is Some(words) { say(socket, words)? }
+}
+
+pub fn keep_door(calls: Calls, hub: Hub)
+    needs Alloc, Client, Clock, Env, Fs, Io, Net, Shells, Users
+    fails Cancelled
+{
+    Shells.await_door()?
+    let door = open_folder() else {
+        Shells.open_door("")
+        return
+    }
+    defer close_folder(move door)
+    let keeper = Keeper { calls, hub, room_ms: wait_from("VOUY_TEST_MCP_CALL_ROOM_WAIT_MS"), turn_ms: wait_from("VOUY_TEST_MCP_CALL_TURN_WAIT_MS") }
+    Shells.open_door(door.socket())
+    defer Shells.open_door("")
+    Io.scope |mut tasks| {
+        loop {
+            while calls.ledger.look(|l| l.open >= MOST_OPEN) { Io.sleep(STEP)? }
+            let socket = Net.accept(door.listener) else { Io.sleep(millis(100))?; continue }
+            calls.ledger.with(|mut l| l.open += 1)
+            tasks.spawn(move || serve_client(keeper, move socket)?)
+        }
+    }?
+}
+
+test "the wait limit is said in plain words" {
+    assert wait_words(120000) == "2 minutes"
+    assert wait_words(60000) == "1 minute"
+    assert wait_words(3000) == "3 s"
+    assert wait_words(150) == "150 ms"
+}
+
+test "a denial is told to a command as plain text" {
+    assert plain_denial(denied_text("mcp_demo_say", User)) == "Permission denied by user. The tool did not run. Do not retry unchanged; explain the denial or use a safer allowed alternative."
+    assert plain_denial("not json") == "not json"
+}
+
+test "a request line is read with care" {
+    let good = read_asked("\{\"v\":1,\"token\":\"ab\",\"op\":\"call\",\"tool\":\"mcp_x_y\",\"arguments\":\{\"a\":1\}\}") else { panic("the line is good") }
+    assert good.version == 1 && good.token == "ab"
+    assert good.request is Run { .. }
+    let bad = [
+        "",
+        "[]",
+        "\{\"v\":1,\"op\":\"search\",\"query\":\"a\"\}",
+        "\{\"v\":-1,\"token\":\"ab\",\"op\":\"search\",\"query\":\"a\"\}",
+        "\{\"v\":1,\"token\":\"ab\",\"op\":\"search\",\"query\":\"\"\}",
+        "\{\"v\":1,\"token\":\"ab\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":[]\}",
+        "\{\"v\":1,\"token\":\"ab\",\"op\":\"call\",\"tool\":\"t\"\}",
+        "\{\"v\":1,\"token\":\"ab\",\"op\":\"run\",\"tool\":\"t\",\"arguments\":\{\}\}",
+    ]
+    for line in bad { assert read_asked(line) is None }
+    assert read_asked("[".repeat(100000)) is None
+}
+
+fn tested(owner: str) -> Agent
+    needs Alloc
+{
+    Agent { owner: owner.to_string(), served: owner.to_string(), with_profile: true, policy: Policy {}, profile: None, workspace: "/w", home: "/h", guarded: [], folders: [] }
+}
+
+test "a question goes back in line when its turn ends, unless the turn was stopped" {
+    let calls = new_calls()
+    calls.begin_turn(tested("s"))
+    calls.ledger.with(|mut l| for n in 0..2 { l.asks.push(Ask { number: n as u64, owner: "s", tool: "t", arguments: "\{\}", answer: Waiting }) })
+    let first = calls.next_ask("s")
+    assert first is Some(ask) && ask.number == 0
+    let other = calls.next_ask("other")
+    assert other is None
+    calls.stop("s")
+    let stopped = calls.is_stopped("s")
+    assert stopped
+    calls.drop_question(0)
+    let second = calls.next_ask("s")
+    assert second is Some(ask) && ask.number == 1
+    calls.end_turn("s", Policy {})
+    calls.begin_turn(tested("s"))
+    let still_stopped = calls.is_stopped("s")
+    assert !still_stopped
+    let agent = calls.agent("s")
+    assert agent is Some(one) && one.turn == 2
+    let again = calls.next_ask("s")
+    assert again is Some(ask) && ask.number == 1
+    let none = calls.next_ask("s")
+    assert none is None
+}

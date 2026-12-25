@@ -1,0 +1,266 @@
+use std.intrinsics.on_windows
+
+pub fn is_here() -> bool { on_windows() }
+
+fn is_drive(b: [u8]) -> bool { b.len >= 2 && b[0].is_alpha() && b[1] == b':' }
+
+fn is_cut(b: u8) -> bool { b == b'/' || b == b'\\' }
+
+pub fn is_rooted_for(path: str, windows: bool) -> bool {
+    if !windows { return path.starts_with("/") }
+    let b = path.bytes()
+    if is_drive(b) { return b.len > 2 && is_cut(b[2]) }
+    b.len > 2 && is_cut(b[0]) && is_cut(b[1])
+}
+
+pub fn is_rooted(path: str) -> bool { is_rooted_for(path, on_windows()) }
+
+pub fn forward_for(path: str, windows: bool) -> String
+    needs Alloc
+{
+    if !windows { return path.to_string() }
+    var out = path.replace("\\", "/")
+    if is_drive(out.bytes()) && out.bytes()[0].is_lower() { out = "{out[..1].to_upper()}{out[1..]}" }
+    out
+}
+
+pub fn forward(path: str) -> String
+    needs Alloc
+{
+    forward_for(path, on_windows())
+}
+
+pub fn backward(path: str) -> String
+    needs Alloc
+{
+    path.replace("/", "\\")
+}
+
+pub fn as_known_here(path: str) -> String
+    needs Alloc
+{
+    if on_windows() { backward(path) } else { path.to_string() }
+}
+
+pub fn split_root_for(path: str, windows: bool) -> (str, str) from path {
+    let b = path.bytes()
+    if windows && is_drive(b) {
+        if b.len > 2 && b[2] == b'/' { return (path[..3], path[3..]) }
+        return (path[..2], path[2..])
+    }
+    if windows && path.starts_with("//") {
+        var cuts = 0usize
+        for i in 2..b.len {
+            if b[i] == b'/' { cuts += 1 }
+            if cuts == 2 { return (path[..i + 1], path[i + 1..]) }
+        }
+        return (path, "")
+    }
+    if path.starts_with("/") { (path[..1], path[1..]) } else { ("", path) }
+}
+
+pub fn split_root(path: str) -> (str, str) from path { split_root_for(path, on_windows()) }
+
+const DEVICES: [str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"]
+
+fn is_device(part: str) -> bool
+    needs Alloc
+{
+    let low = part.split('.').next().or(part).trim_end().to_lower()
+    if DEVICES.contains(low.as_str()) { return true }
+    if !(low.starts_with("com") || low.starts_with("lpt")) { return false }
+    let rest = low[3..]
+    rest == "¹" || rest == "²" || rest == "³" || rest.len == 1 && rest.bytes()[0].is_digit()
+}
+
+fn is_short_name(part: str) -> bool {
+    let b = part.bytes()
+    for i in 0..b.len { if b[i] == b'~' && i > 0 && i + 1 < b.len && b[i + 1].is_digit() { return true } }
+    false
+}
+
+pub fn has_odd_name_for(path: str, windows: bool) -> bool
+    needs Alloc
+{
+    if !windows { return false }
+    let plain = path.replace("\\", "/")
+    if plain.starts_with("//?/") || plain.starts_with("//./") { return true }
+    if is_drive(plain.bytes()) && !is_rooted_for(plain, true) { return true }
+    let (_, rest) = split_root_for(plain, true)
+    for part in rest.split('/') {
+        if part.is_empty() || part == "." || part == ".." { continue }
+        for b in part.bytes() { if b < 32 || b == b':' || b == b'<' || b == b'>' || b == b'"' || b == b'|' || b == b'?' || b == b'*' { return true } }
+        if part.ends_with(".") || part.ends_with(" ") || is_device(part) { return true }
+    }
+    false
+}
+
+pub fn has_odd_name(path: str) -> bool
+    needs Alloc
+{
+    has_odd_name_for(path, on_windows())
+}
+
+fn share_of(path: str) -> str from path {
+    if path.starts_with("//") { split_root_for(path, true).0 } else { "" }
+}
+
+pub fn is_strange_share_for(path: str, workspace: str, windows: bool) -> bool
+    needs Alloc
+{
+    if !windows { return false }
+    let asked = path.replace("\\", "/")
+    if !asked.starts_with("//") { return false }
+    let known = workspace.replace("\\", "/")
+    let share = share_of(known)
+    share.is_empty() || !share_of(asked).eq_ignore_case(share)
+}
+
+pub fn is_strange_share(path: str, workspace: str) -> bool
+    needs Alloc
+{
+    is_strange_share_for(path, workspace, on_windows())
+}
+
+pub fn has_short_name(path: str) -> bool {
+    if !on_windows() { return false }
+    for part in path.split('/') { if is_short_name(part) { return true } }
+    false
+}
+
+pub fn private_mode(mode: u32) -> u32 { if on_windows() { mode & ~0o077 } else { mode } }
+
+pub fn has_same_words_in_powershell(command: str) -> bool {
+    if command.contains("--%") || command.contains(",") { return false }
+    let b = command.bytes()
+    var open = 0u8
+    for i in 0..b.len {
+        let after_blank = i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t'
+        if b[i] == b'@' && after_blank && open == 0 { return false }
+        if b[i] != b'\'' && b[i] != b'"' || open != 0 && b[i] != open { continue }
+        if open == 0 {
+            if !after_blank { return false }
+            open = b[i]
+        } else {
+            open = 0
+            if b.at(i + 1) is Some(next) && next != b' ' && next != b'\t' { return false }
+        }
+    }
+    open == 0
+}
+
+pub fn reads_the_same_in_powershell(command: str) -> bool {
+    if !has_same_words_in_powershell(command) { return false }
+    let b = command.bytes()
+    for i in 0..b.len {
+        if b[i] == b'/' && b.at(i + 1) == Some(b'/') && (i == 0 || b[i - 1] != b':') { return false }
+        if b[i] >= 128 || "`$@\{\}()#".bytes().contains(b[i]) { return false }
+        if b[i] != b'\\' { continue }
+        let next = b.at(i + 1) else { return false }
+        if !next.is_alnum() && next != b'.' && next != b'_' && next != b'-' { return false }
+    }
+    true
+}
+
+pub fn last_part(path: str) -> str from path {
+    var from = 0usize
+    for (i, b) in path.bytes().iter().enumerate() { if is_cut(b) { from = i + 1 } }
+    path[from..]
+}
+
+pub fn is_powershell(path: str) -> bool {
+    for name in ["powershell.exe", "pwsh.exe", "powershell", "pwsh"] { if last_part(path).eq_ignore_case(name) { return true } }
+    false
+}
+
+pub fn is_old_powershell(path: str) -> bool { last_part(path).eq_ignore_case("powershell.exe") }
+
+pub fn drive_folder(value: Option<str>) -> Option<String>
+    needs Alloc
+{
+    let given = value?.trim()
+    var end = given.len
+    while end > 0 && is_cut(given.bytes()[end - 1]) { end -= 1 }
+    let clean = given[..end]
+    if !is_drive(clean.bytes()) { return None }
+    Some(forward_for(clean, true))
+}
+
+const PRELUDE: str = "try \{ [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding \} catch \{\}; "
+const SUFFIX: str = "\n\nif (-not $?) \{ if ($LASTEXITCODE) \{ exit $LASTEXITCODE \}; exit 1 \}"
+
+pub fn powershell_words(shell: str, command: str, on_screen: bool) -> Vec<String>
+    needs Alloc
+{
+    let text: String = if on_screen { command.to_string() } else { "{PRELUDE}{command}{SUFFIX}" }
+    [backward(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", move text]
+}
+
+pub fn shell_syntax(shell: str) -> str {
+    if !is_powershell(shell) { return "" }
+    if is_old_powershell(shell) {
+        "Windows PowerShell 5.1, not bash. && and || are errors: use `a; if ($?) \{ b \}`. Use $env:NAME, $null, and single quotes for literal text. stderr is captured already, so do not add 2>&1 to a program. If a .ps1 shim is blocked, call the .cmd (npm.cmd)."
+    } else {
+        "PowerShell 7, not bash. && and || work. Use $env:NAME, $null, and single quotes for literal text."
+    }
+}
+
+pub fn powershell_hint(shell: str, output: str) -> str {
+    if !is_powershell(shell) { return "" }
+    if is_old_powershell(shell) && output.contains("InvalidEndOfLine") && (output.contains("'&&'") || output.contains("'||'")) {
+        return "vouy: nothing ran. This shell is Windows PowerShell 5.1, which has no && or ||. Write `a; if ($?) \{ b \}` for `a && b`, and `a; if (-not $?) \{ b \}` for `a || b`."
+    }
+    if output.contains("UnauthorizedAccess") && output.contains(".ps1") {
+        return "vouy: this PC's script policy blocks .ps1 files. Call the .cmd shim instead, such as npm.cmd or npx.cmd."
+    }
+    ""
+}
+
+test "words that PowerShell cuts in another way are seen" {
+    for command in ["git fetch origin main", "npm run 'a b' \"c d\"", "git fetch git@host:x", "tool 'it is @ home'", "tool ''"] { if !has_same_words_in_powershell(command) { expect command == "has the same words" } }
+    for command in ["npm run --% 'a | calc'", "git fetch origin,--upload-pack=x", "git fetch 'origin'--upload-pack=x", "git fetch \"\"--upload-pack=x", "git fetch x'y'", "tool @list", "tool 'a''b'", "tool 'open"] {
+        if has_same_words_in_powershell(command) { expect command == "has other words" }
+    }
+}
+
+test "only a drive with its root or a share is a whole path on Windows" {
+    for path in ["C:/a", "c:\\", "//host/share/a", "\\\\host\\share"] { expect is_rooted_for(path, true) }
+    for path in ["C:a", "C:", "/a", "\\a", "a", "", "a/b"] { expect !is_rooted_for(path, true) }
+    expect is_rooted_for("/a", false) && !is_rooted_for("C:/a", false)
+}
+
+test "paths of Windows are kept with one kind of slash" {
+    expect forward_for("c:\\Users\\Ada", true) == "C:/Users/Ada" && forward_for("a\\b", true) == "a/b"
+    expect forward_for("/a\\b", false) == "/a\\b"
+    expect split_root_for("C:/a/b", true) == ("C:/", "a/b") && split_root_for("//h/s/a", true) == ("//h/s/", "a")
+    expect split_root_for("/a/b", false) == ("/", "a/b") && split_root_for("a/b", true) == ("", "a/b")
+    expect drive_folder(Some("D:\\Windows\\")) == Some("D:/Windows".to_string()) && drive_folder(Some("Windows")) is None && drive_folder(None) is None
+}
+
+test "names that Windows reads in another way are odd" {
+    for path in ["C:x", "C:", "C:/w/a.txt:stream", "C:/w/.vouy.json::$DATA", "C:/w/.git./config", "C:/w/.git /config", "C:/w/NUL", "C:/w/con.txt", "C:/w/COM1", "C:/w/lpt9.log", "//?/C:/a", "\\\\.\\pipe\\x", "C:/w/a?b"] {
+        if !has_odd_name_for(path, true) { expect path == "is odd" }
+    }
+    for path in ["C:/w/a.txt", "C:\\w\\.git\\config", "C:/w/../b", "C:/w/console.log", "C:/w/com10", "C:/w/Grüße.md", "//h/s/a"] { if has_odd_name_for(path, true) { expect path == "is not odd" } }
+    expect !has_odd_name_for("/w/a:b", false)
+}
+
+test "another computer is asked only when the workspace is there" {
+    expect is_strange_share_for("\\\\evil\\s\\a", "C:/w", true) && is_strange_share_for("//evil/s/a", "//host/s/w", true)
+    expect !is_strange_share_for("//Host/S/a", "//host/s/w", true) && !is_strange_share_for("C:/a", "C:/w", true)
+}
+
+test "a command that PowerShell reads in another way is not known" {
+    for command in ["git status", "npm run build", "git diff src\\main.zig"] { expect reads_the_same_in_powershell(command) }
+    for command in ["npm run \"x\\\" | Remove-Item y", "npm run \u{201c}x\u{201d}", "npm run $(Remove-Item y)", "npm run `n", "ls \\", "git status # x", "ls @a", "cat //host/share/a", "ls \{a\}"] { expect !reads_the_same_in_powershell(command) }
+}
+
+test "PowerShell gets its flags, its exit code and its hints" {
+    let old = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+    let words = powershell_words(old, "dir", false)
+    expect words[0] == "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" && words[4] == "-Command"
+    expect words[5].starts_with("try \{ [Console]") && words[5].contains("catch \{\}; dir\n\nif (-not $?)")
+    expect shell_syntax(old).contains("&& and || are errors") && shell_syntax("C:/Program Files/PowerShell/7/pwsh.exe").contains("|| work") && shell_syntax("/bin/zsh") == ""
+    expect powershell_hint(old, "The token '&&' x InvalidEndOfLine").contains("if ($?)") && powershell_hint(old, "'&&' in source") == ""
+    expect powershell_hint("pwsh.exe", "The token '&&' x InvalidEndOfLine") == "" && powershell_hint(old, "npm.ps1 UnauthorizedAccess").contains("npm.cmd")
+}

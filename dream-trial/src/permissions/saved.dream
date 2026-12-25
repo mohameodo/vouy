@@ -1,3 +1,4 @@
+use core.system.system_tag
 use json.tree.Tree
 use core.digest.sha256
 use std.checksum.{from_base64, to_base64}
@@ -52,7 +53,7 @@ fn add_number(mut key: Vec<u8>, value: u64)
     add_field(mut key, bytes)
 }
 
-pub fn command_key(command: str, folder: str, mode: str, system: str = "linux") -> Vec<u8>
+pub fn command_key(command: str, folder: str, mode: str, system: str = system_tag()) -> Vec<u8>
     needs Alloc
 {
     var key: Vec<u8> = []

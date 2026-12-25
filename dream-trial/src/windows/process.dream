@@ -1,0 +1,249 @@
+@trusted
+
+use std.intrinsics.{addr_of_mut, on_windows, slice_ptr, windows_call}
+use std.os.IoError
+use std.utf16
+
+const MOST_FAMILY: usize = 512
+const KILLED: usize = 0x2d5e_a009
+const LOOK: usize = 0x1000
+const LOOK_AND_WAIT: usize = 0x10_1000
+const END_AND_LOOK: usize = 0x10_1001
+const NOWHERE: usize = usize.MAX
+
+fn close(handle: usize) { windows_call("CloseHandle@kernel32", [handle]) }
+
+fn open(process: u32, rights: usize) -> usize { windows_call("OpenProcess@kernel32", [rights, 0, process as usize]) as usize }
+
+struct Times { born: u64, used: u64 }
+
+fn times_of(handle: usize) -> Option<Times> {
+    var times = [0u64; 4]
+    let at = addr_of_mut(mut times).address()
+    let ok = windows_call("GetProcessTimes@kernel32", [handle, at, at + 8, at + 16, at + 24]) as i32
+    if ok == 0 { return None }
+    let read = addr_of_mut(mut times).load()
+    Some(Times { born: read[0], used: read[2] +| read[3] })
+}
+
+fn birth_of(process: u32) -> Option<u64> {
+    let handle = open(process, LOOK)
+    if handle == 0 { return None }
+    let times = times_of(handle)
+    close(handle)
+    Some(times?.born)
+}
+
+fn runs(handle: usize) -> bool { windows_call("WaitForSingleObject@kernel32", [handle, 0]) as u32 == 0x102 }
+
+pub fn process_lives(process: u32) -> bool {
+    if !on_windows() || process <= 4 { return false }
+    let handle = open(process, LOOK_AND_WAIT)
+    if handle == 0 { return windows_call("GetLastError@kernel32", []) as u32 == 5 }
+    let alive = runs(handle)
+    close(handle)
+    alive
+}
+
+struct Family {
+    ids: [u32; MOST_FAMILY]
+    births: [u64; MOST_FAMILY]
+    count: usize = 0
+}
+
+fn look_through(mut family: Family) -> bool {
+    let list = windows_call("CreateToolhelp32Snapshot@kernel32", [2, 0]) as usize
+    if list == NOWHERE || list == 0 { return false }
+    var entry = [0u32; 142]
+    entry[0] = 568
+    let at = addr_of_mut(mut entry)
+    var more = windows_call("Process32FirstW@kernel32", [list, at.address()]) as i32
+    var grew = false
+    while more != 0 {
+        let read = at.load()
+        let (id, parent) = (read[2], read[8])
+        if id > 4 && id != parent && family.count < MOST_FAMILY && !family.ids[..family.count].contains(id) {
+            if family.ids[..family.count].iter().position(|one| one == parent) is Some(i) && i < MOST_FAMILY {
+                if birth_of(id) is Some(born) && born >= family.births[i] {
+                    family.ids[family.count] = id
+                    family.births[family.count] = born
+                    family.count += 1
+                    grew = true
+                }
+            }
+        }
+        more = windows_call("Process32NextW@kernel32", [list, at.address()]) as i32
+    }
+    close(list)
+    grew
+}
+
+fn family_of(leader: u32) -> Family {
+    var family = Family { ids: [0u32; MOST_FAMILY], births: [0u64; MOST_FAMILY] }
+    if !on_windows() || leader <= 4 { return family }
+    let born = birth_of(leader) else { return family }
+    family.ids[0] = leader
+    family.births[0] = born
+    family.count = 1
+    for _ in 0..16 { if !look_through(mut family) { break } }
+    family
+}
+
+fn end_one(process: u32, born: u64) -> bool {
+    let handle = open(process, END_AND_LOOK)
+    if handle == 0 { return false }
+    var ended = false
+    if times_of(handle) is Some(times) && times.born == born {
+        ended = windows_call("TerminateProcess@kernel32", [handle, KILLED]) as i32 != 0
+    }
+    close(handle)
+    ended
+}
+
+pub fn family_lives(leader: u32) -> bool {
+    let family = family_of(leader)
+    for id in family.ids[..family.count] { if process_lives(id) { return true } }
+    false
+}
+
+pub fn end_family(leader: u32) -> bool {
+    if leader == own_id() { return false }
+    let family = family_of(leader)
+    var ended = false
+    for i in 0..family.count { if family.ids[i] != own_id() && end_one(family.ids[i], family.births[i]) { ended = true } }
+    ended
+}
+
+pub fn end_process(process: u32) -> bool {
+    if !on_windows() || process <= 4 { return false }
+    if process == own_id() {
+        windows_call("ExitProcess@kernel32", [1])
+        return true
+    }
+    let born = birth_of(process) else { return false }
+    end_one(process, born)
+}
+
+fn own_id() -> u32 { windows_call("GetCurrentProcessId@kernel32", []) as u32 }
+
+pub fn effort_on_windows(leader: u32) -> (u64, u64) {
+    let family = family_of(leader)
+    var (used, written) = (0u64, 0u64)
+    for id in family.ids[..family.count] {
+        let handle = open(id, LOOK)
+        if handle == 0 { continue }
+        if times_of(handle) is Some(times) { used +|= times.used / 100_000 }
+        var counts = [0u64; 6]
+        let at = addr_of_mut(mut counts)
+        if windows_call("GetProcessIoCounters@kernel32", [handle, at.address()]) as i32 != 0 { written +|= at.load()[4] }
+        close(handle)
+    }
+    (used, written)
+}
+
+pub fn end_children_with_us() {
+    const ENDS_WHEN_CLOSED: u32 = 0x2000
+    const MAY_LEAVE: u32 = 0x800
+    if !on_windows() { return }
+    let job = windows_call("CreateJobObjectW@kernel32", [0, 0]) as usize
+    if job == 0 { return }
+    var limits = [0u32; 36]
+    limits[4] = ENDS_WHEN_CLOSED | MAY_LEAVE
+    let at = addr_of_mut(mut limits).address()
+    windows_call("SetInformationJobObject@kernel32", [job, 9, at, 144])
+    windows_call("AssignProcessToJobObject@kernel32", [job, NOWHERE])
+}
+
+pub fn echo_on_windows(on: bool) -> bool {
+    const TYPED: usize = 0xffff_fff6
+    const ECHO: u32 = 4
+    if !on_windows() { return false }
+    let console = windows_call("GetStdHandle@kernel32", [TYPED]) as usize
+    var modes = [0u32; 2]
+    let at = addr_of_mut(mut modes)
+    if windows_call("GetConsoleMode@kernel32", [console, at.address()]) as i32 == 0 { return false }
+    let now = at.load()[0]
+    let next = if on { now | ECHO } else { now & ~ECHO }
+    windows_call("SetConsoleMode@kernel32", [console, next as usize]) as i32 != 0
+}
+
+pub fn program_on_windows() -> String
+    needs Alloc
+{
+    let (name, size) = own_name()
+    if size == 0 || size >= 4096 { return "" }
+    utf16.from_wide(name[..size]).replace("\\", "/")
+}
+
+fn own_name() -> ([u16; 4096], usize) {
+    var name = [0u16; 4096]
+    if !on_windows() { return (name, 0) }
+    let at = addr_of_mut(mut name)
+    let size = windows_call("GetModuleFileNameW@kernel32", [0, at.address(), 4096]) as u32 as usize
+    (at.load(), size)
+}
+
+pub fn system_version() -> String
+    needs Alloc
+{
+    let read = version_parts()
+    if read[1] == 0 { "" } else { "{read[1]}.{read[2]}.{read[3]}" }
+}
+
+fn version_parts() -> [u32; 71] {
+    var facts = [0u32; 71]
+    if !on_windows() { return facts }
+    facts[0] = 284
+    let at = addr_of_mut(mut facts)
+    windows_call("RtlGetVersion@ntdll", [at.address()])
+    at.load()
+}
+
+fn is_page(url: str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && url.bytes().iter().all(|b| b > 32 && b < 127 && b != b'"' && b != b'\\')
+}
+
+pub fn show_on_windows(url: str, system: str) -> bool
+    needs Alloc
+{
+    const WITHOUT_WINDOW: usize = 0x800_0000
+    const LEAVES_JOB: usize = 0x100_0000
+    if !on_windows() || !is_page(url) { return false }
+    let folder = system.replace("/", "\\")
+    let program = utf16.to_wide("{folder}\\System32\\rundll32.exe\0")
+    var line = utf16.to_wide("rundll32.exe url.dll,FileProtocolHandler {url}\0")
+    var about = [0u64; 13]
+    about[0] = 104
+    var made = [0usize; 3]
+    let made_at = addr_of_mut(mut made)
+    for flags in [WITHOUT_WINDOW | LEAVES_JOB, WITHOUT_WINDOW] {
+        let ok = windows_call("CreateProcessW@kernel32", [
+            slice_ptr(program).address(), slice_ptr(line).address(), 0, 0, 0, flags, 0, 0, addr_of_mut(mut about).address(), made_at.address()
+        ])
+        if ok as i32 != 0 {
+            let read = made_at.load()
+            close(read[0])
+            close(read[1])
+            return true
+        }
+    }
+    false
+}
+
+pub fn minutes_from_utc(seconds: i64) -> i32 {
+    if !on_windows() || seconds < 0 { return 0 }
+    var there = [seconds as u64 *% 10_000_000 +% 116_444_736_000_000_000]
+    var (utc, local) = ([0u64; 2], [0u64; 2])
+    var here = [0u64]
+    let (from, day, home, into) = (addr_of_mut(mut there), addr_of_mut(mut utc), addr_of_mut(mut local), addr_of_mut(mut here))
+    if windows_call("FileTimeToSystemTime@kernel32", [from.address(), day.address()]) as i32 == 0 { return 0 }
+    if windows_call("SystemTimeToTzSpecificLocalTime@kernel32", [0, day.address(), home.address()]) as i32 == 0 { return 0 }
+    if windows_call("SystemTimeToFileTime@kernel32", [home.address(), into.address()]) as i32 == 0 { return 0 }
+    let apart = into.load()[0] as i64 -% from.load()[0] as i64
+    (apart / 600_000_000) as i32
+}
+
+test "only a plain web page may be opened" {
+    expect is_page("https://a.example/x?b=1&c=%20") && is_page("http://127.0.0.1:1/")
+    for url in ["file:///C:/x", "calc.exe", "https://a b", "https://a\"b", "https://a\\b", "javascript:1"] { expect !is_page(url) }
+}

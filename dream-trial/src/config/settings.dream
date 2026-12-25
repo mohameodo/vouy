@@ -1,3 +1,4 @@
+use windows.place.is_rooted
 use config.connections.{Connection, ConnectionError, model_id_fault, read_connections}
 use config.effort.parse_effort
 use config.home.{Home, home_from}
@@ -282,7 +283,7 @@ fn profile_problem(name: str, value: Node, layer: Layer) -> Option<Problem>
             if !(value is List(_)) || value.items().len > 32 { return Some(Links) }
             for item in value.items() {
                 let path = item.text() else { return Some(Links) }
-                if !path.starts_with("/") || climbs(path) { return Some(Links) }
+                if !is_rooted(path) || climbs(path) { return Some(Links) }
             }
             true
         }
@@ -542,7 +543,7 @@ fn read_folders(mut settings: Settings, node: Node)
     var fine = value is List(_) && value.items().len <= MOST_FOLDERS
     for item in value.items() {
         let folder = item.text() else { "" }
-        if !folder.starts_with("/") { fine = false }
+        if !is_rooted(folder) { fine = false }
         for known in folders.iter() { if known == folder { fine = false } }
         folders.push(folder.to_string())
     }

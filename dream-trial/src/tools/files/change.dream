@@ -1,3 +1,4 @@
+use windows.place.{forward, is_rooted}
 use core.toolkit.{FileChange, Location, Need, ToolContext, ToolOutput, done, refused}
 use permissions.saved.{FileStamp, file_key}
 use std.os.{FileKind, Info}
@@ -12,6 +13,7 @@ pub struct ShownChange {
     pub shown: String
     pub before: Option<String>
     pub after: String
+    pub is_same: bool
     pub key: Vec<u8>
 }
 
@@ -98,6 +100,7 @@ pub fn shown_change(context: ToolContext, name: str, arguments: str) -> Option<S
         shown: p.shown.clone(),
         before: if p.before is Some(bytes) { Some(str.from_utf8_lossy(bytes).to_string()) } else { None },
         after: str.from_utf8_lossy(p.after).to_string(),
+        is_same: if p.before is Some(bytes) { bytes == p.after } else { false },
         move key
     })
 }
@@ -107,20 +110,26 @@ pub fn strayed(context: ToolContext, name: str, arguments: str) -> Option<ToolOu
 {
     let call = call_named(name, arguments)?
     let given = trimmed_path(call.path)
-    if given.starts_with("~") || is_absolute(given) { return None }
+    if given.starts_with("~") || is_rooted(forward(given)) { return None }
     let asked = asked_path(context, workspace_root(context), given) else { return None }
     if !asked.external { return None }
-    let _ = find_target(context, call) else { return None }
+    let target = find_target(context, call) else { return None }
+    var nearest: String = "/"
+    for folder in target.folders { if folder.info is Some(_) && folder.path.len > nearest.len { nearest = folder.path.clone() } }
+    if try writable(context, nearest, given, call.change is Edits(_)) is Ok(again) && again.path == target.path { return None }
     Some(refused(TARGET_MISMATCH))
 }
 
-test "only a relative path that leaves the workspace strays" {
+test "a relative path strays when it means another file from the nearest folder" {
     Fs.with_temporary_dir(|dir| {
         let context = test_context(Fs.real_path(dir)?)
         Fs.create_dirs(context.workspace)?
         Fs.create_dirs(context.home)?
         for path in ["../x", "sub/../../x"] { expect strayed(context, "write_file", "\{\"path\":\"{path}\",\"content\":\"a\"\}") is Some(output) && output.failed && output.text == TARGET_MISMATCH }
         for path in ["x", "a/../x", "~/x", "{context.home}/x"] { expect strayed(context, "write_file", "\{\"path\":\"{path}\",\"content\":\"a\"\}") is None }
+        Fs.create_dirs("{context.workspace}/../sib")?
+        for path in ["../sib/a", "../sib/new/a"] { expect strayed(context, "write_file", "\{\"path\":\"{path}\",\"content\":\"a\"\}") is None }
+        expect strayed(context, "write_file", r#"{"path":"../none/a","content":"a"}"#) is Some(_)
         expect strayed(context, "edit_file", r#"{"path":"../none","old_string":"a","new_string":"b"}"#) is None
         expect strayed(context, "read_file", r#"{"path":"../x"}"#) is None
     })?

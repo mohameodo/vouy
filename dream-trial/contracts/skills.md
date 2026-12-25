@@ -55,3 +55,7 @@ Use `command_of` only when the prompt is exactly one non-empty text block.
     pub service CommandHost { fn run_words(words: [String]) -> Ran { code, text } needs Alloc   fn options() -> String needs Alloc   fn mods_are_on() -> bool }
 `run_words` runs the command line words (`["status"]`, `["doctor", "install", ..]`, `["--version"]`, `["mcp", "list"]`, `["config"]`) and collects
 Out and Err. `options` is the configOptions JSON array of the session.
+
+## Settings
+`src/skills/rules.dream`: `skill_rules(settings) -> SkillRules` reads `skill_symlink_authorities` and the limits `skill_description_bytes`, `skill_catalog_bytes`, `skill_file_bytes` and `skill_chunk_bytes` of `context_limits`. Pass it as `ToolContext.skills`. `known` holds the skills of the first menu of the chat: only these open with their location.
+In `src/acp/prompt.dream` a loaded mention tells only `notice` and `diagnostic`, not `summary`. A note about the context (project rules, skills, limits) has severity info and is told once in a session: `tell_once` in prompt.dream, `Book.is_news` in the turn.

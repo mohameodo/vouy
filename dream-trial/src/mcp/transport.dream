@@ -1,3 +1,5 @@
+use windows.programs.ready_words
+use windows.place.is_here
 use http.{Call, ClientSettings, Connection, HttpError}
 use json.tree.read_tree
 use mcp.config.ServerSpec
@@ -140,6 +142,10 @@ pub fn guard_servers(hub: Hub)
     fails Cancelled
 {
     provide Alloc = Heap {}
+    if is_here() {
+        while hub.fed(GUARD_PIPE)? is Some(_) {}
+        return
+    }
     let first = hub.fed(GUARD_PIPE)? else { return }
     let started = try Proc.start(["/bin/sh", "-c", GUARD], input: Piped, out: Nothing, err: Nothing, folder: "/", environment: Only([("PATH", "/usr/bin:/bin")]), group: Detached)
     match move started {
@@ -169,11 +175,22 @@ pub fn run_process(hub: Hub, job: Letter, inbox: usize, outbox: usize)
         hub.push(inbox, Letter { kind: Ended, key, count: 1, a: hub.pack("its settings could not be read") })
         return
     }
-    var command: Vec<str> = [spec.command.as_str()]
-    for a in spec.arguments { command.push(a.as_str()) }
+    var asked: Vec<str> = [spec.command.as_str()]
+    for a in spec.arguments { asked.push(a.as_str()) }
     var environment: Vec<(str, str)> = []
-    for p in spec.environment { environment.push((p.name.as_str(), p.value.as_str())) }
-    let started = try Proc.start(command, input: Piped, out: Piped, err: Piped, folder: spec.folder, environment: Only(environment), group: Own)
+    var search = ""
+    for p in spec.environment {
+        environment.push((p.name.as_str(), p.value.as_str()))
+        if p.name.eq_ignore_case("PATH") { search = p.value.as_str() }
+    }
+    let command = ready_words(asked, search) catch {
+        e => {
+            hub.push(inbox, Letter { kind: Ended, key, count: 1, a: hub.pack(start_problem(e)) })
+            return
+        }
+    }
+    let words: Vec<str> = command.iter().map(|w| w.as_str()).collect()
+    let started = try Proc.start(words, input: Piped, out: Piped, err: Piped, folder: spec.folder, environment: Only(environment), group: Own)
     var child = match move started {
         Ok(c) => move c
         Err(e) => {

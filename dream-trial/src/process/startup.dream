@@ -1,3 +1,6 @@
+use windows.programs.own_shell
+use windows.place.{forward, has_odd_name, is_here, is_powershell, is_rooted, last_part, powershell_words}
+use core.system.{is_mac, own_program}
 use process.launch.{Launch, launch}
 use std.process.Environment
 use std.task.Cancelled
@@ -12,6 +15,7 @@ pub const REPLAY_FAILED: str = "vouy-shell-snapshot-replay-failed:"
 const NOTICE: str = "shell snapshot unavailable "
 const BEFORE_ZSH: str = "(( $\{+functions[builtin]\} )) && \\unfunction builtin; \\builtin unsetopt equals; "
 const BASH_PLACES: [str; 3] = ["/bin/bash", "/usr/bin/bash", "/run/current-system/sw/bin/bash"]
+const ZSH_PLACES: [str; 3] = ["/bin/zsh", "/usr/bin/zsh", "/run/current-system/sw/bin/zsh"]
 const REMOVED: [str; 5] = [
     "VOUY_PARENT_PID", "VOUY_AGENT", "VOUY_PARENT_SESSION_ID", "VOUY_MCP_CALL_SOCKET", "VOUY_MCP_CALL_TOKEN"
 ]
@@ -21,6 +25,7 @@ const NOT_CAPTURED: [str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"]
 pub fn login_shell() -> String
     needs Alloc, Users
 {
+    if is_here() { return own_shell() }
     let found = Users.user(Users.me()) else { return "" }
     if found is Some(user) { user.shell.clone() } else { "" }
 }
@@ -29,22 +34,33 @@ fn base_name(path: str) -> str {
     if path.rsplit_once('/') is Some((_, last)) { last } else { path }
 }
 
-pub fn is_zsh(path: str) -> bool { base_name(path) == "zsh" }
+pub fn is_zsh(path: str) -> bool { base_name(path) == "zsh" || is_here() && last_part(path).eq_ignore_case("zsh.exe") }
 
-fn is_supported(path: str) -> bool { base_name(path) == "zsh" || base_name(path) == "bash" }
+fn is_supported(path: str) -> bool {
+    if is_here() { return is_powershell(path) || is_zsh(path) || last_part(path).eq_ignore_case("bash.exe") }
+    base_name(path) == "zsh" || base_name(path) == "bash"
+}
+
+fn first_shell(places: [str]) -> Option<String>
+    needs Alloc, Fs
+{
+    for place in places { if Fs.exists(place) { return Some(place.to_string()) } }
+    None
+}
 
 pub fn usable_shell(login: str) -> Option<String>
     needs Alloc, Fs
 {
-    if login.starts_with("/") && is_supported(login) { return Some(login.to_string()) }
-    for place in BASH_PLACES { if Fs.exists(place) { return Some(place.to_string()) } }
-    None
+    if is_rooted(login) && is_supported(login) { return Some(login.to_string()) }
+    if is_here() { return Some(own_shell()) }
+    first_shell(if is_mac() { ZSH_PLACES } else { BASH_PLACES })
 }
 
 pub fn chosen_shell(path: str) -> Option<String>
     needs Alloc, Fs
 {
-    if path.starts_with("/") && is_supported(path) && Fs.exists(path) { Some(path.to_string()) } else { None }
+    let place = forward(path)
+    if is_rooted(place) && is_supported(place) && !has_odd_name(place) && Fs.exists(place) { Some(move place) } else { None }
 }
 
 pub fn screen_script(shell: str, command: str, place: str) -> String
@@ -56,6 +72,7 @@ pub fn screen_script(shell: str, command: str, place: str) -> String
 pub fn plain_command(shell: str, is_clean: bool, on_screen: bool, command: str) -> Vec<String>
     needs Alloc
 {
+    if is_here() && is_powershell(shell) { return powershell_words(shell, command, on_screen) }
     var words: Vec<String> = [shell.to_string()]
     let zsh = is_zsh(shell)
     if zsh {
@@ -88,12 +105,6 @@ fn set_variable(mut all: Vec<(String, String)>, name: str, value: str)
 {
     all.retain(|v| v.0 != name)
     all.push((name.to_string(), value.to_string()))
-}
-
-pub fn own_program() -> String
-    needs Alloc, Fs
-{
-    Fs.read_link("/proc/self/exe") else { "" }
 }
 
 fn add_own(mut all: Vec<(String, String)>, session: str)

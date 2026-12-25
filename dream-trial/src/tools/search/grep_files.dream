@@ -1,3 +1,6 @@
+use windows.place.is_rooted
+use core.system.is_only_in_cloud
+use tools.files.repair.mend_arguments
 use std.os.File
 use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
 use std.os.{FileKind, IoError}
@@ -172,6 +175,8 @@ fn open_candidate(root: str, path: str, listed: bool) -> File
     var place = path.to_string()
     if listed {
         let info = Fs.link_info(path) catch { e => fail Failed(e) }
+        if info.kind == FileKind.Regular && is_only_in_cloud(path) { fail NotRegular }
+        if info.kind == FileKind.Regular { return Fs.open(place) catch { e => fail Failed(e) } }
         if info.kind == FileKind.Link {
             place = Fs.real_path(path) catch { e => fail Failed(e) }
             if !is_inside(root, place) { fail NotRegular }
@@ -363,7 +368,7 @@ fn put_context(mut out: String, named: str, index: usize, line: str)
 fn read_context(whole: str, path: str) -> String
     needs Alloc, Fs
 {
-    let bytes = read_regular(if path.starts_with("/") { path } else { whole }, MOST_CONTEXT_FILE, true) catch { _ => return "" }
+    let bytes = read_regular(if is_rooted(path) { path } else { whole }, MOST_CONTEXT_FILE, true) catch { _ => return "" }
     if !is_text(bytes) { return "" }
     String.from_utf8(move bytes).or("")
 }
@@ -373,6 +378,12 @@ fn said(root: str, arguments: str) -> String
 {
     let output = run(test_context(root), arguments)
     if output.failed { "! {output.text}" } else { output.text.clone() }
+}
+
+fn mended(arguments: str) -> String
+    needs Alloc
+{
+    mend_arguments(SCHEMA, arguments, |text: str| problem(text) is None)
 }
 
 test "lines are found with paths and numbers" {
@@ -395,7 +406,7 @@ test "lines are found with paths and numbers" {
         expect said(root, r#"{"pattern":"","path":"src/b.txt"}"#) == "[grep] 2 matches for \n - src/b.txt:1: two\n - src/b.txt:2: \n"
         expect said(root, r#"{"pattern":"x","path":"gone"}"#) == "! Path not found: gone"
         expect said(root, r#"{"pattern":"x","head_limit":0}"#) == "! grep_files field \"head_limit\" must be a positive integer"
-        expect said(root, r#"{"pattern":"one","offset":null,"head_limit":"3"}"#) == "[grep] 1 matches for one\n - a.txt:1: one\n"
+        expect said(root, mended(r#"{"pattern":"one","offset":null,"head_limit":"3"}"#)) == "[grep] 1 matches for one\n - a.txt:1: one\n"
         expect said(root, r#"{"pattern":"x","context_lines":1.5}"#) == "! grep_files field \"context_lines\" must be a non-negative integer"
     })?
 }

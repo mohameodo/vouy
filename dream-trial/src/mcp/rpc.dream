@@ -17,7 +17,16 @@ pub fn text_field(name: str, value: str) -> Member
     field(name, Text(value.to_string()))
 }
 
-pub fn request(id: i64, method: str, fields: [Member], modern: bool, version: str, with_progress: bool) -> String
+pub fn abilities(asks: str) -> Tree
+    needs Alloc
+{
+    if asks.is_empty() { return Members([]) }
+    var modes: Vec<Member> = []
+    for mode in asks.split(" ") { modes.push(field(mode, Members([]))) }
+    Members([field("elicitation", Members(move modes))])
+}
+
+pub fn request(id: i64, method: str, fields: [Member], modern: bool, version: str, with_progress: bool, asks: str = "") -> String
     needs Alloc
 {
     var params: Vec<Member> = []
@@ -26,7 +35,7 @@ pub fn request(id: i64, method: str, fields: [Member], modern: bool, version: st
     if with_progress { meta.push(field("progressToken", Number("{id}"))) }
     if modern {
         meta.push(text_field("io.modelcontextprotocol/protocolVersion", MODERN))
-        meta.push(field("io.modelcontextprotocol/clientCapabilities", Members([])))
+        meta.push(field("io.modelcontextprotocol/clientCapabilities", abilities(asks)))
         meta.push(field("io.modelcontextprotocol/clientInfo", Members([text_field("name", "vouy"), text_field("version", version)])))
     }
     if !meta.is_empty() { params.push(field("_meta", Members(move meta))) }

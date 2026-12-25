@@ -1,3 +1,4 @@
+use windows.place.{is_here, is_rooted}
 use core.digest.sha256
 use config.effort.is_auto
 use config.tree.{Node, read_tree, write_tree}
@@ -426,7 +427,7 @@ fn read_auth(value: Node, mut trail: Trail) -> Auth
                 if text.is_empty() { fail trail.refuse(InvalidAuth) }
                 if text.len > MOST_ARGUMENT { fail trail.refuse(LimitExceeded) }
                 if text.contains("\0") { fail trail.refuse(InvalidAuth) }
-                if i == 0 && !text.starts_with("/") && text.contains("/") { fail trail.refuse(InvalidAuth) }
+                if i == 0 && !is_rooted(text) && !text.starts_with("/") && (text.contains("/") || is_here() && text.contains("\\")) { fail trail.refuse(InvalidAuth) }
                 arguments.push(text.to_string())
             }
             trail.leave()

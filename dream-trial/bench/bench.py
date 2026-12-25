@@ -23,7 +23,6 @@ from lib.readers import sealed
 
 TASK = "Please carry out the steps that I described in the project file"
 ANSWER = "The change is in place. I read the module, moved the check to the caller and ran the tests. " * 4
-TICK = os.sysconf("SC_CLK_TCK")
 CHUNKS = 2000
 
 
@@ -140,8 +139,7 @@ class Engine:
             raise SystemExit(f"{self.process.args[0]}: the turn ended with {end}")
 
     def busy(self):
-        fields = Path(f"/proc/{self.process.pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return (int(fields[11]) + int(fields[12])) * 1000 / TICK
+        return time.clock_gettime_ns((~self.process.pid << 3) | 2) / 1e6
 
     def memory(self, name):
         found = re.search(rf"{name}:\s+(\d+) kB", Path(f"/proc/{self.process.pid}/status").read_text())
@@ -168,6 +166,7 @@ class Bench:
         self.numbers = {name: {} for name in commands}
         self.homes = {}
         self.saved = {}
+        self.loads = {}
         for name in commands:
             home = self.folder / name / "home"
             (home / ".vouy").mkdir(parents=True, mode=0o700)
@@ -284,6 +283,11 @@ class Bench:
     def load(self, name):
         log, text = self.saved[name]
         log.write_text(text)
+        self.loads[name] = self.loads.get(name, 0) + 1
+        is_fresh = self.loads[name] < 3
+        if is_fresh:
+            shutil.rmtree(log.parent / "blobs", ignore_errors=True)
+            (log.parent / "blobs").mkdir()
         engine = self.start(name)
         engine.session = log.parent.name
         whole = {"sessionId": engine.session, "cwd": str(self.homes[name] / "work"), "mcpServers": []}
@@ -294,7 +298,7 @@ class Bench:
         engine = self.start(name)
         engine.session = log.parent.name
         self.timed(engine, name, f"load {self.turns} turns, newest page", lambda: engine.call("session/load", {**whole, "_meta": {"vouy": {"historyPages": True}}}))
-        self.timed(engine, name, f"prompt after the load", lambda: engine.ask(text_reply("More.")))
+        self.timed(engine, name, "prompt after the load, records are new" if is_fresh else "prompt after the load, records are there", lambda: engine.ask(text_reply("More.")))
         self.note(name, "peak memory of load and prompt (MiB)", engine.memory("VmHWM"))
         engine.stop()
 
@@ -331,7 +335,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ours", nargs="?", default=str(HERE.parent / "out/vouy-dream"))
     parser.add_argument("other", nargs="?", help="a second engine to compare with")
-    parser.add_argument("--rounds", type=int, default=5, help="rounds of the short measurements; the long ones take fewer")
+    parser.add_argument("--rounds", type=int, default=3, help="rounds of the short measurements; the long ones take fewer")
     parser.add_argument("--turns", type=int, default=2000)
     parser.add_argument("--prompts", type=int, default=200)
     parser.add_argument("--only", action="append", default=[], choices=["short", "stream", "tools", "shell", "long_chat", "load"])
@@ -367,13 +371,13 @@ def main():
         bench.close()
         shutil.rmtree(folder, ignore_errors=True)
     lines = list(dict.fromkeys(what for values in bench.numbers.values() for what in values))
-    print(f"{'median (lowest to highest)':<44}" + "".join(f"{name:>28}" for name in commands) + (f"{'dream / other':>16}" if options.other else ""))
+    print(f"{'median (lowest to highest)':<56}" + "".join(f"{name:>28}" for name in commands) + (f"{'dream / other':>16}" if options.other else ""))
     for what in lines:
         cells = [bench.numbers[name].get(what) for name in commands]
         ratio = ""
         if len(cells) == 2 and None not in cells and statistics.median(cells[1]) > 0:
             ratio = f"{statistics.median(cells[0]) / statistics.median(cells[1]):>16.2f}"
-        print(f"{what:<44}" + "".join(f"{shown(cell):>28}" for cell in cells) + ratio)
+        print(f"{what:<56}" + "".join(f"{shown(cell):>28}" for cell in cells) + ratio)
     print(f"took {time.perf_counter() - began:.0f} s, load average {os.getloadavg()[0]:.1f} on {os.cpu_count()} processors")
     if options.json:
         Path(options.json).write_text(json.dumps(bench.numbers, indent=1))

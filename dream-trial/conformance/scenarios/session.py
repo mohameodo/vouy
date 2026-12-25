@@ -588,3 +588,254 @@ def interop_same_records(world):
         shapes.append({name: sorted(fields) for name, fields in shape.items()})
     for name in sorted(set(shapes[0]) | set(shapes[1])):
         equal(shapes[0].get(name), shapes[1].get(name), f"the fields of {name} in this engine and in the other")
+
+
+def items_of(records, turn=None):
+    return [(r["type"], r["data"]) for r in records if r["kind"] == "item" and turn in (None, r["turn"])]
+
+
+def of_kind(records, kind, turn=None):
+    return [data for name, data in items_of(records, turn) if name == kind]
+
+
+@scenario("session")
+def records_of_a_resend(world):
+    session = world.session()
+    world.script(Reply(status=500, headers={"Retry-After": "0"}), Reply(text="Fine now.", usage={"input": 100, "output": 9}))
+    ended(session.ask(TASK))
+    records = world.records(session.id)
+    kinds = [kind for kind, _ in items_of(records)]
+    wanted = ["user", "toolbox_menu", "recovery", "runtime_context", "model_call", "recovery", "model_recovery", "model_recovery", "recovery", "own_resend", "model_call", "recovery", "model_recovery", "assistant", "turn_end"]
+    equal(kinds, wanted, "the order of the items")
+    marks = [data["record"] for data in of_kind(records, "recovery")]
+    equal([mark and len(mark) for mark in marks], [64, 64, 64, None], "the recovery records")
+    equal([mark[2:4] for mark in marks[:3]], ["01", "02", "01"], "sending, waiting and sending again")
+    equal(marks[1][40:48], marks[2][40:48], "one seed while the engine waits and sends again")
+    equal([(d["state"], d["attempt"], d["cause"], "message" in d) for d in of_kind(records, "model_recovery")], [("waiting", 1, "server", True), ("retrying", 2, "server", True), ("recovered", 2, "server", False)], "the states of the resend")
+    equal(of_kind(records, "own_resend"), [{"try": 2, "cause": "Gateway error"}], "the resend")
+    failed, answered = of_kind(records, "model_call")
+    equal((failed["outcome"], failed["failure"], failed["resent_as_try"]), ("failed", "server_error", None), "the call that failed")
+    equal((answered["outcome"], answered["resent_as_try"], answered["resent_cause"], answered["recovered_on_try"]), ("completed", 2, "Gateway error", 2), "the call that answered")
+
+
+@scenario("session")
+def size_of_a_request_is_measured_and_kept(world):
+    session = world.session()
+    world.script(Reply(text="answer zero", usage={"input": 100, "output": 9}))
+    ended(session.ask(TASK))
+    session.close()
+    first = of_kind(world.records(session.id), "model_call")[0]["request_estimate"]
+    equal(set(first), {"serialized_bytes", "text_tokens", "estimated_input_tokens", "image_identity", "compaction_count"}, "the fields of the estimate")
+    equal((first["serialized_bytes"], first["image_identity"], first["compaction_count"]), (len(world.provider.requests[-1].raw), None, 0), "the size of the first request")
+    equal(first["estimated_input_tokens"], first["text_tokens"], "nothing is measured before the first answer")
+    again = world.engine().load_session(session.id)
+    world.script(Reply(text="answer one", usage={"input": 120, "output": 5}))
+    ended(again.ask(FOLLOW))
+    second = of_kind(world.records(session.id), "model_call")[-1]["request_estimate"]
+    expect(90 < second["estimated_input_tokens"] < 200 < second["text_tokens"], "the next estimate follows the saved measure", second)
+
+
+@scenario("session")
+def cancel_keeps_the_finished_calls(world):
+    make_file(world)
+    session = world.session()
+    session.set("mode", "full-access")
+    calls = [Call("read_file", {"path": "a.txt"}, id="c0"), Call("shell", {"command": "echo hi > mark; sleep 20"}, id="c1"), Call("read_file", {"path": "a.txt"}, id="c2")]
+    world.script(Reply(text="Go. ", calls=calls), Reply(text="after"))
+    number = session.start(TASK)
+    world.eventually(lambda: (world.workspace / "mark").exists(), "the command runs")
+    session.cancel()
+    ended(session.finish(number), "cancelled")
+    records = world.records(session.id)
+    kinds = [kind for kind, _ in items_of(records)]
+    equal(kinds[-5:], ["assistant", "tool_call", "tool_result", "tool_call", "interruption"], "the records after the stop")
+    equal([d["call_id"] for d in of_kind(records, "tool_call")], ["c0", "c1"], "the calls that began")
+    end = of_kind(records, "interruption")[0]
+    equal((end["reason"], end["partial_text"]), ("cancelled", "Go. "), "the end of the turn")
+    ended(session.ask(FOLLOW))
+    messages = world.provider.requests[-1].messages
+    results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    equal(set(results), {"c0", "c1"}, "the results that the model sees")
+    contains(results["c0"], "alpha", "the finished call")
+    equal(results["c1"], "aborted by user", "the stopped call")
+    contains(messages, "Interrupted by user after completing 1 tool call: read_file.", "what the model is told")
+
+
+@scenario("session")
+def refused_request_keeps_the_finished_steps(world):
+    make_file(world)
+    session = world.session()
+    world.script(Reply(text="Reading it. ", calls=Call("read_file", {"path": "a.txt"})), Reply(status=400), Reply(text="answer one"))
+    ended(session.ask(TASK))
+    records = world.records(session.id)
+    equal([r["kind"] for r in records if r["kind"].startswith("turn_")], ["turn_started", "turn_committed"], "the turn is saved")
+    equal(len(of_kind(records, "assistant")), 1, "there is no last answer")
+    ended(session.ask(FOLLOW))
+    contains(world.provider.requests[-1].messages, "beta", "the model sees the finished step")
+
+
+@scenario("session")
+def files_of_a_turn(world):
+    make_file(world)
+    session = world.session()
+    session.set("mode", "full-access")
+    calls = [Call("read_file", {"path": "a.txt"}, id="c0"), Call("grep_files", {"pattern": "alpha"}, id="c1"), Call("read_file", {"path": "none.txt"}, id="c2")]
+    world.script(Reply(calls=calls), Reply(calls=Call("edit_file", {"path": "a.txt", "old_string": "alpha", "new_string": "gamma"}, id="c3")), Reply(text="done"))
+    ended(session.ask(TASK))
+    files = of_kind(world.records(session.id), "turn_end")[0]["files"]
+    seen = [(f["path"], f["tool_name"], f["action"], f["status"], f["model_view_covers_full_file"], f["stale"]) for f in files]
+    equal(seen, [("a.txt", "read_file", "read", "success", True, True), (".", "grep_files", "search", "success", False, False), ("none.txt", "read_file", "read", "failure", False, False), ("a.txt", "edit_file", "edit", "success", False, False)], "the files of the turn")
+
+
+def rules_chat(world, engine):
+    (world.workspace / "sub").mkdir(exist_ok=True)
+    (world.workspace / "sub/AGENTS.md").write_text("Sub rule.\n")
+    (world.workspace / "sub/x.txt").write_text("x\n")
+    session = engine.new_session()
+    world.script(Reply(calls=Call("read_file", {"path": "sub/x.txt"}, id="c0")), Reply(text="one"))
+    ended(session.ask(TASK))
+    engine.close()
+    notes = of_kind(world.records(session.id), "context_note")
+    equal([source["path"] for source in notes[0]["sources"]], [str(world.workspace / "sub/AGENTS.md")], "the source of the note")
+    return session.id
+
+
+def last_result(world):
+    return [m["content"] for m in world.provider.requests[-1].messages if m["role"] == "tool"][-1]
+
+
+def rules_after_a_reload(world, first, second):
+    chat = rules_chat(world, world.engine(other=first) if first else world.engine())
+    engine = world.engine(other=second) if second else world.engine()
+    again = engine.load_session(chat)
+    world.script(Reply(calls=Call("read_file", {"path": "sub/x.txt"}, id="c1")), Reply(text="two"))
+    ended(again.ask(FOLLOW))
+    contains(last_result(world), "The rules vouy added earlier for this folder still apply.", "the reminder")
+    expect("Sub rule." not in last_result(world), "the same rules are not sent again", last_result(world))
+    (world.workspace / "sub/AGENTS.md").write_text("Another sub rule.\n")
+    world.script(Reply(calls=Call("read_file", {"path": "sub/x.txt"}, id="c2")), Reply(text="three"))
+    ended(again.ask(FOLLOW + " again"))
+    contains(last_result(world), "The rules below replace the earlier copy from the same file.", "what the model is told")
+    contains(last_result(world), "Another sub rule.", "the new rules")
+
+
+@scenario("session")
+def rules_of_a_folder_after_a_reload(world):
+    rules_after_a_reload(world, False, False)
+
+
+@scenario("session", interop=True)
+def interop_rules_of_a_folder(world):
+    rules_after_a_reload(world, True, False)
+
+
+@scenario("session", interop=True)
+def interop_rules_of_a_folder_back(world):
+    rules_after_a_reload(world, False, True)
+
+
+@scenario("session")
+def reload_keeps_the_toolbox_menu(world):
+    chat = saved_chat(world, "answer zero")
+    before = [m for m in world.provider.requests[-1].messages if m["role"] == "system"]
+    folder = world.workspace / ".agents/skills/late-skill"
+    folder.mkdir(parents=True)
+    (folder / "SKILL.md").write_text("---\nname: late-skill\ndescription: Comes late.\n---\nBody\n")
+    again = world.engine().load_session(chat)
+    world.script(Reply(text="answer one"))
+    ended(again.ask(FOLLOW))
+    messages = world.provider.requests[-1].messages
+    equal([m for m in messages if m["role"] == "system"], before, "the start of the request stays as it was")
+    contains(messages, "The toolbox now holds something other than the toolbox menu above lists.", "the note about the change")
+    records = world.records(chat)
+    equal((len(of_kind(records, "toolbox_menu")), len(of_kind(records, "toolbox_noted")), len(of_kind(records, "runtime_context"))), (1, 1, 1), "the records")
+
+
+@scenario("session")
+def turn_while_the_list_is_busy(world):
+    import fcntl
+    chat = saved_chat(world, "answer zero")
+    session = world.session()
+    with open(world.sessions / "index.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        world.script(Reply(text="answer one"))
+        ended(session.ask(TASK))
+    session.close()
+    session.engine.close()
+    equal(set(readers.app_threads(world.sessions)), {chat, session.id}, "both chats are in the list")
+
+
+@scenario("session")
+def records_of_steering(world):
+    make_file(world)
+    session = world.session()
+    steered = []
+
+    def first(request):
+        steered.append(session.engine.start("session/prompt", {"sessionId": session.id, "prompt": [{"type": "text", "text": "Also look at the beta part"}], "_meta": {"vouy": {"steer": True}}}))
+        world.eventually(lambda: any(r["kind"] == "input_accepted" for r in world.records(session.id)), "the engine saves the steering")
+        return Reply(calls=Call("read_file", {"path": "a.txt"}))
+
+    world.script(first, Reply(text="Done."))
+    ended(session.ask(TASK))
+    records = world.records(session.id)
+    accepted = next(r for r in records if r["kind"] == "input_accepted")
+    delivered = next(r for r in records if r["kind"] == "input_delivered")
+    equal((accepted["id"], accepted["text"], delivered["id"]), (accepted["seq"], "Also look at the beta part", accepted["id"]), "the steering in the log")
+    equal([d["text"] for d in of_kind(records, "steering")], ["Also look at the beta part"], "the steering item")
+    contains(world.provider.requests[-1].messages, "<user_steering>", "what the model reads")
+
+
+@scenario("session", timeout=40)
+def log_of_a_stopped_child(world):
+    def is_child(request):
+        return any(line.startswith("BRIEF") for line in request.user_text().split("\n"))
+
+    world.provider.when(is_child, Reply(text="A partial report", hang=True))
+    session = world.session()
+    session.set("mode", "full-access")
+
+    def child_log():
+        for path in world.sessions.glob("*/log.jsonl"):
+            if path.parent.name != session.id:
+                return world.records(path.parent.name)
+        return []
+
+    def stop(request):
+        world.eventually(lambda: any(is_child(r) for r in world.provider.requests), "the work of the child")
+        time.sleep(0.3)
+        return Reply(calls=Call("subagent", {"action": "stop", "agent": "helper"}, id="s1"))
+
+    world.script(Reply(calls=Call("subagent", {"action": "message", "agent": "helper", "message": "BRIEF: look at a.txt"}, id="s0")), stop, *[Reply(text="done")] * 3)
+    ended(session.ask(TASK, timeout=40))
+    world.eventually(lambda: any(r["kind"] == "turn_interrupted" for r in child_log()), "the end of the child's turn")
+    records = child_log()
+    kinds = [r["kind"] for r in records if r["kind"].startswith("turn_")]
+    equal(kinds, ["turn_started", "turn_interrupted"], "the turn of the child")
+    equal(next(r["reason"] for r in records if r["kind"] == "turn_interrupted"), "cancel", "why the turn ended")
+    equal(of_kind(records, "interruption")[0]["partial_text"], "A partial report", "what the child had said")
+    equal(of_kind(records, "model_call")[0]["outcome"], "cancelled", "the request of the child")
+
+
+@scenario("session", timeout=40)
+def log_of_a_child(world):
+    def is_child(request):
+        return any(line.startswith("BRIEF") for line in request.user_text().split("\n"))
+
+    world.provider.when(is_child, Reply(text="fine"))
+    session = world.session()
+    session.set("mode", "full-access")
+    world.script(Reply(calls=Call("subagent", {"action": "message", "agent": "helper", "message": "BRIEF: look at a.txt"}, id="s0")), *[Reply(text="done")] * 3)
+    ended(session.ask(TASK, timeout=40))
+    world.eventually(lambda: of_kind(world.records(session.id), "child_report"), "the report of the child")
+    session.engine.close()
+    records = world.records(session.id)
+    spawned = next(r for r in records if r["kind"] == "child_spawned")
+    data = spawned["data"]
+    equal((data["permission_mode"], data["root_user_intent_context"], data["root_user_evidence_complete"]), ("yolo", f"current_request: {TASK}\n", True), "what the child may do and why")
+    equal((of_kind(records, "subagent_started"), of_kind(records, "author")), ([{"call_id": "s0"}], [{"by": "child"}]), "the start and the report in the parent's log")
+    child = world.records(spawned["child"])
+    first = child[0]
+    equal((first["role"], first["host"], first["parent"]), ("child", "child", session.id), "the first record of the child")
+    equal({r["key"] for r in child if r["kind"] == "set"} - {"usage"}, {"prefs", "permissions", "language"}, "the settings of the child")
+    equal((of_kind(child, "author"), of_kind(child, "user")[0]["work_id"]), ([{"by": "parent"}], spawned["work_id"]), "who asked the child")

@@ -1,3 +1,6 @@
+use windows.programs.{open_input, system_folder}
+use windows.process.show_on_windows
+use core.system.is_mac
 use auth.callback.{Landing, open_listener, serve_callback}
 use auth.encoding.{Found, form, new_proofkey, pair, query_value, random_text}
 use auth.fault.{AuthError, endpoint}
@@ -23,7 +26,8 @@ pub fn show_page(url: str)
     needs Proc, Env, Alloc
 {
     if Env.get("VOUY_NO_OPEN_BROWSER") is Some(_) { return }
-    for program in ["xdg-open", "open"] {
+    if show_on_windows(url, system_folder()) { return }
+    for program in [if is_mac() { "/usr/bin/open" } else { "xdg-open" }, "open"] {
         if try Proc.start([program, url], input: Nothing, out: Nothing, err: Nothing, group: Own) is Ok(child) {
             Proc.leave(move child)
             return
@@ -51,7 +55,7 @@ pub fn read_typed(most: usize) -> Option<String>
     needs Fs, Alloc
     fails AuthError
 {
-    let input = Fs.open("/dev/stdin") else { return None }
+    let input = open_input() else { return None }
     defer Fs.close(move input)
     read_line_from(input, most)?
 }

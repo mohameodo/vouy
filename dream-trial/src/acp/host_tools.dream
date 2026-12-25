@@ -1,6 +1,7 @@
 use acp.client.{Client, Reply}
 use core.toolkit.{ToolOutput, ToolPicture}
 use json.tree.{Tree, quoted, read_tree}
+use mcp.tools.read_arguments
 
 const MOST_NAME: usize = 64
 const MOST_DESCRIPTION: usize = 64 * 1024
@@ -106,10 +107,11 @@ fn rich(content: str, most: usize, bad: bool) -> HostAnswer
     Answered(ToolOutput { text: "{head}{text}", failed: bad, move pictures })
 }
 
-pub fn call_host_tool(session: str, name: str, call_id: str, arguments: str, most: usize) -> HostAnswer
+pub fn call_host_tool(session: str, name: str, call_id: str, arguments: str, most: usize, schema: str = "") -> HostAnswer
     needs Alloc, Client
 {
-    let input = read_tree(arguments) else { return failed("Host tool request failed") }
+    let given = read_tree(arguments) else { return failed("Host tool request failed") }
+    let input = read_arguments(arguments, schema) else { move given }
     let reply = Client.request("libvouy/tool_call", "\{\"sessionId\":{quoted(session)},\"name\":{quoted(name)},\"toolCallId\":{quoted(call_id)},\"input\":{input.compact()}\}")
     let text = match move reply {
         Reply.Result(text) => text

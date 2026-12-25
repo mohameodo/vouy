@@ -1,0 +1,729 @@
+use json.tree.{Member, Tree, quoted, read_tree}
+use mcp.form_pattern.read_shape
+
+const MOST_REQUEST: usize = 131072
+const MOST_ANSWER: usize = 131072
+const MOST_MESSAGE: usize = 8192
+const MOST_FIELDS: usize = 64
+const MOST_READ_FIELDS: usize = 32
+const MOST_CHOICES: usize = 64
+const MOST_NAME: usize = 256
+const MOST_LABEL: usize = 1024
+const MOST_TEXT: usize = 65536
+const MOST_NODES: usize = 4096
+const MOST_DEEP: usize = 32
+const MOST_ITEMS: usize = 256
+
+@derive(Clone, Eq, Debug)
+pub enum Wrong { TooLarge, NotAForm, NotAFit, NotSafe, NotHere, TooLate, NotShown }
+
+@derive(Clone, Eq, Debug)
+pub enum Era { New, June, November }
+
+@derive(Clone, Eq, Debug)
+pub enum Mode { Form, Link }
+
+@derive(Clone, Eq, Debug)
+enum Sort { Text, Decimal, Whole, Truth, Choice, Choices }
+
+struct Field {
+    name: String
+    sort: Sort
+    required: bool = false
+    least: Option<f64> = None
+    most: Option<f64> = None
+    step: Option<String> = None
+    format: String = ""
+    pattern: Option<String> = None
+    choices: Vec<String> = []
+}
+
+@derive(Clone, Eq, Debug)
+pub enum LinkSort { Good, Unsafe, Unreadable }
+
+pub fn declined_words(why: Wrong) -> str {
+    match why {
+        TooLarge => "the form is larger than vouy can show"
+        NotAForm => "vouy can't show the form: it is invalid, has a field type vouy doesn't support, or asks for a secret"
+        NotAFit => "the answers did not fit the form"
+        NotSafe => "the link in it is not a safe web address"
+        NotHere => "it asks for input that vouy can't take here"
+        TooLate => "no answer came in time"
+        NotShown => "vouy couldn't show the question"
+    }
+}
+
+fn host_and_port(url: str) -> str? {
+    let at = url.find("://")?
+    let after = url[at + 3..]
+    var end = after.len
+    for (i, b) in after.bytes().iter().enumerate() { if b == b'/' || b == b'?' || b == b'#' { end = i; break } }
+    let whole = after[..end]
+    Some(if whole.rfind("@") is Some(i) { whole[i + 1..] } else { whole })
+}
+
+fn scheme_end(url: str) -> usize? {
+    let colon = url.find(":")?
+    if colon == 0 || !url.bytes()[0].is_alpha() { return None }
+    if !url[..colon].bytes().iter().all(|b| b.is_alnum() || b == b'+' || b == b'-' || b == b'.') { return None }
+    Some(colon)
+}
+
+fn has_blank(text: str) -> bool { text.bytes().iter().any(|b| b <= 32 || b == 127) }
+
+fn good_port(text: str) -> bool {
+    if text.is_empty() || !text.bytes().iter().all(|b| b.is_digit()) { return false }
+    let n = text.to_u64() else { return false }
+    n <= 65535
+}
+
+fn split_host(whole: str) -> (str, str)? {
+    if whole.starts_with("[") {
+        let close = whole.find("]")?
+        if close == 1 { return None }
+        let tail = whole[close + 1..]
+        if !tail.is_empty() && (!tail.starts_with(":") || !good_port(tail[1..])) { return None }
+        return Some((whole[..close + 1], tail))
+    }
+    let colon = whole.rfind(":") else { return Some((whole, "")) }
+    if !good_port(whole[colon + 1..]) { return None }
+    Some((whole[..colon], whole[colon..]))
+}
+
+pub fn link_sort(url: str) -> LinkSort {
+    if url.is_empty() || has_blank(url) { return Unreadable }
+    let colon = scheme_end(url) else { return Unreadable }
+    if !url[colon..].starts_with("://") { return Unreadable }
+    let after = url[colon + 3..]
+    let whole = host_and_port(url) else { return Unreadable }
+    if after.len > whole.len && !after.starts_with(whole) { return Unreadable }
+    if after.starts_with("@") { return Unreadable }
+    let (host, _) = split_host(whole) else { return Unreadable }
+    if host.is_empty() || host.contains(":") && !host.starts_with("[") || host.len > 255 { return Unreadable }
+    let scheme = url[..colon]
+    if scheme.eq_ignore_case("https") { return Good }
+    if scheme.eq_ignore_case("http") && (host.eq_ignore_case("localhost") || host == "127.0.0.1" || host == "[::1]") { return Good }
+    Unsafe
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    let d = (b as char).digit(16)?
+    Some(d as u8)
+}
+
+pub fn link_host(url: str) -> String
+    needs Alloc
+{
+    let whole = host_and_port(url) else { return "unknown" }
+    let (host, _) = split_host(whole) else { return "unknown" }
+    let bytes = host.bytes()
+    var out: Vec<u8> = []
+    var at = 0usize
+    while at < bytes.len {
+        if bytes[at] == b'%' && at + 2 < bytes.len && hex_value(bytes[at + 1]) is Some(high) && hex_value(bytes[at + 2]) is Some(low) {
+            out.push(high * 16 + low)
+            at += 3
+            continue
+        }
+        out.push(bytes[at])
+        at += 1
+    }
+    str.from_utf8_lossy(out).to_string()
+}
+
+fn same_day_count(year: i64, month: i64) -> i64 {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    [31i64, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][(month - 1) as usize]
+}
+
+fn number_in(text: [u8]) -> i64 {
+    var n = 0i64
+    for b in text {
+        if !b.is_digit() { return -1 }
+        n = n * 10 + (b - b'0') as i64
+    }
+    n
+}
+
+fn is_date(text: [u8]) -> bool {
+    if text.len != 10 || text[4] != b'-' || text[7] != b'-' { return false }
+    let (year, month, day) = (number_in(text[0..4]), number_in(text[5..7]), number_in(text[8..10]))
+    year > 0 && month >= 1 && month <= 12 && day >= 1 && day <= same_day_count(year, month)
+}
+
+fn is_time(text: [u8]) -> bool {
+    if text.len < 20 || !is_date(text[..10]) || (text[10] != b'T' && text[10] != b't') || text[13] != b':' || text[16] != b':' { return false }
+    let (hour, minute, second) = (number_in(text[11..13]), number_in(text[14..16]), number_in(text[17..19]))
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 { return false }
+    var at = 19usize
+    if text[at] == b'.' {
+        at += 1
+        let from = at
+        while at < text.len && text[at].is_digit() { at += 1 }
+        if at == from { return false }
+    }
+    if at + 1 == text.len { return text[at] == b'Z' || text[at] == b'z' }
+    if at + 6 != text.len || (text[at] != b'+' && text[at] != b'-') || text[at + 3] != b':' { return false }
+    let (hours, minutes) = (number_in(text[at + 1..at + 3]), number_in(text[at + 4..at + 6]))
+    hours >= 0 && hours <= 23 && minutes >= 0 && minutes <= 59
+}
+
+fn fits_format(format: str, text: str) -> bool {
+    match format {
+        "email" => {
+            let at = text.find("@") else { return false }
+            !has_blank(text) && at > 0 && at + 1 < text.len && text[at + 1..].find("@") is None && text[at + 1..].contains(".")
+        }
+        "uri" => {
+            if has_blank(text) { return false }
+            let colon = scheme_end(text) else { return false }
+            if !text[colon..].starts_with("://") { return true }
+            split_host(host_and_port(text).or("")) is Some(_)
+        }
+        "date" => is_date(text.bytes())
+        "date-time" => is_time(text.bytes())
+        _ => true
+    }
+}
+
+fn is_secret_word(word: str) -> bool {
+    [
+        "token", "secret", "credential", "credentials", "password", "passcode", "passphrase", "otp", "pin", "apikey", "apitoken", "accesstoken", "refreshtoken", "authtoken", "bearertoken",
+        "privatekey", "secretkey", "signingkey", "sshkey", "clientsecret", "authorizationcode", "recoverycode", "backupcode", "seedphrase", "recoveryphrase", "creditcard", "cardnumber",
+        "securitycode", "paymentcredential", "paymentcredentials", "bankaccount", "socialsecurity", "cvv", "cvc", "paymentcard", "paymenttoken"
+    ].contains(word)
+}
+
+fn is_secret_pair(pair: str) -> bool {
+    [
+        "api key", "api token", "access token", "refresh token", "auth token", "bearer token", "private key", "secret key", "signing key", "ssh key", "client secret", "authorization code",
+        "recovery code", "backup code", "seed phrase", "recovery phrase", "credit card", "card number", "security code", "payment credential", "payment credentials", "payment card",
+        "payment token", "bank account", "social security"
+    ].contains(pair)
+}
+
+fn words_of(text: str) -> Vec<String>
+    needs Alloc
+{
+    let b = text.bytes()
+    var all: Vec<String> = []
+    var at = 0usize
+    while at < b.len {
+        if !b[at].is_alnum() { at += 1; continue }
+        let from = at
+        at += 1
+        while at < b.len && b[at].is_alnum() {
+            if b[at].is_upper() && (b[at - 1].is_lower() || b[at - 1].is_digit()) { break }
+            if b[at].is_lower() && b[at - 1].is_upper() && at > from + 1 && b[at - 2].is_upper() { at -= 1; break }
+            at += 1
+        }
+        all.push(text[from..at].to_lower())
+    }
+    all
+}
+
+pub fn asks_a_secret(text: str) -> bool
+    needs Alloc
+{
+    let all = words_of(text)
+    for (i, word) in all.iter().enumerate() {
+        if is_secret_word(word) { return true }
+        if i > 0 && is_secret_pair("{all[i - 1]} {word}") { return true }
+    }
+    false
+}
+
+fn label(tree: Tree, name: str, most: usize) -> Option<String>
+    needs Alloc
+    fails Wrong
+{
+    let value = tree.get(name) else { return None }
+    let text = value.text() else { fail NotAForm }
+    if text.len > most { fail TooLarge }
+    Some(text.to_string())
+}
+
+fn count_at(tree: Tree, name: str, most: i64) -> Option<f64>
+    fails Wrong
+{
+    let value = tree.get(name) else { return None }
+    let n = value.whole() else { fail NotAForm }
+    if n < 0 { fail NotAForm }
+    if n > most { fail TooLarge }
+    Some(n as f64)
+}
+
+fn number_at(tree: Tree, name: str) -> Option<f64>
+    fails Wrong
+{
+    let value = tree.get(name) else { return None }
+    let Number(text) = value else { fail NotAForm }
+    let n = text.to_f64() else { fail NotAForm }
+    if text.len > 4096 { fail TooLarge }
+    Some(n)
+}
+
+struct Exact { digits: i64, power: i64 }
+
+fn exact(text: str) -> Option<Exact> {
+    var digits = 0i64
+    var power = 0i64
+    var past_point = false
+    var at = 0usize
+    let b = text.bytes()
+    let minus = b.len > 0 && b[0] == b'-'
+    if minus { at = 1 }
+    while at < b.len && b[at] != b'e' && b[at] != b'E' {
+        if b[at] == b'.' { past_point = true; at += 1; continue }
+        if !b[at].is_digit() || digits > 90000000000000000 { return None }
+        digits = digits * 10 + (b[at] - b'0') as i64
+        if past_point { power -= 1 }
+        at += 1
+    }
+    if at < b.len {
+        let raw = text[at + 1..]
+        let more = raw.strip_prefix("+").or(raw).to_i64()?
+        if more > 1000000 || more < -1000000 { return None }
+        power += more
+    }
+    if digits == 0 { return Some(Exact { digits: 0, power: 0 }) }
+    while digits % 10 == 0 { digits = digits / 10; power += 1 }
+    Some(Exact { digits: if minus { -digits } else { digits }, power })
+}
+
+fn divides(text: str, step: str) -> bool {
+    let a = exact(text) else { return false }
+    let s = exact(step) else { return false }
+    if a.digits == 0 { return true }
+    if s.digits == 0 { return false }
+    let shift = a.power - s.power
+    if shift < 0 { return false }
+    var rest = a.digits % s.digits
+    for _ in 0..min(shift, 40) {
+        if rest == 0 { return true }
+        rest = ((rest as f64 * 10.0) % s.digits as f64) as i64
+    }
+    rest == 0
+}
+
+fn is_whole(text: str) -> bool {
+    let e = exact(text) else { return false }
+    e.power >= 0
+}
+
+fn titled(list: Tree, plain_only: bool) -> Vec<String>
+    needs Alloc
+    fails Wrong
+{
+    if !list.is_list() || list.items().is_empty() || list.items().len > MOST_CHOICES { fail NotAForm }
+    var all: Vec<String> = []
+    for item in list.items() {
+        let value = item.text_at("const") else { fail NotAForm }
+        let title = item.text_at("title") else { fail NotAForm }
+        if title.len > MOST_LABEL { fail TooLarge }
+        if all.iter().any(|c| c == value) || (plain_only && item.get("description") is Some(_)) { fail NotAForm }
+        all.push(value.to_string())
+    }
+    all
+}
+
+fn plain(list: Tree, names: Option<Tree>) -> Vec<String>
+    needs Alloc
+    fails Wrong
+{
+    if !list.is_list() || list.items().is_empty() || list.items().len > MOST_CHOICES { fail NotAForm }
+    if names is Some(n) {
+        if n.items().len != list.items().len { fail NotAForm }
+        for one in n.items() {
+            let words = one.text() else { fail NotAForm }
+            if words.len > MOST_LABEL { fail TooLarge }
+        }
+    }
+    var all: Vec<String> = []
+    for item in list.items() {
+        let value = item.text() else { fail NotAForm }
+        if value.len > MOST_LABEL { fail TooLarge }
+        if all.iter().any(|c| c == value) { fail NotAForm }
+        all.push(value.to_string())
+    }
+    all
+}
+
+fn names_of(tree: Tree) -> Option<Tree>
+    needs Alloc
+{
+    let names = tree.get("enumNames")?
+    Some(names.clone())
+}
+
+fn read_field(name: str, schema: Tree, required: bool, era: Era) -> Field
+    needs Alloc
+    fails Wrong
+{
+    if name.is_empty() || name.len > MOST_NAME { fail NotAForm }
+    let sort_name = schema.text_at("type") else { fail NotAForm }
+    let title = label(schema, "title", MOST_LABEL)?
+    let _ = label(schema, "description", MOST_LABEL)?
+    if asks_a_secret(name) { fail NotAForm }
+    if title is Some(words) && asks_a_secret(words) { fail NotAForm }
+    var field = Field { name: name.to_string(), sort: Text, required }
+    match sort_name {
+        "string" => {
+            field.least = count_at(schema, "minLength", MOST_TEXT as i64)?
+            field.most = count_at(schema, "maxLength", MOST_TEXT as i64)?
+            if schema.get("format") is Some(f) {
+                let format = f.text() else { fail NotAForm }
+                if !["email", "uri", "date", "date-time"].contains(format) { fail NotAForm }
+                field.format = format.to_string()
+            }
+            if schema.get("pattern") is Some(p) {
+                if era is June { fail NotAForm }
+                let pattern = p.text() else { fail TooLarge }
+                read_shape(pattern) catch { NotValid => fail NotAForm, TooLarge => fail TooLarge }
+                field.pattern = Some(pattern.to_string())
+            }
+            if schema.get("oneOf") is Some(list) {
+                if era is June { fail NotAForm }
+                field.choices = titled(list, true)?
+                field.sort = Choice
+            } else if schema.get("enum") is Some(list) {
+                field.choices = plain(list, names_of(schema))?
+                field.sort = Choice
+            }
+        }
+        "number" | "integer" => {
+            field.sort = if sort_name == "integer" { Whole } else { Decimal }
+            field.least = number_at(schema, "minimum")?
+            field.most = number_at(schema, "maximum")?
+            if number_at(schema, "multipleOf")? is Some(n) {
+                if n <= 0.0 { fail NotAForm }
+                field.step = Some(schema.get("multipleOf").map(|t| t.compact()).or("1"))
+            }
+        }
+        "boolean" => field.sort = Truth
+        "array" => {
+            if era is June { fail NotAForm }
+            field.sort = Choices
+            field.least = count_at(schema, "minItems", MOST_CHOICES as i64)?
+            field.most = count_at(schema, "maxItems", MOST_CHOICES as i64)?
+            let items = schema.get("items") else { fail NotAForm }
+            let kind = items.text_at("type")
+            if items.get("anyOf") is Some(list) {
+                if items.get("type") is Some(_) && kind != Some("string") { fail NotAForm }
+                field.choices = titled(list, true)?
+            } else if items.get("enum") is Some(list) {
+                if kind != Some("string") { fail NotAForm }
+                field.choices = plain(list, names_of(items))?
+            } else { fail NotAForm }
+        }
+        _ => fail NotAForm
+    }
+    if field.least is Some(low) && field.most is Some(high) && low > high { fail NotAForm }
+    if schema.get("default") is Some(value) {
+        if value.compact().len > MOST_TEXT { fail TooLarge }
+        check_value(field, value) catch { _ => fail NotAForm }
+    }
+    field
+}
+
+fn read_form(schema: Tree, era: Era) -> Vec<Field>
+    needs Alloc
+    fails Wrong
+{
+    if !schema.is_object() || schema.get("title") is Some(_) || schema.get("description") is Some(_) { fail NotAForm }
+    if schema.get("additionalProperties") is Some(more) && more.truth() != Some(false) { fail NotAForm }
+    if schema.text_at("type") != Some("object") { fail NotAForm }
+    let properties = schema.get("properties") else { fail NotAForm }
+    if !properties.is_object() || properties.members().len > MOST_FIELDS { fail TooLarge }
+    var needed: Vec<String> = []
+    if schema.get("required") is Some(list) {
+        if !list.is_list() || list.items().len > MOST_FIELDS { fail NotAForm }
+        for item in list.items() {
+            let name = item.text() else { fail NotAForm }
+            if properties.get(name) is None || needed.iter().any(|n| n == name) { fail NotAForm }
+            needed.push(name.to_string())
+        }
+    }
+    var all: Vec<Field> = []
+    for m in properties.members() { all.push(read_field(m.name, m.value, needed.iter().any(|n| n == m.name), era)?) }
+    all
+}
+
+fn within(n: f64, field: Field) -> bool {
+    if field.least is Some(low) && n < low { return false }
+    if field.most is Some(high) && n > high { return false }
+    true
+}
+
+fn check_value(field: Field, value: Tree)
+    needs Alloc
+    fails Wrong
+{
+    let fits = match field.sort {
+        Text => {
+            let text = value.text() else { fail NotAFit }
+            if text.len > MOST_TEXT || !within(text.chars().count() as f64, field) || !fits_format(field.format, text) { fail NotAFit }
+            if field.pattern is Some(pattern) {
+                let shape = read_shape(pattern) else { fail NotAFit }
+                if !(shape.fits(text) else { false }) { fail NotAFit }
+            }
+            true
+        }
+        Decimal | Whole => {
+            let Number(text) = value else { fail NotAFit }
+            let n = text.to_f64() else { fail NotAFit }
+            text.len <= 4096 && within(n, field) && (field.sort is Decimal || is_whole(text)) && (if field.step is Some(step) { divides(text, step) } else { true })
+        }
+        Truth => value.truth() is Some(_)
+        Choice => {
+            let text = value.text() else { fail NotAFit }
+            field.choices.iter().any(|c| c == text)
+        }
+        Choices => {
+            if !value.is_list() || value.items().len > field.choices.len || !within(value.items().len as f64, field) { fail NotAFit }
+            var seen: Vec<String> = []
+            for item in value.items() {
+                let text = item.text() else { fail NotAFit }
+                if !field.choices.iter().any(|c| c == text) || seen.iter().any(|s| s == text) { fail NotAFit }
+                seen.push(text.to_string())
+            }
+            true
+        }
+    }
+    if !fits { fail NotAFit }
+}
+
+fn depth_and_size(tree: Tree, depth: usize) -> bool {
+    if depth > MOST_DEEP { return false }
+    match tree {
+        Text(t) => t.len <= MOST_TEXT
+        Number(n) => n.len <= MOST_TEXT
+        Items(all) => all.len <= MOST_ITEMS && all.iter().all(|one| depth_and_size(one, depth + 1))
+        Members(all) => all.len <= MOST_ITEMS && all.iter().all(|m| m.name.len <= MOST_NAME && depth_and_size(m.value, depth + 1))
+        _ => true
+    }
+}
+
+pub fn mode_of(params: Tree) -> Option<Mode> {
+    let mode = params.get("mode") else { return Some(Form) }
+    match mode.text()? {
+        "form" => Some(Form)
+        "url" => Some(Link)
+        _ => None
+    }
+}
+
+fn read_options(list: Tree, is_plain: bool) -> bool {
+    list.is_list() && !list.items().is_empty() && list.items().iter().all(|one| if is_plain { one.text() is Some(_) } else { one.text_at("const") is Some(_) && (one.get("title") is None || one.text_at("title") is Some(_)) })
+}
+
+fn is_bound(tree: Tree, name: str, is_count: bool) -> bool {
+    let value = tree.get(name) else { return true }
+    let Number(text) = value else { return false }
+    let n = text.to_f64() else { return false }
+    !is_count || (n >= 0.0 && is_whole(text))
+}
+
+fn readable_field(schema: Tree) -> bool {
+    if !schema.is_object() { return false }
+    for name in ["title", "description"] { if schema.get(name) is Some(t) && t.text() is None { return false } }
+    match schema.text_at("type").or("") {
+        "string" => if schema.get("enum") is Some(list) { read_options(list, true) } else if schema.get("oneOf") is Some(list) { read_options(list, false) } else { is_bound(schema, "minLength", true) && is_bound(schema, "maxLength", true) }
+        "number" | "integer" => is_bound(schema, "minimum", false) && is_bound(schema, "maximum", false)
+        "boolean" => true
+        "array" => {
+            let items = schema.get("items") else { return false }
+            let good = if items.get("enum") is Some(list) { items.text_at("type") == Some("string") && read_options(list, true) } else if items.get("anyOf") is Some(list) { read_options(list, false) } else { false }
+            good && is_bound(schema, "minItems", true) && is_bound(schema, "maxItems", true)
+        }
+        _ => false
+    }
+}
+
+pub fn is_readable(params: Tree) -> bool {
+    if params.text_at("message") is None { return false }
+    let mode = mode_of(params) else { return false }
+    if mode is Link {
+        if params.get("elicitationId") is Some(id) && id.text() is None { return false }
+        let url = params.text_at("url") else { return false }
+        return link_sort(url) != Unreadable
+    }
+    let schema = params.get("requestedSchema") else { return false }
+    let properties = schema.get("properties") else { return false }
+    if schema.text_at("type") != Some("object") || !properties.is_object() || properties.members().len > MOST_READ_FIELDS { return false }
+    if !properties.members().iter().all(|m| readable_field(m.value)) { return false }
+    let needed = schema.get("required") else { return true }
+    needed.is_list() && needed.items().iter().all(|one| if one.text() is Some(name) { properties.get(name) is Some(_) } else { false })
+}
+
+fn put_schema(mut out: String, tree: Tree, mut left: usize)
+    needs Alloc
+    fails Wrong
+{
+    if left == 0 { fail TooLarge }
+    left -= 1
+    match tree {
+        Members(all) => {
+            out.push('\{')
+            var wrote = false
+            for m in all {
+                if m.name == "$schema" || m.name == "enumNames" { continue }
+                if wrote { out.push(',') }
+                wrote = true
+                out.push_str("{quoted(m.name)}:")
+                put_schema(mut out, m.value, mut left)?
+            }
+            out.push('\}')
+        }
+        Items(all) => {
+            out.push('[')
+            for (i, one) in all.iter().enumerate() {
+                if i > 0 { out.push(',') }
+                put_schema(mut out, one, mut left)?
+            }
+            out.push(']')
+        }
+        _ => out.push_str(tree.compact())
+    }
+}
+
+pub struct Shown {
+    pub mode: Mode
+    pub params: String
+}
+
+pub fn shown_question(params: Tree, era: Era, server: str, session: str, call: str, link_id: str) -> Shown
+    needs Alloc
+    fails Wrong
+{
+    if params.compact().len > MOST_REQUEST || !depth_and_size(params, 2) { fail TooLarge }
+    if era is June && params.get("mode") is Some(_) { fail NotHere }
+    let mode = mode_of(params) else { fail NotHere }
+    let message = params.text_at("message") else { fail NotAForm }
+    if message.len > MOST_MESSAGE { fail TooLarge }
+    if session.is_empty() || session.len > MOST_NAME || call.is_empty() || call.len > MOST_NAME { fail NotAForm }
+    var out: String = "\{\"sessionId\":{quoted(session)},\"toolCallId\":{quoted(call)},\"mode\":\"{if mode is Form { "form" } else { "url" }}\",\"message\":"
+    if mode is Form {
+        let schema = params.get("requestedSchema") else { fail NotAForm }
+        let _ = read_form(schema, era)?
+        let words: String = "vouy received a form request from MCP server {server}. {message}"
+        if words.len > MOST_MESSAGE { fail TooLarge }
+        out.push_str("{quoted(words)},\"requestedSchema\":")
+        var left = MOST_NODES
+        put_schema(mut out, schema, mut left)?
+    } else {
+        if params.get("requestedSchema") is Some(_) { fail NotAForm }
+        let url = params.text_at("url") else { fail NotAForm }
+        if link_sort(url) != Good { fail NotSafe }
+        let id = params.get("elicitationId")
+        if (era is November) != (id is Some(_)) { fail NotAForm }
+        if id is Some(own) && own.text().or("").len > MOST_NAME { fail TooLarge }
+        let words: String = "vouy received a URL request from MCP server {server} for host {link_host(url)}. {message}"
+        if words.len > MOST_MESSAGE { fail TooLarge }
+        out.push_str("{quoted(words)},\"url\":{quoted(url)},\"elicitationId\":{quoted(link_id)}")
+    }
+    if params.get("_meta") is Some(meta) {
+        if !meta.is_object() { fail NotAForm }
+        out.push_str(",\"_meta\":{meta.compact()}")
+    }
+    out.push('\}')
+    if out.len > MOST_REQUEST { fail TooLarge }
+    Shown { mode, params: move out }
+}
+
+pub fn clean_answer(params: Tree, era: Era, text: str) -> String
+    needs Alloc
+    fails Wrong
+{
+    if text.len > MOST_ANSWER { fail TooLarge }
+    let tree = read_tree(text) else { fail NotAFit }
+    if !tree.is_object() || tree.get("action") is None { fail NotAFit }
+    let action = tree.text_at("action").or("")
+    if action == "decline" || action == "cancel" { return "\{\"action\":\"{action}\"\}" }
+    if action != "accept" { fail NotHere }
+    let content = tree.get("content")
+    if mode_of(params) is Some(Link) {
+        if content is Some(_) { fail NotAFit }
+        return "\{\"action\":\"accept\"\}"
+    }
+    let given = content else { fail NotAFit }
+    let schema = params.get("requestedSchema") else { fail NotAForm }
+    let fields = read_form(schema, era)?
+    if !given.is_object() || given.members().len > fields.len { fail NotAFit }
+    for (i, m) in given.members().iter().enumerate() {
+        if given.members()[..i].iter().any(|other| other.name == m.name) { fail NotAFit }
+        let at = fields.iter().position(|f| f.name == m.name) else { fail NotAFit }
+        check_value(fields[at], m.value)?
+    }
+    if fields.iter().any(|f| f.required && given.get(f.name) is None) { fail NotAFit }
+    "\{\"action\":\"accept\",\"content\":{given.compact()}\}"
+}
+
+fn tried(schema: str, value: str, era: Era = New) -> Result<String, Wrong>
+    needs Alloc
+{
+    let params = read_tree("\{\"message\":\"m\",\"requestedSchema\":\{\"type\":\"object\",\"properties\":\{\"x\":{schema}\}\}\}") else { panic("schema {schema}") }
+    if !is_readable(params) { return Err(NotShown) }
+    let shown = try shown_question(params, era, "s", "id", "call", "")
+    if shown is Err(e) { return Err(e) }
+    try clean_answer(params, era, "\{\"action\":\"accept\",\"content\":\{\"x\":{value}\},\"other\":1\}")
+}
+
+test "answers are checked against the form" {
+    for (schema, value, wanted) in [
+        (r#"{"type":"string","minLength":2,"maxLength":3}"#, "\"éé\"", true), (r#"{"type":"string","minLength":2}"#, "\"é\"", false),
+        (r#"{"type":"string","pattern":"^[a-c]+$"}"#, "\"abc\"", true), (r#"{"type":"string","pattern":"^[a-c]+$"}"#, "\"abd\"", false),
+        (r#"{"type":"string","format":"email"}"#, "\"a@b.c\"", true), (r#"{"type":"string","format":"email"}"#, "\"a@bc\"", false),
+        (r#"{"type":"string","format":"uri"}"#, "\"mailto:a@b\"", true), (r#"{"type":"string","format":"uri"}"#, "\"https://a:8_0/\"", false),
+        (r#"{"type":"string","format":"date"}"#, "\"2024-02-29\"", true), (r#"{"type":"string","format":"date"}"#, "\"2023-02-29\"", false),
+        (r#"{"type":"string","format":"date-time"}"#, "\"2024-02-29T10:00:00.5+01:00\"", true), (r#"{"type":"string","format":"date-time"}"#, "\"2024-02-29T10:00:00\"", false),
+        (r#"{"type":"integer","minimum":1,"maximum":5}"#, "5.0", true), (r#"{"type":"integer"}"#, "1.5", false), (r#"{"type":"number","maximum":5}"#, "5.1", false),
+        (r#"{"type":"number","multipleOf":0.1}"#, "0.3", true), (r#"{"type":"number","multipleOf":0.1}"#, "0.35", false), (r#"{"type":"number","multipleOf":3}"#, "3e2", true),
+        (r#"{"type":"boolean"}"#, "true", true), (r#"{"type":"boolean"}"#, "\"true\"", false),
+        (r#"{"type":"string","enum":["a","b"],"enumNames":["A","B"]}"#, "\"b\"", true), (r#"{"type":"string","enum":["a","b"]}"#, "\"c\"", false),
+        (r#"{"type":"string","oneOf":[{"const":"a","title":"A"}]}"#, "\"a\"", true),
+        (r#"{"type":"array","items":{"type":"string","enum":["a","b"]},"minItems":1}"#, "[\"a\",\"b\"]", true), (r#"{"type":"array","items":{"type":"string","enum":["a","b"]}}"#, "[\"a\",\"a\"]", false)
+    ] {
+        let got = tried(schema, value)
+        if (got is Ok(_)) != wanted { panic("{schema} {value}") }
+        if got is Err(e) { expect e == NotAFit }
+    }
+}
+
+test "forms that vouy does not show" {
+    for (schema, why) in [
+        (r#"{"type":"object"}"#, Wrong.NotShown), (r#"{"type":"string","format":"hostname"}"#, Wrong.NotAForm), (r#"{"type":"string","title":"API key"}"#, Wrong.NotAForm),
+        (r#"{"type":"string","pattern":"("}"#, Wrong.NotAForm), (r#"{"type":"string","minLength":3,"maxLength":2}"#, Wrong.NotAForm), (r#"{"type":"integer","default":"x"}"#, Wrong.NotAForm),
+        (r#"{"type":"string","minLength":100000}"#, Wrong.TooLarge), (r#"{"type":"string","oneOf":[{"const":"a"}]}"#, Wrong.NotAForm), (r#"{"type":"string","enum":["a","a"]}"#, Wrong.NotAForm)
+    ] {
+        let got = tried(schema, "1")
+        if !(got is Err(e) && e == why) { panic("{schema}") }
+    }
+    expect tried(r#"{"type":"array","items":{"type":"string","enum":["a"]}}"#, "[]", June) is Err(NotAForm)
+}
+
+test "secrets are found by whole words" {
+    for text in ["apiKey", "API_KEY", "user password", "accessToken", "PIN", "GitHubAPIToken", "card-number"] { if !asks_a_secret(text) { panic(text) } }
+    for text in ["tokenizer", "spinning", "key", "api", "name", "cards"] { if asks_a_secret(text) { panic(text) } }
+}
+
+test "links are safe, unsafe or not readable" {
+    for (url, wanted) in [
+        ("https://a.test/x?y=1", LinkSort.Good), ("HTTPS://a.test", LinkSort.Good), ("http://localhost:80/", LinkSort.Good), ("http://127.0.0.1", LinkSort.Good), ("http://[::1]:8/x", LinkSort.Good),
+        ("http://a.test", LinkSort.Unsafe), ("ftp://a.test", LinkSort.Unsafe), ("http://127.0.0.2/", LinkSort.Unsafe), ("http://%6cocalhost/", LinkSort.Unsafe),
+        ("javascript:x", LinkSort.Unreadable), ("https://u:p@a.test/", LinkSort.Unreadable), ("https://@a.test/", LinkSort.Unreadable), ("https:///x", LinkSort.Unreadable), ("https://a.test/a b", LinkSort.Unreadable),
+        ("https://a.test:+80/", LinkSort.Unreadable), ("https://[]/", LinkSort.Unreadable), ("https://[::1", LinkSort.Unreadable), ("https://a.test:/", LinkSort.Unreadable), ("", LinkSort.Unreadable)
+    ] {
+        if link_sort(url) != wanted { panic("{url} {link_sort(url):?}") }
+    }
+    expect link_host("https://ex%61mple.test:44/x") == "example.test"
+}
+
+test "any question and any answer are safe"(question: String, answer: String) {
+    let params = read_tree(question) else { return }
+    let _ = is_readable(params)
+    let _ = try shown_question(params, New, "s", "id", "call", "l")
+    let _ = try clean_answer(params, New, answer)
+    let _ = link_sort(question)
+    let _ = link_host(question)
+}

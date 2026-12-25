@@ -186,6 +186,12 @@ enum ReadTrouble {
     Unreadable(IoError)
 }
 
+pub fn picture_trouble(why: ReadTrouble) -> String
+    needs Alloc
+{
+    cause_of(why)
+}
+
 fn cause_of(why: ReadTrouble) -> String
     needs Alloc
 {
@@ -388,7 +394,7 @@ fn pictures_of(folder: str, handle: str) -> ToolOutput
     }
 }
 
-fn load_pictures(folder: str, handle: str) -> Vec<ToolPicture>
+pub fn load_pictures(folder: str, handle: str) -> Vec<ToolPicture>
     needs Alloc, Fs
     fails ReadTrouble
 {

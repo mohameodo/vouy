@@ -478,12 +478,8 @@ fn run_child(move turn: ChildTurn)
     fails Cancelled
 {
     Team.started(turn.session)
-    let end: Option<ChildEnd> = Io.race(|| Some(ChildRunner.run(turn)?), || {
-        Team.stop_wanted(turn.session)?
-        None
-    })?
-    if end is Some(found) { Team.ended(turn.session, found) }
-    else { Team.ended(turn.session, ChildEnd { outcome: Outcome.Cancelled, text: ChildRunner.last_text(turn.session) }) }
+    let end = ChildRunner.run(turn)?
+    Team.ended(turn.session, end)
 }
 
 pub fn serve_team()

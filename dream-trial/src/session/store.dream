@@ -75,6 +75,7 @@ pub struct Session {
     live: Option<Live> = None
     held: Vec<Held> = []
     waiting_blobs: Vec<String> = []
+    waiting_names: Set<String> = Set.new()
     worked: bool = false
     listed_message: bool = false
     unlisted: bool = false
@@ -361,7 +362,8 @@ impl Store {
         }
         draft.end_with(registered, now)?
         draft.keep_permissions(source.state.setting("permissions"), now)?
-        if draft.state.setting("title") is Some(raw) && text_of(raw) is Some(title) {
+        let titled: Option<str> = match draft.state.setting("title") { Some(own) => Some(own), None => source.state.setting("title") }
+        if titled is Some(raw) && text_of(raw) is Some(title) {
             let marked: String = if title.ends_with(" (fork)") { move title } else { "{title} (fork)" }
             draft.end_with([Record.Set { key: "title".to_string(), value: quoted(marked) }], now)?
         }
@@ -947,7 +949,7 @@ impl Session {
         let hash = to_hex(sha256(bytes))
         let folder = join(self.folder(), "blobs")
         let path = join(folder, hash)
-        if !self.waiting_blobs.contains(hash) { self.waiting_blobs.push(hash.clone()) }
+        if self.waiting_names.insert(hash.clone()) { self.waiting_blobs.push(hash.clone()) }
         if is_plain_file(path) { return hash }
         store_blob(folder, path, bytes) catch { e => fail Failed { why: "{e}" } }
         hash
@@ -955,7 +957,7 @@ impl Session {
     pub fn note_blob(mut self, hash: str)
         needs Alloc
     {
-        if !self.waiting_blobs.contains(hash) { self.waiting_blobs.push(hash.to_string()) }
+        if self.waiting_names.insert(hash.to_string()) { self.waiting_blobs.push(hash.to_string()) }
     }
     pub fn has_blob(self, hash: str) -> bool
         needs Alloc, Fs
@@ -967,6 +969,7 @@ impl Session {
     {
         let all = self.waiting_blobs.clone()
         self.waiting_blobs.clear()
+        self.waiting_names.clear()
         all
     }
     pub fn read_blob(self, hash: str) -> Option<Vec<u8>>

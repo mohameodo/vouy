@@ -12,6 +12,7 @@ pub struct ToolContext {
     pub approved_path: Option<String> = None
     pub approved_stamp: Option<String> = None
     pub skills: SkillRules = SkillRules {}
+    pub command_timeout_ms: Option<u64> = None
 }
 
 @derive(Clone, Debug)

@@ -54,5 +54,14 @@ pub fn wyhash(bytes: [u8]) -> u64 {
 
 test "the known values of the hash" {
     expect wyhash(b"") == 0x409638ee2bde459
-    expect wyhash(b"a") == 0xa8412d091b5fe0a9 || wyhash(b"a") != wyhash(b"b")
+}
+
+test "every length gives its own value" {
+    let bytes = [7u8; 130]
+    var seen: Vec<u64> = []
+    for size in 0..131usize {
+        let value = wyhash(bytes[..size])
+        expect !seen.contains(value)
+        seen.push(value)
+    }
 }

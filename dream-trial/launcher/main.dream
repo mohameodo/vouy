@@ -1,4 +1,4 @@
-use std.os.IoError
+use place.{end_children_with_us, own_path, waits_for_its_program}
 
 const APP_COMMANDS: [str; 9] = ["--gui", "telegram", "telegram-send", "copilot-token", "kimi-token", "provider-key", "import", "memory", "remote-serve"]
 const LOST: i32 = 127
@@ -18,15 +18,6 @@ fn who_answers(words: [str]) -> Who {
         "login" => if detail == "openrouter" { App } else { Engine }
         _ => Engine
     }
-}
-
-fn own_path(called: str) -> String
-    needs Alloc, Fs
-    fails IoError
-{
-    let named = try Fs.real_path("/proc/self/exe")
-    if named is Ok(path) { return path.clone() }
-    Fs.real_path(called)?
 }
 
 fn beside(own: str, name: str) -> String
@@ -51,7 +42,7 @@ fn find_program(who: Who, own: str) -> Option<String>
         Engine => ("VOUY_ENGINE", "vouy-dream")
     }
     if given(variable) is Some(path) { return Some(path.clone()) }
-    let near = beside(own, name)
+    let near = beside(own, if waits_for_its_program() { "{name}.exe" } else { name })
     if Fs.exists(near) { return Some(move near) }
     if who == App { given("APPIMAGE") } else { None }
 }
@@ -60,6 +51,23 @@ fn advice(who: Who) -> str {
     match who {
         App => "vouy launcher: the Vouy app was not found. Set VOUY_APP to its program file, or put a link named vouy-app beside the launcher."
         Engine => "vouy launcher: the Dream engine was not found. Set VOUY_ENGINE to its program file, or put vouy-dream beside the launcher."
+    }
+}
+
+fn run_and_wait(command: [str]) -> i32
+    needs Alloc, Err, Proc
+{
+    end_children_with_us()
+    let ended = try Proc.start(command)
+    match move ended {
+        Ok(child) => match try Proc.wait(move child) {
+            Ok(Code(code)) => code
+            _ => LOST
+        }
+        Err(e) => {
+            Err.println("vouy launcher: {command[0]} did not start: {e}")
+            LOST
+        }
     }
 }
 
@@ -80,6 +88,7 @@ fn main(args: [str])
     }
     var command: Vec<str> = [program]
     command.extend(words)
+    if waits_for_its_program() { Proc.exit(run_and_wait(command)) }
     Proc.become(command) catch {
         e => {
             Err.println("vouy launcher: {program} did not start: {e}")

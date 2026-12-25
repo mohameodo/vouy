@@ -2,11 +2,13 @@ use auth.web.{RealWeb, Web}
 use json.tree.{Member, Tree, quoted, read_tree}
 use mcp.config.{Pair, ServerSpec}
 use mcp.credentials.{Bearer, Key, ask_more, bearer, key_of, now_ms, saved_token, why_gone}
+use mcp.asks.{Question, Round, Rounds, read_round}
 use mcp.dropped.{LoginWhy, cause}
+use mcp.form.{Mode, is_readable, mode_of}
 use mcp.login.{Challenge, read_challenge}
 use mcp.post.{Hub, Letter, Parcel, signal_group}
-use mcp.result.{shown_error, shown_result}
-use mcp.rpc.{LEGACY, MODERN, PROBE_MS, after_probe, header_value, notice, reply_to, request, sort_message, text_field}
+use mcp.result.{command_data, shown_error, shown_result}
+use mcp.rpc.{LEGACY, MODERN, PROBE_MS, abilities, after_probe, header_value, notice, reply_to, request, sort_message, text_field}
 use mcp.tools.{Dropped, MOST_PAGES, Page, Tool, drop_repeats, read_arguments, read_page, value_at}
 use mcp.transport.{run_exchange, run_process}
 use core.toolkit.{ToolOutput, refused}
@@ -25,8 +27,13 @@ const MOST_TRIES: i64 = 8
 const MOST_LOST: i64 = 2
 const NO_VERSION: str = "it answered with an MCP version vouy doesn't support (vouy speaks 2025-03-26 and newer)"
 const NOT_RENEWED: str = "its login couldn't be renewed: the sign-in server didn't answer; vouy tries again"
+const TOO_MANY: str = "the server asked for input too many times"
+const CANNOT_GIVE: str = "the server asked for input vouy can't give"
 const NO_ANSWER: str = "it refused or never answered vouy's initialize request"
 const STOP_MS: i64 = 4000
+const ASK_MS: i64 = 660000
+const MOST_ROUNDS: usize = 10
+const MOST_ASKED: usize = 16
 const MOST_LISTENS: usize = 8
 
 @derive(Clone, Debug, Json)
@@ -43,11 +50,14 @@ pub struct Report {
     pub login: LoginWhy = LoginWhy {}
 }
 
+pub const FOR_COMMAND: i64 = 7
+
 @derive(Clone, Json)
 pub struct Reply {
     pub text: String = ""
     pub failed: bool = false
     pub pictures: Vec<Pair> = []
+    pub outcome: String = ""
 }
 
 @derive(Clone)
@@ -58,9 +68,25 @@ struct Pending {
     alias: String
     arguments: String
     cap: usize
+    for_command: bool = false
     idle_at: i64
     hard_at: i64
     tries: usize = 0
+    rounds: usize = 1
+    quiet: u32 = 0
+    rests: bool = false
+    state: Option<String> = None
+    keys: Vec<String> = []
+    answers: String = ""
+}
+
+struct Asking {
+    number: usize
+    id: String
+    ticket: usize
+    link: String
+    since: i64
+    is_open: bool = true
 }
 
 linear struct Running {
@@ -119,6 +145,7 @@ struct Host {
     pending: Vec<Pending> = []
     again: Vec<Pending> = []
     waiting: Vec<Letter> = []
+    asked: Vec<Asking> = []
     ready: bool = false
     closing: bool = false
     broken: bool = false
@@ -166,18 +193,18 @@ fn late_text(spec: ServerSpec) -> String
     "vouy stopped waiting for MCP server '{spec.name}': it did not answer within its operation timeout. The tool may have run.{if spec.source == "editor" { "" } else { " Raise operation_timeout_ms for this server in its MCP config if it needs longer." }}"
 }
 
-pub fn send_final(hub: Hub, ticket: usize, output: ToolOutput)
+pub fn send_final(hub: Hub, ticket: usize, output: ToolOutput, answered: bool = false)
     needs Io
 {
     let packed = {
         provide Alloc = Heap {}
         var pictures: Vec<Pair> = []
         for p in output.pictures { pictures.push(Pair { name: p.media_type.clone(), value: p.base64.clone() }) }
-        let reply = Reply { text: output.text.clone(), failed: output.failed, move pictures }
+        let reply = Reply { text: output.text.clone(), failed: output.failed, move pictures, outcome: output.command_result.clone().or("") }
         let text = reply.to_json()
         hub.pack(text)
     }
-    hub.reply(ticket, Letter { kind: Final, ticket, a: packed })
+    hub.reply(ticket, Letter { kind: Final, ticket, count: if answered { 1 } else { 0 }, a: packed })
 }
 
 fn is_mine(letter: Letter, link: u64) -> bool { letter.key == link }
@@ -248,11 +275,12 @@ fn take_id(mut host: Host) -> i64 {
     id
 }
 
-fn finish(mut host: Host, at: usize, output: ToolOutput)
+fn finish(mut host: Host, at: usize, output: ToolOutput, answered: bool = false)
     needs Alloc, Io
 {
     let p = host.pending.remove(at)
-    send_final(host.hub, p.ticket, output)
+    host.asked.retain(|a| a.ticket != p.ticket)
+    send_final(host.hub, p.ticket, output, answered)
 }
 
 fn start_call(mut host: Host, mut running: Vec<Running>, letter: Letter)
@@ -262,7 +290,7 @@ fn start_call(mut host: Host, mut running: Vec<Running>, letter: Letter)
     let alias = letter.b.open()
     let arguments = letter.c.open()
     let now = host.now()
-    let p = Pending { id: 0, ticket: letter.ticket, move tool, move alias, move arguments, cap: letter.limit, idle_at: now + host.spec.operation_ms, hard_at: now + max(HARD_MS, host.spec.operation_ms) }
+    let p = Pending { id: 0, ticket: letter.ticket, move tool, move alias, move arguments, cap: letter.limit, for_command: letter.count == FOR_COMMAND, idle_at: now + host.spec.operation_ms, hard_at: now + max(HARD_MS, host.spec.operation_ms) }
     send_call(mut host, mut running, move p)
 }
 
@@ -277,8 +305,10 @@ fn send_call(mut host: Host, mut running: Vec<Running>, move p: Pending)
     }
     one.id = take_id(mut host)
     let id = one.id
-    let fields: Vec<Member> = [text_field("name", one.tool), Member { name: "arguments".to_string(), value: arguments.clone() }]
-    let body = request(id, "tools/call", fields, host.modern, host.version, true)
+    var fields: Vec<Member> = [text_field("name", one.tool), Member { name: "arguments".to_string(), value: arguments.clone() }]
+    if !one.answers.is_empty() { fields.push(Member { name: "inputResponses".to_string(), value: try read_tree(one.answers) else { Members([]) } }) }
+    if one.state is Some(state) { fields.push(text_field("requestState", state)) }
+    let body = request(id, "tools/call", fields, host.modern, host.version, true, host.spec.asks)
     if !host.is_http {
         if !host.hub.feed(host.outbox, Letter { kind: Line, a: host.hub.pack(body) }) {
             send_final(host.hub, one.ticket, refused(ended_text(host.spec.name, "the server doesn't read its input", false)))
@@ -295,6 +325,7 @@ fn send_call(mut host: Host, mut running: Vec<Running>, move p: Pending)
 fn tell_cancelled(host: Host, mut running: Vec<Running>, id: i64)
     needs Alloc, Io, Net
 {
+    if id < 0 { return }
     if !(host.is_http && host.modern) {
         let body = notice("notifications/cancelled", "\{\"requestId\":{id},\"reason\":\"cancelled\"\}")
         send_text(host, mut running, 0, "notifications/cancelled", body, false)
@@ -316,6 +347,7 @@ fn cancel_call(mut host: Host, mut running: Vec<Running>, ticket: usize)
 {
     if host.pending.iter().position(|p| p.ticket == ticket) is Some(at) {
         let p = host.pending.remove(at)
+        host.asked.retain(|a| a.ticket != ticket)
         tell_cancelled(host, mut running, p.id)
     }
     host.again.retain(|p| p.ticket != ticket)
@@ -337,6 +369,13 @@ fn expire(mut host: Host, mut running: Vec<Running>)
     var at = 0usize
     while at < host.pending.len {
         if min(host.pending[at].idle_at, host.pending[at].hard_at) > now { at += 1; continue }
+        if host.pending[at].rests {
+            var p = host.pending.remove(at)
+            p.rests = false
+            p.answers = ""
+            send_again(mut host, mut running, move p)
+            continue
+        }
         let id = host.pending[at].id
         finish(mut host, at, refused(late_text(host.spec)))
         tell_cancelled(host, mut running, id)
@@ -370,12 +409,132 @@ fn progress(mut host: Host, message: Tree)
     host.hub.reply(host.pending[at].ticket, Letter { kind: Progress, a: host.hub.pack("{text}\n") })
 }
 
+fn send_again(mut host: Host, mut running: Vec<Running>, move p: Pending)
+    needs Alloc, Io, Net
+{
+    var one = move p
+    let now = host.now()
+    one.idle_at = now + host.spec.operation_ms
+    one.hard_at = now + max(HARD_MS, host.spec.operation_ms)
+    one.rounds += 1
+    one.tries = 0
+    send_call(mut host, mut running, move one)
+}
+
+fn ask_in_round(mut host: Host, at: usize, result: Tree)
+    needs Alloc, Io
+{
+    let name = host.spec.name.clone()
+    let round = match read_round(result, host.spec.asks) {
+        Malformed => { finish(mut host, at, refused(ended_text(name, "the server's answer was malformed", false))); return }
+        Undeclared => { finish(mut host, at, refused(ended_text(name, if host.pending[at].rounds >= MOST_ROUNDS { TOO_MANY } else { CANNOT_GIVE }, false))); return }
+        Ready(r) => r
+    }
+    if host.pending[at].rounds >= MOST_ROUNDS { finish(mut host, at, refused(ended_text(name, TOO_MANY, false))); return }
+    let ticket = host.pending[at].ticket
+    host.pending[at].id = 0 - 1 - ticket as i64
+    host.pending[at].state = round.state.clone()
+    if round.asks.is_empty() {
+        host.pending[at].rests = true
+        host.pending[at].idle_at = host.now() + min(250, 50i64 << min(host.pending[at].quiet, 3))
+        host.pending[at].quiet += 1
+        return
+    }
+    host.pending[at].quiet = 0
+    host.pending[at].keys = round.keys.clone()
+    host.pending[at].idle_at = host.now() + ASK_MS
+    host.pending[at].hard_at = host.now() + ASK_MS
+    let number = host.hub.next_number()
+    host.asked.push(Asking { number, id: "", ticket, link: "", since: host.now() })
+    let question = Question { number, server: name.clone(), protocol: MODERN.to_string(), asks: round.asks.clone() }
+    host.hub.reply(ticket, Letter { kind: Ask, count: number as i64, a: host.hub.pack(question.to_json()) })
+}
+
+fn ask_directly(mut host: Host, mut running: Vec<Running>, id: str, message: Tree)
+    needs Alloc, Io, Net
+{
+    let method = "elicitation/create"
+    let params = if message.get("params") is Some(p) { p.clone() } else { Members([]) }
+    let mode = mode_of(params)
+    let declared = host.spec.asks.split(" ").any(|m| m == (if mode is Some(Link) { "url" } else { "form" }))
+    if !is_readable(params) || !declared {
+        send_text(host, mut running, 0, method, "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":-32602,\"message\":\"Unsupported elicitation\"\}\}", false)
+        return
+    }
+    if host.asked.len >= MOST_ASKED {
+        send_text(host, mut running, 0, method, "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":-32603,\"message\":\"Too many elicitations\"\}\}", false)
+        return
+    }
+    if host.pending.is_empty() {
+        send_text(host, mut running, 0, method, "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\{\"action\":\"cancel\"\}\}", false)
+        return
+    }
+    let now = host.now()
+    let ticket = host.pending[0].ticket
+    host.pending[0].idle_at = now + ASK_MS
+    host.pending[0].hard_at += ASK_MS
+    let number = host.hub.next_number()
+    host.asked.push(Asking { number, id: id.to_string(), ticket, link: params.text_at("elicitationId").or("").to_string(), since: now })
+    let question = Question { number, server: host.spec.name.clone(), protocol: host.protocol.clone(), asks: [params.compact()] }
+    host.hub.reply(ticket, Letter { kind: Ask, count: number as i64, a: host.hub.pack(question.to_json()) })
+}
+
+fn take_answers(mut host: Host, mut running: Vec<Running>, letter: Letter)
+    needs Alloc, Io, Net
+{
+    let text = letter.a.open()
+    let at = host.asked.iter().position(|a| a.number == letter.count as usize && a.is_open) else { return }
+    host.asked[at].is_open = false
+    let given = parse<Vec<String>>(text) else { [] }
+    let here = host.pending.iter().position(|p| p.ticket == host.asked[at].ticket) else { host.asked.remove(at); return }
+    if host.asked[at].id.is_empty() {
+        host.asked.remove(at)
+        let keys = host.pending[here].keys.clone()
+        if given.is_empty() || given.len != keys.len { finish(mut host, here, refused(ended_text(host.spec.name, CANNOT_GIVE, false))); return }
+        var all: Vec<String> = []
+        for (i, key) in keys.iter().enumerate() { all.push("{quoted(key)}:{given[i]}") }
+        var p = host.pending.remove(here)
+        p.answers = "\{{all.join(",")}\}"
+        send_again(mut host, mut running, move p)
+        return
+    }
+    let now = host.now()
+    host.pending[here].hard_at -= max(0, ASK_MS - (now - host.asked[at].since))
+    host.pending[here].idle_at = now + host.spec.operation_ms
+    let answer: str = if given.is_empty() { "\{\"action\":\"decline\"\}" } else { given[0] }
+    let body: String = "\{\"jsonrpc\":\"2.0\",\"id\":{host.asked[at].id},\"result\":{answer}\}"
+    if host.asked[at].link.is_empty() || !answer.contains("\"accept\"") { host.asked.remove(at) }
+    send_text(host, mut running, 0, "elicitation/create", body, false)
+}
+
+fn withdraw(mut host: Host, id: str)
+    needs Alloc, Io
+{
+    let at = host.asked.iter().position(|a| a.is_open && a.id == id && !id.is_empty()) else { return }
+    let gone = host.asked.remove(at)
+    host.hub.reply(gone.ticket, Letter { kind: Withdrawn, count: gone.number as i64 })
+    let here = host.pending.iter().position(|p| p.ticket == gone.ticket) else { return }
+    let now = host.now()
+    host.pending[here].hard_at -= max(0, ASK_MS - (now - gone.since))
+    host.pending[here].idle_at = now + host.spec.operation_ms
+}
+
+fn link_opened(mut host: Host, link: str)
+    needs Io
+{
+    let at = host.asked.iter().position(|a| a.link == link && !link.is_empty()) else { return }
+    let one = host.asked[at].number
+    host.hub.reply(host.asked[at].ticket, Letter { kind: Opened, count: one as i64 })
+    if !host.asked[at].is_open { host.asked.remove(at) }
+}
+
 fn answer_call(mut host: Host, at: usize, message: Tree)
     needs Alloc, Io
 {
+    if host.modern && message.get("result") is Some(result) && result.text_at("resultType") == Some("input_required") { ask_in_round(mut host, at, result); return }
     let p = host.pending[at].clone()
-    let output = if message.get("result") is Some(result) { shown_result(host.spec.name, p.alias, result, p.cap) } else if message.get("error") is Some(error) { shown_error(p.alias, error, p.cap) } else { refused("MCP protocol failure: InvalidEnvelope") }
-    finish(mut host, at, output)
+    let output = if message.get("result") is Some(result) && p.for_command { command_data(p.alias, result, p.cap) } else if message.get("result") is Some(result) { shown_result(host.spec.name, p.alias, result, p.cap) } else if message.get("error") is Some(error) { shown_error(p.alias, error, p.cap) } else { refused("MCP protocol failure: InvalidEnvelope") }
+    finish(mut host, at, output, message.get("result") is Some(_))
 }
 
 fn take_message(mut host: Host, mut running: Vec<Running>, text: str, wanted: i64, from: usize, refused: i64) -> Option<Outcome>
@@ -439,12 +598,17 @@ fn take_tree(mut host: Host, mut running: Vec<Running>, tree: Tree, wanted: i64)
             if host.pending.iter().position(|p| p.id == id) is Some(at) { answer_call(mut host, at, tree) }
         }
         Asked { id, method } => {
+            if method == "elicitation/create" && !host.modern { ask_directly(mut host, mut running, id, tree); return None }
             let body = reply_to(id, method)
             send_text(host, mut running, 0, method, body, false)
         }
         Told { method } => {
             if method == "notifications/progress" { progress(mut host, tree) }
             if method == "notifications/tools/list_changed" { host.relist = true }
+            if !host.modern && tree.get("params") is Some(params) {
+                if method == "notifications/cancelled" && params.get("requestId") is Some(id) { withdraw(mut host, id.compact()) }
+                if method == "notifications/elicitation/complete" { link_opened(mut host, params.text_at("elicitationId").or("")) }
+            }
         }
         Refused => {
             let id = tree.whole_at("id") else { return None }
@@ -466,6 +630,7 @@ fn take_letter(mut host: Host, mut running: Vec<Running>, letter: Letter, wanted
             return None
         }
         Cancel => { cancel_call(mut host, mut running, letter.ticket); return None }
+        Answered => { take_answers(mut host, mut running, letter); return None }
         Close => { host.closing = true; return Some(Broken) }
         Signed => { letter.free(); return None }
         _ => {}
@@ -539,7 +704,7 @@ fn ask(mut host: Host, mut running: Vec<Running>, method: str, fields: [Member],
     fails Cancelled
 {
     let id = take_id(mut host)
-    let body = request(id, method, fields, host.modern, host.version, false)
+    let body = request(id, method, fields, host.modern, host.version, false, host.spec.asks)
     send_text(host, mut running, id, method, body, method == "initialize")
     let until = host.now() + limit
     let got = pump(mut host, mut running, id, until)?
@@ -657,7 +822,7 @@ fn shake_hands(mut host: Host, mut running: Vec<Running>, limit: i64) -> bool
     host.modern = false
     loop {
         let fields: Vec<Member> = [
-            text_field("protocolVersion", LEGACY[0]), Member { name: "capabilities".to_string(), value: Members([]) },
+            text_field("protocolVersion", LEGACY[0]), Member { name: "capabilities".to_string(), value: abilities(host.spec.asks) },
             Member { name: "clientInfo".to_string(), value: Members([text_field("name", "vouy"), text_field("version", host.version)]) }
         ]
         match ask(mut host, mut running, "initialize", fields, until - host.now())? {

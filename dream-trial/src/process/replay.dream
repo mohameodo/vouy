@@ -41,7 +41,6 @@ pub struct Spool {
     place: String = ""
     sum: Sha256
     size: u64 = 0
-    has_strange: bool = false
     is_broken: bool = false
 }
 
@@ -63,7 +62,6 @@ impl Spool {
         needs Alloc, Fs, Rand
     {
         if self.is_broken || self.waiting.is_empty() { return }
-        if !is_plain(self.waiting) { self.has_strange = true }
         var block: Vec<u8> = []
         if self.place.is_empty() {
             let blobs: String = "{self.folder}/blobs"

@@ -1,3 +1,4 @@
+use core.scan.{plain_end, quote_or_escape}
 use std.checksum.crc32c
 use std.json.{JsonError, parse}
 
@@ -52,9 +53,12 @@ pub fn write_quoted(mut out: String, text: str)
 {
     out.push_str("\"")
     var start = 0usize
-    for (at, byte) in text.bytes().iter().enumerate() {
-        if byte >= 0x20 && byte != b'"' && byte != b'\\' { continue }
+    let bytes = text.bytes()
+    loop {
+        let at = plain_end(bytes, start)
         out.push_str(text[start..at])
+        if at >= bytes.len { break }
+        let byte = bytes[at]
         start = at + 1
         match byte {
             b'"' => out.push_str("\\\"")
@@ -65,7 +69,6 @@ pub fn write_quoted(mut out: String, text: str)
             _ => out.push_str("\\u{byte:04x}")
         }
     }
-    out.push_str(text[start..])
     out.push_str("\"")
 }
 
@@ -168,10 +171,10 @@ pub fn read_line(line: [u8]) -> Line
 }
 
 fn after_string(text: [u8], from: usize) -> Option<usize> {
-    var at = from + 1
+    var at = quote_or_escape(text, from + 1)
     while text.at(at) is Some(byte) {
         if byte == b'"' { return Some(at + 1) }
-        at += if byte == b'\\' { 2 } else { 1 }
+        at = quote_or_escape(text, at + 2)
     }
     None
 }

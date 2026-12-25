@@ -150,11 +150,18 @@ What the turn loop calls, in this order: begin_turn, note_model_call after each 
     pub fn handle_hash(handle: str) -> Option<str> from handle
     pub fn begin_turn(mut session: Session, opening: Opening) -> u64 needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn note_model_call(mut session: Session, record: ModelCallRecord) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn end_call(mut session: Session, end: CallEnd) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn note_sending(mut session: Session, mark: str) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn note_waiting(mut session: Session, mark: str, trial: Trial) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn note_resending(mut session: Session, mark: str, trial: Trial, cause: str) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn save_menu(mut session: Session, text: str, hash: u64) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn save_noted(mut session: Session, hash: u64, compactions: u64) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn name_after_turn(mut session: Session, prompt: str, pictures: bool) needs Alloc, Fs, Io, Clock fails StoreTrouble
     pub fn note_running(mut session: Session, reply: Reply, calls: [ToolCall]) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
-    pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord]) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord], next: Option<str> = None, open: Option<ToolCall> = None) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn save_steering(mut session: Session, text: str, input: Option<u64> = None) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn cancelling(mut session: Session) needs Alloc, Fs, Io, Clock fails StoreTrouble
-    pub fn finish_turn(mut session: Session, reply: Reply, files: [SavedFile], times: Option<TurnTimes>) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
+    pub fn finish_turn(mut session: Session, reply: Reply, files: [SavedFile], times: Option<TurnTimes>, answered: bool = true) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn interrupt_turn(mut session: Session, failed: bool, partial: str, files: [SavedFile], times: Option<TurnTimes>) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn drop_turn(mut session: Session) needs Alloc, Fs, Io, Clock, Rand fails StoreTrouble
     pub fn save_compaction(mut session: Session, made: Compaction) needs Alloc, Fs, Io, Clock fails StoreTrouble
@@ -437,3 +444,11 @@ The records and the state that a log folds into. Only `Record` and `Reason` matt
     pub fn prepare(state: State, records: [Record]) -> Vec<Prepared> needs Alloc fails FoldTrouble
 
 lines.dream, log.dream and locks.dream are inside parts: one line with its CRC, reading a log, lock files.
+
+## Records of a model request
+
+`agent.call_log.CallLog` in `Talk.calls` writes them. Before a request: `note_sending` with `RecoveryMark.encoded()` of recovery.dream. When a try fails and waits: `end_call` for the failed call, then `note_waiting`. When it is sent again: `note_resending`. When it is answered: `end_call` with `answered: true`, which also saves the usage and clears the recovery record. After tool calls, `save_step` gets the mark of the next request as `next`, and that record carries the blobs of the results. `open` is a call that was stopped before its result.
+
+`language_of(text, before)` of language.dream gives the language tag of a prompt. `name_after_turn` saves it with the title when the first turn is over, also a stopped one. `Note.sources` and `Turn.toolbox_noted` of replay.dream are read back by `talk.recall`.
+
+`Opening.author` ("child" for a report, "parent" for work of a child) and `Opening.work_id` have a default. A child is created with `Host.Child`; its log has no title.

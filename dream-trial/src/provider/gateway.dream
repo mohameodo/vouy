@@ -1,6 +1,7 @@
 use core.conversation.{FinishReason, Item, ModelRequest, Picture, StreamEvent, TokenUsage, ToolCall, ToolDefinition}
+use json.tree.quoted
 use provider.codec_parts.{CodecError, CodecOptions, LiveCall, MAX_REPLAY_BYTES, Member, Node, PromptCaching, ReplyIds, WireIds}
-use provider.codec_parts.{as_str, end_call, masked, nests_too_deep, prefix_within, same_json, served_model}
+use provider.codec_parts.{as_str, end_call, masked, nests_too_deep, prefix_within, same_json}
 use provider.codec_parts.{check_request, check_tools, is_denied, is_json_object, node_text, parts_of, put_description, put_node, put_schema, put_text, read_json, said_replay, said_text}
 
 const AGENT: str = "vouy/0.0.20"
@@ -66,6 +67,13 @@ impl Prompt {
         put_text(mut self.out, text)
         self.out.push_str(marker)
         self.out.push('\}')
+    }
+
+    fn put_effort(mut self, level: str)
+        needs Alloc
+    {
+        self.open("system")
+        self.out.push_str("\"\",\"providerOptions\":\{\"openai\":\{\"reasoningEffortUpdate\":{quoted(level)}\}\}\}")
     }
 
     fn put_words(mut self, text: str)
@@ -291,6 +299,7 @@ fn put_prompt(mut prompt: Prompt, request: ModelRequest, options: CodecOptions)
         match part {
             User(at) => {
                 let User { text, pictures } = rest[at] else { continue }
+                for (place, level) in request.effort_updates { if place == leading.len + at { prompt.put_effort(level) } }
                 prompt.put_user(text, pictures)
             }
             Said { from, to } => prompt.put_reply(rest[from..to], ids)?
@@ -341,10 +350,14 @@ fn provider_options(request: ModelRequest, options: CodecOptions) -> String
     needs Alloc
 {
     var groups: Vec<String> = []
-    var gateway: Vec<str> = []
+    var gateway: Vec<String> = []
     if options.fast && !options.ultrafast { gateway.push(r#""speed":"fast""#) }
     if options.caching == PromptCaching.Auto { gateway.push(r#""caching":"auto""#) }
-    if options.ultrafast { gateway.push(r#""only":["openai"]"#) }
+    if options.ultrafast { gateway.push(r#""only":["openai"]"#) } else if !options.provider_order.is_empty() {
+        var names: Vec<String> = []
+        for name in options.provider_order.iter() { names.push(quoted(name)) }
+        gateway.push("\"{if options.provider_strict { "only" } else { "order" }}\":[{names.join(",")}]")
+    }
     if !gateway.is_empty() { groups.push("\"gateway\":\{{gateway.join(",")}\}") }
     var openai: Vec<str> = []
     if options.ultrafast { openai.push(r#""serviceTier":"ultrafast""#) }
@@ -360,6 +373,7 @@ pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
 {
     check_request(request)?
     check_tools(request.tools)?
+    if options.ultrafast && options.provider_strict && !options.provider_order.is_empty() && !options.provider_order.iter().any(|name| name == "openai") { fail UltrafastProviderRestricted }
     var talked = false
     for item in request.items {
         if item is System { .. } { if talked { fail InvalidGatewayHistory } } else { talked = true }
@@ -580,7 +594,6 @@ pub struct Reducer {
     open_has_text: bool = false
     last_was_message: bool = false
     trouble: Option<Trouble> = None
-    served: Option<String> = None
     generation: Option<String> = None
     tier: Option<String> = None
     usage: TokenUsage = TokenUsage {}
@@ -642,9 +655,6 @@ impl Reducer {
         }
         let kind = root.text_of("type") else { return events }
         match kind {
-            "response-metadata" => {
-                if root.text_of("modelId") is Some(name) { self.served = served_model(self.model, Some(name)) }
-            }
             "text-start" => {
                 self.open_is_message = is_message_item(root)
                 self.open_has_text = false
@@ -969,7 +979,7 @@ impl Reducer {
         if reason is ToolCalls && !whole && self.searches.is_empty() { fail InconsistentFinishReason }
         if self.is_required && reason is Stop && !whole { fail RequiredToolMissing }
         if self.asks_ultrafast && self.tier != Some("ultrafast") { events.push(SpeedUnconfirmed) }
-        events.push(Served { model: self.served.clone(), generation: self.generation.clone() })
+        events.push(Served { model: None, generation: self.generation.clone() })
         events.push(StreamEvent.Usage(self.usage.clone()))
         let replay = match try self.replay() {
             Ok(text) => text
@@ -1091,7 +1101,7 @@ test "text, thoughts and their state are read" {
     for event in events { if event is Text(more) { text.push_str(more) } }
     expect text == "one\n\ntwo"
     expect events.iter().any(|e| e is Replay(state) && state == r#"[{"type":"reasoning","text":"Think","providerOptions":{"anthropic":{"signature":"s"}}},{"type":"text","offset":0,"length":3,"providerOptions":{"openai":{"itemId":"i"}}},{"type":"text","offset":5,"length":3,"providerOptions":{"openai":{"itemId":"j"}}}]"#)
-    expect events.iter().any(|e| e is Served { model: Some(name), generation: Some(id) } && name == "m/y" && id == "gen_1")
+    expect events.iter().any(|e| e is Served { model: None, generation: Some(id) } && id == "gen_1")
     expect events.iter().any(|e| e is Usage(usage) && usage.input == Some(9) && usage.cached_input == Some(4) && usage.reasoning == Some(2))
 }
 
@@ -1136,4 +1146,12 @@ test "the strongest error event decides" {
 test "an unconfirmed speed is told" {
     let events = played(plain("openai/gpt-6-sol", [words("hi")]), CodecOptions { ultrafast: true }, [END])?
     expect events[0] is SpeedUnconfirmed
+}
+
+test "the providers a person listed go along" {
+    let request = ModelRequest { model: "anthropic/claude-opus-5.5", items: [Item.User { text: "hi", pictures: [] }], tools: [] }
+    let order: Vec<String> = ["bedrock", "vertex"]
+    expect request_body(request, CodecOptions { provider_order: order.clone() })?.ends_with(r#""providerOptions":{"gateway":{"order":["bedrock","vertex"]}}}"#)
+    expect request_body(request, CodecOptions { fast: true, provider_order: order.clone(), provider_strict: true })?.ends_with(r#""providerOptions":{"gateway":{"speed":"fast","only":["bedrock","vertex"]}}}"#)
+    expect try request_body(request, CodecOptions { ultrafast: true, provider_order: move order, provider_strict: true }) is Err(UltrafastProviderRestricted)
 }

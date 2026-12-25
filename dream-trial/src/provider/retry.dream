@@ -159,6 +159,17 @@ fn now_ms() -> i64
     (Io.now().nanos / 1000000) as i64
 }
 
+fn one_try<C: Codec>(endpoint: Endpoint, mut codec: C, each: fn(StreamEvent)) -> Result<FinishReason, Failure>
+    needs Net, Io, Env, Alloc
+    fails Cancelled
+{
+    match try stream(endpoint, mut codec, each) {
+        Ok(reason) => Ok(move reason)
+        Err(Cancelled.Cancelled) => fail Cancelled.Cancelled
+        Err(failure @ Failure) => Err(failure.clone())
+    }
+}
+
 pub fn stream_with_retries<C: Codec>(
     endpoint: Endpoint,
     mut codec: C,
@@ -176,16 +187,15 @@ pub fn stream_with_retries<C: Codec>(
     var last: Option<RetryCause> = None
     loop {
         let result = match endpoint.whole_ms {
-            None => try stream(endpoint, mut codec, each)
-            Some(ms) => Io.within(millis(ms), || try stream(endpoint, mut codec, each))? else { Err(network_failure("Timeout")) }
+            None => one_try(endpoint, mut codec, each)?
+            Some(ms) => Io.within(millis(ms), || one_try(endpoint, mut codec, each)?)? else { Err(network_failure("Timeout")) }
         }
         match move result {
             Ok(reason) => {
                 if last is Some(cause) { tell(RetryNote { state: Recovered, attempt, cause: cause_word(cause).to_string() }) }
                 return move reason
             }
-            Err(Cancelled.Cancelled) => fail Cancelled.Cancelled
-            Err(failure @ Failure) => {
+            Err(failure) => {
                 let cause = failure.retry_cause()
                 var wait: Option<i64> = None
                 if cause is Some(kind) { wait = policy.wait_after(kind, failure.retry_after_s, now_ms()) }

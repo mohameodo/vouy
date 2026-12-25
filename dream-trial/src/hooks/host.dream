@@ -1,3 +1,6 @@
+use windows.programs.own_shell
+use windows.place.{is_here, powershell_words}
+use core.system.own_program
 use hooks.answer.{Answer, Decision, Failure, HandlerResult, HookResult, NoticeKind, Outcome}
 use hooks.config.Hook
 use hooks.event.{Event, EventName, Field, Scope, Surface}
@@ -136,7 +139,7 @@ fn environment_of(event: Event) -> Vec<(String, String)>
     put(mut all, "VOUY_SESSION_ID", session)
     put(mut all, "VOUY_AGENT", if scope.agent is Some(agent) { Some(agent.as_str()) } else { None })
     put(mut all, "VOUY_PARENT_SESSION_ID", if outer is Some(id) { Some(id.as_str()) } else { None })
-    let itself = Fs.read_link("/proc/self/exe") catch { _ => "".to_string() }
+    let itself = own_program()
     put(mut all, "VOUY_BIN", Some(itself))
     put(mut all, "VOUY_MCP_CALL_SOCKET", None)
     put(mut all, "VOUY_MCP_CALL_TOKEN", None)
@@ -150,6 +153,7 @@ fn words_of(hook: Hook) -> Vec<String>
     needs Alloc
 {
     match hook.command {
+        Shell(text) if is_here() => powershell_words(own_shell(), text, false)
         Shell(text) => ["/bin/sh".to_string(), "-c".to_string(), text.clone()]
         Program(items) => items.clone()
     }

@@ -1,0 +1,91 @@
+use agent.compaction_window.PastTurn
+
+const CLAUDE_FROM: (u32, u32) = (4, 6)
+const GPT_FROM: (u32, u32) = (6, 0)
+const MOST_MINOR_DIGITS: usize = 2
+const FAMILIES: [str] = ["claude", "gpt-", "chatgpt-", "codex-"]
+
+fn digits(text: str) -> usize {
+    let bytes = text.bytes()
+    var end: usize = 0
+    while end < bytes.len && bytes[end] >= b'0' && bytes[end] <= b'9' { end += 1 }
+    end
+}
+
+fn leading_version(text: str) -> Option<(u32, u32)> {
+    let end = digits(text)
+    let major = text[..end].to_u32()?
+    let Some(rest) = text[end..].strip_prefix(".") else { return Some((major, 0)) }
+    let minor = rest[..digits(rest)].to_u32()?
+    Some((major, minor))
+}
+
+fn is_from(version: Option<(u32, u32)>, first: (u32, u32)) -> bool {
+    let Some((major, minor)) = version else { return false }
+    major > first.0 || (major == first.0 && minor >= first.1)
+}
+
+pub fn provider_compacts(model: str) -> bool {
+    if model.strip_prefix("openai/gpt-") is Some(rest) { return is_from(leading_version(rest), GPT_FROM) }
+    let Some(rest) = model.strip_prefix("anthropic/claude-") else { return false }
+    let Some((_, version)) = rest.split_once("-") else { return false }
+    is_from(leading_version(version), CLAUDE_FROM)
+}
+
+fn claude_version(rest: str) -> Option<(u32, u32)>
+    needs Alloc
+{
+    let parts: Vec<str> = rest.split("-").collect()
+    for (at, part) in parts.iter().enumerate() {
+        if digits(part) == 0 { continue }
+        if digits(part) < part.len { return leading_version(part) }
+        let major = part.to_u32()?
+        if at + 1 >= parts.len { return Some((major, 0)) }
+        let next = parts[at + 1]
+        let end = digits(next)
+        if end == 0 || end > MOST_MINOR_DIGITS { return Some((major, 0)) }
+        return Some((major, next[..end].to_u32()?))
+    }
+    None
+}
+
+fn bare(model: str) -> str from model {
+    if model.strip_prefix("anthropic/") is Some(name) && name.starts_with("claude-") { return name }
+    if model.strip_prefix("openai/") is Some(name) && name.starts_with("gpt-") { return name }
+    model
+}
+
+pub fn binds_thinking(model: str) -> bool
+    needs Alloc
+{
+    let name = bare(model)
+    if name.strip_prefix("claude-") is Some(rest) { return is_from(claude_version(rest), CLAUDE_FROM) }
+    if name.strip_prefix("gpt-") is Some(rest) { return is_from(leading_version(rest), GPT_FROM) }
+    false
+}
+
+pub fn holds_replays(turns: [PastTurn]) -> bool {
+    turns.iter().any(|turn| turn.items.iter().any(|item| item is Assistant { replay: Some(_), .. }))
+}
+
+pub fn is_openai_or_anthropic(model: str) -> bool
+    needs Alloc
+{
+    let whole = model.to_lower()
+    if whole.starts_with("anthropic/") || whole.starts_with("openai/") { return true }
+    let name = if whole.rfind("/") is Some(at) { whole[at + 1..] } else { whole.as_str() }
+    if name.contains("anthropic.") || FAMILIES.iter().any(|family| name.starts_with(family)) { return true }
+    name.starts_with("o") && digits(name[1..]) > 0
+}
+
+test "the versions that bind their thinking" {
+    for model in ["anthropic/claude-opus-4.6", "anthropic/claude-fable-5", "anthropic/claude-opus-5.5-batch", "openai/gpt-6-sol", "openai/gpt-6.1-terra-fast"] { expect provider_compacts(model) && binds_thinking(model) }
+    for model in ["anthropic/claude-opus-4.5", "openai/gpt-5.6-sol", "google/gemini-4", "claude-opus-4.6", "gpt-6-sol", "anthropic/claude"] { expect !provider_compacts(model) }
+    for model in ["claude-opus-4-6", "claude-opus-4-6@20260115", "claude-opus-4-6:thinking", "gpt-6-sol", "claude-haiku-5"] { expect binds_thinking(model) }
+    for model in ["claude-sonnet-4-5-20250929", "claude-3-7-sonnet", "claude-opus-4-20250514", "openai/claude-opus-4.6", "gpt-oss", "grok-6", "claude-x"] { expect !binds_thinking(model) }
+}
+
+test "the models of OpenAI and Anthropic in every spelling" {
+    for model in ["gpt-6-sol", "openai/o3", "o3-mini", "us.anthropic.claude-x", "x/Claude-3", "codex-mini", "ANTHROPIC/x"] { expect is_openai_or_anthropic(model) }
+    for model in ["grok-4", "google/gemini-3", "olmo", "o", "fake-model"] { expect !is_openai_or_anthropic(model) }
+}
