@@ -8,6 +8,7 @@ use std.time.millis
 
 const WAITS: [i64; 6] = [1000, 2000, 4000, 8000, 16000, 30000]
 const OFFLINE_WAITS: [i64; 3] = [1000, 2000, 5000]
+const PLAN_WAITS: [i64; 2] = [2000, 4000]
 const LONGEST_WAIT: i64 = 30000
 const LEAST_PERCENT: u32 = 80
 const MOST_UNREADABLE: u32 = 3
@@ -44,6 +45,7 @@ pub struct RetryPolicy {
     seed: u32
     step: usize = 0
     offline_step: usize = 0
+    plan_step: usize = 0
     unreadable: u32 = 0
     first_failure_ms: Option<i64> = None
     budget_ms: Option<i64> = None
@@ -61,6 +63,17 @@ impl RetryPolicy {
         x ^= x << 5
         self.seed = x
         base * (LEAST_PERCENT + x % (101 - LEAST_PERCENT)) as i64 / 100
+    }
+
+    pub fn plan_wait(mut self, now_ms: i64) -> Option<i64> {
+        let first = self.first_failure_ms.or(now_ms)
+        self.first_failure_ms = Some(first)
+        if self.plan_step >= PLAN_WAITS.len { return None }
+        let wait = PLAN_WAITS[self.plan_step]
+        if self.budget_ms is Some(budget) && (now_ms -| first) +| wait > budget { return None }
+        self.plan_step += 1
+        self.offline_step = 0
+        Some(wait)
     }
 
     pub fn wait_after(mut self, cause: RetryCause, retry_after_s: Option<u64>, now_ms: i64) -> Option<i64> {
@@ -198,7 +211,7 @@ pub fn stream_with_retries<C: Codec>(
             Err(failure) => {
                 let cause = failure.retry_cause()
                 var wait: Option<i64> = None
-                if cause is Some(kind) { wait = policy.wait_after(kind, failure.retry_after_s, now_ms()) }
+                if cause is Some(kind) { wait = if failure.own_waits { policy.plan_wait(now_ms()) } else { policy.wait_after(kind, failure.retry_after_s, now_ms()) } }
                 if cause is Some(kind) && wait is Some(ms) {
                     let word = cause_word(kind)
                     let shown = shown_cause(kind, failure)
@@ -257,6 +270,15 @@ test "a budget counts from the first failure" {
     expect policy.wait_after(Offline, None, 303000) == Some(2000)
     expect policy.wait_after(Offline, None, 303000) is None
     expect policy.wait_after(RateLimited, Some(301), 5000) is None
+}
+
+test "the plan has two waits of its own" {
+    var policy = RetryPolicy.new(1)
+    expect policy.plan_wait(0) == Some(2000)
+    expect policy.wait_after(Server, None, 0)? <= 1000
+    expect policy.plan_wait(0) == Some(4000) && policy.plan_wait(0) is None
+    var short = RetryPolicy.new(1, Some(1500))
+    expect short.plan_wait(0) is None
 }
 
 test "a wait reads as a clock" {

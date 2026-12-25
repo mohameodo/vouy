@@ -1,0 +1,14 @@
+vouy completion
+
+Print a shell completion script
+
+Usage:
+  vouy completion bash|zsh|fish
+
+Commands:
+  bash  Load it with: eval "$(vouy completion bash)"
+  zsh   Load it after compinit with: source <(vouy completion zsh)
+  fish  Load it with: vouy completion fish | source
+
+Add the load line to ~/.bashrc, ~/.zshrc, or ~/.config/fish/config.fish to keep it in new shells.
+Tab completes commands, flags, setting keys after vouy config get, set, and unset, and fixed flag values.

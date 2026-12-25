@@ -5,10 +5,12 @@ use auth.fake.{Asked, FakeWeb}
 use auth.web.{Web, WebAnswer, WebRequest}
 use cli.desks.{DeskError, ProviderDesk, Switched}
 use config.home.Home
-use config.settings.load_settings
+use config.settings.{Settings, load_settings}
 use config.store.{Change, change_settings}
 use config.tree.text_node
+use cli.login.run_login
 use json.tree.{Tree, read_tree}
+use provider.built_in.{built_in, found_source, no_ticket_text, open_ticket, wanted_source}
 use provider.catalog.{ModelsTrouble, trouble_text}
 use provider.presets.preset
 use std.os.FakeEnv
@@ -324,35 +326,101 @@ pub struct Chooser {
     pub workspace: String
 }
 
+fn switch_to(home: Home, workspace: str, login: Login, key: Option<str>) -> Option<Switched>
+    needs Web, Env, Fs, Io, Clock, Rand, Alloc
+    fails DeskError
+{
+    let provider = provider_name(login)
+    let offers = if login == Google {
+        var known: Vec<Offer> = []
+        for id in GOOGLE_PLAN_MODELS { known.push(Offer { id: id.to_string() }) }
+        known
+    } else {
+        let pass = if key is Some(token) { Pass { token: token.to_string(), account: "", expires_at_ms: 0 } } else { match try open_pass(login, home.root) {
+            Ok(Some(found)) => found.clone()
+            _ => fail Failed { text: if login == Woozlit { "configure a Gateway credential first" } else { "{login.label()} credential is unavailable" } }
+        } }
+        fetch_models(login, pass) catch {
+            Failed { text } => fail Failed { text: text.clone() }
+            NotHere => fail NotHere
+        }
+    }
+    let settings = load_settings(home, workspace) catch { _ => fail Failed { text: "failed to save provider selection" } }
+    let model = pick(login, offers, settings.saved_model(provider)) else { fail Failed { text: "target model catalog is empty" } }
+    var changes: Vec<Change> = [Change.Model { provider: provider.to_string(), model: model.clone() }, Change.Put { path: "provider", value: text_node(provider) }]
+    if key is None && login == Woozlit { changes.push(Change.Put { path: "credential_source", value: text_node("vouy_login") }) }
+    if key is None && login == Google { changes.push(Change.Drop { path: "credential_source" }) }
+    let _ = change_settings(home, changes) catch { _ => fail Failed { text: "failed to save provider selection" } }
+    if settings.provider == provider { return None }
+    let name = if preset(provider) is Some(found) { found.name.to_string() } else { provider.to_string() }
+    Some(Switched { move name, move model, before: settings.provider.clone() })
+}
+
 impl ProviderDesk for Chooser {
     fn choose_after_login(self, provider: str) -> Option<Switched>
         needs Web, Env, Fs, Io, Clock, Rand, Proc, Alloc
         fails DeskError
     {
         let login = login_for(provider) else { fail NotHere }
-        let offers = if login == Google {
-            var known: Vec<Offer> = []
-            for id in GOOGLE_PLAN_MODELS { known.push(Offer { id: id.to_string() }) }
-            known
-        } else {
-            let pass = match try open_pass(login, self.home.root) {
-                Ok(Some(found)) => found.clone()
-                _ => fail Failed { text: if login == Woozlit { "configure a Gateway credential first" } else { "{login.label()} credential is unavailable" } }
-            }
-            fetch_models(login, pass) catch {
-                Failed { text } => fail Failed { text: text.clone() }
-                NotHere => fail NotHere
-            }
+        let made = switch_to(self.home, self.workspace, login, None) catch {
+            Failed { text } => fail Failed { text: text.clone() }
+            NotHere => fail NotHere
         }
-        let settings = load_settings(self.home, self.workspace) catch { _ => fail Failed { text: "failed to save provider selection" } }
-        let model = pick(login, offers, settings.saved_model(provider)) else { fail Failed { text: "target model catalog is empty" } }
-        var changes: Vec<Change> = [Change.Model { provider: provider.to_string(), model: model.clone() }, Change.Put { path: "provider", value: text_node(provider) }]
-        if login == Woozlit { changes.push(Change.Put { path: "credential_source", value: text_node("vouy_login") }) }
-        if login == Google { changes.push(Change.Drop { path: "credential_source" }) }
-        let _ = change_settings(self.home, changes) catch { _ => fail Failed { text: "failed to save provider selection" } }
-        if settings.provider == provider { return None }
-        let name = if preset(provider) is Some(found) { found.name.to_string() } else { provider.to_string() }
-        Some(Switched { move name, move model, before: settings.provider.clone() })
+        made.clone()
+    }
+}
+
+fn choose_connection(home: Home, settings: Settings, name: str) -> i32
+    needs Alloc, Clock, Env, Fs, Out, Err, Rand
+{
+    let connection = settings.connection(name) else {
+        let text: String = "unknown provider {name}; expected gateway, google, codex, grok, or a name under \"providers\" in ~/.vouy/settings.json or an installed mod"
+        Err.println("vouy provider: {home.shown(text)}")
+        return 2
+    }
+    let saved = settings.saved_model(name)
+    let model: String = if saved is Some(id) { id.to_string() } else if connection.models.first() is Some(facts) { facts.id.clone() } else {
+        Err.println("vouy: {home.shown("no model is selected for this connection; save one under \"models\" in ~/.vouy/settings.json, or set a model for this run with --model or VOUY_MODEL")}")
+        return 1
+    }
+    let _ = change_settings(home, [Change.Model { provider: name.to_string(), move model }, Change.Put { path: "provider", value: text_node(name) }]) catch { _ => { Err.println("vouy provider: failed to save provider selection"); return 1 } }
+    Out.println("Provider set to {name}.")
+    0
+}
+
+fn is_name(name: str) -> bool {
+    if name.is_empty() || name.len > 64 || !name.bytes()[0].is_alpha() { return false }
+    name.bytes().iter().all(|b| b.is_alnum() || b == b'_' || b == b'-')
+}
+
+pub fn run_provider(words: [str], home: Home, workspace: str) -> i32
+    needs Alloc, Web, Env, Fs, Io, Clock, Rand, Proc, Net, Out, Err
+{
+    if words.len != 1 { Err.println("usage: vouy provider <name>"); return 2 }
+    let name = words[0]
+    if !is_name(name) { Err.println("vouy provider: expected gateway, google, codex, grok, or a configured name"); return 2 }
+    let settings = load_settings(home, workspace) catch { e => { Err.println("vouy provider: {e}"); return 1 } }
+    let login = login_for(name) else { return choose_connection(home, settings, name) }
+    let one = built_in(name) else { return choose_connection(home, settings, name) }
+    let label = if login == Woozlit { "Gateway" } else { login.label() }
+    let source = found_source(one, home.root, wanted_source(settings))
+    if source is None {
+        if login == Codex || login == Grok {
+            provide ProviderDesk = Chooser { home: home.clone(), workspace: workspace.to_string() }
+            let status = run_login([name], home)
+            if status == 0 { Out.println("Provider set to {label}.") }
+            return status
+        }
+        Err.println(if login == Google { "vouy provider: configure a Google credential first: run vouy login google to use your Google AI Ultra plan, or, for a Gemini API key, run vouy login google --api-key or set GEMINI_API_KEY" } else { "vouy provider: configure a Gateway credential first" })
+        return 1
+    }
+    if settings.provider == name && settings.saved_model(name) is Some(_) { Out.println("{label} is already selected."); return 0 }
+    let ticket = open_ticket(one, home.root, wanted_source(settings)) catch { why => { Err.println("vouy provider: {no_ticket_text(one, why)}"); return 1 } }
+    let key: Option<str> = if ticket.source.renews() { None } else { Some(ticket.token) }
+    match try switch_to(home, workspace, login, key) {
+        Ok(_) => { Out.println("Provider set to {label}."); 0 }
+        Err(Failed { text }) => { Err.println("vouy provider: {text}"); 1 }
+        Err(NotHere) => { Err.println("vouy provider: failed to save provider selection"); 1 }
     }
 }
 

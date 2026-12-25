@@ -1,4 +1,4 @@
-use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, WebUse, done, refused}
 use json.tree.{Tree, quoted, read_tree}
 use std.task.Cancelled
 use tools.web.words.{failure_json, head_of, is_space, scalar}
@@ -75,7 +75,8 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
         Failed { name } => return refused(failure_json("web_search", "web_search failed", [("error", quoted(name).as_str())], ""))
         Stopped => fail Cancelled
     }
-    done(results_text(question.query, parts))
+    let count = if parts.iter().any(|part| part is Hits { .. } || part is Trouble(why) && why.starts_with("provider search result decode failed")) { 1usize } else { 0usize }
+    ToolOutput { text: results_text(question.query, parts), web: Some(WebUse.Searched { count }) }
 }
 
 pub enum SearchTrouble { Wrong(String) }

@@ -29,18 +29,4 @@ The server has one reader task, one writer task, one task that owns the open cha
 - When stdin closes, the server ends its prompts, shells, servers and children, tells the SessionEnd hooks, and exits with 0.
 
 ## Known differences from the Zig engine
-- There is no terminal interface.
-- `tides run` and `tides serve` belong to the app program. The launcher in `launcher/` sends them there, see README.md.
-- When another program holds the lock of the session list, a turn goes on and adds its row later. The Zig engine waits.
-- After tool calls, the log has the recovery record in the same write as the results. The Zig engine writes it on its own just before them. The fields are the same.
-- `_vouy/tides` and `tides` read the local time zone from TZ or /etc/localtime on Unix. On Windows they use the current difference to UTC that the system gives.
-- On Windows, paths are kept and shown with forward slashes. Commands and hooks run in PowerShell. The Zig engine tries /bin/sh for hooks and fails there.
-- In auto mode, a git command asks a person when the settings or hooks of the repository could start a program. The Zig engine runs some of these commands without a question.
-- In auto mode, harmless commands such as `git status` or `node -v` skip the review only with the clean shell profile. With the user's profile, which is the default, they are always reviewed. The Zig engine skips the review there too, unless the startup files change the command.
-- On Windows, a command never gets the shortcut for safe commands with fixed programs. An allow rule and the list of harmless commands count only when PowerShell cuts the command into the same words as a Unix shell. All else asks or is reviewed.
-- On Windows there is no door for `vouy mcp call`, as in the Zig engine. Private files rely on the access list of the user folder.
-- When a PermissionRequest hook denies a call, the model hears the reason and the turn goes on. The Zig engine ends the turn with the error InvalidToolHistory.
-- Project instructions beside a file outside the workspace are not loaded. The Zig engine loads them when the model may read them without a question.
-- A mode change during a turn counts for the main agent at once. A running subagent keeps its mode until its next turn.
-- `ask --no-save` may use a terminal for a command. The Zig engine wants a saved session for that.
-- See contracts/REQUESTS.md for open points between modules.
+See KNOWN_DIFFERENCES.md. It is the only list. Open points between modules are in contracts/REQUESTS.md.

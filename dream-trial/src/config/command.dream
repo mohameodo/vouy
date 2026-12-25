@@ -717,7 +717,17 @@ fn run_parsed(arguments: [str], home: Home, workspace: str) -> i32
     }
 }
 
-pub fn run_config(arguments: [str], home: Home, workspace: str) -> i32
+pub fn save_theme(home: Home, name: str, as_json: bool) -> i32
+    needs Alloc, Fs, Env, Out, Err, Rand, Clock
+{
+    var words: Vec<str> = ["set", "theme"]
+    if as_json { words.push("--json") }
+    words.push("--")
+    words.push(name)
+    run_config(words, home, "", "theme")
+}
+
+pub fn run_config(arguments: [str], home: Home, workspace: str, called: str = "config") -> i32
     needs Alloc, Fs, Env, Out, Err, Rand, Clock
 {
     let trouble = match try run_parsed(arguments, home, workspace) {
@@ -730,12 +740,12 @@ pub fn run_config(arguments: [str], home: Home, workspace: str) -> i32
         if argument == "--json" { json = true }
     }
     if json {
-        var out: String = "\{\"kind\":\"config\",\"error\":"
+        var out: String = "\{\"kind\":\"{called}\",\"error\":"
         put_string(mut out, if trouble.short { "unknown setting" } else { trouble.message.as_str() })
         out.push_str(",\"code\":\"{trouble.code}\"\}\n")
         Out.print(out)
     } else {
-        Err.print("vouy config: {trouble.message}\n")
+        Err.print("vouy {called}: {trouble.message}\n")
         if trouble.usage { Err.print("{USAGE}\n") }
     }
     trouble.status

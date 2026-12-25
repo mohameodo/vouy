@@ -14,6 +14,7 @@ use std.json.Writer
 use std.os.{FileKind, IoError}
 use std.path.join
 use std.time.millis
+use windows.patience.move_place
 
 const ALIAS_BYTES: usize = 64
 const HASH_END: usize = 17
@@ -307,12 +308,12 @@ fn append_line(root: str, line: str)
 {
     Fs.create_dirs(join(root, "logs"))?
     let path = log_path(root)
-    let lock = Fs.open_with("{path}.lock", Append, 0o600)?
+    let lock = Fs.open_with("{path}.lock", ReadWrite, 0o600)?
     defer Fs.close(move lock)
     if !Fs.try_lock(lock)? { return }
     if (try Fs.info(path)) is Ok(info) {
         if info.kind != FileKind.Regular { return }
-        if info.size > LOG_BYTES { Fs.rename(path, "{path}.1")? }
+        if info.size > LOG_BYTES { move_place(path, "{path}.1")? }
     }
     let file = Fs.open_with(path, Append, 0o600)?
     defer Fs.close(move file)

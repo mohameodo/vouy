@@ -5,6 +5,7 @@ use std.path.join
 use std.rand.system_random
 use std.task.Cancelled
 use std.time.millis
+use windows.patience.{drop_file, keep_folder, move_place}
 
 pub const REQUEST_MS: i64 = 15000
 pub const LOCK_SLACK_MS: i64 = 2000
@@ -145,11 +146,11 @@ pub fn write_secret(folder: str, name: str, text: str)
         defer Fs.close(move file)
         try fill_file(file, text)
     }
-    if written is Err(_) || (try Fs.rename(fresh, place)) is Err(_) {
+    if written is Err(_) || (try move_place(fresh, place)) is Err(_) {
         Fs.remove(fresh) else {}
         fail Unavailable
     }
-    Fs.sync_folder(folder) else { fail Unavailable }
+    keep_folder(folder) else { fail Unavailable }
 }
 
 fn fill_file(file: File, text: str)
@@ -165,11 +166,11 @@ pub fn delete_secret(folder: str, name: str) -> Removed
     needs Fs, Alloc
     fails StoreFault
 {
-    Fs.remove(join(folder, name)) catch {
+    drop_file(join(folder, name)) catch {
         NotFound => return Missing
         _ => fail Unavailable
     }
-    Fs.sync_folder(folder) else { return NotDurable }
+    keep_folder(folder) else { return NotDurable }
     Deleted
 }
 

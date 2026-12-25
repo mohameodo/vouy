@@ -1,4 +1,5 @@
 use acp.client.Client
+use acp.hidden.shown_result
 use acp.updates
 use acp.updates.Card
 use mcp.words
@@ -7,6 +8,7 @@ use acp.updates.TextEnd
 use agent.compaction.failure_text
 use agent.estimate.{RequestCost, text_tokens}
 use agent.model.{Admission, Bench, Book, CallNote, DoneCall, DoneStep, Gate, Hear, Model, ModelEnd, News, Outline, Retry, Room}
+use core.memory.give_back
 use core.conversation.{FinishReason, Item, ModelRequest, StreamEvent, TokenUsage, ToolCall}
 use core.toolkit.{Progress, ToolContext, ToolFace, ToolOutput, refused}
 use agent.hooking.{Hooks, retry_note, show}
@@ -21,6 +23,7 @@ use std.time.Instant
 use tools.files.repair.has_double_names
 use tools.web.words.failure_json
 
+const NO_WEB_SEARCH: str = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed"
 const NUDGE: str = "Your last reply had no text and no tool call. Continue the task: call the next tool you need, or give your final answer."
 const SMALLER_STEPS: str = "Continue the task in smaller steps: at most one or two edits per reply, and split a large file or change across several calls."
 const CONTINUE_TEXT: str = "Its text is above. Continue exactly where it stopped, without repeating it. If you planned to use tools, call them now, one small step at a time."
@@ -253,6 +256,8 @@ pub fn differs(requested: str, served: str) -> bool {
     true
 }
 
+const KEPT_BETWEEN_STEPS: usize = 4194304
+
 fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     let x = a else { return b }
     let y = b else { return a }
@@ -329,11 +334,18 @@ impl Progress for ToCard {
         if plain.is_empty() { return }
         Client.update(self.session, updates.tool_output(self.id, plain))
     }
+    fn late(self, card: str, text: str)
+        needs Alloc, Client
+    {
+        provide Alloc = Arena.new(text.len + 4096)
+        let plain = without_codes(text)
+        if !plain.is_empty() { Client.update(self.session, updates.tool_output(card, plain)) }
+    }
     fn stopped(self, handle: str, size: u64, result: str)
         needs Alloc, Client, Book
     {
         if !handle.is_empty() { Book.cut(handle, size) }
-        let extra: String = if result.is_empty() { "" } else { ",\"command_result\":{result}" }
+        let extra: String = if result.is_empty() { "" } else { ",\"command_result\":{shown_result(result)}" }
         Client.update(self.session, updates.tool_stopped(self.id, stopped_text(self.said), extra))
         var said = self.said.get()
         said.is_told = true
@@ -358,7 +370,7 @@ fn end_card(session: str, id: str, name: str, output: ToolOutput)
         let cut = short.len < delta.len || result.truth_at("output_truncated").or(false)
         let gap = if cut && !short.is_empty() && !short.ends_with("\n") { "\n" } else { "" }
         let mark = if cut { "... output truncated ..." } else { "" }
-        let extra: String = if output.command_result is Some(json) { ",\"command_result\":{json}" } else { "" }
+        let extra: String = if output.command_result is Some(json) { ",\"command_result\":{shown_result(json)}" } else { "" }
         let shown: String = "{note}{short}{gap}{mark}"
         Client.update(session, updates.tool_ended(id, output.failed, shown, extra, true))
         return
@@ -519,7 +531,7 @@ fn run_call(job: TurnJob, plan: Plan, is_shown: bool, mut aside: Aside) -> ToolO
             told.clone()
         } else {
             let hint = if call.name == "bash" && Bench.face("shell") is Some(_) { ". Use shell instead." } else { "" }
-            not_found(call.name, "Unsupported tool: {call.name}{hint}")
+            if call.name == "web_search" { refused(NO_WEB_SEARCH) } else { not_found(call.name, "Unsupported tool: {call.name}{hint}") }
         }
         end_card(job.session, call.id, call.name, output)
         return move output
@@ -569,6 +581,8 @@ fn run_call(job: TurnJob, plan: Plan, is_shown: bool, mut aside: Aside) -> ToolO
     end_card(job.session, call.id, call.name, output)
     var end = TextEnd.OpenLine
     for text in output.notices { if Book.is_news(text) { say(job.session, "info", text, mut end) } }
+    if output.warning is Some(text) && Book.is_news(text) { say(job.session, "warning", text, mut end) }
+    if output.aside is Some(text) { aside.notes.push(text.clone()) }
     count_failure(call, mut output)
     let told = Hooks.after(plan.moment, output.text, output.failed)?
     if told.output is Some(text) {
@@ -707,9 +721,10 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
                 request.most_input = state.input_left
                 request.starts_turn = starts_turn
             }
+            Stuck(NoRoom) if state.overflow => return Dropped
             Stuck(trouble) => {
                 Book.fault(failure_text(trouble))
-                return Dropped
+                return Broke
             }
         }
     }
@@ -740,6 +755,7 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
             if too_long && !job.greeting && !state.overflow_used {
                 state.overflow = true
                 state.overflow_used = true
+                Book.fault(text)
                 return Again
             }
             if keeps_turn { Book.keep() }
@@ -753,7 +769,6 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
         Whole | OverInput => {}
     }
     state.overflow_used = false
-    if heard.usage.input is Some(input) { Room.counted(input) }
     state.usage = total_usage(state.usage, heard.usage)
     if heard.model is Some(served) && job.asks_served && !state.served_told && differs(request.model, served) && Book.served(served) {
         state.served_told = true
@@ -765,6 +780,10 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     let was_cut = heard.finish is Some(Length)
     let calls = own_ids(items, heard.calls)
     let replay: Option<str> = match heard.replay { Some(text) => Some(text.as_str()), None => None }
+    if calls.is_empty() && request.must_call {
+        Book.fault("The model answered without looking at the image. Send the message again or choose a model that takes images.")
+        return Broke
+    }
     if calls.is_empty() {
         let blank = heard.text.trim().is_empty()
         if !blank || heard.replay is Some(_) {
@@ -924,6 +943,7 @@ pub fn run_turn(job: TurnJob) -> TurnEnd
             provide Alloc = Arena.new(65536)
             one_step(job, step, mut state)?
         }
+        give_back(KEPT_BETWEEN_STEPS)
         step += 1
         match next {
             Again => {}

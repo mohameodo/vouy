@@ -13,13 +13,15 @@ use json.tree
 use json.tree.quoted
 use permissions.rules.{Action, Rule, read_rules}
 use mcp.config.load_files
-use provider.built_in.{Source, built_in, found_source, wanted_source}
-use provider.catalog.declared_models
+use provider.built_in.{BuiltIn, Source, built_in, found_source, list_built, no_ticket_text, open_ticket, wanted_source}
+use provider.catalog.{ModelInfo, ModelsTrouble, declared_models}
 use provider.presets.{no_credential_text, preset}
 use session.catalog.list
+use session.files.valid_id
 use session.replay.history_length
 use session.store.Store
 use skills.catalog.{Diagnostic, load}
+use std.os.FileKind
 use std.path.{is_absolute, join, parent}
 
 const STATUS_USAGE: str = "usage: vouy status [--json]"
@@ -337,14 +339,75 @@ pub fn run_status(words: [str], seat: Seat) -> i32
     0
 }
 
+fn list_trouble(one: BuiltIn, why: ModelsTrouble) -> (str, String)
+    needs Alloc
+{
+    match why {
+        Cancelled => ("Cancelled", "the request was cancelled")
+        NoCredential { text } => ("AuthenticationRejected", text.clone())
+        Refused { status } if status == 401 || status == 403 => ("AuthenticationRejected", "AuthenticationRejected")
+        Unreadable => ("MalformedResponse", "MalformedResponse")
+        Refused { status } => (if status == 429 { "RateLimited" } else if status >= 500 { "GatewayUnavailable" } else { "Unavailable" }, "Unavailable")
+        TimedOut | Unreachable => ("TransportFailure", "couldn't connect to {if one == Gateway { "AI Gateway" } else { "the model provider" }}; check your network connection or firewall")
+    }
+}
+
+fn list_label(one: BuiltIn) -> str {
+    match one {
+        Gateway => ""
+        Google => "Google"
+        Codex => "Codex subscription"
+        Grok => "Grok subscription"
+    }
+}
+
+fn found_models(one: BuiltIn, start: Start, seat: Seat) -> Vec<ModelInfo>
+    needs Alloc, Env, Fs, Io, Clock, Net
+    fails ModelsTrouble
+{
+    let ticket = open_ticket(one, seat.home.root, wanted_source(start.settings)) catch { why => fail ModelsTrouble.NoCredential { text: no_ticket_text(one, why) } }
+    list_built(one, ticket, None)?.models.clone()
+}
+
+fn list_row(one: BuiltIn, model: ModelInfo) -> String
+    needs Alloc
+{
+    let source: String = if one == Gateway { "" } else { ",\"source\":{quoted(list_label(one))}" }
+    if one == Codex || one == Grok { return "\{\"id\":{quoted(model.id)}{source}\}" }
+    let efforts: Vec<String> = model.efforts.iter().map(|effort| quoted(effort)).collect()
+    "\{\"id\":{quoted(model.id)}{source},\"efforts\":[{efforts.join(",")}],\"fast\":{model.fast},\"ultrafast\":{model.ultrafast}\}"
+}
+
+fn built_models(one: BuiltIn, start: Start, seat: Seat, as_json: bool) -> i32
+    needs Alloc, Env, Fs, Io, Clock, Net, Out, Err
+{
+    let models = found_models(one, start, seat) catch {
+        why => {
+            let (code, text) = list_trouble(one, why)
+            if as_json { Out.println("\{\"kind\":\"models\",\"error\":{quoted("could not list models: {text}")},\"code\":{quoted(code)}\}") } else { Err.println("vouy models: could not list models: {text}") }
+            return 1
+        }
+    }
+    if as_json {
+        let names: Vec<String> = models.iter().map(|model| quoted(model.id)).collect()
+        let rows: Vec<String> = models.iter().map(|model| list_row(one, model)).collect()
+        Out.println("\{\"kind\":\"models\",\"count\":{models.len},\"shown_count\":{models.len},\"more_count\":0,\"private_models_hidden\":false,\"ids\":[{names.join(",")}],\"models\":[{rows.join(",")}]\}")
+        return 0
+    }
+    Out.println("[models] {models.len} available")
+    for model in models { Out.println(if one == Gateway { " - {shown(model.id)}" } else { " - {shown(model.id)} \u{b7} {list_label(one)}" }) }
+    0
+}
+
 pub fn run_models(all_words: [str], seat: Seat) -> i32
-    needs Alloc, Env, Fs, Out, Err
+    needs Alloc, Env, Fs, Io, Clock, Net, Out, Err
 {
     let words = if all_words.first() == Some("ls") { all_words[1..] } else { all_words }
     if plain_call("models", MODELS_USAGE, words) is Some(code) { return code }
     let start = starting(seat)
     if start.trouble is Some(why) { Err.println("vouy models: {why}"); return 1 }
     tell_notes(start.settings)
+    if start.settings.connection(start.provider) is None && built_in(start.provider) is Some(one) { return built_models(one, start, seat, wants_json(words)) }
     let connection = start.settings.connection(start.provider) else {
         Err.println("vouy models: this engine can not list the models of {source_name(start)} on the command line yet")
         return 1
@@ -566,7 +629,37 @@ fn check_auth(mut report: Report, seat: Seat, start: Start)
     report.warn("auth", "auth", "{auth_name(start)} is saved, but this engine does not ask the server about it here", "run vouy ask hi to try it")
 }
 
-fn check_sessions(mut report: Report, seat: Seat, deep: bool)
+struct Swept { removable: usize = 0, removed: usize = 0, kept: usize = 0 }
+
+fn is_gone(path: str) -> bool
+    needs Fs
+{
+    if try Fs.link_info(path) is Err(NotFound) { true } else { false }
+}
+
+fn sweep_folders(home: Home, removes: bool) -> Swept
+    needs Alloc, Fs, Clock
+{
+    var swept = Swept {}
+    let now = Clock.time().seconds
+    for name in ["terminal", "session-files"] {
+        let top = home.path(name)
+        let info = Fs.link_info(top) else { continue }
+        if info.kind != FileKind.Directory { continue }
+        let names = Fs.list(top) else { continue }
+        for id in names {
+            if !valid_id(id) || !is_gone(home.path("sessions/v2/{id}")) || !is_gone(home.path("sessions/{id}")) { continue }
+            let place = join(top, id)
+            let found = Fs.link_info(place) else { swept.kept += 1; continue }
+            if found.kind != FileKind.Directory || now - found.modified.seconds < 86400 { continue }
+            if !removes { swept.removable += 1; continue }
+            if try Fs.remove_all(place) is Ok(_) { swept.removed += 1 } else { swept.kept += 1 }
+        }
+    }
+    swept
+}
+
+fn check_sessions(mut report: Report, seat: Seat, deep: bool, fix: bool)
     needs Alloc, Fs, Io, Clock
 {
     let store = Store { root: seat.home.path("sessions/v2") }
@@ -581,6 +674,10 @@ fn check_sessions(mut report: Report, seat: Seat, deep: bool)
         }
     }
     if checked < rows.len { report.warn("sessions", "session", "session diagnostics truncated after {checked} session director{if checked == 1 { "y" } else { "ies" }} to keep doctor bounded", "run vouy session ID to check a session doctor did not reach") }
+    let swept = sweep_folders(seat.home, fix)
+    if swept.removable > 0 { report.warn("sessions", "session", "{swept.removable} old terminal or side folder(s) whose session is gone can be removed", "vouy doctor sessions --fix") }
+    if swept.removed > 0 { report.fine("sessions", "session", "removed {swept.removed} terminal or side folder(s) whose session is gone") }
+    if swept.kept > 0 { report.warn("sessions", "session", "{swept.kept} terminal or side folder(s) whose session is gone could not be removed", "check that you own the folders in ~/.vouy/session-files and ~/.vouy/terminal, then run vouy doctor sessions --fix again") }
     if rows.is_empty() { report.fine("sessions", "sessions", "no saved sessions yet") } else { report.fine("sessions", "sessions", "{rows.len} saved session(s); latest={rows[0].id}") }
 }
 
@@ -724,18 +821,13 @@ pub fn run_doctor(words: [str], seat: Seat) -> i32
     if fix || deep { asked.push("sessions") }
     let areas: Vec<str> = AREAS.iter().map(|area| area.name).filter(|name| all || asked.contains(name)).collect()
     if areas.is_empty() { return no_area(None, as_json) }
-    if fix {
-        let text = "removing old folders is not in this engine yet; leave out --fix to check only"
-        if as_json { Out.println("\{\"kind\":\"doctor\",\"error\":{quoted(text)},\"code\":\"Unsupported\"\}") } else { Err.println("vouy doctor: {text}") }
-        return 1
-    }
     let start = starting(seat)
     let servers = read_servers(seat)
     var report = Report {}
     if areas.contains("install") { check_install(mut report, seat) }
     if areas.contains("config") { check_config(mut report, seat, start) }
     if areas.contains("auth") { check_auth(mut report, seat, start) }
-    if areas.contains("sessions") { check_sessions(mut report, seat, deep) }
+    if areas.contains("sessions") { check_sessions(mut report, seat, deep, fix) }
     if areas.contains("git") { check_git(mut report, seat) }
     check_rest(mut report, seat, areas, servers, start)
     if as_json { Out.println(report_json(report, seat, start, servers, areas)) } else { Out.print(report_text(report, seat, start, servers)) }

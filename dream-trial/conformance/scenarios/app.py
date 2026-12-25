@@ -51,3 +51,52 @@ def a_stopped_command_with_much_output(world):
     whole = "".join(f"{n}\n" for n in range(1, 3001))
     head, mark = text[:4000], text[4000:]
     equal((head, mark), (whole[:4000], "\n... output truncated ..."), "the output that the app keeps")
+
+
+def name_chats(world, title):
+    del world.environment["VOUY_LOCAL_TITLES"]
+
+    def asks_for_a_title(request):
+        return not request.tools and any("Generate a short title" in str(m.get("content")) for m in request.messages)
+
+    world.provider.when(asks_for_a_title, Reply(text=title))
+
+
+def last_title(session):
+    return session.updates("session_info_update")[-1]["title"]
+
+
+@scenario("app")
+def a_chat_that_began_with_a_greeting_gets_a_name(world):
+    name_chats(world, "Names of the folder")
+    world.script(Reply(text="Hi there."), Reply(text="The first page."))
+    session = world.session()
+    session.ask("Hello")
+    equal(last_title(session), "Hello", "the title after the greeting")
+    session.ask(TASK)
+    equal(last_title(session), "Names of the folder", "the title after the first task")
+
+
+@scenario("app")
+def a_greeting_that_is_opened_again_gets_a_name(world):
+    name_chats(world, "Names of the folder")
+    world.script(Reply(text="Hi there."), Reply(text="The first page."), Reply(text="The next page."))
+    session = world.session()
+    session.ask("Hello")
+    session.engine.close()
+    again = world.engine().load_session(session.id)
+    again.ask(TASK)
+    equal(last_title(again), "Names of the folder", "the title after the first task")
+    again.ask(FOLLOW)
+    equal(last_title(again), "Names of the folder", "the title stays")
+
+
+@scenario("app")
+def a_name_that_the_user_chose_stays(world):
+    name_chats(world, "Names of the folder")
+    world.script(Reply(text="Hi there."), Reply(text="The first page."))
+    session = world.session()
+    session.ask("Hello")
+    session.engine.ok("_vouy/session/rename", {"sessionId": session.id, "title": "My own name"})
+    session.ask(TASK)
+    equal(last_title(session), "My own name", "the title after the first task")

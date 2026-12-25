@@ -1,0 +1,17 @@
+LIBRARY ntdlx.dll
+EXPORTS
+NtAssociateWaitCompletionPacket = shim_tie
+NtCancelWaitCompletionPacket = shim_untie
+NtCreateFile = strict_create
+NtCreateWaitCompletionPacket = shim_new
+NtQueryAttributesFile = ntdll.NtQueryAttributesFile
+NtQueryDirectoryFile = ntdll.NtQueryDirectoryFile
+NtQueryInformationByName
+NtQueryInformationFile = shim_query
+NtQueryVolumeInformationFile = steady_volume
+NtResumeProcess = ntdll.NtResumeProcess
+NtSetInformationFile = strict_set
+NtSuspendProcess = ntdll.NtSuspendProcess
+RtlGetCurrentPeb = ntdll.RtlGetCurrentPeb
+RtlGetVersion = ntdll.RtlGetVersion
+RtlNtStatusToDosError = ntdll.RtlNtStatusToDosError

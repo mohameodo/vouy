@@ -326,7 +326,7 @@ test "the app lists, sends, stops and reads" {
     })?
 }
 
-test "closing the chat cancels its children and records it" {
+test "closing the chat stops its children and records the work as interrupted" {
     provide Trace = Traced { all: Cell.of([]) }
     provide TeamWatch = Watch { allow: true }
     provide Team = new_team()
@@ -335,7 +335,7 @@ test "closing the chat cancels its children and records it" {
         _ = ask("1", r#"{"action":"message","agent":"a","message":"hang"}"#)?
         Io.yield()?
         Team.close_root("root")?
-        expect last_line() == "finished cancelled \{\"report\":true,\"cause\":\"vouy_quit\"\}"
+        expect last_line() == "finished interrupted \{\"report\":true\}"
         expect ask("2", r#"{"action":"status"}"#)?.contains("host_unavailable")
     })?
 }

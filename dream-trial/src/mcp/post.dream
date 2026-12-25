@@ -86,9 +86,10 @@ impl Letter {
 
 struct Boxes {
     inbox: Channel<Letter>
-    replies: Vec<Channel<Letter>>
-    pipes: Vec<Channel<Letter>>
+    replies: Vec<Option<Channel<Letter>>>
+    pipes: Vec<Option<Channel<Letter>>>
     free: Channel<usize>
+    resting: Vec<usize>
     numbers: Channel<usize>
 }
 
@@ -110,23 +111,43 @@ pub fn new_hub() -> Hub
 {
     let heap = new_heap()
     provide Alloc = in_heap(heap)
-    var replies: Vec<Channel<Letter>> = []
-    var pipes: Vec<Channel<Letter>> = []
+    var replies: Vec<Option<Channel<Letter>>> = []
+    var pipes: Vec<Option<Channel<Letter>>> = []
     let free: Channel<usize> = Channel.new(MOST_CALLS)
+    var resting: Vec<usize> = []
     for i in 0usize..MOST_CALLS {
-        replies.push(Channel.new(16))
+        replies.push(None)
+        resting.push(MOST_CALLS - 1 - i)
         free.send(i) else {}
     }
     let numbers: Channel<usize> = Channel.new(2)
     numbers.send(1) else {}
-    for _ in 0usize..MOST_PIPES { pipes.push(Channel.new(64)) }
+    for _ in 0usize..MOST_PIPES { pipes.push(None) }
     let place = Alloc.alloc(size_of<Boxes>(), align_of<Boxes>()).cast<Boxes>()
-    place.store(Boxes { inbox: Channel.new(512), move replies, move pipes, move free, move numbers })
+    place.store(Boxes { inbox: Channel.new(512), move replies, move pipes, move free, move resting, move numbers })
     Hub { heap, at: place.address() }
 }
 
 impl Hub {
     fn boxes(self) -> view Boxes { int_to_ptr<Boxes>(self.at).peek() }
+    fn replies(self, ticket: usize) -> Option<view Channel<Letter>> {
+        let boxes = int_to_ptr<Boxes>(self.at)
+        if ticket >= boxes.peek().replies.len { return None }
+        if boxes.peek().replies[ticket] is None {
+            provide Alloc = in_heap(self.heap)
+            boxes.place().replies[ticket] = Some(Channel.new(16))
+        }
+        boxes.peek().replies[ticket].as_view()
+    }
+    fn pipe(self, pipe: usize) -> Option<view Channel<Letter>> {
+        let boxes = int_to_ptr<Boxes>(self.at)
+        if pipe >= boxes.peek().pipes.len { return None }
+        if boxes.peek().pipes[pipe] is None {
+            provide Alloc = in_heap(self.heap)
+            boxes.place().pipes[pipe] = Some(Channel.new(64))
+        }
+        boxes.peek().pipes[pipe].as_view()
+    }
     pub fn pack(self, text: str) -> Parcel {
         if text.len == 0 { return Parcel {} }
         provide Alloc = in_heap(self.heap)
@@ -153,64 +174,59 @@ impl Hub {
     pub fn reply(self, ticket: usize, letter: Letter)
         needs Io
     {
-        let boxes = self.boxes()
-        if ticket >= boxes.replies.len { return }
-        if letter.kind is Progress && boxes.replies[ticket].len() >= 12 {
+        let replies = self.replies(ticket) else { return }
+        if letter.kind is Progress && replies.len() >= 12 {
             letter.free()
             return
         }
-        boxes.replies[ticket].send(letter) else {}
+        replies.send(letter) else {}
     }
     pub fn wait_reply(self, ticket: usize) -> Option<Letter>
         needs Io
         fails Cancelled
     {
-        let boxes = self.boxes()
-        if ticket >= boxes.replies.len { return None }
-        boxes.replies[ticket].receive()?
+        let replies = self.replies(ticket) else { return None }
+        replies.receive()?
     }
     pub fn feed(self, pipe: usize, letter: Letter) -> bool
         needs Io
     {
-        let boxes = self.boxes()
-        if pipe >= boxes.pipes.len || boxes.pipes[pipe].len() >= 60 { return false }
-        boxes.pipes[pipe].send(letter) else { return false }
+        let line = self.pipe(pipe) else { return false }
+        if line.len() >= 60 { return false }
+        line.send(letter) else { return false }
         true
     }
     pub fn push(self, pipe: usize, letter: Letter)
         needs Io
     {
-        let boxes = self.boxes()
-        if pipe >= boxes.pipes.len { letter.free(); return }
-        boxes.pipes[pipe].send(letter) else { letter.free() }
+        let line = self.pipe(pipe) else { letter.free(); return }
+        line.send(letter) else { letter.free() }
     }
     pub fn fed(self, pipe: usize) -> Option<Letter>
         needs Io
         fails Cancelled
     {
-        let boxes = self.boxes()
-        if pipe >= boxes.pipes.len { return None }
-        boxes.pipes[pipe].receive()?
+        let line = self.pipe(pipe) else { return None }
+        line.receive()?
     }
     pub fn fed_now(self, pipe: usize) -> Option<Letter>
         needs Io
     {
-        let boxes = self.boxes()
-        if pipe >= boxes.pipes.len { return None }
-        boxes.pipes[pipe].receive_now()
+        let line = self.pipe(pipe) else { return None }
+        line.receive_now()
     }
     pub fn clear_pipe(self, pipe: usize)
         needs Io
     {
-        let boxes = self.boxes()
-        if pipe >= boxes.pipes.len { return }
-        while boxes.pipes[pipe].receive_now() is Some(l) { l.free() }
+        let line = self.pipe(pipe) else { return }
+        while line.receive_now() is Some(l) { l.free() }
     }
     pub fn take_ticket(self) -> usize
         needs Io
         fails Cancelled
     {
-        self.boxes().free.receive()?.or(0)
+        self.boxes().free.receive()?
+        int_to_ptr<Boxes>(self.at).place().resting.pop().or(0)
     }
     pub fn next_number(self) -> usize
         needs Io
@@ -222,10 +238,11 @@ impl Hub {
     pub fn give_ticket(self, ticket: usize)
         needs Io
     {
-        let boxes = self.boxes()
-        if ticket >= boxes.replies.len { return }
-        while boxes.replies[ticket].receive_now() is Some(l) { l.free() }
-        boxes.free.send(ticket) else {}
+        let replies = self.replies(ticket) else { return }
+        while replies.receive_now() is Some(l) { l.free() }
+        provide Alloc = in_heap(self.heap)
+        int_to_ptr<Boxes>(self.at).place().resting.push(ticket)
+        self.boxes().free.send(ticket) else {}
     }
 }
 

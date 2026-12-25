@@ -48,7 +48,6 @@ pub service Room {
     fn fit(request: ModelRequest, overflow: bool) -> Fit
         needs Net, Env
         fails Cancelled
-    fn counted(input: u64)
 }
 
 @derive(Clone, Debug)

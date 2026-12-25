@@ -12,6 +12,13 @@ const SECRET_FIELDS: [str; 28] = [
     "refresh_token", "refreshtoken", "auth_token", "authtoken", "id_token", "idtoken", "private_key", "privatekey", "access_key", "accesskey", "authorization",
     "cookie", "set_cookie", "setcookie", "credential", "credentials",
 ]
+const SECRET_ENDS: [str; 7] = ["_api_key", "_token", "_secret", "_password", "_authorization", "_private_key", "_access_key"]
+const PAGE_WORDS: [str; 3] = ["page", "next", "continuation"]
+const SECRET_FLAGS: [str; 13] = [
+    "token", "api-key", "apikey", "secret", "secret-key", "client-secret", "access-token", "auth-token", "refresh-token", "private-key", "access-key",
+    "oauth2-bearer", "api-token",
+]
+const MOST_NAME: usize = 128
 const TYPE_WORDS: [str; 12] = ["str", "string", "bool", "boolean", "int", "number", "bytes", "any", "null", "none", "true", "false"]
 
 fn is_name(b: u8) -> bool { is_word(b) || b == b'_' }
@@ -97,6 +104,87 @@ fn assigned(text: str, at: usize) -> Option<(usize, usize)>
     if end == from || is_variable(bytes[from..end]) { None } else { Some((from, end)) }
 }
 
+fn names_flag(name: [u8]) -> bool {
+    for flag in SECRET_FLAGS { if name.eq_ignore_case(flag.bytes()) { return true } }
+    false
+}
+
+fn hidden_part(text: [u8], found: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    let (from, end) = found?
+    if uses_variable(text[from..end]) { None } else { Some((from, end)) }
+}
+
+fn uses_variable(value: [u8]) -> bool {
+    if value.find_bytes(b"$(") is Some(at) && (at == 0 || is_space(value[at - 1])) { return true }
+    var last = value.len
+    while last > 0 && !is_space(value[last - 1]) { last -= 1 }
+    is_variable(value[last..])
+}
+
+fn long_flag(text: [u8], at: usize) -> Option<(usize, usize)> {
+    if !text[at..].starts_with(b"--") { return None }
+    var end = at + 2
+    while end < text.len && (is_word(text[end]) || text[end] == b'-') { end += 1 }
+    let name = text[at + 2..end]
+    if end >= text.len { return None }
+    if text[end] == b'=' {
+        if !names_flag(name) && !name.eq_ignore_case(b"password") && !name.eq_ignore_case(b"passwd") { return None }
+        return hidden_part(text, word_value(text, end + 1))
+    }
+    if !names_flag(name) || !is_line_space(text[end]) { return None }
+    let from = skip_spaces(text, end)
+    if from >= text.len || text[from] == b'-' { return None }
+    hidden_part(text, word_value(text, from))
+}
+
+fn joined_login(rest: [u8]) -> usize {
+    for i in 1..min(rest.len, 12) {
+        if rest[i] == b'u' || rest[i] == b'U' { return i + 1 }
+        if !b"afgikLnNOqsSvZ0123456789#".contains(rest[i]) { return 0 }
+    }
+    0
+}
+
+fn login_flag(text: [u8], at: usize) -> Option<(usize, usize)> {
+    let rest = text[at..]
+    let size = if rest.starts_with(b"--user") || rest.starts_with(b"--proxy-user") { if rest[2] == b'u' { 6 } else { 12 } }
+        else { joined_login(rest) }
+    if size == 0 { return None }
+    let before = text[line_start(text, at)..at]
+    if before.find_bytes(b"curl") is None { return None }
+    var from = at + size
+    if from < text.len && text[from] == b'=' { from += 1 }
+    from = skip_spaces(text, from)
+    let (start, end) = word_value(text, from)?
+    let colon = text[start..end].find(b':')?
+    if start + colon + 1 >= end { return None }
+    hidden_part(text, Some((start + colon + 1, end)))
+}
+
+fn quoted_field(text: [u8], end: usize) -> Option<(usize, usize)> {
+    let colon = skip_spaces(text, end + 1)
+    if colon >= text.len || text[colon] != b':' && text[colon] != b'=' { return None }
+    hidden_part(text, quoted_value(text, skip_spaces(text, colon + 1)))
+}
+
+fn secret_header(text: [u8], at: usize) -> Option<(usize, usize)>
+    needs Alloc
+{
+    if at == 0 || !is_quote(text[at - 1]) || !is_letter(text[at]) { return None }
+    var end = at
+    while end < text.len && end - at < MOST_NAME && (is_name(text[end]) || text[end] == b'-') { end += 1 }
+    let closer = text[at - 1]
+    if end >= text.len || text[end] != b':' && text[end] != closer { return None }
+    let name = str.from_utf8(text[at..end])?
+    if !is_secret_field(name) { return None }
+    if text[end] == closer { return quoted_field(text, end) }
+    let from = skip_spaces(text, end + 1)
+    var stop = from
+    while stop < text.len && text[stop] != closer && !ends_line(text[stop]) { stop += 1 }
+    if stop == from { return None }
+    hidden_part(text, Some((from, stop)))
+}
+
 fn flag_value(text: [u8], at: usize) -> Option<(usize, usize)> {
     if text[at] != b'-' || at > 0 && !is_space(text[at - 1]) && !is_quote(text[at - 1]) { return None }
     let rest = text[at..]
@@ -178,11 +266,23 @@ fn cookie_header(text: [u8], at: usize) -> Option<(usize, usize)> {
     Some((from, end))
 }
 
-fn secret_at(text: str, at: usize) -> Option<(usize, usize)>
+fn command_secret(text: [u8], at: usize) -> Option<(usize, usize)>
+    needs Alloc
+{
+    if text[at] == b'-' {
+        if at > 0 && !is_space(text[at - 1]) && !is_quote(text[at - 1]) { return None }
+        if long_flag(text, at) is Some(found) { return Some(found) }
+        return login_flag(text, at)
+    }
+    secret_header(text, at)
+}
+
+fn secret_at(text: str, at: usize, is_command: bool) -> Option<(usize, usize)>
     needs Alloc
 {
     let bytes = text.bytes()
     let b = bytes[at]
+    if is_command && command_secret(bytes, at) is Some(found) { return Some(found) }
     if b == b'h' && login_in_address(bytes, at) is Some(found) { return Some(found) }
     if token_end(bytes, at) is Some(end) { return Some((at, end)) }
     if assigned(text, at) is Some(found) { return Some(found) }
@@ -194,11 +294,23 @@ fn secret_at(text: str, at: usize) -> Option<(usize, usize)>
 pub fn masked(text: str) -> String
     needs Alloc
 {
+    without_secrets(text, false)
+}
+
+pub fn masked_command(text: str) -> String
+    needs Alloc
+{
+    without_secrets(text, true)
+}
+
+fn without_secrets(text: str, is_command: bool) -> String
+    needs Alloc
+{
     var out: String = ""
     var kept = 0usize
     var at = 0usize
     while at < text.len {
-        let found = secret_at(text, at)
+        let found = secret_at(text, at, is_command)
         if found is Some((from, end)) {
             out.push_str(text[kept..from])
             out.push_str(HIDDEN)
@@ -210,8 +322,29 @@ pub fn masked(text: str) -> String
     out
 }
 
-fn is_secret_field(name: str) -> bool {
-    for secret in SECRET_FIELDS { if name.eq_ignore_case(secret) { return true } }
+fn plain_name(name: str) -> String
+    needs Alloc
+{
+    let lowered = name.trim().to_lower().replace("-", "_").replace(" ", "_")
+    if lowered.starts_with("x_") { lowered[2..].to_string() } else { move lowered }
+}
+
+fn is_secret_field(name: str) -> bool
+    needs Alloc
+{
+    let plain = plain_name(name)
+    SECRET_FIELDS.contains(plain.as_str()) || SECRET_ENDS.iter().any(|end| plain.ends_with(end)) && !PAGE_WORDS.iter().any(|word| plain.contains(word))
+}
+
+fn names_secret(tree: Tree) -> bool
+    needs Alloc
+{
+    if !tree.is_object() { return false }
+    for label in ["name", "key", "header"] {
+        if tree.text_at(label) is Some(name) && name.len <= MOST_NAME {
+            if is_secret_field(name) { return true }
+        }
+    }
     false
 }
 
@@ -226,10 +359,11 @@ fn hidden_tree(tree: Tree, is_fetch: bool) -> Tree
             Tree.Items(move items)
         }
         Members(all) => {
+            let is_pair = names_secret(tree)
             var members: Vec<Member> = []
             for one in all {
                 let value = if is_fetch && one.name == "url" { Tree.Text(if one.value.text() is Some(url) { shown(url) } else { HIDDEN_URL.to_string() }) }
-                    else if is_secret_field(one.name) { Tree.Text(HIDDEN_FIELD.to_string()) }
+                    else if is_secret_field(one.name) || is_pair && one.name.eq_ignore_case("value") { Tree.Text(HIDDEN_FIELD.to_string()) }
                     else { hidden_tree(one.value, is_fetch) }
                 members.push(Member { name: one.name.clone(), move value })
             }
@@ -239,10 +373,41 @@ fn hidden_tree(tree: Tree, is_fetch: bool) -> Tree
     }
 }
 
+pub fn shown_result(result: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(result) else { return result.to_string() }
+    let command = tree.text_at("command") else { return result.to_string() }
+    let safe = masked_command(command)
+    if safe == command { return result.to_string() }
+    var members: Vec<Member> = []
+    for one in tree.members() {
+        members.push(Member { name: one.name.clone(), value: if one.name == "command" { Tree.Text(safe.clone()) } else { one.value.clone() } })
+    }
+    Tree.Members(move members).compact()
+}
+
+fn hidden_command(tree: Tree) -> Tree
+    needs Alloc
+{
+    if !tree.is_object() { return hidden_tree(tree, false) }
+    var members: Vec<Member> = []
+    for one in tree.members() {
+        let is_text = one.name == "command" || one.name == "cmd" || one.name == "chars"
+        let text = if is_text { one.value.text() } else { None }
+        let value = if text is Some(words) { Tree.Text(masked_command(words)) }
+            else if is_secret_field(one.name) { Tree.Text(HIDDEN_FIELD.to_string()) }
+            else { hidden_tree(one.value, false) }
+        members.push(Member { name: one.name.clone(), move value })
+    }
+    Tree.Members(move members)
+}
+
 pub fn shown_input(tool: str, arguments: str) -> String
     needs Alloc
 {
     let tree = read_tree(arguments) else { return "\{\}" }
+    if tool == "shell" || tool == "monitor" || tool == "bg_task" { return hidden_command(tree).compact() }
     if tool == "web_fetch" && !tree.is_object() { return quoted(HIDDEN_URL) }
     hidden_tree(tree, tool == "web_fetch").compact()
 }
@@ -271,7 +436,36 @@ test "secrets in a text are hidden and the rest stays" {
     for (text, wanted) in cases { if masked(text) != wanted { expect masked(text) == wanted } }
 }
 
+test "secrets in commands are hidden and variables stay" {
+    let cases: Vec<(str, str)> = [
+        ("curl -u a:SECRET https://h", "curl -u a:[redacted] https://h"), ("curl --user 'a:S T' h", "curl --user 'a:[redacted]' h"), ("curl -ua:S h", "curl -ua:[redacted] h"), ("curl -u a h", "curl -u a h"),
+        ("sort -u a:b", "sort -u a:b"), ("gh x --token SECRET -d", "gh x --token [redacted] -d"), ("x --api-key=SECRET y", "x --api-key=[redacted] y"), ("x --api-key='S T' y", "x --api-key='[redacted]' y"),
+        ("x --token $TOKEN", "x --token $TOKEN"), ("x --token \"$(gh auth token)\"", "x --token \"$(gh auth token)\""), ("x --token --other", "x --token --other"), ("x --token", "x --token"),
+        ("x --token-limit 5 --tokens 7", "x --token-limit 5 --tokens 7"), ("curl -H 'X-Api-Key: SECRET' h", "curl -H 'X-Api-Key: [redacted]' h"),
+        ("curl -H \"Authorization: Basic abc\" h", "curl -H \"Authorization: [redacted]\" h"), ("curl -H \"Authorization: Bearer $TOKEN\" h", "curl -H \"Authorization: Bearer $TOKEN\" h"),
+        ("curl -d '\{\"api_key\": \"S\", \"a\": 1\}' h", "curl -d '\{\"api_key\": \"[redacted]\", \"a\": 1\}' h"), ("curl -H 'Accept: text/html' h", "curl -H 'Accept: text/html' h"),
+        ("curl -sSu a:SECRET h", "curl -sSu a:[redacted] h"), ("curl -o u:x h", "curl -o u:x h"), ("irm h -Headers @\{\"X-Api-Key\"=\"SECRET\"\}", "irm h -Headers @\{\"X-Api-Key\"=\"[redacted]\"\}"),
+        ("git log --author=a -u", "git log --author=a -u"), ("--token", "--token"), ("curl -u", "curl -u"), ("curl -u :", "curl -u :"),
+    ]
+    for (text, wanted) in cases { if masked_command(text) != wanted { expect masked_command(text) == wanted } }
+    expect masked("x --token abc 'X-Api-Key: S'") == "x --token abc 'X-Api-Key: S'"
+}
+
+test "headers and names with dashes are hidden" {
+    expect shown_input("mcp_a_b", r#"{"x-api-key":"S","Proxy-Authorization":"S","headers":[{"name":"Authorization","value":"S"},{"name":"Accept","value":"a"}],"env":[{"key":"OPENAI_API_KEY","value":"S"}],"page_token":"p","max_tokens":5}"#)
+        == r#"{"x-api-key":"[REDACTED]","Proxy-Authorization":"[REDACTED]","headers":[{"name":"Authorization","value":"[REDACTED]"},{"name":"Accept","value":"a"}],"env":[{"key":"OPENAI_API_KEY","value":"[REDACTED]"}],"page_token":"p","max_tokens":5}"#
+    expect shown_input("shell", r#"{"action":"run","command":"curl -u a:S h"}"#) == r#"{"action":"run","command":"curl -u a:[redacted] h"}"#
+}
+
+test "the command in a result is hidden like its input" {
+    expect shown_result(r#"{"kind":"command","command":"x --token S","exit_code":0,"signal":null}"#) == r#"{"kind":"command","command":"x --token [redacted]","exit_code":0,"signal":null}"#
+    for text in [r#"{"kind":"command","command":"ls"}"#, "ok", ""] { expect shown_result(text) == text }
+}
+
 test "hiding never panics"(text: str) {
+    let _ = masked_command(text)
+    let _ = masked_command("curl {text}")
+    let _ = shown_result(text)
     let _ = masked(text)
     let _ = shown_input("web_fetch", text)
 }

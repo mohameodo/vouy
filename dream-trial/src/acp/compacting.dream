@@ -6,12 +6,12 @@ use agent.compaction.{CompactRequest, CompactSigns, compact, compact_choice}
 use agent.compaction_checkpoint.ToolboxMenu
 use agent.compaction_notes.{CompactTrouble, NoteAnswer, NotePrompt, NoteWriter}
 use agent.compaction_records.Records
-use agent.compaction_window.{Correction, Size, choose}
-use agent.estimate.text_tokens
+use agent.compaction_window.{Size, choose}
+use agent.estimate.{RequestCost, text_tokens}
 use agent.hooking.Hooks
 use agent.model.{Fit, Room}
 use agent.record_store.{RecordShelf, TalkRecords, TalkShelf, note_records}
-use agent.route.{Keys, Route, ask_text}
+use agent.route.{Keys, Route, ask_text, body_cost}
 use agent.talk
 use agent.talk.Talk
 use agent.turn.total_usage
@@ -38,6 +38,7 @@ struct ByModel {
     route: view Route
     used: mut TokenUsage
     conversation: Option<view ModelRequest>
+    starts_turn: bool
 }
 
 impl NoteWriter for ByModel {
@@ -49,7 +50,8 @@ impl NoteWriter for ByModel {
             model: prompt.model.clone(),
             items: [Item.System { text: prompt.system.clone() }, Item.User { text: prompt.user.clone(), pictures: [] }],
             tools: [],
-            max_output_tokens: self.route.max_output
+            max_output_tokens: self.route.max_output,
+            starts_turn: self.starts_turn
         }
         if prompt.after_conversation {
             let Some(sent) = self.conversation else { return Failed }
@@ -87,21 +89,26 @@ pub fn request_size(request: ModelRequest) -> (u64, u64) {
     (fixed +| all, fixed)
 }
 
-fn scaled(tokens: u64, correction: Option<Correction>) -> u64 {
-    let c = correction else { return tokens }
-    if c.estimated == 0 { return tokens }
-    tokens.checked_mul(c.measured).or(u64.MAX) / c.estimated
+fn without_talk(request: ModelRequest) -> ModelRequest
+    needs Alloc
+{
+    var rest = request.clone()
+    let kept = request.items.iter().position(|item| !(item is System { .. })).or(request.items.len)
+    rest.items.truncate(kept)
+    rest.cache_marks.clear()
+    rest.effort_updates.clear()
+    rest
 }
 
 impl Squeeze {
-    fn run(self, size: Size, running: bool, conversation: Option<view ModelRequest>)
+    fn run(self, size: Size, running: bool, conversation: Option<view ModelRequest>, starts_turn: bool)
         needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env, Hooks
         fails CompactTrouble
     {
         let (turns, summary, count, runtime) = self.talk.look(|t| (talk.past_turns(t), t.summary.clone(), t.compactions, t.runtime.clone()))
         var spent = TokenUsage {}
         let made = {
-            provide NoteWriter = ByModel { route: self.route, used: mut spent, conversation }
+            provide NoteWriter = ByModel { route: self.route, used: mut spent, conversation, starts_turn }
             provide RecordShelf = TalkShelf { talk: self.talk }
             provide Records = TalkRecords { talk: self.talk }
             compact(CompactRequest {
@@ -145,9 +152,9 @@ impl Squeeze {
         var size = Size.of(self.route.window, self.route.max_output, self.percent)
         self.talk.look(|t| {
             size.fixed = t.fixed
-            size.correction = t.correction.clone()
+            size.correction = talk.correction_of(t)
         })
-        self.run(size, false, None)?
+        self.run(size, false, None, false)?
     }
 }
 
@@ -156,20 +163,24 @@ impl Room for Squeeze {
         needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env, Hooks
         fails Cancelled
     {
-        let (all, fixed) = request_size(request)
+        if self.route.window is None && !overflow { return Fine }
+        let (all, fixed) = match body_cost(self.route, request) {
+            Some(whole) => {
+                let rest = body_cost(self.route, without_talk(request)) else { RequestCost {} }
+                self.talk.look(|t| (talk.calibrated(t, whole).tokens, talk.calibrated(t, rest).tokens))
+            }
+            None => request_size(request)
+        }
         let correction = self.talk.with(|mut t| {
-            let known = t.correction.clone()
-            t.estimate = all
-            t.fixed = Some(scaled(fixed, known))
-            known
+            t.fixed = Some(fixed)
+            talk.correction_of(t)
         })
         var size = Size.of(self.route.window, request.max_output_tokens, self.percent)
-        size.request = Some(scaled(all, correction))
-        size.fixed = Some(scaled(fixed, correction))
+        size.request = Some(all)
+        size.fixed = Some(fixed)
         size.correction = correction.clone()
         size.overflow = overflow
         if !overflow && !size.due() && !size.too_large() { return Fine }
-        if !overflow && !size.too_large() && self.talk.look(|t| t.squeeze_failed_at) is Some(failed) && all < failed +| failed / 20 { return Fine }
         let old = {
             let turns = self.talk.look(|t| talk.past_turns(t))
             match try choose(turns, true, size) { Ok(Some(_)) => true, _ => false }
@@ -178,23 +189,12 @@ impl Room for Squeeze {
             Leave => Fit.Fine
             CannotFit => Fit.Stuck(CompactTrouble.NoRoom)
             Compact if !Hooks.compacting("auto")? => if overflow || size.too_large() { Fit.Stuck(CompactTrouble.NoRoom) } else { Fit.Fine }
-            Compact => match try self.run(size, true, if overflow { None } else { Some(request) }) {
-                Ok(_) => {
-                    self.talk.with(|mut t| t.squeeze_failed_at = None)
-                    Rebuilt
-                }
+            Compact => match try self.run(size, true, if overflow { None } else { Some(request) }, request.starts_turn) {
+                Ok(_) => Rebuilt
                 Err(Stopped) => fail Cancelled {}
                 Err(NothingOld) => Fine
-                Err(trouble) => {
-                    self.talk.with(|mut t| t.squeeze_failed_at = Some(all))
-                    if overflow || size.too_large() { Stuck(trouble) } else { Fine }
-                }
+                Err(trouble) => Stuck(trouble)
             }
         }
-    }
-    fn counted(self, input: u64)
-        needs Io
-    {
-        self.talk.with(|mut t| if t.estimate > 0 && input > 0 { t.correction = Some(Correction { estimated: t.estimate, measured: input }) })
     }
 }

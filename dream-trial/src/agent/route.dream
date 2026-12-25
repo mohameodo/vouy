@@ -3,6 +3,7 @@ use acp.client.Client
 use agent.estimate.{RequestCost, measure_body}
 use agent.context.greeting_effort
 use agent.effort_updates.refuses_updates
+use agent.sight.Sight
 use agent.model.{Hear, Model, ModelEnd, Retry}
 use config.access.{Access, AccessError, open_access, refuse_token}
 use config.connections.{Auth, Connection, ModelFacts, Protocol}
@@ -10,7 +11,7 @@ use auth.subscription.Freshness
 use config.effort.effective_effort
 use config.keep.{Shelf, new_shelf}
 use config.settings.Settings
-use core.conversation.{FinishReason, ModelRequest, StreamEvent, TokenUsage, ToolCall}
+use core.conversation.{FinishReason, ModelRequest, StreamEvent, TokenUsage, ToolCall, ToolDefinition}
 use json.tree.quoted
 use permissions.reviewer.{REVIEW_RETRY_SECONDS, REVIEW_SECONDS, ReviewReply}
 use provider.built_in.{ALL, BuiltIn, Caller, Lists, NoTicket, Source, Ticket, built_in, chat_endpoint, found_source, list_built, no_ticket_text, open_ticket, wanted_source}
@@ -18,7 +19,9 @@ use provider.copilot_calls.{Way, configured_options, find_way, for_way, forget_w
 use provider.codec_parts.{BodyShape, CodecOptions, PromptCaching, SettingField}
 use provider.failure.{Codec, CodecTrouble, Failure, codec_failure}
 use provider.catalog.{ModelInfo, ModelsTrouble, list_models}
+use provider.gemini_errors.held_back
 use provider.http.Endpoint
+use provider.plan_pause.{PlanPause, paused_at}
 use provider.retry.{RetryNote, RetryState, seed_at, stream_with_retries}
 use session.journal.Trial
 use provider.wire.{WireFormat, add_format_headers, open_codec}
@@ -50,6 +53,7 @@ pub struct Route {
     pub parent: String = ""
     pub provider_order: Vec<String> = []
     pub provider_strict: bool = false
+    pub sight: Sight = Sight.Blind
 }
 
 impl Route {
@@ -121,11 +125,13 @@ pub fn settle(mut route: Route, model: str)
     let info = lists.models.iter().find(|m| m.id == model) else {
         route.fast = false
         route.ultrafast = false
+        route.sight = Sight.Unknown
         return
     }
     route.efforts = info.efforts.clone()
     route.window = info.window
     route.pictures = info.vision
+    route.sight = if info.vision { Sight.Native } else if one == Gateway { Sight.Reader(LOOKER.to_string()) } else { Sight.Blind }
     route.max_output = info.max_output
     if info.max_output is Some(most) && info.window is Some(size) && most >= size { route.max_output = Some(min(65536, size / 8)) }
     if !info.fast { route.fast = false }
@@ -148,6 +154,7 @@ pub fn open_route(settings: Settings, home: str, provider: str, model: str, effo
         max_output: request_limit(facts.max_output_tokens, facts.context_window),
         window: facts.context_window.map(|n| n as u64),
         pictures: facts.supports_vision.or(false),
+        sight: if facts.supports_vision.or(false) { Sight.Native } else if connection.vision_model is Some(reader) { Sight.Reader(reader.clone()) } else { Sight.Blind },
         asks_served: true
     }
 }
@@ -223,6 +230,30 @@ fn built_options(one: BuiltIn, route: Route, request: ModelRequest, purpose: Pur
     options
 }
 
+pub fn body_cost(route: Route, request: ModelRequest) -> Option<RequestCost>
+    needs Alloc, Env
+{
+    if route.built is Some(one) {
+        let options = built_options(one, route, request, Turn, Ticket { source: Source.GatewayKey, token: "" })
+        var own = request.clone()
+        own.effort = options.level.clone()
+        var codec = open_codec(built_format(one), own, options, false)
+        return match try codec.begin() { Ok(body) => Some(measure_body(body)), Err(_) => None }
+    }
+    var own = request.clone()
+    if route.options.effort_fields is None { own.effort = None }
+    var codec = open_codec(format_of(route.connection.protocol), own, route.options, route.completion_limit)
+    match try codec.begin() { Ok(body) => Some(measure_body(body)), Err(_) => None }
+}
+
+fn built_format(one: BuiltIn) -> WireFormat {
+    match one {
+        Gateway => WireFormat.Gateway
+        Google => WireFormat.Interactions
+        _ => WireFormat.Responses
+    }
+}
+
 fn send_built(one: BuiltIn, route: Route, request: ModelRequest, purpose: Purpose, budget_ms: Option<i64>, each: fn(StreamEvent), tell: fn(RetryNote), sending: fn(RequestCost) -> Option<u32>) -> Sent
     needs Alloc, Keys, Net, Io, Env
     fails Cancelled
@@ -232,17 +263,15 @@ fn send_built(one: BuiltIn, route: Route, request: ModelRequest, purpose: Purpos
     loop {
         if !again { Keys.open_built(one, route.home, route.wanted, "")? }
         let ticket = Keys.ticket() else { return NoAccess(Keys.no_ticket()) }
+        let on_plan = ticket.source == GooglePlan
+        if on_plan && Keys.held_back(request.starts_turn) is Some(reset) { return Failed(held_back(reset)) }
         let caller = Caller { session: if purpose == Review { "" } else { route.session }, parent: route.parent, is_turn: purpose == Turn }
         var endpoint = chat_endpoint(one, ticket, request.model, caller) catch { e => return NoAccess("{e}") }
         endpoint.trust_problem = route.trust_problem.clone()
         if purpose == Review { endpoint.whole_ms = Some(REVIEW_SECONDS as i64 * 1000) }
         let asked: ModelRequest = if plain is Some(other) { other.clone() } else { request.clone() }
         let options = built_options(one, route, asked, purpose, ticket)
-        let format = match one {
-            Gateway => WireFormat.Gateway
-            Google => WireFormat.Interactions
-            _ => WireFormat.Responses
-        }
+        let format = built_format(one)
         let sent_updates = !asked.effort_updates.is_empty()
         var own = move asked
         own.effort = options.level.clone()
@@ -252,7 +281,12 @@ fn send_built(one: BuiltIn, route: Route, request: ModelRequest, purpose: Purpos
         if request.most_input is Some(most) && cost.tokens > most { return OverInput }
         let seed = sending(cost)
         codec.body = Some(move body)
-        match try stream_with_retries(endpoint, mut codec, each, tell, budget_ms, seed) {
+        let is_quiet: Cell<bool> = Cell.of(on_plan)
+        let hear = |event: StreamEvent| {
+            if is_quiet.with(|mut q| replace(mut q, false)) { Keys.plan_back() }
+            each(event)
+        }
+        match try stream_with_retries(endpoint, mut codec, hear, tell, budget_ms, seed) {
             Ok(_) => {
                 if plain is Some(_) { tell(RetryNote { state: Recovered, attempt: 2, cause: "rejected" }) }
                 return Done
@@ -272,6 +306,7 @@ fn send_built(one: BuiltIn, route: Route, request: ModelRequest, purpose: Purpos
                     Keys.open_built(one, route.home, route.wanted, ticket.token)?
                     if Keys.ticket() is Some(found) && found.token != ticket.token { continue }
                 }
+                if on_plan && failure.status == Some(429) && failure.name == "quota_exhausted" { Keys.plan_spent(failure.retry_after_s) }
                 var told = failure.clone()
                 told.login = ticket.source.label().to_string()
                 return Failed(move told)
@@ -389,6 +424,9 @@ pub service Keys {
         fails Cancelled
     fn known(one: BuiltIn) -> Option<Lists>
         needs Alloc
+    fn held_back(by_person: bool) -> Option<Option<u64>>
+    fn plan_spent(reset_after_s: Option<u64>)
+    fn plan_back()
 }
 
 struct Pass {
@@ -409,6 +447,7 @@ pub struct KeyRing {
     known: Cell<Vec<Known>>
     way: Cell<Option<Way>>
     pass: Cell<Pass>
+    pause: Cell<PlanPause>
     turns: Vec<Channel<bool>>
 }
 
@@ -421,7 +460,7 @@ pub fn new_key_ring() -> KeyRing
         turn.send(true) else {}
         turns.push(move turn)
     }
-    KeyRing { shelf: new_shelf(), held: Cell.of(Held {}), listing: Cell.of(None), known: Cell.of([]), way: Cell.of(None), pass: Cell.of(Pass {}), move turns }
+    KeyRing { shelf: new_shelf(), held: Cell.of(Held {}), listing: Cell.of(None), known: Cell.of([]), way: Cell.of(None), pass: Cell.of(Pass {}), pause: Cell.of(PlanPause {}), move turns }
 }
 
 impl Keys for KeyRing {
@@ -536,6 +575,30 @@ impl Keys for KeyRing {
             None
         })
     }
+    fn held_back(self, by_person: bool) -> Option<Option<u64>>
+        needs Io, Clock
+    {
+        let now = wall_ms()
+        self.pause.look(|p| if p.holds_back(by_person, now) { Some(p.seconds_left(now)) } else { None })
+    }
+    fn plan_spent(self, reset_after_s: Option<u64>)
+        needs Io, Clock
+    {
+        let now = wall_ms()
+        self.pause.with(|mut p| p = paused_at(now, reset_after_s))
+    }
+    fn plan_back(self)
+        needs Io
+    {
+        self.pause.with(|mut p| p = PlanPause {})
+    }
+}
+
+fn wall_ms() -> i64
+    needs Clock
+{
+    let now = Clock.time()
+    now.seconds * 1000 + (now.nanos / 1000000) as i64
 }
 
 pub struct OnRoute {
@@ -560,6 +623,7 @@ fn recovery(note: RetryNote) -> String
     "\{\"sessionUpdate\":\"session_info_update\",\"_meta\":\{\"vouy\":\{\"modelResponseRecovery\":\{\"state\":\"{state}\",\"attempt\":{note.attempt},\"cause\":{quoted(note.cause)}{message}\}\}\}\}"
 }
 
+const LOOKER: str = "google/gemini-2.5-flash"
 const NO_RECOVERY: str = "\{\"sessionUpdate\":\"session_info_update\",\"_meta\":\{\"vouy\":\{\"modelResponseRecovery\":null\}\}\}"
 const USUAL_STALL_MS: i64 = 600000
 
@@ -679,6 +743,36 @@ pub fn ask_text(route: Route, request: ModelRequest, limit_seconds: i64) -> Told
         Some(Done) => Told { cut: asked.cut, text: Some(asked.text.clone()), usage: asked.usage.clone() }
         Some(Failed(failure)) => Told { overflow: failure.context_overflow() }
         _ => Told { failed: true }
+    }
+}
+
+pub enum Shaped {
+    Said(String)
+    Nothing
+    Failed
+}
+
+pub fn ask_shaped(route: Route, request: ModelRequest) -> Shaped
+    needs Alloc, Keys, Net, Io, Env
+    fails Cancelled
+{
+    var own = request.clone()
+    if route.built is None && route.connection.protocol == Protocol.Messages && own.answer is Some(shape) {
+        own.tools = [ToolDefinition { name: shape.name.clone(), description: shape.description.clone(), schema: shape.schema.clone() }]
+        own.required_tool = Some(shape.name.clone())
+        own.answer = None
+    }
+    var asked = Asked {}
+    let sent = {
+        provide Gather = IntoAsked { asked: mut asked }
+        let each = |event: StreamEvent| Gather.event(event)
+        let tell = |note: RetryNote| if note.state is Retrying { Gather.again() }
+        send(route, own, Side, None, each, tell, |_cost| None)?
+    }
+    match sent {
+        Done => if asked.calls.first() is Some(call) { Said(call.arguments.clone()) } else if asked.text.is_empty() { Shaped.Nothing } else { Said(asked.text.clone()) }
+        Failed(failure) if failure.name == "RequiredToolMissing" => Shaped.Nothing
+        _ => Shaped.Failed
     }
 }
 

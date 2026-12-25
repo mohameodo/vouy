@@ -1,0 +1,37 @@
+@derive(Clone, Debug, Default, Eq)
+pub struct PlanPause {
+    pub is_on: bool = false
+    pub reset_at_ms: Option<i64> = None
+}
+
+pub fn paused_at(now_ms: i64, reset_after_s: Option<u64>) -> PlanPause {
+    let seconds = reset_after_s else { return PlanPause { is_on: true } }
+    PlanPause { is_on: true, reset_at_ms: Some(now_ms +| min(seconds, 9000000000000000) as i64 * 1000) }
+}
+
+impl PlanPause {
+    pub fn holds_back(self, by_person: bool, now_ms: i64) -> bool {
+        if !self.is_on || by_person { return false }
+        !(self.reset_at_ms is Some(at) && now_ms >= at)
+    }
+
+    pub fn seconds_left(self, now_ms: i64) -> Option<u64> {
+        let at = self.reset_at_ms?
+        if now_ms >= at { return None }
+        Some(((at -| now_ms) as u64 +| 999) / 1000)
+    }
+}
+
+test "only the person tries again during a pause" {
+    let open = PlanPause {}
+    expect !open.holds_back(false, 0)
+    let pause = paused_at(0, None)
+    expect pause.holds_back(false, i64.MAX) && !pause.holds_back(true, 0) && pause.seconds_left(0) is None
+}
+
+test "a pause ends when its reset passes" {
+    let pause = paused_at(10000, Some(300))
+    expect pause.holds_back(false, 309999) && !pause.holds_back(false, 310000)
+    expect pause.seconds_left(10001) == Some(300) && pause.seconds_left(309999) == Some(1) && pause.seconds_left(310000) is None
+    expect paused_at(i64.MAX - 5, Some(u64.MAX)).reset_at_ms == Some(i64.MAX)
+}

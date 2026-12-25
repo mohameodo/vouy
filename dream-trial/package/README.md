@@ -1,6 +1,6 @@
 # Vouy Dream packages
 
-These packages are a trial. They run the released Vouy app 0.1.41, unchanged, with a new engine. The engine is the part that talks to the model and runs the tools. It is written in the Dream language.
+These packages are a trial. They run the released Vouy app 0.1.41 with a new engine. The app is unchanged, except for a few names and folders in the Windows package. The engine is the part that talks to the model and runs the tools. It is written in the Dream language.
 
 This is not an official release. Use it with a copy of a project, and change the mode below the text field from Auto to Ask.
 
@@ -12,12 +12,13 @@ This is not an official release. Use it with a copy of a project, and change the
 | `vouy-dream-engine-linux-aarch64.tar.gz` | Linux on ARM | the new engine alone |
 | `Vouy-Dream-macos-arm64.zip` | Mac with an Apple chip | new engine and a start file for the Vouy app that you have installed |
 | `vouy-dream-engine-macos-arm64.tar.gz` | Mac with an Apple chip | the new engine alone |
-| `Vouy-Dream-windows-x86_64.zip` | Windows on Intel or AMD | app and new engine |
+| `VouyDreamSetup.exe` | Windows on Intel or AMD | setup with app and new engine, stands beside a real Vouy |
+| `Vouy-Dream-windows-x86_64.zip` | Windows on Intel or AMD | the same without a setup |
 | `vouy-dream-engine-windows-x86_64.zip` | Windows on Intel or AMD | the new engine alone |
 | `vouy-dream-source.tar.gz` | everyone | the source of the engine and of these packages |
 | `SHA256SUMS` | everyone | check sums |
 
-This page explains the Linux files. The packages for macOS and Windows have their own README inside. Read it first: it says what the system will warn about and where your data goes, and these packages were not tried on a real Mac or a real Windows computer.
+This page explains the Linux files. The packages for macOS and Windows have their own README inside. Read it first: it says what the system will warn about and where your data goes, and these packages were not tried on a real Mac. On real Windows only an earlier version ran, on one computer with Windows 11.
 
 Check a download, in its folder:
 
@@ -63,14 +64,14 @@ Close the app. Delete the AppImage and the folder `~/.local/share/vouy-dream`. N
 - There is no terminal interface. The engine alone answers `ask`, `acp` and the commands in `--help`.
 - Signing in with Google needs a secret that only the real release has.
 - All checks used a made-up model provider on the same computer. Real providers were not called.
-- ARCHITECTURE.md in the source lists the known differences from the original engine.
+- KNOWN_DIFFERENCES.md in the source lists the known differences from the original engine.
 
 ## Build the packages
-On Linux with Python 3, curl, `squashfs-tools` and the Dream compiler (version 0.2.0, commit 5a583d4):
+On Linux with Python 3, curl, `squashfs-tools`, `nsis`, `gcc-mingw-w64-x86-64` and the Dream compiler (version 0.2.0, commit 5a583d4):
 
     DREAM=/path/to/dream package/build_all.sh ENGINE_SOURCE OUTPUT_FOLDER
 
-`ENGINE_SOURCE` is the folder `dream-trial`. Add `linux`, `macos` or `windows` to build only these. The script downloads the released app and compares it with a fixed check sum. It checks the version that each Linux program prints; for ARM it needs `qemu-user-static`. It ends with an error if a package failed, and still keeps the others.
+`ENGINE_SOURCE` is the folder `dream-trial`. Add `linux`, `macos` or `windows` to build only these. `package/setup.sh ENGINE_SOURCE OUTPUT_FOLDER` makes only the Windows setup and the zip file with the same content. If the source stands alone, set `VOUY_SOURCE` to a folder of the Vouy repository, for the icon and the licences. The script downloads the released app and compares it with a fixed check sum. It checks the version that each Linux program prints; for ARM it needs `qemu-user-static`. It ends with an error if a package failed, and still keeps the others.
 
 ## Licence
 Vouy is AGPL-3.0-or-later. Dream is under the MIT licence. All licence texts are in the packages: in `usr/share/doc/vouy` of the AppImage (`--appimage-extract` unpacks it) and in `licenses` of the archives.

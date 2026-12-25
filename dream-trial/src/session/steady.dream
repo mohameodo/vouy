@@ -3,6 +3,7 @@
 use std.os.{File, IoError}
 use std.task.{hold_cancelling, resume_cancelling}
 use std.time.millis
+use windows.patience.open_place
 
 const MOST_STOPS: usize = 50
 
@@ -27,7 +28,7 @@ pub fn open_to_the_end(path: str) -> File
     needs Fs
     fails IoError
 {
-    let number = to_the_end(|| Fs.open(path, ReadWrite)?.into_number())?
+    let number = to_the_end(|| open_place(path)?.into_number())?
     File.of_number(number)
 }
 

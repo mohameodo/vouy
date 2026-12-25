@@ -1,0 +1,196 @@
+# bash completion for vouy. Load it with:
+#   eval "$(vouy completion bash)"
+# bash 3.2, the macOS default, loads nothing through source <(...).
+
+_vouy_words() {
+    case "$1" in
+        '') echo 'help ask acp pr issue login logout status permissions mcp hook models provider doctor teams session sessions credits usage upgrade workspace completion config theme slack' ;;
+        'login') echo 'woozlit google codex grok' ;;
+        'logout') echo 'woozlit google codex grok' ;;
+        'mcp') echo 'list show add remove login logout approve reject call' ;;
+        'mcp add') echo 'slack' ;;
+        'mcp call') echo 'list search help' ;;
+        'hook') echo 'list show trust untrust enable disable test log' ;;
+        'models') echo 'ls' ;;
+        'doctor') echo 'install config auth mcp sessions git skills themes' ;;
+        'session') echo 'last current resume fork recover' ;;
+        'sessions') echo 'ls convert' ;;
+        'workspace') echo 'list add remove clear' ;;
+        'completion') echo 'bash zsh fish' ;;
+        'config') echo 'list get set unset schema' ;;
+        'theme') echo 'list show check set schema' ;;
+        'slack') echo 'install status refresh' ;;
+    esac
+}
+
+_vouy_flags() {
+    case "$1" in
+        '') echo '--context-limit --add-dir --no-additional-dirs --tool-placement --provider --provider-order --provider-strict --no-provider-strict --model --effort --profile --instances --control-dir --control-key-fd --fast --no-fast --ultrafast --no-ultrafast --permission-mode --ask --auto --full-access --continue --resume --lang --help --version' ;;
+        'help') echo '--help' ;;
+        'ask') echo '--permission-mode --ask --auto --full-access --yolo --provider --model --effort --fast --no-fast --ultrafast --no-ultrafast --provider-order --provider-strict --no-provider-strict --image --system --json --stream-events --quiet --prompt-permissions --timeout --config --no-save --bare --no-color --resume --help' ;;
+        'acp') echo '--permission-mode --ask --auto --full-access --yolo --provider --model --effort --fast --no-fast --ultrafast --no-ultrafast --log-file --help' ;;
+        'pr') echo '--permission-mode --ask --auto --full-access --yolo --provider --model --effort --fast --no-fast --ultrafast --no-ultrafast --provider-order --provider-strict --no-provider-strict --create --help' ;;
+        'issue') echo '--permission-mode --ask --auto --full-access --yolo --provider --model --effort --fast --no-fast --ultrafast --no-ultrafast --provider-order --provider-strict --no-provider-strict --create --help' ;;
+        'login') echo '--api-key --help' ;;
+        'login woozlit') echo '--api-key --help' ;;
+        'login google') echo '--api-key --help' ;;
+        'login codex') echo '--help' ;;
+        'login grok') echo '--help' ;;
+        'logout') echo '--disconnect --help' ;;
+        'logout woozlit') echo '--help' ;;
+        'logout google') echo '--disconnect --help' ;;
+        'logout codex') echo '--help' ;;
+        'logout grok') echo '--help' ;;
+        'status') echo '--json --help' ;;
+        'permissions') echo '--json --help' ;;
+        'mcp') echo '--help' ;;
+        'mcp list') echo '--json --help' ;;
+        'mcp show') echo '--json --help' ;;
+        'mcp add') echo '--global --project --env --header --no-login --help' ;;
+        'mcp add slack') echo '--help' ;;
+        'mcp remove') echo '--global --project --help' ;;
+        'mcp login') echo '--no-browser --help' ;;
+        'mcp logout') echo '--help' ;;
+        'mcp approve') echo '--all --help' ;;
+        'mcp reject') echo '--help' ;;
+        'mcp call') echo '--help' ;;
+        'mcp call list') echo '--help' ;;
+        'mcp call search') echo '--help' ;;
+        'mcp call help') echo '--help' ;;
+        'hook') echo '--help' ;;
+        'hook list') echo '--json --help' ;;
+        'hook show') echo '--json --help' ;;
+        'hook trust') echo '--json --help' ;;
+        'hook untrust') echo '--json --help' ;;
+        'hook enable') echo '--json --help' ;;
+        'hook disable') echo '--json --help' ;;
+        'hook test') echo '--match --input --json --help' ;;
+        'hook log') echo '--limit --json --help' ;;
+        'models') echo '--json --help' ;;
+        'models ls') echo '--json --help' ;;
+        'provider') echo '--help' ;;
+        'doctor') echo '--all --json --fix --deep --help' ;;
+        'doctor install') echo '--all --json --fix --deep --help' ;;
+        'doctor config') echo '--all --json --fix --deep --help' ;;
+        'doctor auth') echo '--all --json --fix --deep --help' ;;
+        'doctor mcp') echo '--all --json --fix --deep --help' ;;
+        'doctor sessions') echo '--all --json --fix --deep --help' ;;
+        'doctor git') echo '--all --json --fix --deep --help' ;;
+        'doctor skills') echo '--all --json --fix --deep --help' ;;
+        'doctor themes') echo '--all --json --fix --deep --help' ;;
+        'teams') echo '--help' ;;
+        'session') echo '--id --tail --json --help' ;;
+        'session last') echo '--help' ;;
+        'session current') echo '--help' ;;
+        'session resume') echo '--help' ;;
+        'session fork') echo '--id --json --help' ;;
+        'session recover') echo '--help' ;;
+        'sessions') echo '--live --all --limit --cursor --json --help' ;;
+        'sessions ls') echo '--live --all --limit --cursor --json --help' ;;
+        'sessions convert') echo '--json --help' ;;
+        'credits') echo '--json --help' ;;
+        'usage') echo '--period --json --help' ;;
+        'upgrade') echo '--channel --json --help' ;;
+        'workspace') echo '--json --help' ;;
+        'workspace list') echo '--help' ;;
+        'workspace add') echo '--help' ;;
+        'workspace remove') echo '--help' ;;
+        'workspace clear') echo '--help' ;;
+        'completion') echo '--help' ;;
+        'completion bash') echo '--help' ;;
+        'completion zsh') echo '--help' ;;
+        'completion fish') echo '--help' ;;
+        'config') echo '--global --workspace --show-origin --json --help' ;;
+        'config list') echo '--global --workspace --show-origin --json --help' ;;
+        'config get') echo '--global --workspace --show-origin --json --help' ;;
+        'config set') echo '--help' ;;
+        'config unset') echo '--help' ;;
+        'config schema') echo '--project --help' ;;
+        'theme') echo '--json --help' ;;
+        'theme list') echo '--json --help' ;;
+        'theme show') echo '--json --help' ;;
+        'theme check') echo '--json --help' ;;
+        'theme set') echo '--json --help' ;;
+        'theme schema') echo '--help' ;;
+        'slack') echo '--json --help' ;;
+        'slack install') echo '--json --help' ;;
+        'slack status') echo '--json --help' ;;
+        'slack refresh') echo '--json --help' ;;
+    esac
+}
+
+_vouy_values() {
+    case "$1" in
+        --permission-mode) echo 'ask auto full-access' ;;
+        --provider) echo 'gateway google codex grok' ;;
+        --resume) echo 'last' ;;
+        --period) echo 'today 7d month' ;;
+        --channel) echo 'stable dev' ;;
+        -r) echo 'last' ;;
+    esac
+}
+
+_vouy_takes_value() {
+    case "$1" in
+        --permission-mode|--provider|--model|--effort|--provider-order|--image|--system|--timeout|--config|--resume|--log-file|--env|--header|--match|--input|--limit|--id|--tail|--cursor|--period|--channel|--context-limit|--add-dir|--tool-placement|--profile|--instances|--control-dir|--control-key-fd|-r|--lang) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_takes_key() {
+    case "$1" in
+        'config get') return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_keys='additional_directories auto_compact_percent auto_upgrade cache_warming collapse_tool_calls context credential_source disabledMcpjsonServers effort enableAllProjectMcpServers enabledMcpjsonServers experimental.hooks experimental.monitor experimental.sandbox_execution experimental.workspace_capture fast_mode fast_mode_model_bound first_call_tool_choice gateway_endpoint language max_agent_steps max_tool_result_bytes message_background permission_mode prompt_history.enabled provider provider_order provider_strict review_model rex_resume_rule rex_session_rename sandbox_project sandbox_team session_titles skill_symlink_authorities slash_menu_categories sound.attention_required sound.max sound.turn_end status_line.context status_line.session status_line.workspace theme ultrafast_mode update_channel yolo_acknowledged'
+
+_vouy_takes_settable_key() {
+    case "$1" in
+        'config set'|'config unset') return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_settable_keys='auto_compact_percent auto_upgrade cache_warming collapse_tool_calls context effort experimental.hooks experimental.monitor experimental.sandbox_execution fast_mode max_agent_steps max_tool_result_bytes message_background prompt_history.enabled provider_strict rex_resume_rule rex_session_rename sandbox_project sandbox_team session_titles slash_menu_categories sound.attention_required sound.max sound.turn_end status_line.context status_line.session status_line.workspace theme ultrafast_mode update_channel'
+
+_vouy() {
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev='' path='' word words i extra=0 skip=0
+    (( COMP_CWORD > 0 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
+    for (( i = 1; i < COMP_CWORD; i++ )); do
+        word="${COMP_WORDS[i]}"
+        if (( skip )); then skip=0; continue; fi
+        case "$word" in
+            --*=*) continue ;;
+            -*) _vouy_takes_value "$word" && skip=1; continue ;;
+        esac
+        words=" $(_vouy_words "$path") "
+        if (( extra == 0 )) && [[ "$words" == *" $word "* ]]; then
+            path="${path:+$path }$word"
+        else
+            extra=$((extra + 1))
+        fi
+    done
+    COMPREPLY=()
+    if (( skip )); then
+        words="$(_vouy_values "$prev")"
+        [[ -n "$words" ]] && COMPREPLY=($(compgen -W "$words" -- "$cur"))
+        return 0
+    fi
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "$(_vouy_flags "$path")" -- "$cur"))
+        return 0
+    fi
+    (( extra > 0 )) && return 0
+    if _vouy_takes_settable_key "$path"; then
+        COMPREPLY=($(compgen -W "$_vouy_settable_keys" -- "$cur"))
+    elif _vouy_takes_key "$path"; then
+        COMPREPLY=($(compgen -W "$_vouy_keys" -- "$cur"))
+    else
+        COMPREPLY=($(compgen -W "$(_vouy_words "$path")" -- "$cur"))
+    fi
+    return 0
+}
+
+complete -o default -F _vouy vouy

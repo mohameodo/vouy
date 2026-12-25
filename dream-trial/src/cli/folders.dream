@@ -1,0 +1,156 @@
+use cli.arguments.{Flag, Item, Reader, shown}
+use config.home.Home
+use config.settings.load_settings
+use config.store.{Change, StoreError, change_settings}
+use json.tree.quoted
+use std.path.{is_absolute, join, normalize}
+use windows.place.{forward, is_rooted}
+
+const USAGE: str = "usage: vouy workspace [list|add PATH|remove PATH|clear] [--json]"
+const FLAGS: [Flag] = [Flag { name: "--json" }]
+const MOST_FOLDERS: usize = 16
+
+@derive(Clone, Debug, Eq)
+pub enum FolderFault { BadPath, Missing, NotFolder, Primary }
+
+struct Trouble {
+    text: str
+    code: str
+}
+
+fn full_path(workspace: str, raw: str) -> String
+    needs Alloc
+{
+    let path = forward(raw)
+    normalize(if is_rooted(path) { path.clone() } else { join(workspace, path) })
+}
+
+pub fn real_folder(workspace: str, raw: str) -> String
+    needs Alloc, Fs
+    fails FolderFault
+{
+    if raw.is_empty() || raw.len > 4096 || raw.contains("\0") { fail BadPath }
+    let real = match try Fs.real_path(full_path(workspace, raw)) {
+        Ok(path) => forward(path)
+        Err(NotADirectory) => fail NotFolder
+        Err(_) => fail Missing
+    }
+    if !Fs.is_dir(real) { fail NotFolder }
+    if real == workspace { fail Primary }
+    real
+}
+
+fn trouble_of(fault: FolderFault) -> Trouble {
+    match fault {
+        BadPath => Trouble { text: "path is invalid", code: "InvalidPath" }
+        Missing => Trouble { text: "directory does not exist", code: "PathNotFound" }
+        NotFolder => Trouble { text: "path is not a directory", code: "NotDirectory" }
+        Primary => Trouble { text: "the primary workspace cannot be added or removed", code: "PrimaryDirectory" }
+    }
+}
+
+fn store_trouble(problem: StoreError) -> Trouble {
+    match problem {
+        TooManyFolders => Trouble { text: "additional directory limit reached", code: "TooManyDirectories" }
+        Unsafe => Trouble { text: "settings path is unsafe", code: "DurablePathUnsafe" }
+        NotPrivate => Trouble { text: "settings path is unsafe", code: "PrivateStatePermissionsUnsupported" }
+        CommitUnclear => Trouble { text: "settings durability is uncertain; run vouy workspace to see what was saved", code: "SettingsCommitIndeterminate" }
+        _ => Trouble { text: "workspace update failed", code: "WorkspaceUpdateFailed" }
+    }
+}
+
+fn failed(trouble: Trouble, as_json: bool) -> i32
+    needs Alloc, Out, Err
+{
+    if as_json { Out.println("\{\"kind\":\"workspace\",\"error\":{quoted(trouble.text)},\"code\":\"{trouble.code}\"\}") } else { Err.println("vouy workspace: {trouble.text}") }
+    1
+}
+
+fn misused(problem: str, as_json: bool) -> i32
+    needs Alloc, Out, Err
+{
+    if as_json { Out.println("\{\"kind\":\"workspace\",\"error\":\"invalid arguments\",\"code\":\"InvalidWorkspaceArgs\"\}"); return 2 }
+    if !problem.is_empty() { Err.println("vouy workspace: {problem}") }
+    Err.println(USAGE)
+    2
+}
+
+fn folders_of(home: Home, workspace: str) -> Vec<String>
+    needs Alloc, Env, Fs
+    fails String
+{
+    let settings = load_settings(home, workspace) catch { e => fail "{e}" }
+    settings.additional_directories.clone()
+}
+
+fn report(workspace: str, folders: [String], verb: str, path: str, changed: bool, as_json: bool) -> String
+    needs Alloc, Fs
+{
+    var out: String = ""
+    if as_json {
+        let extra: String = if verb == "list" { "" } else { "{if path.is_empty() { "".to_string() } else { ",\"path\":{quoted(path)}" }},\"saved_changed\":{changed},\"runtime_changed\":{changed},\"launch_flag_can_restore\":false" }
+        var rows: Vec<String> = []
+        for folder in folders {
+            let here = Fs.is_dir(folder)
+            rows.push("\{\"path\":{quoted(folder)},\"saved\":true,\"command_line\":false,\"available\":{here},\"active\":{here}\}")
+        }
+        out.push_str("\{\"kind\":\"workspace\",\"action\":\"{verb}\",\"changed\":{changed},\"primary_directory\":{quoted(workspace)},\"saved_suppressed\":false,\"limit\":{MOST_FOLDERS}{extra},\"additional_directories\":[{rows.join(",")}]\}\n")
+        return out
+    }
+    out.push_str("[workspace] primary={shown(workspace)}\n[workspace] saved_suppressed=false limit={MOST_FOLDERS}\n")
+    if verb != "list" {
+        let named: String = if path.is_empty() { "" } else { " {shown(path)}" }
+        out.push_str("[workspace] {verb}{named} saved_changed={changed} runtime_changed={changed} launch_flag_can_restore=false\n")
+    }
+    out.push_str(if folders.is_empty() { "[workspace] additional directories: (none)\n" } else { "[workspace] additional directories:\n" })
+    for folder in folders {
+        let here = Fs.is_dir(folder)
+        out.push_str(" - {shown(folder)} saved=true command_line=false available={here} active={here}\n")
+    }
+    out
+}
+
+pub fn run_workspace(words: [str], home: Home, folder: str) -> i32
+    needs Alloc, Clock, Env, Fs, Out, Err, Rand
+{
+    let as_json = words.iter().any(|word| word == "--json")
+    var said: Vec<str> = []
+    var reader = Reader { words, flags: FLAGS }
+    while true {
+        let item = reader.next() catch { why => return misused(why, as_json) }
+        match item {
+            None => break
+            Some(Item.Word(word)) => said.push(word)
+            _ => {}
+        }
+    }
+    let verb = said.first().or("list")
+    let wanted = match verb {
+        "list" | "clear" => said.len <= 1
+        "add" | "remove" => said.len == 2 && !said[1].is_empty()
+        _ => false
+    }
+    if !wanted { return misused("", as_json) }
+    let workspace: String = if try Fs.real_path(folder) is Ok(real) { forward(real) } else { folder.to_string() }
+    let path = said.at(1).or("")
+    let before = folders_of(home, workspace) catch { why => { Err.println("vouy workspace: {why}"); return 1 } }
+    var changed = false
+    if verb != "list" {
+        let change = match verb {
+            "add" => Change.AddFolder { workspace: workspace.clone(), folder: real_folder(workspace, path) catch { e => return failed(trouble_of(e), as_json) } }
+            "remove" => {
+                let named = full_path(workspace, path)
+                let place = real_folder(workspace, path) else { named.clone() }
+                if place == workspace { return failed(trouble_of(Primary), as_json) }
+                let known = if before.contains(place) { place } else { named }
+                if !before.contains(known) { return failed(Trouble { text: "directory is not configured as an additional workspace", code: "UnknownAdditionalDirectory" }, as_json) }
+                Change.DropFolder { workspace: workspace.clone(), folder: known.clone() }
+            }
+            _ => Change.ClearFolders { workspace: workspace.clone() }
+        }
+        changed = change_settings(home, [move change]) catch { e => return failed(store_trouble(e), as_json) }
+    }
+    let after = folders_of(home, workspace) catch { why => { Err.println("vouy workspace: {why}"); return 1 } }
+    Out.print(report(workspace, after, verb, path, changed, as_json))
+    0
+}

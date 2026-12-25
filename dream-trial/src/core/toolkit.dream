@@ -44,6 +44,15 @@ pub struct ToolOutput {
     pub notices: Vec<String> = []
     pub command_result: Option<String> = None
     pub shown: Option<String> = None
+    pub web: Option<WebUse> = None
+    pub warning: Option<String> = None
+    pub aside: Option<String> = None
+}
+
+@derive(Clone, Debug)
+pub enum WebUse {
+    Fetched { url: String, bytes: usize, status: u16, from_cache: bool, artifact: String }
+    Searched { count: usize }
 }
 
 @derive(Clone, Debug, Eq)
@@ -54,6 +63,7 @@ pub enum Need {
     RunCommand { command: String, folder: String }
     Fetch { url: String }
     Named { tool: String, detail: String }
+    LookAt { paths: Vec<String> }
 }
 
 @derive(Clone, Debug)
@@ -67,6 +77,7 @@ pub struct ToolFace {
 
 pub service Progress {
     fn output(text: str)
+    fn late(card: str, text: str) {}
     fn stopped(handle: str, size: u64, result: str) {}
 }
 

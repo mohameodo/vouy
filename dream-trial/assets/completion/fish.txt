@@ -1,0 +1,326 @@
+# fish completion for vouy. Load it with:
+#   vouy completion fish | source
+
+function __vouy_words
+    switch $argv[1]
+        case ''
+            printf '%s\t%s\n' 'help' 'Show this help' 'ask' 'Run one noninteractive request' 'acp' 'Start an ACP server over stdio' 'pr' 'Draft or publish a pull request' 'issue' 'Draft or publish a GitHub issue' 'login' 'Sign in to Woozlit or a selected provider' 'logout' 'Sign out of Woozlit or a selected provider session' 'status' 'Show configuration and runtime information' 'permissions' 'Show the permission mode and rules' 'mcp' 'Manage MCP servers without opening the interactive shell' 'hook' 'List, show, trust, enable, and disable hooks without opening the interactive shell' 'models' 'List available models' 'provider' 'Choose the model provider used by vouy' 'doctor' 'Check that vouy can work here, with a fix for each problem' 'teams' 'Choose the Woozlit team used by AI Gateway' 'session' 'Inspect, resume, fork, or recover saved sessions' 'sessions' 'List saved sessions for the current workspace' 'credits' 'Show the AI Gateway credit balance' 'usage' 'Show your provider\'s usage and spend' 'upgrade' 'Upgrade vouy on the selected release channel' 'workspace' 'Manage additional workspace directories' 'completion' 'Print a shell completion script' 'config' 'Show and change vouy settings' 'theme' 'List vouy\'s color themes, show the one in use, and choose one' 'slack' 'Install and manage the workspace Slack bot locally'
+        case 'login'
+            printf '%s\t%s\n' 'woozlit' 'Woozlit AI Gateway (the default when vouy can\'t ask in a terminal)' 'google' 'Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key' 'codex' 'ChatGPT subscription' 'grok' 'Grok subscription'
+        case 'logout'
+            printf '%s\t%s\n' 'woozlit' 'Woozlit AI Gateway (the default)' 'google' 'Google AI Ultra plan or Gemini API key' 'codex' 'ChatGPT subscription' 'grok' 'Grok subscription'
+        case 'mcp'
+            printf '%s\t%s\n' 'list' 'List configured servers; starts none' 'show' 'Connect to a server: status, version, and tools' 'add' 'Add an HTTP server, or a command after --' 'remove' 'Remove a server and its login' 'login' 'Sign in to an HTTP server' 'logout' 'Sign out and delete the login' 'approve' 'Approve a project server from .mcp.json' 'reject' 'Reject a project server' 'call' 'Run an MCP tool from a command vouy\'s shell tool runs'
+        case 'mcp add'
+            printf '%s\t%s\n' 'slack' 'Add Slack\'s server'
+        case 'mcp call'
+            printf '%s\t%s\n' 'list' 'List a server\'s tools' 'search' 'Find the tools that match QUERY' 'help' 'Show a tool\'s arguments'
+        case 'hook'
+            printf '%s\t%s\n' 'list' 'List the hooks for this workspace and whether each runs' 'show' 'Show one hook: its event, matcher, command, file, and trust' 'trust' 'Trust this folder\'s hooks and your own new or changed hook files, after a list of each hook' 'untrust' 'Remove this folder\'s trust, so its hooks and the servers in .mcp.json wait for trust again' 'enable' 'Let a disabled hook run again in this workspace' 'disable' 'Stop a hook from running in this workspace' 'test' 'Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run' 'log' 'Show the most recent hook runs: the event, how many hooks ran, and what they decided'
+        case 'models'
+            printf '%s\t%s\n' 'ls' 'List available models (default)'
+        case 'doctor'
+            printf '%s\t%s\n' 'install' 'This vouy and any other vouy on PATH' 'config' 'Settings, .vouy.json, env values, hooks' 'auth' 'Your credential, and the provider\'s model list' 'mcp' 'MCP config, and each approved server\'s tools' 'sessions' 'Your 64 newest saved sessions' 'git' 'Git, and gh for vouy pr and vouy issue' 'skills' 'Skill files that do not load' 'themes' 'Theme files that do not load'
+        case 'session'
+            printf '%s\t%s\n' 'last' 'Inspect the current workspace session' 'current' 'Inspect the session of the vouy agent that runs this command' 'resume' 'Resume the latest workspace session or a session by id' 'fork' 'Copy a saved or live session into a new session' 'recover' 'Copy a recoverable corrupt session into a new session'
+        case 'sessions'
+            printf '%s\t%s\n' 'ls' 'List saved sessions (default)' 'convert' 'Convert every session saved in the previous format'
+        case 'workspace'
+            printf '%s\t%s\n' 'list' 'List the primary and additional directories (default)' 'add' 'Persist an existing additional directory' 'remove' 'Remove an additional directory' 'clear' 'Remove all additional directories'
+        case 'completion'
+            printf '%s\t%s\n' 'bash' 'Load it with: eval "$(vouy completion bash)"' 'zsh' 'Load it after compinit with: source <(vouy completion zsh)' 'fish' 'Load it with: vouy completion fish | source'
+        case 'config'
+            printf '%s\t%s\n' 'list' 'List the values set in each settings file (default)' 'get' 'Print the value vouy uses for a setting' 'set' 'Save a preference in ~/.vouy/settings.json' 'unset' 'Remove a preference from ~/.vouy/settings.json' 'schema' 'Print the JSON Schema for ~/.vouy/settings.json'
+        case 'theme'
+            printf '%s\t%s\n' 'list' 'List the themes /theme offers, with why one does not load (default)' 'show' 'Show the theme in use, where it comes from, and its light or dark mode' 'check' 'Check a theme\'s files: every value vouy can\'t use, and every key it ignores' 'set' 'Save a theme in ~/.vouy/settings.json, as vouy config set theme does' 'schema' 'Print the JSON Schema for a theme file, with every slot'
+        case 'slack'
+            printf '%s\t%s\n' 'install' 'Authorize the bot through vo.uy and save its credentials' 'status' 'Show the local installation' 'refresh' 'Renew the bot\'s tokens without the browser'
+    end
+end
+
+function __vouy_flags
+    switch $argv[1]
+        case ''
+            printf '%s\t%s\n' '--context-limit' 'Set name=bytes|off; repeatable' '--add-dir' 'Add a workspace directory; repeatable' '--no-additional-dirs' 'Ignore saved additional directories' '--tool-placement' 'Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable' '--provider' 'Override the model provider for an interactive session (gateway, google, codex, grok, or a configured name), and keep it for the session\'s later runs' '--provider-order' 'Prefer these gateway providers in order for an interactive session' '--provider-strict' 'Restrict an interactive session to the providers in --provider-order, or clear the restriction' '--no-provider-strict' 'Restrict an interactive session to the providers in --provider-order, or clear the restriction' '--model' 'Override the model for an interactive session, and keep it for the session\'s later runs' '--effort' 'Override the reasoning effort for an interactive session, and keep it for the session\'s later runs' '--profile' 'Run an interactive session in an agent profile from ~/.vouy/agents or the repository\'s .vouy/agents' '--instances' 'Start n vouy instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /agents lists them to switch' '--control-dir' 'Directory for opt-in external control files (wait.json, inbox/, acks/) in an interactive session; needs --control-key-fd' '--control-key-fd' 'Inherited Unix socket fd that vouy reads the control dir\'s signing key from once at startup: 64 hex digits' '--fast' 'Turn Fast mode on or off for an interactive session, and keep it for the session\'s later runs' '--no-fast' 'Turn Fast mode on or off for an interactive session, and keep it for the session\'s later runs' '--ultrafast' 'Request Ultrafast mode on or off for an interactive session, and keep it for the session\'s later runs' '--no-ultrafast' 'Request Ultrafast mode on or off for an interactive session, and keep it for the session\'s later runs' '--permission-mode' 'Set the permission mode for an interactive session: ask, auto, or full-access' '--ask' 'Shortcuts for each permission mode; --yolo means --full-access' '--auto' 'Shortcuts for each permission mode; --yolo means --full-access' '--full-access' 'Shortcuts for each permission mode; --yolo means --full-access' '--continue' 'Resume the remembered workspace session' '--resume' 'Pick a saved session, or resume the latest or an exact ID. A session\'s folder works too.' '--lang' 'Show vouy in a language: en, zh, zh-TW, ja, ko, ar, he, fa, fr, es, de, nl, pl, pt-BR, ru, uk, it, tr, hi, id, or vi' '--help' 'Display this help and exit' '--version' 'Print the vouy version and exit'
+        case 'help'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'ask'
+            printf '%s\t%s\n' '--permission-mode' 'Set the permission mode for this request: ask, auto, or full-access' '--ask' 'Ask before each action that needs permission' '--auto' 'Automatically review unresolved permission requests' '--full-access' 'Disable vouy permission checks' '--yolo' 'Alias for --full-access' '--provider' 'Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session\'s later runs' '--model' 'Override the model for this request, and keep it for the session\'s later runs' '--effort' 'Override the reasoning effort for this request, and keep it for the session\'s later runs' '--fast' 'Enable Fast mode for this request when the model supports it, and keep it for the session\'s later runs' '--no-fast' 'Disable Fast mode for this request, and keep it for the session\'s later runs' '--ultrafast' 'Request Ultrafast mode for this request when the model supports it, and keep it for the session\'s later runs' '--no-ultrafast' 'Disable Ultrafast mode for this request, and keep it for the session\'s later runs' '--provider-order' 'Prefer these gateway providers in order for this request' '--provider-strict' 'Restrict this request to only the providers in --provider-order' '--no-provider-strict' 'Clear the provider restriction for this request' '--image' 'Attach an image file; repeat for multiple images' '--system' 'Replace the built-in system prompt for this request' '--json' 'Emit machine-readable JSON instead of text' '--stream-events' 'Stream JSON Lines lifecycle events on stdout as they happen' '--quiet' 'Suppress assistant output' '--prompt-permissions' 'Prompt for Y/N permission approval when stdin is a TTY' '--timeout' 'Time limit for each shell command the agent runs' '--config' 'Override a setting for this request, with the keys vouy config set takes; repeatable' '--no-save' 'Do not save the session; incompatible with --resume' '--bare' 'Send only --system and the prompt: no tools, skills, MCP servers, or project context; implies --no-save' '--no-color' 'Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off' '--resume' 'Continue the last session, a session by id, or a session\'s folder, in the folder that session last worked in' '--help' 'Show help for this command'
+        case 'acp'
+            printf '%s\t%s\n' '--permission-mode' 'Set the permission mode for sessions this server starts: ask, auto, or full-access' '--ask' 'Ask before each action that needs permission' '--auto' 'Automatically review unresolved permission requests' '--full-access' 'Disable vouy permission checks' '--yolo' 'Alias for --full-access' '--provider' 'Override the model provider for sessions this server starts (gateway, google, codex, grok, or a configured name)' '--model' 'Override the model for sessions this server starts' '--effort' 'Override the reasoning effort for sessions this server starts' '--fast' 'Enable Fast mode for sessions this server starts when the model supports it' '--no-fast' 'Disable Fast mode for sessions this server starts' '--ultrafast' 'Request Ultrafast mode for sessions this server starts when the model supports it' '--no-ultrafast' 'Disable Ultrafast mode for sessions this server starts' '--log-file' 'Write ACP logs to a file' '--help' 'Show help for this command'
+        case 'pr'
+            printf '%s\t%s\n' '--permission-mode' 'Set the permission mode for this request: ask, auto, or full-access' '--ask' 'Ask before each action that needs permission' '--auto' 'Automatically review unresolved permission requests' '--full-access' 'Disable vouy permission checks' '--yolo' 'Alias for --full-access' '--provider' 'Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session\'s later runs' '--model' 'Override the model for this request, and keep it for the session\'s later runs' '--effort' 'Override the reasoning effort for this request, and keep it for the session\'s later runs' '--fast' 'Enable Fast mode for this request when the model supports it, and keep it for the session\'s later runs' '--no-fast' 'Disable Fast mode for this request, and keep it for the session\'s later runs' '--ultrafast' 'Request Ultrafast mode for this request when the model supports it, and keep it for the session\'s later runs' '--no-ultrafast' 'Disable Ultrafast mode for this request, and keep it for the session\'s later runs' '--provider-order' 'Prefer these gateway providers in order for this request' '--provider-strict' 'Restrict this request to only the providers in --provider-order' '--no-provider-strict' 'Clear the provider restriction for this request' '--create' 'Publish the drafted pull request via the GitHub CLI' '--help' 'Show help for this command'
+        case 'issue'
+            printf '%s\t%s\n' '--permission-mode' 'Set the permission mode for this request: ask, auto, or full-access' '--ask' 'Ask before each action that needs permission' '--auto' 'Automatically review unresolved permission requests' '--full-access' 'Disable vouy permission checks' '--yolo' 'Alias for --full-access' '--provider' 'Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session\'s later runs' '--model' 'Override the model for this request, and keep it for the session\'s later runs' '--effort' 'Override the reasoning effort for this request, and keep it for the session\'s later runs' '--fast' 'Enable Fast mode for this request when the model supports it, and keep it for the session\'s later runs' '--no-fast' 'Disable Fast mode for this request, and keep it for the session\'s later runs' '--ultrafast' 'Request Ultrafast mode for this request when the model supports it, and keep it for the session\'s later runs' '--no-ultrafast' 'Disable Ultrafast mode for this request, and keep it for the session\'s later runs' '--provider-order' 'Prefer these gateway providers in order for this request' '--provider-strict' 'Restrict this request to only the providers in --provider-order' '--no-provider-strict' 'Clear the provider restriction for this request' '--create' 'Publish the drafted issue via the GitHub CLI' '--help' 'Show help for this command'
+        case 'login'
+            printf '%s\t%s\n' '--api-key' 'Paste an AI Gateway or Gemini API key instead of signing in through the browser' '--help' 'Show help for this command'
+        case 'login woozlit'
+            printf '%s\t%s\n' '--api-key' 'Paste an AI Gateway or Gemini API key instead of signing in through the browser' '--help' 'Show help for this command'
+        case 'login google'
+            printf '%s\t%s\n' '--api-key' 'Paste a Gemini API key' '--help' 'Show help for this command'
+        case 'login codex'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'login grok'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'logout'
+            printf '%s\t%s\n' '--disconnect' 'Also disconnect your Google Account from vouy' '--help' 'Show help for this command'
+        case 'logout woozlit'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'logout google'
+            printf '%s\t%s\n' '--disconnect' 'Also disconnect your Google Account from vouy' '--help' 'Show help for this command'
+        case 'logout codex'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'logout grok'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'status'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'permissions'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'mcp'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'mcp list'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'mcp show'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'mcp add'
+            printf '%s\t%s\n' '--global' 'Use mcp.json in the vouy profile (~/.vouy, or $VOUY_HOME), the default' '--project' 'Use the project\'s .mcp.json' '--env' 'Set an environment variable for a command server' '--header' 'Send a header to an HTTP server' '--no-login' 'Don\'t sign in to an HTTP server that needs a login' '--help' 'Show help for this command'
+        case 'mcp add slack'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'mcp remove'
+            printf '%s\t%s\n' '--global' 'Use mcp.json in the vouy profile (~/.vouy, or $VOUY_HOME), the default' '--project' 'Use the project\'s .mcp.json' '--help' 'Show help for this command'
+        case 'mcp login'
+            printf '%s\t%s\n' '--no-browser' 'Print the sign-in address instead of opening it' '--help' 'Show help for this command'
+        case 'mcp logout'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'mcp approve'
+            printf '%s\t%s\n' '--all' 'Approve every project server' '--help' 'Show help for this command'
+        case 'mcp reject'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'mcp call'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'mcp call list'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'mcp call search'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'mcp call help'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'hook'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'hook list'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'hook show'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'hook trust'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'hook untrust'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'hook enable'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'hook disable'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'hook test'
+            printf '%s\t%s\n' '--match' 'Tool name, trigger, or other value the hooks match on' '--input' 'JSON object whose keys become the event\'s fields' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'hook log'
+            printf '%s\t%s\n' '--limit' 'Most recent runs to show, at least 1 (default 20)' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'models'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'models ls'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'provider'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'doctor'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor install'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor config'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor auth'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor mcp'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor sessions'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor git'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor skills'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'doctor themes'
+            printf '%s\t%s\n' '--all' 'Check every area' '--json' 'Emit machine-readable JSON instead of text' '--fix' 'Check sessions, and remove old terminal and side folders whose session is gone' '--deep' 'Check sessions, reading every saved file of each one, with no time limit; slower' '--help' 'Show help for this command'
+        case 'teams'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'session'
+            printf '%s\t%s\n' '--id' 'Inspect a saved session by exact id' '--tail' 'Show only the last turns, each under its own number' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'session last'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'session current'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'session resume'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'session fork'
+            printf '%s\t%s\n' '--id' 'Fork a saved session by exact id' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'session recover'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'sessions'
+            printf '%s\t%s\n' '--live' 'List only the sessions an vouy process has open now, with their subagents' '--all' 'List saved sessions across every workspace in this profile' '--limit' 'Set the maximum sessions returned per page' '--cursor' 'Continue from a prior sessions result' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'sessions ls'
+            printf '%s\t%s\n' '--live' 'List only the sessions an vouy process has open now, with their subagents' '--all' 'List saved sessions across every workspace in this profile' '--limit' 'Set the maximum sessions returned per page' '--cursor' 'Continue from a prior sessions result' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'sessions convert'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'credits'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'usage'
+            printf '%s\t%s\n' '--period' 'Select the period, in UTC days (default: month)' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'upgrade'
+            printf '%s\t%s\n' '--channel' 'Select and remember the release channel' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'workspace'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'workspace list'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'workspace add'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'workspace remove'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'workspace clear'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'completion'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'completion bash'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'completion zsh'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'completion fish'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'config'
+            printf '%s\t%s\n' '--global' 'Only the profile\'s own settings' '--workspace' 'Only this workspace\'s override in the profile (list and get)' '--show-origin' 'Start each line with where the value is set' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'config list'
+            printf '%s\t%s\n' '--global' 'Only the profile\'s own settings' '--workspace' 'Only this workspace\'s override in the profile (list and get)' '--show-origin' 'Start each line with where the value is set' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'config get'
+            printf '%s\t%s\n' '--global' 'Only the profile\'s own settings' '--workspace' 'Only this workspace\'s override in the profile (list and get)' '--show-origin' 'Start each line with where the value is set' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'config set'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'config unset'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'config schema'
+            printf '%s\t%s\n' '--project' 'Print the schema for a project .vouy.json instead' '--help' 'Show help for this command'
+        case 'theme'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'theme list'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'theme show'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'theme check'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'theme set'
+            printf '%s\t%s\n' '--json' 'Emit machine-readable JSON instead of text' '--help' 'Show help for this command'
+        case 'theme schema'
+            printf '%s\t%s\n' '--help' 'Show help for this command'
+        case 'slack'
+            printf '%s\t%s\n' '--json' 'Emit installation metadata without credentials' '--help' 'Show help for this command'
+        case 'slack install'
+            printf '%s\t%s\n' '--json' 'Emit installation metadata without credentials' '--help' 'Show help for this command'
+        case 'slack status'
+            printf '%s\t%s\n' '--json' 'Emit installation metadata without credentials' '--help' 'Show help for this command'
+        case 'slack refresh'
+            printf '%s\t%s\n' '--json' 'Emit installation metadata without credentials' '--help' 'Show help for this command'
+    end
+end
+
+function __vouy_values
+    switch $argv[1]
+        case --permission-mode
+            printf '%s\n' ask auto full-access
+        case --provider
+            printf '%s\n' gateway google codex grok
+        case --resume
+            printf '%s\n' last
+        case --period
+            printf '%s\n' today 7d month
+        case --channel
+            printf '%s\n' stable dev
+        case -r
+            printf '%s\n' last
+    end
+end
+
+function __vouy_takes_value
+    contains -- $argv[1] --permission-mode --provider --model --effort --provider-order --image --system --timeout --config --resume --log-file --env --header --match --input --limit --id --tail --cursor --period --channel --context-limit --add-dir --tool-placement --profile --instances --control-dir --control-key-fd -r --lang
+end
+
+function __vouy_takes_key
+    contains -- $argv[1] 'config get'
+end
+
+set -g __vouy_keys additional_directories auto_compact_percent auto_upgrade cache_warming collapse_tool_calls context credential_source disabledMcpjsonServers effort enableAllProjectMcpServers enabledMcpjsonServers experimental.hooks experimental.monitor experimental.sandbox_execution experimental.workspace_capture fast_mode fast_mode_model_bound first_call_tool_choice gateway_endpoint language max_agent_steps max_tool_result_bytes message_background permission_mode prompt_history.enabled provider provider_order provider_strict review_model rex_resume_rule rex_session_rename sandbox_project sandbox_team session_titles skill_symlink_authorities slash_menu_categories sound.attention_required sound.max sound.turn_end status_line.context status_line.session status_line.workspace theme ultrafast_mode update_channel yolo_acknowledged
+
+function __vouy_takes_settable_key
+    contains -- $argv[1] 'config set' 'config unset'
+end
+
+set -g __vouy_settable_keys auto_compact_percent auto_upgrade cache_warming collapse_tool_calls context effort experimental.hooks experimental.monitor experimental.sandbox_execution fast_mode max_agent_steps max_tool_result_bytes message_background prompt_history.enabled provider_strict rex_resume_rule rex_session_rename sandbox_project sandbox_team session_titles slash_menu_categories sound.attention_required sound.max sound.turn_end status_line.context status_line.session status_line.workspace theme ultrafast_mode update_channel
+
+function __vouy_complete
+    set -l tokens (commandline -opc)
+    set -l cur (commandline -ct)
+    set -e tokens[1]
+    set -l path ''
+    set -l extra 0
+    set -l skip 0
+    set -l prev ''
+    for word in $tokens
+        set prev $word
+        if test $skip = 1
+            set skip 0
+            continue
+        end
+        switch $word
+            case '--*=*'
+                continue
+            case '-*'
+                __vouy_takes_value $word; and set skip 1
+                continue
+        end
+        set -l names (__vouy_words "$path" | string replace -r '\t.*' '')
+        if test $extra = 0; and contains -- $word $names
+            if test -z "$path"
+                set path $word
+            else
+                set path "$path $word"
+            end
+        else
+            set extra (math $extra + 1)
+        end
+    end
+    if test $skip = 1
+        set -l values (__vouy_values $prev)
+        if test (count $values) -gt 0
+            printf '%s\n' $values
+        else
+            __fish_complete_path $cur
+        end
+        return
+    end
+    if string match -q -- '-*' $cur
+        __vouy_flags "$path"
+        return
+    end
+    if test $extra -gt 0
+        __fish_complete_path $cur
+        return
+    end
+    if __vouy_takes_settable_key "$path"
+        printf '%s\n' $__vouy_settable_keys
+        return
+    end
+    if __vouy_takes_key "$path"
+        printf '%s\n' $__vouy_keys
+        return
+    end
+    set -l words (__vouy_words "$path")
+    if test (count $words) -gt 0
+        printf '%s\n' $words
+    else
+        __fish_complete_path $cur
+    end
+end
+
+complete -c vouy -f -a '(__vouy_complete)'

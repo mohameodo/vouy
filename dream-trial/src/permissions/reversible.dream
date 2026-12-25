@@ -80,11 +80,25 @@ fn is_global_install(words: [Token]) -> bool {
     false
 }
 
+fn goes_elsewhere(words: [Token]) -> bool {
+    for w in words {
+        let v = w.value.as_str()
+        if !v.starts_with("-") { continue }
+        let bare = if v.starts_with("--") { v[2..] } else { v[1..] }
+        let name = if bare.split_once("=") is Some((before, _)) { before } else { bare }
+        if name == "" { continue }
+        if !v.starts_with("--") && (name.contains("g") || name.contains("C")) { return true }
+        if "global".starts_with(name) || name.starts_with("global") || name.len >= 3 && "location".starts_with(name) { return true }
+        if name == "prefi" || name == "prefix" || name == "dir" || name == "cwd" || name == "userconfig" { return true }
+    }
+    false
+}
+
 fn harmless_packages(words: [Token], npm: bool) -> bool {
     if is_version(words) { return true }
     if words.len == 0 { return false }
     let action = words[0].value.as_str()
-    if action == "install" || action == "test" || npm && (action == "i" || action == "ci") { return !is_global_install(words[1..]) }
+    if action == "install" || action == "test" || npm && (action == "i" || action == "ci") { return !is_global_install(words[1..]) && (action == "test" || !goes_elsewhere(words[1..])) }
     action == "run" && words.len >= 2
 }
 
@@ -168,7 +182,7 @@ test "ordinary development commands run in auto mode without a review" {
         "git fetch origin main", "git fetch --all --tags", "git fetch --depth=1 origin main", "git fetch --no-tags origin +main:main",
         "git fetch origin -- --not-an-option", "git fetch https://github.com/woozlit/vouy main", "git fetch HTTPS://github.com/woozlit/vouy",
         "git fetch ssh://git@github.com/woozlit/vouy.git", "git fetch git@github.com:woozlit/vouy.git", "git fetch file:///tmp/repository",
-        "git fetch ../other main", "npm install 2>&1", "npm run dev", "zig build test", "bun test",
+        "git fetch ../other main", "npm install 2>&1", "npm install --save-dev --prefer-offline x", "npm i -D -E x", "npm ci --no-audit --loglevel=error", "npm run dev", "zig build test", "bun test",
         "vouy session current", "vouy session current --json", "vouy session current --tail 1", "vouy session current --tail 3",
         "vouy session current --tail=3 --json", "vouy session current --json --tail 1000", "vouy session current --tail 01",
         "vouy session current --tail 3 --tail 5", "vouy session current 2>&1", "git status && vouy session current",
@@ -181,7 +195,8 @@ test "ordinary development commands run in auto mode without a review" {
 test "everything else in auto mode is reviewed" {
     for command in [
         "", " ", "rm -rf .", "git rm -r netlify", "git push origin HEAD", "cat ~/.ssh/id_rsa", "sh -c 'npm install'", "npm exec -- rm -rf .",
-        "npm install --prefix=/tmp/global", "npm install --location global", "git fetch --prune origin", "git fetch '&&' git status --prune",
+        "npm install --prefix=/tmp/global", "npm install --location global", "npm install --global=true x", "npm install -gf x", "npm i -fg x", "npm install --loc=global x", "npm install --glob x",
+        "npm install -global x", "npm ci --userconfig=x", "npm install -C /tmp x", "pnpm install --dir /tmp", "pnpm install --global-dir=/tmp x", "bun install --cwd /tmp", "git fetch --prune origin", "git fetch '&&' git status --prune",
         "git fetch \\&\\& git status --prune", "git status #note", "git fetch -p", "git fetch --upload-pack=x .", "git fetch --upload-pack x origin",
         "git fetch --upl=x .", "git fetch origin --upload-pack=x", "git fetch '--upload-pack=x' .", "git fetch --filter=blob:none origin",
         "git fetch probe::x", "git fetch ext::sh", "git fetch 'probe.v2+x::y' main", "git fetch -- probe::x", "git fetch origin -- probe::x",

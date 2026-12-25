@@ -9,6 +9,7 @@ use agents.subagent
 use agents.team.Team
 use agents.words.sentence
 use agent.model.{Bench, Carried}
+use config.keys.MOVABLE
 use core.toolkit.{Need, Progress, ToolContext, ToolFace, ToolOutput, refused}
 use json.tree.{Tree, read_tree}
 use acp.servers.{ServerTool, Shelf}
@@ -33,9 +34,13 @@ use tools.search.{diff_files, file_outline, find_symbol, folder_tree, git_histor
 use tools.shell.shell
 use tools.toolbox
 use tools.toolbox.Toolbox
+use tools.vision
+use tools.vision.{Album, Eyes}
 use tools.web.fetch
 use tools.web.search_card
 use tools.web.pages.PageCache
+
+const SHOWN_ORDER: [str] = ["read_file", "glob_files", "grep_files", "regex_search", "find_symbol", "file_outline", "json_query", "diff_files", "git_history", "folder_tree", "edit_file", "write_file", "shell", "subagent", "toolbox", "update_plan", "ask_user_question", "web_fetch", "install_skill", "read_tool_result"]
 
 macro tool_table(input: Tokens) -> Code
     fails MacroError
@@ -56,16 +61,17 @@ macro tool_table(input: Tokens) -> Code
         let kind = from.ident()?.text
         faces = faces + quote { $name => Some($home.face()), }
         needs_of = needs_of + quote { $name => $home.need(context, arguments), }
-        runs = runs + if kind == "waits" || kind == "nested" || kind == "placed" || kind == "told" { quote { $name => $home.run(context, arguments)?, } } else { quote { $name => $home.run(context, arguments), } }
+        runs = runs + if kind == "waits" || kind == "nested" || kind == "placed" || kind == "told" || kind == "seen" { quote { $name => $home.run(context, arguments)?, } } else { quote { $name => $home.run(context, arguments), } }
         if place == "front" { front = front + quote { $name, } }
         if place == "behind" { behind = behind + quote { $name, } }
         if kind == "nested" { tidies = tidies + quote { $name => $home.tidied(arguments), } }
-        if kind == "plain" || kind == "waits" || kind == "told" { tidies = tidies + quote { $name => mended(name, arguments, |text: str| $home.problem(text) is None), } }
+        if kind == "plain" || kind == "waits" || kind == "told" || kind == "seen" { tidies = tidies + quote { $name => mended(name, arguments, |text: str| $home.problem(text) is None), } }
         if kind == "plain" || kind == "waits" || kind == "nested" || kind == "unmended" { checks = checks + quote { $name => refusal_for($home.problem(arguments)), } }
         if kind == "checked" || kind == "stamped" || kind == "placed" {
             tidies = tidies + quote { $name => $home.tidied(arguments), }
             checks = checks + quote { $name => $home.preflight(context, arguments), }
         }
+        if kind == "seen" { checks = checks + quote { $name => $home.preflight(context, arguments), } }
         if kind == "stamped" { stamps = stamps + quote { $name => $home.stamp(context, arguments), } }
     }
     quote {
@@ -90,7 +96,7 @@ macro tool_table(input: Tokens) -> Code
             match name { $tidies _ => arguments.to_string() }
         }
         fn built_check(context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
-            needs Alloc, Fs, Shells
+            needs Alloc, Eyes, Fs, Shells
         {
             match name { $checks _ => None }
         }
@@ -105,7 +111,7 @@ macro tool_table(input: Tokens) -> Code
             match name { $needs_of _ => Need.Nothing }
         }
         fn built_run(context: ToolContext, name: str, arguments: str) -> ToolOutput
-            needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Team, Toolbox
+            needs Alloc, Album, Client, Clock, Env, Eyes, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Team, Toolbox
             fails Cancelled
         {
             match name { $runs _ => refused("Unsupported tool: {name}") }
@@ -126,6 +132,7 @@ tool_table! {
     ask_user_question question front told
     web_fetch fetch front placed
     read_tool_result result front plain
+    vision vision apart seen
     install_skill install behind waits
     file_outline file_outline behind plain
     regex_search regex_search behind plain
@@ -150,19 +157,42 @@ fn refusal_for(move problem: Option<String>) -> Option<ToolOutput>
     Some(refused(text))
 }
 
-pub fn behind_faces() -> Vec<ToolFace>
+fn moved(moves: [(String, bool)], name: str) -> Option<bool> {
+    for (tool, later) in moves { if tool == name { return Some(later) } }
+    None
+}
+
+pub fn front_now(moves: [(String, bool)]) -> Vec<str>
     needs Alloc
 {
-    var all: Vec<ToolFace> = []
-    for name in behind_names() { if built_face(name) is Some(face) { all.push(move face) } }
+    var all: Vec<str> = []
+    let behind = behind_names()
+    for name in SHOWN_ORDER { if !moved(moves, name).or(behind.contains(name)) { all.push(name) } }
     move all
 }
 
-fn behind_names_text() -> Vec<String>
+pub fn behind_now(moves: [(String, bool)]) -> Vec<str>
+    needs Alloc
+{
+    var all: Vec<str> = []
+    let behind = behind_names()
+    for name in MOVABLE { if SHOWN_ORDER.contains(name) && moved(moves, name).or(behind.contains(name)) { all.push(name) } }
+    move all
+}
+
+pub fn behind_faces(moves: [(String, bool)] = []) -> Vec<ToolFace>
+    needs Alloc
+{
+    var all: Vec<ToolFace> = []
+    for name in behind_now(moves) { if built_face(name) is Some(face) { all.push(move face) } }
+    move all
+}
+
+fn behind_names_text(moves: [(String, bool)]) -> Vec<String>
     needs Alloc
 {
     var all: Vec<String> = []
-    for name in behind_names() { all.push(name.to_string()) }
+    for name in behind_now(moves) { all.push(name.to_string()) }
     move all
 }
 
@@ -172,6 +202,8 @@ pub struct Workshop {
     pub shelf: view Shelf
     pub bare: bool
     pub child: Option<view Profile> = None
+    pub moves: view Vec<(String, bool)>
+    pub looks: bool = false
 }
 
 impl Workshop {
@@ -184,7 +216,7 @@ impl Workshop {
     {
         let profile = self.child else { return true }
         if name == "subagent" { return false }
-        allows_tool(profile, name, behind_names_text())
+        allows_tool(profile, name, behind_names_text(self.moves))
     }
     fn from_server(self, name: str) -> Option<ServerTool>
         needs Alloc, Io
@@ -203,7 +235,7 @@ impl Workshop {
     fn behind(self) -> Vec<ToolFace>
         needs Alloc
     {
-        var all = behind_faces()
+        var all = behind_faces(self.moves)
         all.retain(|f| !hidden(f.name, None, self.shelf.policy))
         move all
     }
@@ -263,7 +295,7 @@ impl Bench for Workshop {
     {
         var all: Vec<ToolFace> = []
         if self.bare { return all }
-        for name in front_names() {
+        for name in front_now(self.moves) {
             if self.host_tool(name) is Some(_) || hidden(name, None, self.shelf.policy) || !self.lets(name) { continue }
             if name == "subagent" && self.shelf.session.is_empty() { continue }
             if built_face(name) is Some(face) { all.push(move face) }
@@ -271,6 +303,7 @@ impl Bench for Workshop {
         for tool in self.host { all.push(host_face(tool)) }
         let served = self.shelf.always() else { [] }
         for face in served { if self.lets(face.name) { all.push(face.clone()) } }
+        if self.looks { all.push(vision.face()) }
         move all
     }
     fn face(self, name: str) -> Option<ToolFace>
@@ -304,7 +337,7 @@ impl Bench for Workshop {
         built_tidy(name, arguments)
     }
     fn check(self, context: ToolContext, name: str, arguments: str) -> Option<ToolOutput>
-        needs Alloc, Fs, Shells
+        needs Alloc, Eyes, Fs, Shells
     {
         if self.host_tool(name) is Some(_) { return None }
         built_check(context, name, arguments)
@@ -342,7 +375,7 @@ impl Bench for Workshop {
         shorten(context, name, text, self.most_result)
     }
     fn run(self, context: ToolContext, name: str, arguments: str) -> ToolOutput
-        needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Team
+        needs Alloc, Album, Client, Clock, Env, Eyes, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Team
         fails Cancelled
     {
         if self.host_tool(name) is Some(tool) {
@@ -381,6 +414,13 @@ impl Bench for Workshop {
 test "every tool has a face under its own name" {
     for name in front_names() { expect built_face(name).unwrap().name == name }
     for name in behind_names() { expect built_face(name).unwrap().name == name }
+}
+
+test "tools move to the toolbox and out of it" {
+    let moves: Vec<(String, bool)> = [("shell", true), ("json_query", false), ("read_file", false)]
+    expect front_now([]) == front_names() && behind_now([]) == behind_names()
+    expect !front_now(moves).contains("shell") && front_now(moves).contains("json_query") && front_now(moves).contains("read_file")
+    expect behind_now(moves).contains("shell") && !behind_now(moves).contains("json_query")
 }
 
 test "toolbox shows the tool that it carries" {

@@ -672,6 +672,10 @@ impl State {
         if self.kid_at(child) is Some(at) { self.kids[at].stopping() } else { true }
     }
 
+    pub fn is_quitting(self, child: str) -> bool {
+        self.kid_at(child) is Some(at) && self.kids[at].work is Some(work) && work.stopped == Some(Quit)
+    }
+
     pub fn finish(mut self, child: str, move given: ChildEnd)
         needs Alloc
     {
@@ -679,8 +683,8 @@ impl State {
         let work = self.kids[at].work.clone() else { return }
         let root = self.kids[at].root.clone()
         let agent = self.kids[at].agent.clone()
-        let outcome = if work.stopped is Some(_) && given.outcome != Completed { Outcome.Cancelled } else { given.outcome }
-        let cause: Option<Cause> = if outcome != Outcome.Cancelled { None } else { match work.stopped { Some(User) => Some(UserStop), Some(Quit) => Some(VouyQuit), _ => None } }
+        let outcome = if work.stopped is None || given.outcome == Completed { given.outcome } else if work.stopped == Some(Quit) { Outcome.Interrupted } else { Outcome.Cancelled }
+        let cause: Option<Cause> = if outcome != Outcome.Cancelled { None } else { if work.stopped == Some(User) { Some(UserStop) } else { None } }
         var next: Vec<Waiting> = []
         if work.stopped is None && !self.kids[at].closing {
             next = self.kids[at].unread.clone()

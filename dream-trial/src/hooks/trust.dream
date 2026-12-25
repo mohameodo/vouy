@@ -8,6 +8,7 @@ use std.json.Writer
 use std.os.{FileKind, IoError}
 use std.path.{file_name, join, parent}
 use std.time.millis
+use windows.patience.move_place
 
 const FILE_BYTES: u64 = 1048576
 const MAX_ENTRIES: usize = 4096
@@ -319,7 +320,7 @@ fn lock_file(path: str) -> File
     let begun = Io.now()
     loop {
         if try Fs.info(lock) is Ok(info) && info.kind != FileKind.Regular { fail TrustFileNotSaved }
-        let file = Fs.open_with(lock, Append, 0o600) catch {
+        let file = Fs.open_with(lock, ReadWrite, 0o600) catch {
             Cancelled => fail Cancelled
             _ => fail TrustFileNotSaved
         }
@@ -356,7 +357,7 @@ fn save(path: str, store: Store)
         let written = try write_out(file, store)
         Fs.close(move file)
         let done = match written {
-            Ok(_) => try Fs.rename(temporary, path)
+            Ok(_) => try move_place(temporary, path)
             Err(e) => Err(e)
         }
         if done is Err(e) {

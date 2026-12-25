@@ -204,7 +204,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
     }
 }
 
-fn pass_on(number: u32, mut held: Vec<u8>, is_last: bool)
+fn pass_on(number: u32, mut held: Vec<u8>, is_last: bool, card: str)
     needs Alloc, Progress, Shells
 {
     Shells.take_fresh(number, mut held)
@@ -220,14 +220,15 @@ fn pass_on(number: u32, mut held: Vec<u8>, is_last: bool)
         while to < end && to > from + 1 && held[to] & 0xc0 == 0x80 { to -= 1 }
         {
             provide Alloc = Arena.new(MOST_UPDATE_BYTES)
-            Progress.output(letters_and_escapes(held[from..to]))
+            let text = letters_and_escapes(held[from..to])
+            if card.is_empty() { Progress.output(text) } else { Progress.late(card, text) }
         }
         from = to
     }
     held.drain_front(end)
 }
 
-fn wait_for(number: u32, limit: u64)
+fn wait_for(number: u32, limit: u64, card: str = "")
     needs Alloc, Io, Progress, Shells
     fails Cancelled
 {
@@ -237,7 +238,7 @@ fn wait_for(number: u32, limit: u64)
     var held: Vec<u8> = []
     loop {
         let is_over = Shells.is_over(number)
-        pass_on(number, mut held, is_over)
+        pass_on(number, mut held, is_over, card)
         if is_over || Io.now() >= end { return }
         Io.sleep(POLL)?
     }
@@ -280,7 +281,7 @@ fn run_command(context: ToolContext, call: ShellCall) -> ToolOutput
     }
     let begun = Shells.begin(Order {
         owner: context.session_id, command: call.command, folder, session_folder: context.session_folder, shell, is_clean,
-        on_screen: call.tty, reload: call.reload, timeout: if call.timeout is Some(own) { Some(own) } else { context.command_timeout_ms }
+        on_screen: call.tty, reload: call.reload, timeout: if call.timeout is Some(own) { Some(own) } else { context.command_timeout_ms }, card: context.call_id
     })
     let number = match begun {
         Started(n) => n
@@ -302,14 +303,14 @@ fn interact(context: ToolContext, call: ShellCall) -> ToolOutput
 {
     let number = Shells.find(context.session_id, call.session) else { return trouble(if call.chars.is_empty() { "ExecutionNotFound" } else { "InvalidBackend" }) }
     if call.chars.is_empty() {
-        wait_for(number, min(max(call.wait, SHORTEST_LOOK), LONGEST_LOOK))?
+        wait_for(number, min(max(call.wait, SHORTEST_LOOK), LONGEST_LOOK), Shells.card(number))?
         let seen = Shells.observe(number)
         return answer(seen, Extra {}, false)
     }
     if !Shells.is_on_screen(number) { return trouble("InvalidBackend") }
     if Shells.is_over(number) { return trouble("ExecutionTerminal") }
     Shells.write(number, call.chars)
-    wait_for(number, if call.wait == 0 { AFTER_TYPING } else { min(call.wait, LONGEST_TYPING_WAIT) })?
+    wait_for(number, if call.wait == 0 { AFTER_TYPING } else { min(call.wait, LONGEST_TYPING_WAIT) }, Shells.card(number))?
     answer(Shells.observe(number), Extra { accepted: Some(call.chars.len) }, false)
 }
 
@@ -320,7 +321,7 @@ fn stop(context: ToolContext, call: ShellCall) -> ToolOutput
     let number = Shells.find(context.session_id, call.session) else { return trouble("ExecutionNotFound") }
     if !Shells.is_over(number) {
         Shells.stop(number, call.force)
-        wait_for(number, LONGEST_STOP)?
+        wait_for(number, LONGEST_STOP, Shells.card(number))?
         if !Shells.is_over(number) { return trouble("StopSettlementTimedOut") }
     }
     answer(Shells.observe(number), Extra {}, true)

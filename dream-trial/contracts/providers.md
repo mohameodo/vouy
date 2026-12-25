@@ -16,14 +16,20 @@ A connection with a command sign-in and a host of githubcopilot.com. The model l
 A replay is sent only when the model in the request is the model of the setting. A session of Auto therefore sends none, as the real engine does.
 
 ## Tests
-conformance group `routes`. scenarios/_routes.py is a fake of the four providers, scenarios/_copilot.py a fake of Copilot behind a local proxy with its own throwaway certificate (SSL_CERT_FILE).
+conformance groups `routes`, `grok` (headers, body, renewal of the login, limits, broken replies) and `vision`. scenarios/_routes.py is a fake of the four providers, scenarios/_copilot.py a fake of Copilot behind a local proxy with its own throwaway certificate (SSL_CERT_FILE).
 
 ## Effort and compaction on the gateway
 GPT-6 and later take a change of effort as a message (`src/agent/effort_updates.dream`). Every request names the first effort of the session. `Talk.efforts` keeps one entry per turn and the journal saves it as `turn_effort`. When the gateway refuses the messages, the request goes once more without them.
 A summary keeps no turn after it when the model binds its thinking to the text before it (`src/agent/bound_thinking.dream`).
 
+## Pictures for models that see none
+`Route.sight` says how a model gets pictures: `Native`, `Reader(model)`, `Blind`, or `Unknown` when the list does not name the model. With a reader the model gets names such as `[Image #1]` and the tool `vision` (src/tools/vision.dream), which asks the reader for facts. The first request of a turn with a new picture offers only that tool. The gateway reads with google/gemini-2.5-flash, a connection with its `vision_model`. Codex, Google and Grok have no reader.
+
+## The models command
+`vouy models` asks the chosen built-in provider for its list. Without a login it names the way to sign in. The Zig engine only says AuthenticationRejected there, and shows the public list for the gateway and Google. `--json` has no `name` for models of the gateway and Google.
+
 ## Not built
+- `vouy usage` for the gateway, Codex and Grok. It says so and ends with 1.
 - The compaction block that Claude 4.6 and GPT-6 write themselves on the gateway. Our own summary is used, as the real engine does when the block fails.
-- The `vision` tool for models that see no pictures.
 - Cache warming, and the gateway routing settings other than provider order and strict.
 - The pause of the Google plan when its allowance is used up, and its own waits of 2 s and 4 s after 503 and 504. The usual retry waits apply.

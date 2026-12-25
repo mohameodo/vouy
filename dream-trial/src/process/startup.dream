@@ -142,6 +142,51 @@ pub struct Snapshot {
     pub environment: Vec<(String, String)>
     pub replay: String
     pub stamp: String
+    pub names: Set<String> = Set.new()
+    pub serial: u64 = 0
+}
+
+const WORD_ENDS: str = " \t\r\n;|&()<>`$\{\}!"
+
+fn has_name(names: Set<String>, piece: str) -> bool
+    needs Alloc
+{
+    !piece.is_empty() && names.contains(piece.to_string())
+}
+
+fn has_piece(names: Set<String>, text: str, ends: str) -> bool
+    needs Alloc
+{
+    var from = 0usize
+    for (at, b) in text.bytes().iter().enumerate() {
+        if !ends.bytes().contains(b) { continue }
+        if has_name(names, text[from..at]) { return true }
+        from = at + 1
+    }
+    has_name(names, text[from..])
+}
+
+pub fn redefines_a_word(snapshot: Snapshot, command: str) -> bool
+    needs Alloc
+{
+    let bare = command.replace("'", "").replace("\"", "").replace("\\", "")
+    has_piece(snapshot.names, command, WORD_ENDS) || has_piece(snapshot.names, command, "{WORD_ENDS}'\"\\") || has_piece(snapshot.names, bare, WORD_ENDS)
+}
+
+pub fn runs_more_first(snapshot: Snapshot) -> bool {
+    snapshot.environment.iter().any(|v| (v.0 == "BASH_ENV" || v.0 == "ENV") && !v.1.is_empty())
+}
+
+pub fn read_names(bytes: [u8], nonce: str) -> Option<Set<String>>
+    needs Alloc
+{
+    let part = section(bytes, nonce, "NAMES", "REPLAY")?
+    var all: Set<String> = Set.new()
+    for one in part.split(0) {
+        if one.is_empty() { continue }
+        all.insert(str.from_utf8(one)?.to_string())
+    }
+    Some(move all)
 }
 
 const ZSH_FILES: [str; 4] = [".zshenv", ".zprofile", ".zshrc", ".zlogin"]
@@ -249,7 +294,8 @@ pub fn capture(shell: str, nonce: str) -> Snapshot
     let (environment, replay) = read_payload(done.out, nonce) else {
         fail Failed("the login shell exited before reporting its state".to_string())
     }
-    Snapshot { shell: shell.to_string(), move environment, move replay, move stamp }
+    let names = read_names(done.out, nonce) else { fail Failed("the login shell reported names that cannot be read".to_string()) }
+    Snapshot { shell: shell.to_string(), move environment, move replay, move stamp, move names }
 }
 
 pub fn failure_notice(reason: str) -> String
@@ -309,6 +355,20 @@ test "a payload is read and output of startup files is ignored" {
     expect variables.len == 2 && variables[0].1 == "/x" && variables[1].1 == "a\nb"
     expect replay == "alias ll='ls -l'\n"
     expect read_payload(bytes.bytes(), "cd") is None
+    let names = read_names(bytes.bytes(), "ab") else { panic("no names") }
+    expect names.len == 1 && names.contains("ll".to_string()) && read_names(bytes.bytes(), "cd") is None
+}
+
+test "a word that the startup files redefine is found in any quotes" {
+    var own = Snapshot { shell: "/bin/bash".to_string(), environment: [], replay: "".to_string(), stamp: "".to_string() }
+    own.names.insert("git".to_string())
+    for command in ["git status", "node -v && git status", "g'i't status", "\\git status", "\"git\" status", "a;git", "which git", "(git)"] {
+        if !redefines_a_word(own, command) { expect command == "uses a redefined word" }
+    }
+    for command in ["node -v", "gitk", "which x.git", ""] { if redefines_a_word(own, command) { expect command == "uses no redefined word" } }
+    expect !runs_more_first(own)
+    own.environment.push(("BASH_ENV".to_string(), "/x".to_string()))
+    expect runs_more_first(own)
 }
 
 test "a command gets the engine's own variables and no bridge or parent" {

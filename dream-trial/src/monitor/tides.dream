@@ -1,6 +1,7 @@
 use json.tree.{Tree, quoted, read_tree}
 use monitor.schedule.{Schedule, read_schedule}
 use monitor.zone.local_offset
+use windows.patience.{drop_file, move_place}
 
 const MOST_TIDES: usize = 16
 const FILE_BYTES: u64 = 98304
@@ -170,7 +171,7 @@ fn save_book(root: str, book: Book)
     let folder = "{root}/monitors"
     let place = "{folder}/tides.json"
     if book.tides.is_empty() {
-        if try Fs.link_info(place) is Ok(_) { Fs.remove(place) else { fail NotSaved } }
+        if try Fs.link_info(place) is Ok(_) { drop_file(place) else { fail NotSaved } }
         return
     }
     Fs.create_dirs(folder) else { fail NotSaved }
@@ -179,7 +180,7 @@ fn save_book(root: str, book: Book)
     let written = try Fs.write_all(file, saved_text(book).bytes())
     let settled = try Fs.sync(file)
     Fs.close(move file)
-    if written is Err(_) || settled is Err(_) || (try Fs.rename(fresh, place)) is Err(_) {
+    if written is Err(_) || settled is Err(_) || (try move_place(fresh, place)) is Err(_) {
         Fs.remove(fresh) else {}
         fail NotSaved
     }

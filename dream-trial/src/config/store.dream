@@ -8,6 +8,7 @@ use core.digest.sha256
 use std.os.File
 use std.path.join
 use std.time.millis
+use windows.patience.{keep_folder, move_place}
 
 const MOST_BYTES: usize = 65536
 const KEPT_BACKUPS: usize = 5
@@ -711,12 +712,12 @@ fn replace_private(folder: str, name: str, bytes: [u8])
     if !failed { failed = (try Fs.write_all(file, bytes)) is Err(_) }
     if !failed { failed = (try Fs.sync(file)) is Err(_) }
     Fs.close(move file)
-    if !failed { failed = (try Fs.rename(waiting, target)) is Err(_) }
+    if !failed { failed = (try move_place(waiting, target)) is Err(_) }
     if failed {
         let _ = try Fs.remove(waiting)
         fail CommitFailed
     }
-    Fs.sync_folder(folder) else { fail CommitUnclear }
+    keep_folder(folder) else { fail CommitUnclear }
 }
 
 fn private_folder(path: str)

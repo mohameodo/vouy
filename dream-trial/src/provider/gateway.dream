@@ -383,8 +383,15 @@ pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
     var out = move prompt.out
     out.push(']')
     put_tools(mut out, request.tools, options.search_tool)?
-    let choice = if request.required_tool is Some(_) { "required" } else if request.tools.is_empty() { "none" } else { "auto" }
+    let choice = if request.required_tool is Some(_) || request.must_call { "required" } else if request.tools.is_empty() { "none" } else { "auto" }
     out.push_str(",\"toolChoice\":\{\"type\":\"{choice}\"\}")
+    if request.answer is Some(shape) {
+        out.push_str(r#","responseFormat":{"type":"json","name":"#)
+        put_text(mut out, shape.name)
+        out.push_str(r#","description":"#)
+        put_text(mut out, shape.description)
+        out.push_str(",\"schema\":{shape.schema}\}")
+    }
     if request.max_output_tokens is Some(limit) { out.push_str(",\"maxOutputTokens\":{limit}") }
     if options.level is Some(level) {
         out.push_str(r#","reasoning":"#)

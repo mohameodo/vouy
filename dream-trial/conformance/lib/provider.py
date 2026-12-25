@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import windows
+
 
 @dataclass
 class Call:
@@ -16,7 +18,7 @@ class Call:
     pieces: int = 1
 
     def text(self):
-        return self.arguments if isinstance(self.arguments, str) else json.dumps(self.arguments, ensure_ascii=False)
+        return windows.native(self.arguments if isinstance(self.arguments, str) else json.dumps(self.arguments, ensure_ascii=False))
 
     def parts(self):
         text = self.text()
@@ -66,7 +68,7 @@ class Request:
         self.client_gone = threading.Event()
         self.bad_json = False
         try:
-            self.body = json.loads(raw) if raw else None
+            self.body = windows.plain(json.loads(raw)) if raw else None
         except ValueError:
             self.body = None
             self.bad_json = True

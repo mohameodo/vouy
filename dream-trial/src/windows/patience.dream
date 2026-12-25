@@ -1,0 +1,94 @@
+use std.intrinsics.on_windows
+use std.os.{File, IoError, OsClock}
+use std.time.millis
+
+const PAUSE_MS: i64 = 20
+const LONGEST_MS: i64 = 1500
+
+fn insist<T>(windows: bool, work: fn() -> T fails IoError) -> T
+    fails IoError
+{
+    provide Clock = OsClock {}
+    let begun = Clock.now()
+    loop {
+        match try work() {
+            Ok(value) => return value
+            Err(e) => {
+                if !windows || !(e is PermissionDenied) || Clock.now() - begun > millis(LONGEST_MS) { fail e }
+            }
+        }
+        Clock.pause(millis(PAUSE_MS))
+    }
+}
+
+pub fn move_place(from: str, to: str)
+    needs Fs
+    fails IoError
+{
+    insist(on_windows(), || Fs.rename(from, to)?)?
+}
+
+pub fn open_place(path: str) -> File
+    needs Fs
+    fails IoError
+{
+    insist(on_windows(), || Fs.open(path, ReadWrite)?)?
+}
+
+pub fn drop_file(path: str)
+    needs Fs
+    fails IoError
+{
+    insist(on_windows(), || Fs.remove(path)?)?
+}
+
+pub fn rewrite(path: str, bytes: [u8])
+    needs Alloc, Fs
+    fails IoError
+{
+    insist(on_windows(), || Fs.replace(path, bytes)?)?
+}
+
+fn folder_kept(windows: bool, done: Result<(), IoError>)
+    fails IoError
+{
+    match done {
+        Ok(_) => {}
+        Err(Cancelled) => fail Cancelled
+        Err(e) => { if !windows { fail e } }
+    }
+}
+
+pub fn keep_folder(path: str)
+    needs Fs
+    fails IoError
+{
+    folder_kept(on_windows(), try Fs.sync_folder(path))?
+}
+
+test "a folder that Windows does not flush is no reason to fail" {
+    expect try folder_kept(true, Err(PermissionDenied)) is Ok(_)
+    expect try folder_kept(true, Err(Cancelled)) is Err(Cancelled)
+    expect try folder_kept(false, Err(PermissionDenied)) is Err(PermissionDenied)
+}
+
+test "a file that a scanner holds for a moment is tried again on Windows only" {
+    var tries = 0
+    insist(true, || {
+        tries += 1
+        if tries < 3 { fail PermissionDenied }
+    })?
+    expect tries == 3
+    tries = 0
+    let refused = try insist(false, || {
+        tries += 1
+        fail PermissionDenied
+    })
+    expect refused is Err(PermissionDenied) && tries == 1
+    tries = 0
+    let missing = try insist(true, || {
+        tries += 1
+        fail NotFound
+    })
+    expect missing is Err(NotFound) && tries == 1
+}

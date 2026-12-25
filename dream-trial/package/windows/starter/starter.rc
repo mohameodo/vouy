@@ -1,0 +1,29 @@
+#include <windows.h>
+1 ICON ICON_FILE
+1 RT_MANIFEST "starter.manifest"
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION NUMBERS
+PRODUCTVERSION NUMBERS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Vouy Dream"
+            VALUE "FileDescription", "Vouy Dream"
+            VALUE "FileVersion", VERSION
+            VALUE "InternalName", "Vouy Dream"
+            VALUE "LegalCopyright", "AGPL-3.0-or-later"
+            VALUE "OriginalFilename", "Vouy Dream.exe"
+            VALUE "ProductName", "Vouy Dream"
+            VALUE "ProductVersion", VERSION
+            VALUE "Comments", "Trial of Vouy with a new engine. Not an official release."
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

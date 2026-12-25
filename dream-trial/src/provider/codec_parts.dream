@@ -620,7 +620,8 @@ pub fn check_history(items: [Item])
     fails CodecError
 {
     var waiting: Vec<(str, str)> = []
-    for part in parts_of(items) {
+    let parts = parts_of(items)
+    for part in parts {
         match part {
             Outcome(at) => {
                 let Result { call_id, name, .. } = items[at] else { continue }

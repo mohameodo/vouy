@@ -66,11 +66,10 @@ The second command needs the unpacked app program. It checks that keys come from
 
 ## What is missing
 - There is no terminal interface. Without a command, the launcher opens the app.
-- `vouy mcp call` and some commands for the terminal are not there. They say so.
-- `vouy crew` is not there and does not say so clearly. It asks for a terminal. The Crew page of the app works.
+- `vouy mod`, `vouy slack` and `vouy teams` are not there. They say so.
 - The output of a command that you stop is saved, and the model can read it. The card of that command is not shown again when the chat is opened later, as in the Zig engine.
 - Dream has no compiler target for Macs with Intel processors.
-- Windows was tried only in Wine, never on a real Windows computer. Interactive terminal sessions were not tried there. See `package/windows/README.txt`.
+- Windows is tried in Wine. An earlier version ran on one computer with Windows 11: the window and signing in to Grok worked, saving a chat failed and was repaired since. Interactive terminal sessions were not tried there. See `package/windows/README.txt`.
 - Real providers were not called. All checks use a made-up provider on the same computer.
 - The Google sign-in needs a client secret that comes from the release build.
-- ARCHITECTURE.md lists the known differences, and `contracts/REQUESTS.md` the open points between modules.
+- [KNOWN_DIFFERENCES.md](KNOWN_DIFFERENCES.md) lists the known differences, and `contracts/REQUESTS.md` the open points between modules.

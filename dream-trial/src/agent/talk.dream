@@ -8,7 +8,7 @@ use agent.title.{NO_TITLE, local_title}
 use agent.turn.{message_id, total_usage}
 use agent.rule_stamp.stamp_of_rule
 use agent.effort_updates.{EffortPlan, plan_effort, TurnEffort}
-use agent.estimate.RequestCost
+use agent.estimate.{RequestCost, calibrate}
 use agent.file_use.note_file
 use agent.model.{Book, CallNote, DoneCall, DoneStep, Retry, UserWords}
 use core.conversation.{Item, Picture, TokenUsage, ToolCall}
@@ -22,7 +22,7 @@ use session.store.Session
 use tools.result.save_pictures
 use agents.reports.parent_steering
 use agents.team.{Team, take_joined}
-use json.tree.quoted
+use json.tree.{quoted, read_tree}
 use session.fold.{Reason, Record}
 use std.hash.hash_of
 use std.os.IoError
@@ -82,16 +82,13 @@ pub struct Talk {
     pub told_model: String = ""
     pub delivered: Vec<String> = []
     pub changed: Vec<String> = []
-    pub estimate: u64 = 0
     pub fixed: Option<u64> = None
-    pub correction: Option<Correction> = None
     pub calls: CallLog = CallLog {}
     pub open: Option<OpenStep> = None
     pub started_by: Vec<String> = []
     pub cut: Option<(CallNote, CallPlace)> = None
     pub spent: TokenUsage = TokenUsage {}
     pub squeezed: TokenUsage = TokenUsage {}
-    pub squeeze_failed_at: Option<u64> = None
     pub files: Vec<SavedFile> = []
     pub noted: Vec<(u64, NoteSource)> = []
     pub menu: Option<(String, u64)> = None
@@ -101,6 +98,23 @@ pub struct Talk {
     pub prompt: String = ""
     pub has_pictures: bool = false
     pub last_picture: usize = 0
+}
+
+fn measured_here(talk: view Talk) -> Option<view Measure> from talk {
+    let found = talk.calls.measured.as_view()?
+    if found.place.strip_prefix(talk.connection) is Some(rest) && rest.strip_prefix("/") == Some(talk.model.as_str()) { Some(found) } else { None }
+}
+
+pub fn calibrated(talk: view Talk, cost: RequestCost) -> RequestCost
+    needs Alloc
+{
+    if measured_here(talk) is Some(before) { calibrate(cost, before.cost, before.input) } else { cost.clone() }
+}
+
+pub fn correction_of(talk: view Talk) -> Option<Correction> {
+    let before = measured_here(talk)?
+    if !before.cost.pictures.is_empty() { return None }
+    Some(Correction { estimated: before.cost.text_tokens, measured: before.input })
 }
 
 pub struct InTalk { pub talk: view Cell<Talk>, pub child: bool = false }
@@ -219,6 +233,23 @@ pub fn past_turns(talk: Talk) -> Vec<PastTurn>
     turns
 }
 
+pub fn first_title(talk: Talk) -> Option<String>
+    needs Alloc
+{
+    if talk.words_gone > 0 { return None }
+    let Some(Some(text)) = talk.words.first() else { return None }
+    let Some(start) = talk.starts.first() else { return None }
+    let pictured = start.0 < talk.items.len && talk.items[start.0] is User { pictures, .. } && !pictures.is_empty()
+    Some(local_title(text, pictured))
+}
+
+pub fn has_first_title(talk: Talk) -> bool
+    needs Alloc
+{
+    let Some(first) = first_title(talk) else { return false }
+    talk.session is Some(session) && session.title().or("") == first
+}
+
 pub fn find_starts(items: [Item], history: History) -> Vec<(usize, u64)>
     needs Alloc
 {
@@ -301,7 +332,6 @@ pub fn adopt(mut talk: Talk, made: Compacted, running: bool)
     talk.words_gone += max(1, first)
     talk.summary = Some(made.summary.clone())
     talk.compactions = made.count
-    talk.correction = None
     talk.calls.measured = None
     let kept_from = number.or(u64.MAX)
     let is_cut = made.removed_items > 0
@@ -769,6 +799,13 @@ fn kept_pictures(talk: Talk, calls: [DoneCall]) -> Vec<Option<String>>
     handles
 }
 
+fn output_named(result: str) -> Option<String>
+    needs Alloc
+{
+    let tree = read_tree(result) else { return None }
+    Some(tree.text_at("output_file")?.to_string())
+}
+
 fn records_of(calls: [DoneCall], handles: [Option<String>]) -> Vec<CallRecord>
     needs Alloc, Clock
 {
@@ -777,7 +814,7 @@ fn records_of(calls: [DoneCall], handles: [Option<String>]) -> Vec<CallRecord>
     for (i, done) in calls.iter().enumerate() {
         let picture_handle: Option<String> = if i < handles.len { handles[i].clone() } else { None }
         let change = if done.output.changes.is_empty() { None } else { Some(done.output.changes[0].clone()) }
-        records.push(CallRecord { call: done.call.clone(), text: done.output.text.clone(), failed: done.output.failed, at_ms, move change, move picture_handle })
+        records.push(CallRecord { call: done.call.clone(), text: done.output.text.clone(), failed: done.output.failed, at_ms, move change, move picture_handle, output: if done.output.command_result is Some(result) { output_named(result) } else { None } })
     }
     records
 }
@@ -881,7 +918,10 @@ impl Book for InTalk {
             let place: String = "{t.connection}/{t.model}"
             let sent: Result<u32, StoreTrouble> = match t.session {
                 Some(mut session) => try t.calls.sending(mut session, cost, seed, place)
-                None => Ok(seed)
+                None => {
+                    t.calls.cost = Some(cost.clone())
+                    Ok(seed)
+                }
             }
             match move sent {
                 Ok(own) => own

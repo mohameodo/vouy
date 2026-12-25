@@ -1,4 +1,5 @@
 use windows.place.{as_known_here, forward, is_rooted}
+use agent.rule_limits.rule_limits
 use acp.blocks
 use acp.cell.Cell
 use acp.command_calls.keep_door
@@ -27,6 +28,7 @@ use agent.talk.{InTalk, Steer, Talk}
 use agent.route.{OnRoute, Route, open_route}
 use agent.title.local_title
 use agent.turn.{TurnEnd, TurnJob, message_id, run_turn, stop_name}
+use core.memory.{give_back, rest}
 use core.conversation.{Item, ModelRequest, ToolCall, ToolDefinition, TokenUsage}
 use core.toolkit.{Need, ToolContext, ToolFace}
 use config.home.Home
@@ -61,6 +63,7 @@ use std.time.{Time, millis, seconds}
 use std.users.Users
 use tools.registry.{SavedCards, behind_names, front_names}
 use skills.commands
+use core.system.own_program
 use process.desk.{Shells, new_desk}
 use tools.web.pages.{KeptPages, PageCache}
 use mcp.hub
@@ -188,7 +191,7 @@ fn stop_prompt(hall: Hall from Alloc, app: App, place: Place, move running: Runn
     if try Io.wait(move work) is Ok(_) { return }
     hall.seat.talk.with(|mut t| if answer { talk.stop_turn(mut t) } else { talk.leave_turn(mut t) })
     if app.open is Some(open) { Team.prompt_cancelled(open.id) }
-    end_steering(hall, answer)
+    end_steering(hall, answer, true)
     if !answer { return }
     if app.open is Some(open) {
         let hooks = open_hooks(hall, place, open)
@@ -488,18 +491,31 @@ fn connect_servers(hall: Hall, place: Place, id: str, folder: str, params: Tree)
     }
 }
 
-fn open_new(hall: Hall, place: Place, params: Tree) -> Open
+@derive(Clone)
+struct Draft { id: String, choice: Choice, client: String }
+
+fn draft_of(app: App, place: Place, params: Tree) -> Option<Draft>
+    needs Alloc, Fs
+{
+    let Some(open) = app.open else { return None }
+    if params.text_at("sessionId") != Some(open.id) || Store.at(place.home.home, place.pid).exists(open.id) { return None }
+    Some(Draft { id: open.id.clone(), choice: open.choice.clone(), client: open.client.clone() })
+}
+
+fn open_new(hall: Hall, place: Place, params: Tree, before: Option<Draft> = None) -> Open
     needs Alloc, Io, Fs, Env, Clock, Rand
     fails Refusal
 {
     if params.is_nothing() { fail bad("Missing params") }
-    let client = client_words(params)?
+    var client = client_words(params)?
+    if client.is_empty() && before is Some(old) { client = old.client.clone() }
     let folder = folder_of(params, place.launch)?
     let settings = read_settings(place, folder)?
     let rules = rules_of(settings)?
-    let choice = first_choice(settings) else { fail refusal(INTERNAL, no_model_message(settings.provider)) }
+    var choice = first_choice(settings) else { fail refusal(INTERNAL, no_model_message(settings.provider)) }
+    if before is Some(old) && settings.connection(old.choice.provider) is Some(_) { choice = old.choice.clone() }
     let store = Store.at(place.home.home, place.pid)
-    let session = store.create(folder, Host.Acp) catch { e => fail store_refusal(e) }
+    let session = store.create(folder, Host.Acp, if before is Some(old) { Some(old.id.clone()) } else { None }) catch { e => fail store_refusal(e) }
     let id = session.id.clone()
     connect_servers(hall, place, id, folder, params)?
     hall.seat.talk.with(|mut t| {
@@ -650,6 +666,7 @@ fn open_saved(hall: Hall, place: Place, params: Tree, shows: bool, paged: bool) 
         t = Talk { session: Some(move session), move items, words: talk.saved_words(history, starts), words_gone: talk.words_before(history), move starts, move summary, compactions, move records, move delivered, title_asked: true, move provider, connection: choice.provider.clone(), model: choice.model.clone() }
         talk.recall(mut t, history)
         t.calls.measured = measured.clone()
+        t.title_asked = !talk.has_first_title(t)
         if !waiting.is_empty() { talk.withdraw(mut t, waiting.iter().map(|one| one.0).collect()) }
     })
     hall.seat.chat.with(|mut c| c = Chat {})
@@ -766,7 +783,7 @@ pub fn serve(input: File, output: File, place: Place)
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Users
     fails IoError
 {
-    provide Shells = new_desk()
+    provide Shells = new_desk(own_program())
     provide PageCache = KeptPages.new()
     provide Keys = new_key_ring()
     run_hall(input, output, place)?
@@ -912,7 +929,7 @@ fn slash_job(app: App, open: Open, place: Place, id: str, move work: Work) -> Jo
         terminal: app.terminal,
         host: [],
         guarded: [],
-        most_result: open.settings.max_tool_result_bytes,
+        most_result: open.settings.max_tool_result_bytes, most_seen: open.settings.limit("image_adapter_output_bytes"),
         home: place.home.home.clone(),
         root: place.home.root.clone(),
         workspace: open.workspace.clone(),
@@ -977,9 +994,9 @@ fn make_job(hall: Hall, app: App, place: Place, id: str, params: Tree) -> Job
             client: open.client.clone(),
             terminal: app.terminal,
             host: app.host.clone(),
-            folders: open.settings.additional_directories.clone(),
+            folders: open.settings.additional_directories.clone(), moves: open.settings.moves(), rule_limits: rule_limits(open.settings),
             guarded: ["{root}/hooks-trust.json"],
-            most_result: open.settings.max_tool_result_bytes,
+            most_result: open.settings.max_tool_result_bytes, most_seen: open.settings.limit("image_adapter_output_bytes"),
             home: place.home.home.clone(),
             root: root.clone(),
             workspace: open.workspace.clone(),
@@ -1074,7 +1091,8 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                 if current.iter().position(|r| r.number == number) is Some(at) {
                     let Running { work, .. } = current.remove(at)
                     Io.wait(move work) else {}
-                    end_steering(hall, true)
+                    end_steering(hall, true, false)
+                    rest()
                 }
                 continue
             }
@@ -1128,6 +1146,9 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                 let named = method == "session/new"
                 let opened: Result<Reopened, Refusal> = if named {
                     match try open_new(hall, place, params) { Ok(open) => Ok(Reopened { move open }), Err(no) => Err(move no) }
+                } else if draft_of(app, place, params) is Some(draft) {
+                    let paged = method == "session/load" && asks_pages(params)
+                    match try open_new(hall, place, params, Some(draft.clone())) { Ok(open) => Ok(Reopened { move open, paged }), Err(no) => Err(move no) }
                 } else {
                     try open_saved(hall, place, params, method == "session/load", asks_pages(params))
                 }
@@ -1173,6 +1194,7 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                         put_refusal(id, no)
                     }
                 }
+                give_back()
             }
             "session/prompt" => match try make_job(hall, app, place, id, params) {
                 Ok(job) => {
@@ -1330,7 +1352,7 @@ fn binding_of(session: Session) -> String
     provider.text_at("binding").or("").to_string()
 }
 
-fn end_steering(hall: Hall, is_told: bool)
+fn end_steering(hall: Hall, is_told: bool, is_stopped: bool)
     needs Alloc, Fs, Io, Clock, Post
 {
     let (taken, left) = hall.seat.talk.with(|mut t| {
@@ -1339,6 +1361,13 @@ fn end_steering(hall: Hall, is_told: bool)
         if !ids.is_empty() { talk.withdraw(mut t, ids) }
         (replace(mut t.taken, []), replace(mut t.steers, []))
     })
-    for steer in taken { Post.put(respond_text(steer.id, "\{\"stopReason\":\"end_turn\",\"_meta\":\{\"vouy\":\{\"steering\":\"absorbed\"\}\}\}")) }
-    for steer in left { Post.put(refuse_text(steer.id, INVALID_REQUEST, "Steering prompt was not delivered because the turn ended first; send it as a new prompt")) }
+    let end = if is_stopped { "cancelled" } else { "end_turn" }
+    for steer in taken { Post.put(respond_text(steer.id, "\{\"stopReason\":\"{end}\",\"_meta\":\{\"vouy\":\{\"steering\":\"absorbed\"\}\}\}")) }
+    for steer in left {
+        if is_stopped {
+            Post.put(respond_text(steer.id, "\{\"stopReason\":\"cancelled\",\"_meta\":\{\"vouy\":\{\"steering\":\"dropped\"\}\}\}"))
+            continue
+        }
+        Post.put(refuse_text(steer.id, INVALID_REQUEST, "Steering prompt was not delivered because the turn ended first; send it as a new prompt"))
+    }
 }

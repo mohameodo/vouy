@@ -106,6 +106,7 @@ pub struct CallRecord {
     pub feedback: Vec<String> = []
     pub change: Option<FileChange> = None
     pub picture_handle: Option<String> = None
+    pub output: Option<String> = None
 }
 
 @derive(Clone, Debug)
@@ -420,6 +421,15 @@ test "the whole output of a command is known from its result" {
     expect whole_output("\{\"state\":\"completed\",\"output_delta\":\"\\\"full_output_handle\\\":\\\"x\\\"\"\}") is None
 }
 
+fn output_place(session: Session, handle: Option<String>) -> String
+    needs Alloc, Fs
+{
+    if handle is Some(name) && handle_hash(name) is Some(hash) && try Fs.info("{session.folder()}/blobs/{hash}") is Ok(info) {
+        return "\"command_replay_ref\":{quoted(name)},\"command_replay_bytes\":{info.size}"
+    }
+    "\"command_replay_ref\":null,\"command_replay_bytes\":null"
+}
+
 pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord], next: Option<str> = None, open: Option<ToolCall> = None)
     needs Alloc, Fs, Io, Clock, Rand
     fails StoreTrouble
@@ -442,7 +452,7 @@ pub fn save_step(mut session: Session, reply: Reply, calls: [CallRecord], next: 
         data.push_str(",\"artifact_ref\":\"result-{stored.hash}.txt\",\"tool_image_handle\":{text_or_null(done.picture_handle)}")
         data.push_str(",\"output_bytes\":{stored.bytes},\"stored_bytes\":{stored.bytes},\"completeness\":\"{if stored.complete { "complete" } else { "partial" }}\"")
         data.push_str(",\"preview\":{quoted(stored.shown)},\"provider_native\":false,\"created_at_ms\":{done.at_ms},\"permission_feedback\":[{feedback.join(",")}]")
-        data.push_str(",\"committed_file_presentation\":{changed.shown},\"command_replay_ref\":null,\"command_replay_bytes\":null")
+        data.push_str(",\"committed_file_presentation\":{changed.shown},{output_place(session, done.output)}")
         data.push_str(",\"command_process_presentation\":null,\"terminal_action_presentation\":null\}")
         records.push(item(mut session, "tool_result", data)?)
         if changed.rows is Some(rows) {

@@ -5,6 +5,7 @@ use session.log.{load, Loaded}
 use std.os.{File, IoError}
 use std.path.join
 use std.task.TaskIo
+use windows.patience.{drop_file, keep_folder, move_place, open_place}
 
 pub const HOSTS: [str; 5] = ["app", "ask", "acp", "sdk", "child"]
 const LOCK_TRIES: u32 = 400
@@ -206,7 +207,7 @@ fn append_now(path: str, line: str) -> u64
     fails IoError
 {
     if !Fs.exists(path) { create_file(path, 0o600, [])? }
-    let file = Fs.open(path, ReadWrite)?
+    let file = open_place(path)?
     defer Fs.close(move file)
     let size = Fs.size(file)?
     let end = whole_lines_end(file, size)?
@@ -247,10 +248,10 @@ fn replace_index(root: str, text: str)
     fails IoError
 {
     let pending = join(root, "index.jsonl.tmp")
-    if Fs.exists(pending) { Fs.remove(pending)? }
+    if Fs.exists(pending) { drop_file(pending)? }
     create_file(pending, 0o600, text.bytes())?
-    Fs.rename(pending, join(root, "index.jsonl"))?
-    Fs.sync_folder(root)?
+    move_place(pending, join(root, "index.jsonl"))?
+    keep_folder(root)?
 }
 
 pub fn summary(loaded: Loaded, stamp: (u64, u64), opened: [u64; 5]) -> Row

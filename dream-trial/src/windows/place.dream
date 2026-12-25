@@ -130,8 +130,20 @@ pub fn has_short_name(path: str) -> bool {
 
 pub fn private_mode(mode: u32) -> u32 { if on_windows() { mode & ~0o077 } else { mode } }
 
+fn may_be_cut_by_a_batch_file(command: str) -> bool {
+    var open = 0u8
+    var is_git = command.starts_with("git ")
+    for b in command.bytes() {
+        if open == 0 {
+            if b == b'\'' || b == b'"' { open = b }
+            if b == b'&' || b == b'|' || b == b';' { is_git = false }
+        } else if b == open { open = 0 } else if !is_git && b"&|<>^%".contains(b) { return true }
+    }
+    false
+}
+
 pub fn has_same_words_in_powershell(command: str) -> bool {
-    if command.contains("--%") || command.contains(",") { return false }
+    if command.contains("--%") || command.contains(",") || may_be_cut_by_a_batch_file(command) { return false }
     let b = command.bytes()
     var open = 0u8
     for i in 0..b.len {
@@ -217,8 +229,8 @@ pub fn powershell_hint(shell: str, output: str) -> str {
 }
 
 test "words that PowerShell cuts in another way are seen" {
-    for command in ["git fetch origin main", "npm run 'a b' \"c d\"", "git fetch git@host:x", "tool 'it is @ home'", "tool ''"] { if !has_same_words_in_powershell(command) { expect command == "has the same words" } }
-    for command in ["npm run --% 'a | calc'", "git fetch origin,--upload-pack=x", "git fetch 'origin'--upload-pack=x", "git fetch \"\"--upload-pack=x", "git fetch x'y'", "tool @list", "tool 'a''b'", "tool 'open"] {
+    for command in ["git fetch origin main", "npm run 'a b' \"c d\"", "git fetch git@host:x", "tool 'it is @ home'", "tool ''", "git commit -m 'a & <b>'"] { if !has_same_words_in_powershell(command) { expect command == "has the same words" } }
+    for command in ["npm run --% 'a | calc'", "git fetch origin,--upload-pack=x", "git fetch 'origin'--upload-pack=x", "git fetch \"\"--upload-pack=x", "git fetch x'y'", "tool @list", "tool 'a''b'", "tool 'open", "npm run 'a&calc'", "npm run \"a|calc\"", "git status && npm run 'x&calc'", "npm run '%A%'"] {
         if has_same_words_in_powershell(command) { expect command == "has other words" }
     }
 }

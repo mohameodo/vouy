@@ -204,6 +204,22 @@ fn refused_key(status: u16, message: str, secrets: [String]) -> String
     if detail.is_empty() { "Google refused this Gemini API key (HTTP {status})." } else { "Google refused this Gemini API key (HTTP {status}). {detail}" }
 }
 
+fn plan_used_up(reset: Option<u64>) -> String
+    needs Alloc
+{
+    let again: String = if reset is Some(seconds) { "; resets in {length_text(seconds)}" } else { "" }
+    "Monthly Google AI Ultra plan allowance used up{again}. All Gemini models share it. Use a Gemini API key: vouy login google --api-key. Help: {HELP}"
+}
+
+pub fn held_back(reset: Option<u64>) -> Failure
+    needs Alloc
+{
+    var made = http_failure(429, "", reset)
+    made.name = "quota_exhausted"
+    made.detail = plan_used_up(reset)
+    made
+}
+
 pub fn google_failure(status: u16, body: str, retry_after_s: Option<u64>, on_plan: bool, secrets: [String]) -> Failure
     needs Alloc
 {
@@ -225,7 +241,7 @@ pub fn google_failure(status: u16, body: str, retry_after_s: Option<u64>, on_pla
             wait = reset
             let again: String = if reset is Some(seconds) { "; resets in {length_text(seconds)}" } else { "" }
             let shown: str = if model is Some(id) { id.as_str() } else { "Gemini" }
-            let words: String = if on_plan { "Monthly Google AI Ultra plan allowance used up{again}. All Gemini models share it. Use a Gemini API key: vouy login google --api-key. Help: {HELP}" } else { "Daily limit reached for {shown}{again}. Switch models or try again after reset." }
+            let words: String = if on_plan { plan_used_up(reset) } else { "Daily limit reached for {shown}{again}. Switch models or try again after reset." }
             ("quota_exhausted", move words)
         }
         NoModel(Some(id)) => ("invalid_request", "Gemini model {id} is unavailable on this route. Switch to a supported Gemini model.")
@@ -248,6 +264,7 @@ pub fn google_failure(status: u16, body: str, retry_after_s: Option<u64>, on_pla
     made.detail = masked(text, secrets)
     made.retry_after_s = wait
     made.wrong_account = needs_account
+    made.own_waits = on_plan && (status == 503 || status == 504)
     made
 }
 

@@ -2,6 +2,10 @@ use windows.place.is_here
 use cli.arguments.{Flag, Item, Reader, asks_help, closest, shown}
 use cli.ask.{AskJob, Wrong, take_choice}
 use cli.command.{ELSEWHERE, KNOWN}
+use cli.folders.{FolderFault, real_folder}
+use config.keys.{LIMITS, MOVABLE}
+use config.settings.LAUNCH_VALUES
+use json.tree.quoted
 use std.io.CollectErr
 
 const USAGE: str = "usage: vouy [--context-limit <spec>] [--add-dir <path>] [--no-additional-dirs] [--tool-placement <spec>] [--provider <name>] [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--permission-mode <mode>] [--ask] [--auto] [--full-access] [--yolo] [--profile <name>] [--instances <n>] [--control-dir <path>] [--control-key-fd <n>] <command>"
@@ -18,8 +22,18 @@ const ACP_FLAGS: [Flag] = [
     Flag { name: "--model", takes_value: true }, Flag { name: "--effort", takes_value: true }, Flag { name: "--fast" }, Flag { name: "--no-fast" }, Flag { name: "--ultrafast" }, Flag { name: "--no-ultrafast" }, Flag { name: "--log-file", takes_value: true }
 ]
 
+const MOST_FOLDERS: usize = 16
+
+@derive(Clone, Debug, Default)
+pub struct Launch {
+    pub folders: Vec<str> = []
+    pub only_these: bool = false
+    pub limits: Vec<(str, str)> = []
+    pub places: Vec<(str, bool)> = []
+}
+
 pub enum Front {
-    Go(Vec<str>)
+    Go { words: Vec<str>, launch: Launch }
     Stop(i32)
 }
 
@@ -47,7 +61,7 @@ fn refuse_with_usage(text: str) -> Front from Alloc
     Front.Stop(2)
 }
 
-fn without_language(words: [str]) -> Vec<str> from (words, Alloc)
+fn without_language(words: [str]) -> Vec<str> from words
     needs Alloc
 {
     var out: Vec<str> = []
@@ -80,6 +94,62 @@ fn example(flag: Flag) -> String
 
 fn plain_name(name: str) -> str { if name == "--yolo" || name == "--ask" || name == "--auto" || name == "--full-access" { "--permission-mode" } else { name } }
 
+fn read_limit(text: str) -> (str, str) from text
+    fails str
+{
+    let (left, right) = text.split_once('=') else { fail "--context-limit takes <limit>=<bytes> or <limit>=off" }
+    let (name, value) = (left.trim(), right.trim())
+    if name.is_empty() || value.is_empty() { fail "--context-limit takes <limit>=<bytes> or <limit>=off" }
+    var known = false
+    for (one, _) in LIMITS { if one == name { known = true } }
+    if !known { fail "--context-limit names one of these limits: skill_description_bytes, skill_catalog_bytes, skill_chunk_bytes, skill_file_bytes, mcp_description_bytes, mcp_search_result_bytes, mcp_server_instructions_bytes, mcp_selected_schema_bytes, project_instruction_file_bytes, project_instructions_total_bytes, image_adapter_output_bytes" }
+    if !value.eq_ignore_case("off") && value.to_int<usize>(10) is None { fail "--context-limit takes a whole number of bytes or off after its limit's name" }
+    (name, value)
+}
+
+fn read_placement(text: str, mut older: (bool, bool)) -> (str, bool) from text
+    needs Alloc
+    fails String
+{
+    let (left, right) = text.split_once('=') else { fail "--tool-placement takes <tool>=always or <tool>=on_demand" }
+    let (name, value) = (left.trim(), right.trim())
+    if name.is_empty() || value.is_empty() { fail "--tool-placement takes <tool>=always or <tool>=on_demand" }
+    if !MOVABLE.contains(name) { fail "--tool-placement names a built-in tool that can move: {MOVABLE.join(", ")}" }
+    if value.eq_ignore_case("toolbox") { older.0 = true }
+    if value.eq_ignore_case("direct") { older.1 = true }
+    if value.eq_ignore_case("on_demand") || value.eq_ignore_case("toolbox") { return (name, true) }
+    if value.eq_ignore_case("always") || value.eq_ignore_case("direct") { return (name, false) }
+    fail "--tool-placement takes always or on_demand after the tool's name"
+}
+
+pub fn launch_values(launch: Launch, job: Option<view AskJob>, workspace: str) -> String
+    needs Alloc, Fs
+    fails String
+{
+    var folders: Vec<String> = []
+    for raw in launch.folders {
+        let folder = real_folder(workspace, raw) catch {
+            BadPath => fail "invalid path"
+            Missing => fail "path not found"
+            NotFolder => fail "not directory"
+            Primary => fail "primary directory"
+        }
+        if !folders.iter().any(|one| one == folder) { folders.push(quoted(folder)) }
+    }
+    var limits: Vec<String> = []
+    for (name, value) in launch.limits { limits.push("{quoted(name)}:{quoted(value)}") }
+    var places: Vec<String> = []
+    for (name, later) in launch.places { places.push("{quoted(name)}:\"{if later { "on_demand" } else { "always" }}\"") }
+    var out: String = "\{\"only_these\":{launch.only_these},\"folders\":[{folders.join(",")}],\"context_limits\":\{{limits.join(",")}\},\"tool_placement\":\{{places.join(",")}\}"
+    if job is Some(own) {
+        if own.effort is Some(effort) { out.push_str(",\"effort\":{quoted(effort)}") }
+        if own.fast is Some(on) { out.push_str(",\"fast_mode\":{on}") }
+        if own.ultrafast is Some(on) { out.push_str(",\"ultrafast_mode\":{on}") }
+    }
+    out.push('}')
+    out
+}
+
 pub fn read_front(all: [str]) -> Front from (all, Alloc)
     needs Alloc, Err
 {
@@ -90,6 +160,8 @@ pub fn read_front(all: [str]) -> Front from (all, Alloc)
     var missing: str = ""
     var alone: str = ""
     var job = AskJob {}
+    var launch = Launch {}
+    var older = (false, false)
     while i < words.len && !is_plain(words[i]) {
         let word = words[i]
         let cut = word.find("=")
@@ -119,8 +191,15 @@ pub fn read_front(all: [str]) -> Front from (all, Alloc)
         }
         i += 1
         match flag.name {
-            "--context-limit" | "--tool-placement" | "--control-dir" | "--control-key-fd" => missing = flag.name
-            "--add-dir" | "--no-additional-dirs" => { missing = flag.name; folders = true }
+            "--control-dir" | "--control-key-fd" => missing = flag.name
+            "--context-limit" => launch.limits.push(read_limit(value) catch { why => return refuse_with_usage(why) })
+            "--tool-placement" => launch.places.push(read_placement(value, mut older) catch { why => return refuse_with_usage(why) })
+            "--no-additional-dirs" => { launch.only_these = true; folders = true }
+            "--add-dir" => {
+                if value.trim().is_empty() { return refuse_with_usage("--add-dir requires a directory path") }
+                launch.folders.push(value)
+                folders = true
+            }
             "--profile" | "--instances" => alone = flag.name
             _ => {
                 if run.is_empty() { run = plain_name(flag.name) }
@@ -133,7 +212,7 @@ pub fn read_front(all: [str]) -> Front from (all, Alloc)
         }
     }
     let rest: Vec<str> = words[i..].iter().map(|word| word).collect()
-    let command = rest.first() else { return Go(move rest) }
+    let command = rest.first() else { return Go { words: move rest, move launch } }
     let runs = command == "ask" || command == "acp" || command == "pr" || command == "issue"
     let known = KNOWN.contains(command) || ELSEWHERE.contains(command)
     if runs && !run.is_empty() {
@@ -145,11 +224,22 @@ pub fn read_front(all: [str]) -> Front from (all, Alloc)
         if !run.is_empty() { return refuse("agent-run flags such as {run} apply to a session and to vouy ask, vouy pr, vouy issue, and vouy acp") }
     }
     if known && !alone.is_empty() { return refuse("{alone} applies to interactive sessions") }
-    if (runs || missing.starts_with("--control")) && !missing.is_empty() && !asks_help(rest[1..]) {
+    if runs {
+        for (name, _) in launch.limits { if name.starts_with("mcp_") || name == "image_adapter_output_bytes" { Err.println("vouy: note: this engine keeps its own value for {name}; --context-limit does not change it yet") } }
+    }
+    if older.0 || older.1 {
+        let both = older.0 && older.1
+        Err.println("vouy: --tool-placement: {if older.0 { "toolbox is now on_demand" } else { "" }}{if both { ", and " } else { "" }}{if older.1 { "direct is now always" } else { "" }}; vouy 0.0.24 stops taking the older word{if both { "s" } else { "" }}")
+    }
+    if runs && launch.folders.len > MOST_FOLDERS {
+        Err.println("vouy: too many directories")
+        return Front.Stop(1)
+    }
+    if !missing.is_empty() && !asks_help(rest[1..]) {
         Err.println("vouy: {missing} is not in this engine yet")
         return Front.Stop(1)
     }
-    Go(move rest)
+    Go { words: move rest, move launch }
 }
 
 pub fn tells_wrong_flag(word: str) -> bool
@@ -184,7 +274,7 @@ pub fn read_acp(words: [str]) -> AcpStart
             None => break
             Some(Item.Word(_)) => return acp_wrong("")
             Some(Item.Option { name, value }) => {
-                if name == "--log-file" || name.contains("fast") || name == "--effort" && !value.trim().is_empty() {
+                if name == "--log-file" {
                     Err.println("vouy acp: {name} is not in this engine yet")
                     return AcpStart.Stop(1)
                 }
@@ -195,10 +285,10 @@ pub fn read_acp(words: [str]) -> AcpStart
     Serve(move job)
 }
 
-pub fn chosen_values(job: AskJob) -> Vec<(str, str)> from (job, Alloc)
+pub fn chosen_values(job: AskJob, launch: str) -> Vec<(str, str)> from (job, launch)
     needs Alloc
 {
-    var out: Vec<(str, str)> = []
+    var out: Vec<(str, str)> = [(LAUNCH_VALUES, launch)]
     if job.model is Some(text) { out.push(("VOUY_MODEL", text)) }
     if job.provider is Some(text) { out.push(("VOUY_PROVIDER", text)) }
     if job.permission is Some(text) { out.push(("VOUY_PERMISSION_MODE", text)) }
@@ -228,7 +318,7 @@ fn front_of(words: [str]) -> String
     let ended: String = {
         provide Err = CollectErr { into: mut told }
         match read_front(words) {
-            Go(rest) => "go {rest.join(" ")}"
+            Go { words: rest, .. } => "go {rest.join(" ")}"
             Front.Stop(code) => "{code} "
         }
     }
@@ -243,7 +333,13 @@ test "words before the command" {
     expect front_of(["--model", "m", "status"]) == "2 vouy: agent-run flags such as --model apply to a session and to vouy ask, vouy pr, vouy issue, and vouy acp"
     expect front_of(["--yolo", "status"]).contains("--permission-mode")
     expect front_of(["--model", "m", "ask", "x"]) == "2 vouy: put agent-run flags after the command, as in vouy ask --model <id>"
-    expect front_of(["--no-additional-dirs", "ask", "x"]) == "1 vouy: --no-additional-dirs is not in this engine yet"
+    expect front_of(["--no-additional-dirs", "--add-dir", "d", "ask", "x"]) == "go ask x"
+    expect front_of(["--add-dir=", "ask", "x"]) == "2 vouy: --add-dir requires a directory path"
+    expect front_of(["--context-limit", "skill_chunk_bytes=9", "--tool-placement=shell=Always", "ask", "x"]) == "go ask x"
+    expect front_of(["--tool-placement", "shell=toolbox", "status"]) == "go statusvouy: --tool-placement: toolbox is now on_demand; vouy 0.0.24 stops taking the older word"
+    expect front_of(["--context-limit", "bar", "ask"]) == "2 vouy: --context-limit takes <limit>=<bytes> or <limit>=off"
+    expect front_of(["--tool-placement", "shell=x", "ask"]) == "2 vouy: --tool-placement takes always or on_demand after the tool's name"
+    expect front_of(["--control-dir", "d", "ask", "x"]) == "1 vouy: --control-dir is not in this engine yet"
     expect front_of(["-p", "hi"]) == "2 vouy: -p isn't an vouy flag; to run one request and exit, use vouy ask \"hi\""
     expect front_of(["--print"]).ends_with("use vouy ask \"<prompt>\"") && front_of(["--print=hi"]).ends_with("use vouy ask \"hi\"") && front_of(["-p", "--json"]).ends_with("\"<prompt>\"")
     expect front_of(["--model"]) == "2 vouy: --model needs a value"

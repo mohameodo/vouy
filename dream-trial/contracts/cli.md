@@ -4,10 +4,10 @@ Owner: cli. Text returned is owned by the Alloc in scope.
 ## For core: every command except `acp` and `ask`
 `src/cli/command.dream`
 - `pub fn run_command(arguments: [str], workspace: str) -> i32 needs Alloc, Web, Env, Fs, Io, Clock, Rand, Proc, Net, Out, Err, ServerTrust`. arguments come without the program name. It gives the exit status and never ends the process.
-- It runs --version, help, login, logout, session (with fork and recover), sessions, hook, mcp, config, tides, status, doctor, usage, models and permissions. Other commands of the real engine (theme, workspace, provider, pr, issue, completion, upgrade, credits, mod, slack, teams) print that they are not in this engine yet and give 1. An unknown word gives 2.
-- `src/main.dream` first calls `read_front(words)` of src/cli/launch.dream. It takes off `--lang` and checks the flags before the command. `Front.Stop(status)` ends the process. `--context-limit`, `--tool-placement`, `--add-dir`, `--no-additional-dirs` and `--control-*` are not in this engine yet and give 1.
-- `read_acp(words)` of the same file reads the flags of `acp`. Mode, provider and model take effect through `LaunchValues`, an `Env` that puts the chosen values over the environment. `--log-file`, `--effort`, the fast and the ultrafast flags give 1 with a clear text.
-- `src/cli/health.dream` has status, doctor, usage and models. doctor starts no MCP servers, reads no themes and does not ask built-in providers about the login; it says so. `--fix` gives 1.
+- It runs --version, help, login, logout, session (with fork and recover), sessions, hook, mcp, config, tides, status, doctor, usage, models, permissions, theme, workspace, provider, completion, upgrade, credits and crew. mod, slack and teams print that they are not in this engine yet and give 1. An unknown word gives 2. `upgrade` changes nothing and says how to get a newer trial build.
+- `src/main.dream` first calls `read_front(words)` of src/cli/launch.dream. It takes off `--lang` and checks the flags before the command. `Front.Stop(status)` ends the process. `--context-limit`, `--tool-placement`, `--add-dir` and `--no-additional-dirs` count for one run. `--control-*` is not in this engine yet and gives 1.
+- `read_acp(words)` of the same file reads the flags of `acp`. Mode, provider and model take effect through `LaunchValues`, an `Env` that puts the chosen values over the environment. Effort and speed go the same way. `--log-file` gives 1 with a clear text.
+- `src/cli/health.dream` has status, doctor, usage and models. doctor starts no MCP servers, reads no themes and does not ask built-in providers about the login; it says so. `--fix` removes old folders of sessions that are gone.
 - `src/cli/saved.dream` has session and sessions, `src/cli/transcript.dream` the view of one session. `Store.fork_whole(id, turn, host) -> Forked { id, copied_agents, files_complete }` and `Store.recover(id, host)` make the copies.
 - Provide `Net` with TLS and the proxy of the environment, `Web = RealWeb {}` (src/auth/web.dream) and `ServerTrust` (src/hooks/command.dream) first.
 
@@ -32,7 +32,9 @@ Owner: cli. Text returned is owned by the Alloc in scope.
 
 The printer takes only the updates of the session of the run. What subagents say and do is not shown; `AskEnd.agents` (`AgentUse { name, session, usage }`) gives their usage as `subagents`.
 
-Tool call records have no `web_fetch` or `web_search` object yet, and `output_file` of a command is null.
+`src/cli/drafts.dream` has `start_draft(name, words, folder, home)` and `publish_draft(name, text, folder)` for pr and issue. src/main.dream runs the draft like ask and gives it to `gh` with `--create`.
+
+A search that the gateway runs is no tool call: `AskWatch.searching(call, what)` gives a line and the two events, named web_search.
 
 Core checks what needs the settings: an unknown provider (exit 2, `unknown provider X; expected gateway, google, codex, grok, or a name under "providers" in ~/.vouy/settings.json or an installed mod`), a missing credential and the values of `job.settings`.
 

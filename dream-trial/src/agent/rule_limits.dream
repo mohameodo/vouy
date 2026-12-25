@@ -1,0 +1,22 @@
+use agent.context_rules.{LimitSource, RuleLimits}
+use config.settings.Settings
+
+fn read_limit(settings: Settings, name: str, usual: u64) -> (u64, LimitSource)
+    needs Alloc
+{
+    match settings.origin("context_limits.{name}") {
+        Default | Project => (usual, LimitSource.Default)
+        Global => (settings.limit(name) as u64, LimitSource.Settings)
+        Workspace => (settings.limit(name) as u64, LimitSource.Workspace)
+        Process => (settings.limit(name) as u64, LimitSource.CommandLine)
+    }
+}
+
+pub fn rule_limits(settings: Settings) -> RuleLimits
+    needs Alloc
+{
+    let usual = RuleLimits {}
+    let (file_bytes, file_source) = read_limit(settings, "project_instruction_file_bytes", usual.file_bytes)
+    let (total_bytes, total_source) = read_limit(settings, "project_instructions_total_bytes", usual.total_bytes)
+    RuleLimits { file_bytes, file_source, total_bytes, total_source }
+}

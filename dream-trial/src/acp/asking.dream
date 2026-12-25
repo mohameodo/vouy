@@ -1,4 +1,5 @@
 use skills.rules.skill_rules
+use agent.rule_limits.rule_limits
 use acp.gate.{ChatPool, Pool}
 use agents.desk.ChildEnd
 use acp.nursery.{Base, Crib, Cribs, Nursery, Watcher, open_team, revive}
@@ -30,7 +31,7 @@ use session.log.load
 use config.options.{Choice, first_choice}
 use config.settings.{is_built_in, load_settings, override_settings, no_model_message}
 use core.conversation.{Picture, TokenUsage}
-use core.toolkit.{ToolContext, ToolOutput}
+use core.toolkit.{ToolContext, ToolOutput, WebUse}
 use json.tree.{Member, Tree, quoted, read_tree}
 use mcp.hub
 use mcp.hub.SessionSetup
@@ -65,6 +66,7 @@ struct Settled {
     id: String = ""
     output: String = ""
     command_result: String = ""
+    web: Option<WebUse> = None
 }
 
 struct ToPrinter {
@@ -93,6 +95,7 @@ fn both(a: TokenUsage, b: TokenUsage) -> TokenUsage {
 }
 
 const PREVIEW_BYTES: usize = 120
+const WEB_SEARCH: str = "Searching web"
 
 fn preview_of(text: str) -> String
     needs Alloc
@@ -156,6 +159,7 @@ pub fn activity(name: str, arguments: str) -> (String, String)
         "glob_files" => "Matching"
         "grep_files" => "Searching"
         "web_fetch" => "Fetching"
+        "vision" => return ("Inspecting images", "images")
         "shell" => "Running"
         "read_tool_result" => return ("Opening earlier tool call", "earlier tool call")
         "update_plan" => return ("Planning plan", "")
@@ -180,6 +184,10 @@ fn start_tool(seen: Cell<Seen>, update: Tree)
         let arguments: String = if update.get("rawInput") is Some(input) { input.compact() } else { "\{\}" }
         if name == "ask_user_question" {
             AskWatch.asked(update.text_at("toolCallId").or(""), name, arguments)
+            return
+        }
+        if name == "web_search" && update.text_at("title") == Some(WEB_SEARCH) {
+            AskWatch.searching(update.text_at("toolCallId").or(""), WEB_SEARCH)
             return
         }
         let (title, target) = activity(name, arguments)
@@ -246,8 +254,8 @@ impl Client for ToPrinter {
                 let id = tree.text_at("toolCallId").or("")
                 if status.is_empty() { AskWatch.command_text(text) }
                 if status == "completed" || status == "failed" {
-                    let (output, command_result): (String, String) = self.last.look(|s| if s.id == id { (s.output.clone(), s.command_result.clone()) } else { (text.clone(), "") })
-                    AskWatch.tool_ended(id, shown, text, output, command_result)
+                    let (output, command_result, web): (String, String, Option<WebUse>) = self.last.look(|s| if s.id == id { (s.output.clone(), s.command_result.clone(), s.web.clone()) } else { (text.clone(), "", None) })
+                    AskWatch.tool_ended(id, shown, text, output, command_result, web)
                 }
             }
             "notice" => {
@@ -269,7 +277,7 @@ impl Client for ToPrinter {
     fn settled(self, id: str, output: ToolOutput)
         needs Alloc, Io
     {
-        self.last.with(|mut s| s = Settled { id: id.to_string(), output: output.text.clone(), command_result: output.command_result.clone().or("") })
+        self.last.with(|mut s| s = Settled { id: id.to_string(), output: output.text.clone(), command_result: output.command_result.clone().or(""), web: output.web.clone() })
     }
     fn ruled(self)
         needs Io
@@ -492,7 +500,7 @@ pub fn run_ask(asked: AskJob, place: Place) -> AskEnd
     }
     let job = Job {
         id: "", session: id.clone(), text: ask.prompt.clone(), pictures: pictures.clone(), move route, model: model.clone(), effort: effort.clone(), mode,
-        instructions: "", client: "", terminal: true, host: [], guarded: ["{root}/hooks-trust.json"], folders: settings.additional_directories.clone(), most_result: settings.max_tool_result_bytes, skills: skill_rules(settings),
+        instructions: "", client: "", terminal: true, host: [], guarded: ["{root}/hooks-trust.json"], folders: settings.additional_directories.clone(), moves: settings.moves(), rule_limits: rule_limits(settings), most_result: settings.max_tool_result_bytes, most_seen: settings.limit("image_adapter_output_bytes"), skills: skill_rules(settings),
         home: place.home.home.clone(), root: root.clone(), workspace: ask.workspace.clone(), percent: settings.auto_compact_percent as u64,
         titles: false, system: ask.system.clone(), bare: ask.bare, hooks: settings.switch("experimental.hooks"), resumed, profile: true, surface: Surface.Ask, work: Work.Compact
     }

@@ -2,7 +2,7 @@ import json
 import re
 import shlex
 
-from lib import Call, Reply, contains, equal, expect, lacks, scenario
+from lib import Call, Reply, contains, equal, expect, lacks, scenario, windows
 
 from ._bench import TASK, asked, open_session, parsed, permission, place, result_of
 
@@ -22,7 +22,7 @@ def command(world, name, output="", status=0, error=""):
 
 def heard(world, name):
     path = world.folder / f"{name}.log"
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+    return [windows.plain(json.loads(line)) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
 
 
 def install(world, trust=True, **events):

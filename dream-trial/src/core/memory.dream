@@ -1,0 +1,68 @@
+@trusted
+
+use std.alloc.Heap
+use std.intrinsics.{int_to_ptr, on_windows, thread_ptr, windows_call}
+use std.sys
+
+const CACHE_WORD: usize = 8
+const SMALLEST_CHUNK: usize = 65536
+const CHUNK_CLASSES: usize = 11
+const RESTING_WORD: usize = 64
+const KEPT_WORD: usize = 66
+const THIS_PROCESS: usize = usize.MAX
+
+fn word(table: usize, at: usize) -> ptr<usize> { int_to_ptr<usize>(table).add(at) }
+
+fn bytes_kept() -> usize {
+    let table = thread_ptr().add(CACHE_WORD).load()
+    if table == 0 { 0 } else { word(table, KEPT_WORD).load() + word(table, RESTING_WORD + 1).load() }
+}
+
+pub fn give_back(more_than: usize = 0) {
+    if bytes_kept() <= more_than { return }
+    let table = thread_ptr().add(CACHE_WORD).load()
+    for class in 0..CHUNK_CLASSES {
+        var chunk = word(table, class).load()
+        word(table, class).store(0)
+        while chunk != 0 {
+            let next = int_to_ptr<usize>(chunk).load()
+            sys.unmap(chunk, SMALLEST_CHUNK << class as u32)
+            chunk = next
+        }
+    }
+    let resting = word(table, RESTING_WORD).load()
+    if resting != 0 { sys.unmap(resting, word(table, RESTING_WORD + 1).load()) }
+    word(table, RESTING_WORD).store(0)
+    word(table, RESTING_WORD + 1).store(0)
+    word(table, KEPT_WORD).store(0)
+}
+
+pub fn rest() {
+    give_back()
+    if on_windows() { windows_call("K32EmptyWorkingSet@kernel32", [THIS_PROCESS]) }
+}
+
+fn fill(bytes: usize) -> usize
+    needs Alloc
+{
+    var text: Vec<u8> = []
+    for _ in 0..bytes { text.push(1) }
+    text.len
+}
+
+test "kept memory goes back to the system" {
+    for bytes in [3000000, 30000000] {
+        for _ in 0..3 {
+            {
+                provide Alloc = Heap {}
+                expect fill(bytes) == bytes
+            }
+            expect bytes_kept() > 0
+            give_back(1 << 40)
+            expect bytes_kept() > 0
+            give_back()
+            expect bytes_kept() == 0
+            rest()
+        }
+    }
+}

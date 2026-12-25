@@ -187,7 +187,8 @@ pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
     }
     out.push_str(r#","input":["#)
     var steps = Steps { out: move out }
-    for part in parts_of(request.items) {
+    let parts = parts_of(request.items)
+    for part in parts {
         match part {
             User(at) => steps.put_user(request.items[at])
             Said { from, to } => steps.put_reply(request.items[from..to], ids)?
@@ -217,7 +218,7 @@ pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
     out.push_str(r#","generation_config":{"#)
     if level is Some(name) { out.push_str("\"thinking_level\":\"{name}\",") }
     out.push_str(r#""thinking_summaries":"auto""#)
-    if has_tools { out.push_str(if request.required_tool is Some(_) { r#","tool_choice":"any""# } else { r#","tool_choice":"auto""# }) }
+    if has_tools { out.push_str(if request.required_tool is Some(_) || request.must_call { r#","tool_choice":"any""# } else { r#","tool_choice":"auto""# }) }
     out.push_str("\}\}")
     out
 }

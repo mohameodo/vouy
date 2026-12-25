@@ -9,6 +9,7 @@ use std.path.{file_name, is_absolute, join, parent}
 use std.process.Environment
 use std.task.Cancelled
 use std.time.{millis, seconds}
+use windows.patience.move_place
 
 @derive(Clone, Debug, Eq)
 pub enum InstallError {
@@ -365,7 +366,7 @@ fn take_lock(skills_folder: str, name: str) -> File
     Fs.set_mode(folder, 0o700)?
     let path = join(folder, name)
     if (try Fs.link_info(path)) is Ok(info) && info.kind != FileKind.Regular { fail AccessDenied }
-    let file = Fs.open_with(path, Append, 0o600)?
+    let file = Fs.open_with(path, ReadWrite, 0o600)?
     let started = Clock.now()
     loop {
         match try Fs.try_lock(file) {
@@ -408,7 +409,7 @@ fn copy_skill(from: str, skills_folder: str, name: str)
         }
     }
     defer Fs.close(move lock)
-    let had_one = match try Fs.rename(target, backup) {
+    let had_one = match try move_place(target, backup) {
         Ok(_) => true
         Err(NotFound) => false
         Err(e) => {
@@ -416,9 +417,9 @@ fn copy_skill(from: str, skills_folder: str, name: str)
             fail InstallError.from(e)
         }
     }
-    Fs.rename(staged, target) catch {
+    move_place(staged, target) catch {
         e => {
-            if had_one && (try Fs.rename(backup, target)) is Err(_) { fail SkillInstallRollbackFailed }
+            if had_one && (try move_place(backup, target)) is Err(_) { fail SkillInstallRollbackFailed }
             remove_tree(root)
             fail InstallError.from(e)
         }

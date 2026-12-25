@@ -35,6 +35,7 @@ pub struct Case {
     pub folders: Vec<String> = []
     pub hook: HookWish = HookWish.Silent
     pub names_clear: bool = false
+    pub names_checked: bool = false
     pub terminal_name: Option<String> = None
     pub file_key: Option<Vec<u8>> = None
     pub changes_nothing: bool = false
@@ -202,6 +203,12 @@ pub fn git_may_start_programs(case: Case) -> bool
     if case.need is RunCommand { command, folder } { runs_git(command) && !repository_starts_nothing(folder, case.home) } else { false }
 }
 
+pub fn is_routine(case: Case) -> bool
+    needs Alloc
+{
+    if case.need is RunCommand { command, .. } { case.tool == "shell" && is_plain_run(case.arguments) && (!is_here() || reads_the_same_in_powershell(command)) && is_reversible(command, false) } else { false }
+}
+
 fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdict
     needs Alloc, Fs, Env
 {
@@ -225,7 +232,8 @@ fn judge_command(case: Case, policy: Policy, command: str, folder: str) -> Verdi
         }
     }
     if policy.mode != Mode.Auto { return asking(policy, move grants) }
-    if plain && case.names_clear && (!is_here() || reads_the_same_in_powershell(command)) && is_reversible(command, case.background) {
+    let is_known = case.names_clear && (!is_here() || reads_the_same_in_powershell(command)) && is_reversible(command, case.background)
+    if plain && (is_known || case.names_checked && is_routine(case)) {
         if !git_may_start_programs(case) { return yes() }
         return if policy.can_ask { asking(policy, move grants) } else { no(UnsafeGit) }
     }
@@ -246,6 +254,21 @@ fn judge_read(case: Case, policy: Policy, path: str) -> Verdict
     let grants = path_grants(case.tool, inside, folder)
     if settled(case, policy, told, grants, full) is Some(verdict) { return verdict }
     by_level(case, policy, move grants)
+}
+
+fn judge_looks(case: Case, policy: Policy, paths: [String]) -> Verdict
+    needs Alloc, Fs
+{
+    var wanted: Vec<Grant> = []
+    for path in paths {
+        match judge_read(case, policy, path) {
+            Allow { .. } => {}
+            Ask { grants } => for grant in grants { if !wanted.contains(grant) { wanted.push(grant.clone()) } }
+            Review { grants } => for grant in grants { if !wanted.contains(grant) { wanted.push(grant.clone()) } }
+            Deny { reason } => return no(reason.clone())
+        }
+    }
+    if wanted.is_empty() { yes() } else { asking(policy, move wanted) }
 }
 
 fn judge_write(case: Case, policy: Policy, path: str) -> Verdict
@@ -353,6 +376,7 @@ pub fn decide(case: Case, policy: Policy) -> Verdict
         WriteFile { path } => judge_write(case, policy, path)
         Fetch { url } => judge_fetch(case, policy, url)
         Named { tool: _, detail: _ } => judge_named(case, policy)
+        LookAt { paths } => judge_looks(case, policy, paths)
         Nothing => if case.tool == "shell" || case.tool == "monitor" { judge_terminal(case, policy) } else { judge_named(case, policy) }
     }
 }
@@ -539,6 +563,19 @@ test "a command runs alone in auto mode only when its words are known" {
     expect decide(odd, policy) is Allow { command: Some(_) }
     odd.background = true
     expect decide(odd, policy) is Review { grants: _ }
+    var own = run_case("npm test")
+    own.background = true
+    own.names_clear = false
+    expect decide(own, policy) is Review { grants: _ } && is_routine(own)
+    own.names_checked = true
+    expect decide(own, policy) == yes()
+    own.arguments = "\{\"action\":\"run\",\"reload\":true\}"
+    expect decide(own, policy) is Review { grants: _ } && !is_routine(own)
+    var worse = run_case("rm -rf x")
+    worse.background = true
+    worse.names_clear = false
+    worse.names_checked = true
+    expect decide(worse, policy) is Review { grants: _ }
     expect decide(run_case("git status"), policy) == no(UnsafeGit)
     expect decide(run_case("git status"), policy_of(Ask, [])) is Ask { grants: _ }
 }

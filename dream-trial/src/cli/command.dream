@@ -1,11 +1,15 @@
 use auth.web.{RealWeb, Web}
 use cli.arguments.{asks_help, closest, shown}
-use cli.choose.Chooser
+use cli.choose.{Chooser, run_provider}
+use cli.crew.run_crew
 use cli.desks.ProviderDesk
+use cli.extras.{run_completion, run_credits, run_upgrade}
+use cli.folders.run_workspace
 use cli.health.{Seat, run_doctor, run_models, run_permissions, run_status, run_usage}
 use cli.launch.tells_wrong_flag
 use cli.login.{run_login, run_logout}
 use cli.saved.{run_session, run_sessions}
+use cli.theme.run_theme
 use config.command.run_config
 use config.home.find_home
 use config.settings.load_settings
@@ -20,7 +24,8 @@ const NOT_HERE: str = "this command is not in this engine yet"
 const HELPS: [(str, str)] = [
     ("acp", file_text! { "assets/help/acp.txt" }), ("hook", file_text! { "assets/help/hook.txt" }), ("config", file_text! { "assets/help/config.txt" }), ("status", file_text! { "assets/help/status.txt" }),
     ("doctor", file_text! { "assets/help/doctor.txt" }), ("usage", file_text! { "assets/help/usage.txt" }), ("models", file_text! { "assets/help/models.txt" }), ("theme", file_text! { "assets/help/theme.txt" }), ("permissions", file_text! { "assets/help/permissions.txt" }),
-    ("workspace", file_text! { "assets/help/workspace.txt" }), ("provider", file_text! { "assets/help/provider.txt" }), ("upgrade", file_text! { "assets/help/upgrade.txt" })
+    ("workspace", file_text! { "assets/help/workspace.txt" }), ("provider", file_text! { "assets/help/provider.txt" }), ("upgrade", file_text! { "assets/help/upgrade.txt" }),
+    ("update", file_text! { "assets/help/upgrade.txt" }), ("completion", file_text! { "assets/help/completion.txt" }), ("credits", file_text! { "assets/help/credits.txt" }), ("balance", file_text! { "assets/help/credits.txt" })
 ]
 pub const KNOWN: [str] = ["--help", "--version", "ask", "acp", "sessions", "session", "login", "logout", "mcp", "hook", "config", "status", "doctor", "usage", "models", "permissions", "help"]
 pub const ELSEWHERE: [str] = ["pr", "issue", "provider", "teams", "credits", "balance", "slack", "workspace", "theme", "upgrade", "update", "completion", "mod", "crew"]
@@ -94,6 +99,13 @@ pub fn run_command(arguments: [str], workspace: str) -> i32
         "models" => run_models(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
         "permissions" => run_permissions(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
         "usage" => run_usage(rest, Seat { home: home.clone(), workspace: workspace.to_string(), version: VERSION.to_string() })
+        "workspace" => run_workspace(rest, home, workspace)
+        "provider" => run_provider(rest, home, workspace)
+        "theme" => run_theme(rest, home, workspace)
+        "completion" => run_completion(rest)
+        "upgrade" | "update" => run_upgrade(rest, VERSION)
+        "credits" | "balance" => run_credits(rest, home.root, if try load_settings(home, workspace) is Ok(found) { found.provider.clone() } else { "gateway" })
+        "crew" => run_crew(rest, home)
         _ => {
             for other in ELSEWHERE {
                 if other == name { Err.println("vouy {name}: {NOT_HERE}"); return 1 }

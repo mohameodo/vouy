@@ -89,6 +89,7 @@ pub fn group_works(leader: u32) -> bool
 {
     if !group_lives(leader) { return false }
     if on_windows() || is_mac() { return true }
+    provide Alloc = Arena.new(65536)
     let all = all_running()
     all.is_empty() || all.iter().any(|one| one.group == leader && !one.is_over)
 }
@@ -134,6 +135,7 @@ pub fn effort_of(leader: u32) -> Effort
         let (ticks, written) = effort_on_windows(leader)
         return Effort { ticks, written }
     }
+    provide Alloc = Arena.new(65536)
     for one in family_of(leader) {
         if is_mac() {
             let spent = mac_spent(one.id)
@@ -154,6 +156,7 @@ pub fn signal_family(leader: u32, signal: i32)
         signal_group(leader, signal)
         return
     }
+    provide Alloc = Arena.new(65536)
     let family = uncut(|| family_of(leader))
     signal_group(leader, signal)
     for one in family { if one.group != leader { signal_process(one.id, signal) } }

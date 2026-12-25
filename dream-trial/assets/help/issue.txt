@@ -1,0 +1,24 @@
+vouy issue
+
+Draft or publish a GitHub issue
+
+Usage:
+  vouy issue [--permission-mode <mode>|--ask|--auto|--full-access] [--provider <name>] [--model <id>] [--effort <level>] [--fast|--no-fast] [--ultrafast|--no-ultrafast] [--provider-order <a,b,...>] [--provider-strict|--no-provider-strict] [--create] [--] [context]
+
+Options:
+  --permission-mode <mode>    Set the permission mode for this request: ask, auto, or full-access
+  --ask                       Ask before each action that needs permission
+  --auto                      Automatically review unresolved permission requests
+  --full-access               Disable vouy permission checks
+  --yolo                      Alias for --full-access
+  --provider <name>           Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session's later runs
+  --model <id>                Override the model for this request, and keep it for the session's later runs
+  --effort <level>            Override the reasoning effort for this request, and keep it for the session's later runs
+  --fast                      Enable Fast mode for this request when the model supports it, and keep it for the session's later runs
+  --no-fast                   Disable Fast mode for this request, and keep it for the session's later runs
+  --ultrafast                 Request Ultrafast mode for this request when the model supports it, and keep it for the session's later runs
+  --no-ultrafast              Disable Ultrafast mode for this request, and keep it for the session's later runs
+  --provider-order <a,b,...>  Prefer these gateway providers in order for this request
+  --provider-strict           Restrict this request to only the providers in --provider-order
+  --no-provider-strict        Clear the provider restriction for this request
+  --create                    Publish the drafted issue via the GitHub CLI

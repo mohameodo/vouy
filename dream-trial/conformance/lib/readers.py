@@ -1,6 +1,7 @@
 import json
 
 from .check import Failure
+from . import windows
 
 TABLE = []
 for number in range(256):
@@ -45,7 +46,7 @@ def read_records(path):
         problem = checksum_problem(line)
         if problem:
             raise Failure(f"{path.name} line {number}: {problem}\n  line: {line[:300]!r}")
-        records.append(record)
+        records.append(windows.plain(record))
     return records
 
 
@@ -59,7 +60,7 @@ def lenient(path):
         except ValueError:
             continue
         if isinstance(value, dict):
-            values.append(value)
+            values.append(windows.plain(value))
     return values
 
 

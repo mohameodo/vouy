@@ -4,12 +4,13 @@ use session.files.{create_file, read_pid, write_whole}
 use std.os.{File, IoError}
 use std.path.join
 use std.time.millis
+use windows.patience.open_place
 
 pub fn take_lock(path: str, tries: u32, pause_ms: i64) -> Option<i32>
     needs Fs, Io
     fails IoError
 {
-    let file = Fs.open(path, ReadWrite)?
+    let file = open_place(path)?
     var left = tries
     loop {
         let taken = Fs.try_lock(file) catch {

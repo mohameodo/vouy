@@ -1,0 +1,199 @@
+# zsh completion for vouy. Load it after compinit with:
+#   source <(vouy completion zsh)
+
+_vouy_words() {
+    case "$1" in
+        '') reply=('help:Show this help' 'ask:Run one noninteractive request' 'acp:Start an ACP server over stdio' 'pr:Draft or publish a pull request' 'issue:Draft or publish a GitHub issue' 'login:Sign in to Woozlit or a selected provider' 'logout:Sign out of Woozlit or a selected provider session' 'status:Show configuration and runtime information' 'permissions:Show the permission mode and rules' 'mcp:Manage MCP servers without opening the interactive shell' 'hook:List, show, trust, enable, and disable hooks without opening the interactive shell' 'models:List available models' 'provider:Choose the model provider used by vouy' 'doctor:Check that vouy can work here, with a fix for each problem' 'teams:Choose the Woozlit team used by AI Gateway' 'session:Inspect, resume, fork, or recover saved sessions' 'sessions:List saved sessions for the current workspace' 'credits:Show the AI Gateway credit balance' 'usage:Show your provider'\''s usage and spend' 'upgrade:Upgrade vouy on the selected release channel' 'workspace:Manage additional workspace directories' 'completion:Print a shell completion script' 'config:Show and change vouy settings' 'theme:List vouy'\''s color themes, show the one in use, and choose one' 'slack:Install and manage the workspace Slack bot locally') ;;
+        'login') reply=('woozlit:Woozlit AI Gateway (the default when vouy can'\''t ask in a terminal)' 'google:Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key' 'codex:ChatGPT subscription' 'grok:Grok subscription') ;;
+        'logout') reply=('woozlit:Woozlit AI Gateway (the default)' 'google:Google AI Ultra plan or Gemini API key' 'codex:ChatGPT subscription' 'grok:Grok subscription') ;;
+        'mcp') reply=('list:List configured servers; starts none' 'show:Connect to a server: status, version, and tools' 'add:Add an HTTP server, or a command after --' 'remove:Remove a server and its login' 'login:Sign in to an HTTP server' 'logout:Sign out and delete the login' 'approve:Approve a project server from .mcp.json' 'reject:Reject a project server' 'call:Run an MCP tool from a command vouy'\''s shell tool runs') ;;
+        'mcp add') reply=('slack:Add Slack'\''s server') ;;
+        'mcp call') reply=('list:List a server'\''s tools' 'search:Find the tools that match QUERY' 'help:Show a tool'\''s arguments') ;;
+        'hook') reply=('list:List the hooks for this workspace and whether each runs' 'show:Show one hook: its event, matcher, command, file, and trust' 'trust:Trust this folder'\''s hooks and your own new or changed hook files, after a list of each hook' 'untrust:Remove this folder'\''s trust, so its hooks and the servers in .mcp.json wait for trust again' 'enable:Let a disabled hook run again in this workspace' 'disable:Stop a hook from running in this workspace' 'test:Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run' 'log:Show the most recent hook runs: the event, how many hooks ran, and what they decided') ;;
+        'models') reply=('ls:List available models (default)') ;;
+        'doctor') reply=('install:This vouy and any other vouy on PATH' 'config:Settings, .vouy.json, env values, hooks' 'auth:Your credential, and the provider'\''s model list' 'mcp:MCP config, and each approved server'\''s tools' 'sessions:Your 64 newest saved sessions' 'git:Git, and gh for vouy pr and vouy issue' 'skills:Skill files that do not load' 'themes:Theme files that do not load') ;;
+        'session') reply=('last:Inspect the current workspace session' 'current:Inspect the session of the vouy agent that runs this command' 'resume:Resume the latest workspace session or a session by id' 'fork:Copy a saved or live session into a new session' 'recover:Copy a recoverable corrupt session into a new session') ;;
+        'sessions') reply=('ls:List saved sessions (default)' 'convert:Convert every session saved in the previous format') ;;
+        'workspace') reply=('list:List the primary and additional directories (default)' 'add:Persist an existing additional directory' 'remove:Remove an additional directory' 'clear:Remove all additional directories') ;;
+        'completion') reply=('bash:Load it with: eval "$(vouy completion bash)"' 'zsh:Load it after compinit with: source <(vouy completion zsh)' 'fish:Load it with: vouy completion fish | source') ;;
+        'config') reply=('list:List the values set in each settings file (default)' 'get:Print the value vouy uses for a setting' 'set:Save a preference in ~/.vouy/settings.json' 'unset:Remove a preference from ~/.vouy/settings.json' 'schema:Print the JSON Schema for ~/.vouy/settings.json') ;;
+        'theme') reply=('list:List the themes /theme offers, with why one does not load (default)' 'show:Show the theme in use, where it comes from, and its light or dark mode' 'check:Check a theme'\''s files: every value vouy can'\''t use, and every key it ignores' 'set:Save a theme in ~/.vouy/settings.json, as vouy config set theme does' 'schema:Print the JSON Schema for a theme file, with every slot') ;;
+        'slack') reply=('install:Authorize the bot through vo.uy and save its credentials' 'status:Show the local installation' 'refresh:Renew the bot'\''s tokens without the browser') ;;
+        *) reply=() ;;
+    esac
+}
+
+_vouy_flags() {
+    case "$1" in
+        '') reply=('--context-limit:Set name=bytes|off; repeatable' '--add-dir:Add a workspace directory; repeatable' '--no-additional-dirs:Ignore saved additional directories' '--tool-placement:Offer a built-in tool always or on demand: tool=always or tool=on_demand; repeatable' '--provider:Override the model provider for an interactive session (gateway, google, codex, grok, or a configured name), and keep it for the session'\''s later runs' '--provider-order:Prefer these gateway providers in order for an interactive session' '--provider-strict:Restrict an interactive session to the providers in --provider-order, or clear the restriction' '--no-provider-strict:Restrict an interactive session to the providers in --provider-order, or clear the restriction' '--model:Override the model for an interactive session, and keep it for the session'\''s later runs' '--effort:Override the reasoning effort for an interactive session, and keep it for the session'\''s later runs' '--profile:Run an interactive session in an agent profile from ~/.vouy/agents or the repository'\''s .vouy/agents' '--instances:Start n vouy instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /agents lists them to switch' '--control-dir:Directory for opt-in external control files (wait.json, inbox/, acks/) in an interactive session; needs --control-key-fd' '--control-key-fd:Inherited Unix socket fd that vouy reads the control dir'\''s signing key from once at startup: 64 hex digits' '--fast:Turn Fast mode on or off for an interactive session, and keep it for the session'\''s later runs' '--no-fast:Turn Fast mode on or off for an interactive session, and keep it for the session'\''s later runs' '--ultrafast:Request Ultrafast mode on or off for an interactive session, and keep it for the session'\''s later runs' '--no-ultrafast:Request Ultrafast mode on or off for an interactive session, and keep it for the session'\''s later runs' '--permission-mode:Set the permission mode for an interactive session: ask, auto, or full-access' '--ask:Shortcuts for each permission mode; --yolo means --full-access' '--auto:Shortcuts for each permission mode; --yolo means --full-access' '--full-access:Shortcuts for each permission mode; --yolo means --full-access' '--continue:Resume the remembered workspace session' '--resume:Pick a saved session, or resume the latest or an exact ID. A session'\''s folder works too.' '--lang:Show vouy in a language: en, zh, zh-TW, ja, ko, ar, he, fa, fr, es, de, nl, pl, pt-BR, ru, uk, it, tr, hi, id, or vi' '--help:Display this help and exit' '--version:Print the vouy version and exit') ;;
+        'help') reply=('--help:Show help for this command') ;;
+        'ask') reply=('--permission-mode:Set the permission mode for this request: ask, auto, or full-access' '--ask:Ask before each action that needs permission' '--auto:Automatically review unresolved permission requests' '--full-access:Disable vouy permission checks' '--yolo:Alias for --full-access' '--provider:Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session'\''s later runs' '--model:Override the model for this request, and keep it for the session'\''s later runs' '--effort:Override the reasoning effort for this request, and keep it for the session'\''s later runs' '--fast:Enable Fast mode for this request when the model supports it, and keep it for the session'\''s later runs' '--no-fast:Disable Fast mode for this request, and keep it for the session'\''s later runs' '--ultrafast:Request Ultrafast mode for this request when the model supports it, and keep it for the session'\''s later runs' '--no-ultrafast:Disable Ultrafast mode for this request, and keep it for the session'\''s later runs' '--provider-order:Prefer these gateway providers in order for this request' '--provider-strict:Restrict this request to only the providers in --provider-order' '--no-provider-strict:Clear the provider restriction for this request' '--image:Attach an image file; repeat for multiple images' '--system:Replace the built-in system prompt for this request' '--json:Emit machine-readable JSON instead of text' '--stream-events:Stream JSON Lines lifecycle events on stdout as they happen' '--quiet:Suppress assistant output' '--prompt-permissions:Prompt for Y/N permission approval when stdin is a TTY' '--timeout:Time limit for each shell command the agent runs' '--config:Override a setting for this request, with the keys vouy config set takes; repeatable' '--no-save:Do not save the session; incompatible with --resume' '--bare:Send only --system and the prompt: no tools, skills, MCP servers, or project context; implies --no-save' '--no-color:Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off' '--resume:Continue the last session, a session by id, or a session'\''s folder, in the folder that session last worked in' '--help:Show help for this command') ;;
+        'acp') reply=('--permission-mode:Set the permission mode for sessions this server starts: ask, auto, or full-access' '--ask:Ask before each action that needs permission' '--auto:Automatically review unresolved permission requests' '--full-access:Disable vouy permission checks' '--yolo:Alias for --full-access' '--provider:Override the model provider for sessions this server starts (gateway, google, codex, grok, or a configured name)' '--model:Override the model for sessions this server starts' '--effort:Override the reasoning effort for sessions this server starts' '--fast:Enable Fast mode for sessions this server starts when the model supports it' '--no-fast:Disable Fast mode for sessions this server starts' '--ultrafast:Request Ultrafast mode for sessions this server starts when the model supports it' '--no-ultrafast:Disable Ultrafast mode for sessions this server starts' '--log-file:Write ACP logs to a file' '--help:Show help for this command') ;;
+        'pr') reply=('--permission-mode:Set the permission mode for this request: ask, auto, or full-access' '--ask:Ask before each action that needs permission' '--auto:Automatically review unresolved permission requests' '--full-access:Disable vouy permission checks' '--yolo:Alias for --full-access' '--provider:Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session'\''s later runs' '--model:Override the model for this request, and keep it for the session'\''s later runs' '--effort:Override the reasoning effort for this request, and keep it for the session'\''s later runs' '--fast:Enable Fast mode for this request when the model supports it, and keep it for the session'\''s later runs' '--no-fast:Disable Fast mode for this request, and keep it for the session'\''s later runs' '--ultrafast:Request Ultrafast mode for this request when the model supports it, and keep it for the session'\''s later runs' '--no-ultrafast:Disable Ultrafast mode for this request, and keep it for the session'\''s later runs' '--provider-order:Prefer these gateway providers in order for this request' '--provider-strict:Restrict this request to only the providers in --provider-order' '--no-provider-strict:Clear the provider restriction for this request' '--create:Publish the drafted pull request via the GitHub CLI' '--help:Show help for this command') ;;
+        'issue') reply=('--permission-mode:Set the permission mode for this request: ask, auto, or full-access' '--ask:Ask before each action that needs permission' '--auto:Automatically review unresolved permission requests' '--full-access:Disable vouy permission checks' '--yolo:Alias for --full-access' '--provider:Override the model provider for this request (gateway, google, codex, grok, or a configured name), and keep it for the session'\''s later runs' '--model:Override the model for this request, and keep it for the session'\''s later runs' '--effort:Override the reasoning effort for this request, and keep it for the session'\''s later runs' '--fast:Enable Fast mode for this request when the model supports it, and keep it for the session'\''s later runs' '--no-fast:Disable Fast mode for this request, and keep it for the session'\''s later runs' '--ultrafast:Request Ultrafast mode for this request when the model supports it, and keep it for the session'\''s later runs' '--no-ultrafast:Disable Ultrafast mode for this request, and keep it for the session'\''s later runs' '--provider-order:Prefer these gateway providers in order for this request' '--provider-strict:Restrict this request to only the providers in --provider-order' '--no-provider-strict:Clear the provider restriction for this request' '--create:Publish the drafted issue via the GitHub CLI' '--help:Show help for this command') ;;
+        'login') reply=('--api-key:Paste an AI Gateway or Gemini API key instead of signing in through the browser' '--help:Show help for this command') ;;
+        'login woozlit') reply=('--api-key:Paste an AI Gateway or Gemini API key instead of signing in through the browser' '--help:Show help for this command') ;;
+        'login google') reply=('--api-key:Paste a Gemini API key' '--help:Show help for this command') ;;
+        'login codex') reply=('--help:Show help for this command') ;;
+        'login grok') reply=('--help:Show help for this command') ;;
+        'logout') reply=('--disconnect:Also disconnect your Google Account from vouy' '--help:Show help for this command') ;;
+        'logout woozlit') reply=('--help:Show help for this command') ;;
+        'logout google') reply=('--disconnect:Also disconnect your Google Account from vouy' '--help:Show help for this command') ;;
+        'logout codex') reply=('--help:Show help for this command') ;;
+        'logout grok') reply=('--help:Show help for this command') ;;
+        'status') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'permissions') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'mcp') reply=('--help:Show help for this command') ;;
+        'mcp list') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'mcp show') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'mcp add') reply=('--global:Use mcp.json in the vouy profile (~/.vouy, or $VOUY_HOME), the default' '--project:Use the project'\''s .mcp.json' '--env:Set an environment variable for a command server' '--header:Send a header to an HTTP server' '--no-login:Don'\''t sign in to an HTTP server that needs a login' '--help:Show help for this command') ;;
+        'mcp add slack') reply=('--help:Show help for this command') ;;
+        'mcp remove') reply=('--global:Use mcp.json in the vouy profile (~/.vouy, or $VOUY_HOME), the default' '--project:Use the project'\''s .mcp.json' '--help:Show help for this command') ;;
+        'mcp login') reply=('--no-browser:Print the sign-in address instead of opening it' '--help:Show help for this command') ;;
+        'mcp logout') reply=('--help:Show help for this command') ;;
+        'mcp approve') reply=('--all:Approve every project server' '--help:Show help for this command') ;;
+        'mcp reject') reply=('--help:Show help for this command') ;;
+        'mcp call') reply=('--help:Show help for this command') ;;
+        'mcp call list') reply=('--help:Show help for this command') ;;
+        'mcp call search') reply=('--help:Show help for this command') ;;
+        'mcp call help') reply=('--help:Show help for this command') ;;
+        'hook') reply=('--help:Show help for this command') ;;
+        'hook list') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'hook show') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'hook trust') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'hook untrust') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'hook enable') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'hook disable') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'hook test') reply=('--match:Tool name, trigger, or other value the hooks match on' '--input:JSON object whose keys become the event'\''s fields' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'hook log') reply=('--limit:Most recent runs to show, at least 1 (default 20)' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'models') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'models ls') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'provider') reply=('--help:Show help for this command') ;;
+        'doctor') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor install') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor config') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor auth') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor mcp') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor sessions') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor git') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor skills') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'doctor themes') reply=('--all:Check every area' '--json:Emit machine-readable JSON instead of text' '--fix:Check sessions, and remove old terminal and side folders whose session is gone' '--deep:Check sessions, reading every saved file of each one, with no time limit; slower' '--help:Show help for this command') ;;
+        'teams') reply=('--help:Show help for this command') ;;
+        'session') reply=('--id:Inspect a saved session by exact id' '--tail:Show only the last turns, each under its own number' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'session last') reply=('--help:Show help for this command') ;;
+        'session current') reply=('--help:Show help for this command') ;;
+        'session resume') reply=('--help:Show help for this command') ;;
+        'session fork') reply=('--id:Fork a saved session by exact id' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'session recover') reply=('--help:Show help for this command') ;;
+        'sessions') reply=('--live:List only the sessions an vouy process has open now, with their subagents' '--all:List saved sessions across every workspace in this profile' '--limit:Set the maximum sessions returned per page' '--cursor:Continue from a prior sessions result' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'sessions ls') reply=('--live:List only the sessions an vouy process has open now, with their subagents' '--all:List saved sessions across every workspace in this profile' '--limit:Set the maximum sessions returned per page' '--cursor:Continue from a prior sessions result' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'sessions convert') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'credits') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'usage') reply=('--period:Select the period, in UTC days (default: month)' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'upgrade') reply=('--channel:Select and remember the release channel' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'workspace') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'workspace list') reply=('--help:Show help for this command') ;;
+        'workspace add') reply=('--help:Show help for this command') ;;
+        'workspace remove') reply=('--help:Show help for this command') ;;
+        'workspace clear') reply=('--help:Show help for this command') ;;
+        'completion') reply=('--help:Show help for this command') ;;
+        'completion bash') reply=('--help:Show help for this command') ;;
+        'completion zsh') reply=('--help:Show help for this command') ;;
+        'completion fish') reply=('--help:Show help for this command') ;;
+        'config') reply=('--global:Only the profile'\''s own settings' '--workspace:Only this workspace'\''s override in the profile (list and get)' '--show-origin:Start each line with where the value is set' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'config list') reply=('--global:Only the profile'\''s own settings' '--workspace:Only this workspace'\''s override in the profile (list and get)' '--show-origin:Start each line with where the value is set' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'config get') reply=('--global:Only the profile'\''s own settings' '--workspace:Only this workspace'\''s override in the profile (list and get)' '--show-origin:Start each line with where the value is set' '--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'config set') reply=('--help:Show help for this command') ;;
+        'config unset') reply=('--help:Show help for this command') ;;
+        'config schema') reply=('--project:Print the schema for a project .vouy.json instead' '--help:Show help for this command') ;;
+        'theme') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'theme list') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'theme show') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'theme check') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'theme set') reply=('--json:Emit machine-readable JSON instead of text' '--help:Show help for this command') ;;
+        'theme schema') reply=('--help:Show help for this command') ;;
+        'slack') reply=('--json:Emit installation metadata without credentials' '--help:Show help for this command') ;;
+        'slack install') reply=('--json:Emit installation metadata without credentials' '--help:Show help for this command') ;;
+        'slack status') reply=('--json:Emit installation metadata without credentials' '--help:Show help for this command') ;;
+        'slack refresh') reply=('--json:Emit installation metadata without credentials' '--help:Show help for this command') ;;
+        *) reply=() ;;
+    esac
+}
+
+_vouy_values() {
+    case "$1" in
+        --permission-mode) reply=(ask auto full-access) ;;
+        --provider) reply=(gateway google codex grok) ;;
+        --resume) reply=(last) ;;
+        --period) reply=(today 7d month) ;;
+        --channel) reply=(stable dev) ;;
+        -r) reply=(last) ;;
+        *) reply=() ;;
+    esac
+}
+
+_vouy_takes_value() {
+    case "$1" in
+        --permission-mode|--provider|--model|--effort|--provider-order|--image|--system|--timeout|--config|--resume|--log-file|--env|--header|--match|--input|--limit|--id|--tail|--cursor|--period|--channel|--context-limit|--add-dir|--tool-placement|--profile|--instances|--control-dir|--control-key-fd|-r|--lang) return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_takes_key() {
+    case "$1" in
+        'config get') return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_keys=(additional_directories auto_compact_percent auto_upgrade cache_warming collapse_tool_calls context credential_source disabledMcpjsonServers effort enableAllProjectMcpServers enabledMcpjsonServers experimental.hooks experimental.monitor experimental.sandbox_execution experimental.workspace_capture fast_mode fast_mode_model_bound first_call_tool_choice gateway_endpoint language max_agent_steps max_tool_result_bytes message_background permission_mode prompt_history.enabled provider provider_order provider_strict review_model rex_resume_rule rex_session_rename sandbox_project sandbox_team session_titles skill_symlink_authorities slash_menu_categories sound.attention_required sound.max sound.turn_end status_line.context status_line.session status_line.workspace theme ultrafast_mode update_channel yolo_acknowledged)
+
+_vouy_takes_settable_key() {
+    case "$1" in
+        'config set'|'config unset') return 0 ;;
+    esac
+    return 1
+}
+
+_vouy_settable_keys=(auto_compact_percent auto_upgrade cache_warming collapse_tool_calls context effort experimental.hooks experimental.monitor experimental.sandbox_execution fast_mode max_agent_steps max_tool_result_bytes message_background prompt_history.enabled provider_strict rex_resume_rule rex_session_rename sandbox_project sandbox_team session_titles slash_menu_categories sound.attention_required sound.max sound.turn_end status_line.context status_line.session status_line.workspace theme ultrafast_mode update_channel)
+
+_vouy() {
+    local word path='' i extra=0 skip=0
+    local -a reply names
+    for (( i = 2; i < CURRENT; i++ )); do
+        word=${words[i]}
+        if (( skip )); then skip=0; continue; fi
+        case $word in
+            --*=*) continue ;;
+            -*) _vouy_takes_value "$word" && skip=1; continue ;;
+        esac
+        _vouy_words "$path"
+        names=(${reply%%:*})
+        if (( extra == 0 && ${names[(Ie)$word]} )); then
+            path=${path:+$path }$word
+        else
+            extra=$((extra + 1))
+        fi
+    done
+    if (( skip )); then
+        _vouy_values "${words[CURRENT-1]}"
+        if (( ${#reply} )); then compadd -a reply; else _files; fi
+        return
+    fi
+    if [[ ${words[CURRENT]} == -* ]]; then
+        _vouy_flags "$path"
+        _describe -t options 'vouy option' reply
+        return
+    fi
+    if (( extra > 0 )); then _files; return; fi
+    if _vouy_takes_settable_key "$path"; then compadd -a _vouy_settable_keys; return; fi
+    if _vouy_takes_key "$path"; then compadd -a _vouy_keys; return; fi
+    _vouy_words "$path"
+    if (( ${#reply} )); then _describe -t commands 'vouy command' reply; else _files; fi
+}
+
+if (( $+functions[compdef] )); then
+    compdef _vouy vouy
+else
+    print -u2 'vouy completion: run compinit before loading this script'
+fi

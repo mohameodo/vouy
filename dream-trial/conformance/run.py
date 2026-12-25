@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 
-from lib import SCENARIOS, Failure, Skip, World
+from lib import SCENARIOS, Failure, Skip, World, windows
 
 MOST_JOBS = 3
 
@@ -33,6 +33,7 @@ def options():
     parser.add_argument("--interop", metavar="OTHER_ENGINE", help="second engine for sessions that change hands")
     parser.add_argument("--work", metavar="FOLDER", help="where the throwaway folders go")
     parser.add_argument("--keep", action="store_true", help="keep the folders of failed scenarios")
+    parser.add_argument("--windows", action="store_true", help="the engine is a Windows program behind windows/engine.py, see that folder")
     parser.add_argument("--list", action="store_true", help="list the scenarios")
     return parser.parse_args()
 
@@ -67,6 +68,8 @@ def attempt(entry, args):
     result = {"name": entry.full_name, "group": entry.group, "status": "pass"}
     if entry.interop and not args.interop:
         return {**result, "status": "skip", "seconds": 0, "reason": "needs --interop OTHER_ENGINE"}
+    if args.windows and entry.full_name in windows.UNREACHABLE:
+        return {**result, "status": "skip", "seconds": 0, "reason": windows.UNREACHABLE[entry.full_name]}
     limit = entry.timeout * args.timeout_factor
     folder = tempfile.mkdtemp(prefix="conform-", dir=args.work)
     world = None
@@ -115,6 +118,7 @@ def show(result):
 
 def main():
     args = options()
+    windows.on = args.windows
     load()
     chosen = [entry for entry in SCENARIOS if wanted(entry, args)]
     if args.list:

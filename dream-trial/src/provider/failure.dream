@@ -78,6 +78,7 @@ pub struct Failure {
     pub status_cause: Option<String> = None
     pub login: String = ""
     pub wrong_account: bool = false
+    pub own_waits: bool = false
 }
 
 impl Display for Failure {

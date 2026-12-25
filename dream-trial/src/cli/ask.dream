@@ -1,5 +1,6 @@
 use windows.place.{forward, is_rooted}
 use core.conversation.TokenUsage
+use core.toolkit.WebUse
 use acp.cell.Cell
 use cli.arguments.{Flag, Item, Reader, asks_help, closest, shown}
 use cli.mask.{MOST_TEXT, cut_text, mask_text, shown_arguments}
@@ -17,6 +18,7 @@ use std.time.Time
 use tools.files.picture.media_type
 use std.io.{CollectErr, CollectOut}
 
+const MOST_NOTICES: usize = 100
 const HELP: str = file_text! { "assets/help/ask.txt" }
 const MOST_PROMPT: usize = 8388608
 const FLAGS: [Flag] = [
@@ -92,9 +94,10 @@ pub service AskWatch {
     fn started(session: str, model: str, provider: str)
     fn text(text: str)
     fn tool_started(call: str, name: str, title: str, target: str, arguments: str)
+    fn searching(call: str, what: str)
     fn asked(call: str, name: str, arguments: str)
     fn command_text(text: str)
-    fn tool_ended(call: str, status: str, shown: str, output: str, command_result: str)
+    fn tool_ended(call: str, status: str, shown: str, output: str, command_result: str, web: Option<WebUse>)
     fn notice(topic: str, tone: str, text: str)
     fn recovery(note: str)
     fn blocked(call: str, name: str, title: str, arguments: str, is_auto: bool, by_rule: bool)
@@ -140,6 +143,7 @@ struct Ran {
     is_cut: bool = false
     command_result: String = ""
     question: String = ""
+    web: Option<WebUse> = None
     is_silent: bool = false
 }
 
@@ -151,8 +155,10 @@ struct Page {
     line_open: bool = false
     err_open: bool = false
     notices: String = ""
+    notice_count: usize = 0
     recovery: String = ""
     calls: Vec<Ran> = []
+    searches: Vec<(String, i64)> = []
 }
 
 pub struct AskPrinter {
@@ -183,7 +189,7 @@ fn count(value: Option<i64>) -> String
     if value is Some(number) { "{number}" } else { "null" }
 }
 
-pub fn write_result(form: Form, end: AskEnd, output: str, answer: str, calls: str, notices: str, is_partial: bool, recovery: str = "") -> String
+pub fn write_result(form: Form, end: AskEnd, output: str, answer: str, calls: str, notices: str, is_partial: bool, recovery: str = "", left_out: usize = 0) -> String
     needs Alloc
 {
     var out: String = if form == Events { "\{\"type\":\"result\"," } else { "\{" }
@@ -211,7 +217,9 @@ pub fn write_result(form: Form, end: AskEnd, output: str, answer: str, calls: st
     if !end.auth_failure.is_empty() { out.push_str(",\"auth_failure\":{end.auth_failure}") }
     if !recovery.is_empty() { out.push_str(",\"recovery\":{recovery}") }
     if is_partial { out.push_str(",\"partial\":true") }
-    out.push_str(",\"notices\":[{notices}]\}\n")
+    out.push_str(",\"notices\":[{notices}]")
+    if left_out > 0 { out.push_str(",\"notices_dropped\":{left_out}") }
+    out.push_str("\}\n")
     out
 }
 
@@ -271,6 +279,12 @@ fn call_extras(ran: Ran) -> String
     }
     if !ran.command_result.is_empty() { out.push_str(",\"command_result\":{ran.command_result}") }
     if !ran.question.is_empty() { out.push_str(",\"question\":{quoted(ran.question)}") }
+    let took = (ran.ended_ms - ran.started_ms).max(0)
+    match ran.web {
+        Some(Searched { count }) => out.push_str(",\"web_search\":\{\"searches\":{count},\"duration_ms\":{took}\}")
+        Some(Fetched { url, bytes, status, from_cache, artifact }) => out.push_str(",\"web_fetch\":\{\"url\":{quoted(url)},\"bytes\":{bytes},\"status\":{status},\"duration_ms\":{took},\"cache_hit\":{from_cache},\"artifact\":\"{artifact}\"\}")
+        None => {}
+    }
     move out
 }
 
@@ -360,6 +374,12 @@ impl AskPrinter {
         let _ = Out.flush()
     }
 
+    pub fn last_text(self) -> String
+        needs Io, Alloc
+    {
+        self.page.look(|page| page.answer.clone())
+    }
+
     pub fn finish(self, end: AskEnd) -> i32
         needs Out, Err, Io, Alloc
     {
@@ -383,7 +403,7 @@ impl AskPrinter {
                 output.push_str("{end.message}\n")
             }
             let answer: String = if end.exit_code == 0 { plain_answer(page.answer) } else { "" }
-            write_result(self.form, end, output, answer, calls, page.notices, end.exit_code != 0 && page.model_spoke && answer.is_empty(), page.recovery)
+            write_result(self.form, end, output, answer, calls, page.notices, end.exit_code != 0 && page.model_spoke && answer.is_empty(), page.recovery, page.notice_count -| MOST_NOTICES)
         })
         Out.print(line)
         let _ = Out.flush()
@@ -441,6 +461,15 @@ impl AskWatch for Showing {
         if !title.is_empty() { self.printer.tell(shown(title)) }
     }
 
+    fn searching(self, call: str, what: str)
+        needs Clock, Alloc, Io, Out, Err
+    {
+        let started_ms = now_ms()
+        self.printer.page.with(|mut page| page.searches.push((call.to_string(), started_ms)))
+        self.printer.event("\{\"type\":\"tool_start\",\"call_id\":{quoted(call)},\"name\":\"web_search\",\"target\":\"\",\"arguments\":null,\"started_at\":{iso(started_ms)}\}")
+        self.printer.tell(shown(what))
+    }
+
     fn asked(self, call: str, name: str, arguments: str)
         needs Clock, Alloc, Io
     {
@@ -459,7 +488,7 @@ impl AskWatch for Showing {
         self.printer.page.with(|mut page| page.err_open = !text.ends_with("\n"))
     }
 
-    fn tool_ended(self, call: str, status: str, shown: str, output: str, command_result: str)
+    fn tool_ended(self, call: str, status: str, shown: str, output: str, command_result: str, web: Option<WebUse>)
         needs Clock, Alloc, Io, Out, Err
     {
         self.printer.close_command()
@@ -477,11 +506,16 @@ impl AskWatch for Showing {
                 page.calls[i].bytes = output.len
                 page.calls[i].is_cut = kept.len < masked.len
                 page.calls[i].command_result = command_result.to_string()
+                page.calls[i].web = web.clone()
                 if page.calls[i].is_silent { return "" }
                 let label = ended_label(status, page.calls[i].title, command_result)
                 let trouble: String = if label.is_empty() { status_error(status, page.calls[i].title, cut_text(mask_text(shown), MOST_TEXT)) } else { ",\"error\":{quoted(label)}" }
                 let took = (ended_ms - page.calls[i].started_ms).max(0)
                 return "\{\"type\":\"tool_end\",\"call_id\":{quoted(call)},\"name\":{quoted(page.calls[i].name)},\"status\":{quoted(status)}{trouble},\"ended_at\":{iso(ended_ms)},\"duration_ms\":{took}\}"
+            }
+            if page.searches.iter().position(|one| one.0 == call) is Some(at) {
+                let (_, started_ms) = page.searches.remove(at)
+                return "\{\"type\":\"tool_end\",\"call_id\":{quoted(call)},\"name\":\"web_search\",\"status\":{quoted(status)},\"ended_at\":{iso(ended_ms)},\"duration_ms\":{(ended_ms - started_ms).max(0)}\}"
             }
             ""
         })
@@ -492,6 +526,8 @@ impl AskWatch for Showing {
         needs Io, Alloc, Err, Out
     {
         self.printer.page.with(|mut page| {
+            page.notice_count += 1
+            if page.notice_count > MOST_NOTICES { return }
             if !page.notices.is_empty() { page.notices.push_str(",") }
             page.notices.push_str("\{\"topic\":{quoted(topic)},\"tone\":{quoted(tone)},\"text\":{quoted(text)}\}")
         })
@@ -572,7 +608,7 @@ fn valid_provider(name: str) -> bool {
     true
 }
 
-fn read_order(text: str) -> Option<Vec<String>>
+pub fn read_order(text: str) -> Option<Vec<String>>
     needs Alloc
 {
     var out: Vec<String> = []
@@ -895,7 +931,7 @@ fn play(form: Form, quiet: bool, bare: bool) -> (String, String)
             AskWatch.text("Let me ")
             AskWatch.text("look.")
             AskWatch.tool_started("c1", "read_file", "Reading a.txt", "a.txt", "\{\"path\":\"a.txt\"\}")
-            AskWatch.tool_ended("c1", "completed", "one", "one", "")
+            AskWatch.tool_ended("c1", "completed", "one", "one", "", None)
             AskWatch.text("Two lines.")
         }
         let _ = printer.finish(AskEnd { model: "m", session: "s1", steps: 1 })

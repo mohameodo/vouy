@@ -1,6 +1,7 @@
 use core.digest.Sha256
 use std.os.File
 use std.rand.Rand
+use windows.patience.move_place
 
 const MAGIC: str = "FXRPLY01"
 const HEADER_BYTES: usize = 9
@@ -87,7 +88,7 @@ impl Spool {
         let hash = hex_of(self.sum.finish())
         let blob: String = "{self.folder}/blobs/{hash}"
         Fs.set_mode(self.place, 0o400) else { self.throw_away(); return "" }
-        Fs.rename(self.place, blob) else { self.throw_away(); return "" }
+        move_place(self.place, blob) else { self.throw_away(); return "" }
         self.place = ""
         "vouy-command-replay-{random_hex(6)}-{hash}.bin"
     }

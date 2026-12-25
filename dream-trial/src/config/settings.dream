@@ -141,6 +141,14 @@ impl Settings {
         ABSOLUTE_LIMIT
     }
 
+    pub fn moves(self) -> Vec<(String, bool)>
+        needs Alloc
+    {
+        var out: Vec<(String, bool)> = []
+        if self.merged.get("tool_placement") is Some(places) { for entry in places.entries() { out.push((entry.key.clone(), self.on_demand(entry.key))) } }
+        out
+    }
+
     pub fn on_demand(self, tool: str) -> bool {
         if self.merged.get("tool_placement") is Some(places) && places.get(tool) is Some(node) && node.text() is Some(word) { return word.eq_ignore_case("on_demand") || word.eq_ignore_case("toolbox") }
         for name in BEHIND { if name == tool { return true } }
@@ -691,9 +699,32 @@ pub fn load_settings(home: Home, workspace: str) -> Settings
     settings.fast_mode_bound = settings.fast_mode && settings.switch("fast_mode_model_bound") && settings.origin("models.{settings.provider}") == origin && settings.origin("fast_mode_model_bound") == origin
     if user is Some(root) { note_older_words(mut settings, root, workspace) }
     apply_environment(mut settings)
+    if Env.get(LAUNCH_VALUES) is Some(text) && !text.is_empty() { apply_launch(mut settings, text, workspace) }
     for i in 0..settings.quiet_notes.len { settings.quiet_notes[i] = home.shown(settings.quiet_notes[i]) }
     for i in 0..settings.notes.len { settings.notes[i] = home.shown(settings.notes[i]) }
     settings
+}
+
+pub const LAUNCH_VALUES: str = "vouy.launch"
+
+fn apply_launch(mut settings: Settings, text: str, workspace: str)
+    needs Alloc
+{
+    let given = read_tree(text) else { return }
+    if given.get("only_these") is Some(only) && only.flag() == Some(true) { settings.additional_directories.clear() }
+    if given.get("folders") is Some(folders) {
+        for one in folders.items() {
+            let folder = one.text() else { continue }
+            if folder == workspace || settings.additional_directories.iter().any(|known| known == folder) { continue }
+            settings.additional_directories.push(folder.to_string())
+        }
+    }
+    for group in ["context_limits", "tool_placement"] {
+        if given.get(group) is Some(values) { for entry in values.entries() { put_child(mut settings, group, entry.key, entry.value.clone(), Process) } }
+    }
+    if given.get("effort") is Some(node) && node.text() is Some(effort) { settings.effort = effort.to_string(); put_origin(mut settings, "effort", Process) }
+    if given.get("fast_mode") is Some(node) && node.flag() is Some(on) { settings.fast_mode = on; put_origin(mut settings, "fast_mode", Process) }
+    if given.get("ultrafast_mode") is Some(node) && node.flag() is Some(on) { settings.ultrafast_mode = on; put_origin(mut settings, "ultrafast_mode", Process) }
 }
 
 pub fn override_settings(mut settings: Settings, values: [(String, Node)])
@@ -793,6 +824,16 @@ test "words of switches and limits" {
     expect settings.limit("skill_chunk_bytes") == 5
     expect settings.limit("skill_file_bytes") == 67108864
     expect settings.on_demand("shell")
+}
+
+test "the flags before the command win over the files" {
+    var settings = loaded(r#"{"context_limits":{"skill_chunk_bytes":5}}"#)?
+    settings.additional_directories = ["/saved"]
+    apply_launch(mut settings, r#"{"folders":["/a","/work","/a"],"context_limits":{"skill_chunk_bytes":"9"},"tool_placement":{"shell":"on_demand"},"effort":"low","fast_mode":true}"#, "/work")
+    expect settings.additional_directories.join(",") == "/saved,/a"
+    expect settings.limit("skill_chunk_bytes") == 9 && settings.on_demand("shell") && settings.effort == "low" && settings.fast_mode
+    apply_launch(mut settings, r#"{"only_these":true,"folders":[]}"#, "/work")
+    expect settings.additional_directories.is_empty()
 }
 
 test "values for one run win over the files" {

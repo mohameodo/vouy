@@ -1,10 +1,11 @@
 use skills.rules.skill_rules
+use agent.rule_limits.rule_limits
 use acp.cell.Cell
 use acp.client.{Client, Reply}
 use acp.wire.Wire
 use core.conversation.TokenUsage
-use acp.prompt.{ChildPart, Common, Frame, Hall, Job, Seat, Work, drive}
-use acp.gate.{Pool, ask_person}
+use acp.prompt.{ChildPart, Common, Frame, Hall, Job, Seat, Work, drive, wish_of}
+use acp.gate.{Pool, ask_person, child_mode}
 use acp.server.{Place, provider_json}
 use acp.updates
 use agent.compaction.summary_text
@@ -34,7 +35,7 @@ use session.fold.Record
 use session.journal
 use session.pages
 use session.pages.CallFaces
-use session.replay.{history_of, items_of, restore}
+use session.replay.{ENDED_EARLY, history_of, items_of, restore}
 use session.files.load_plain
 use session.store.{Host, Session, Store}
 use std.task.Cancelled
@@ -170,7 +171,7 @@ fn put_to_bed(hall: Hall, place: Place, seat: Seat, turn: ChildTurn) -> Bed
     let begun = try talk.begin_child(mut own, turn.text, turn.work)
     seat.talk.with(|mut t| t = move own)
     if begun is Err(e) { fail "{e}" }
-    let mode = Mode.read(if turn.profile.permission_mode is Some(name) { name } else { base.choice.mode }).or(Mode.Auto)
+    let mode = child_mode(hall.seat.policy.look(|root| root.mode), wish_of(turn.profile))
     seat.policy.with(|mut p| {
         p = hall.seat.policy.look(|root| root.clone())
         p.mode = mode
@@ -192,8 +193,8 @@ fn put_to_bed(hall: Hall, place: Place, seat: Seat, turn: ChildTurn) -> Bed
     }
     let job = Job {
         id: "", session: turn.session.clone(), text: turn.text.clone(), pictures: [], move route, model: model.clone(), effort: effort.clone(), mode,
-        instructions: base.instructions.clone(), client: base.client.clone(), terminal: base.terminal, host: [], guarded: ["{root}/hooks-trust.json"], folders: base.settings.additional_directories.clone(),
-        most_result: base.settings.max_tool_result_bytes, skills: skill_rules(base.settings), home: place.home.home.clone(), root: root.clone(), workspace: turn.workspace.clone(),
+        instructions: base.instructions.clone(), client: base.client.clone(), terminal: base.terminal, host: [], guarded: ["{root}/hooks-trust.json"], folders: base.settings.additional_directories.clone(), moves: base.settings.moves(), rule_limits: rule_limits(base.settings),
+        most_result: base.settings.max_tool_result_bytes, most_seen: base.settings.limit("image_adapter_output_bytes"), skills: skill_rules(base.settings), home: place.home.home.clone(), root: root.clone(), workspace: turn.workspace.clone(),
         percent: base.settings.auto_compact_percent as u64, titles: false, system: None, bare: false, hooks: base.settings.switch("experimental.hooks"),
         resumed: false, profile: base.with_profile, surface: Surface.Subagent, work: Work.Compact, served: turn.root.clone(),
         child: Some(ChildPart { agent: turn.agent.clone(), profile: turn.profile.clone(), role: role_text(turn.agent, "main", turn.instructions), words: hall.seat.talk.look(|t| talk.words_of(t)) })
@@ -214,7 +215,7 @@ fn written(place: Place, child: str) -> String
 {
     let (folder, bytes) = log_of(place, child) else { return "" }
     let history = history_of(folder, bytes) else { return "" }
-    for item in items_of(history, "", "").rev() { if item is Assistant { text, .. } && !text.trim().is_empty() { return text.clone() } }
+    for item in items_of(history, "", "").rev() { if item is Assistant { text, .. } && !text.trim().is_empty() { return text.strip_suffix(ENDED_EARLY).or(text).trim_end().to_string() } }
     ""
 }
 
@@ -294,7 +295,8 @@ fn child_turn(hall: Hall, place: Place, turn: ChildTurn) -> ChildEnd
             ChildEnd { outcome: Failed, text: "", cause: Some(move fault), move files }
         }
         None => {
-            seat.talk.with(|mut t| talk.stop_turn(mut t))
+            let quits = Team.quits(turn.session)
+            seat.talk.with(|mut t| if quits { talk.leave_turn(mut t) } else { talk.stop_turn(mut t) })
             ChildEnd { outcome: Cancelled, text: written(place, turn.session), move files }
         }
     }

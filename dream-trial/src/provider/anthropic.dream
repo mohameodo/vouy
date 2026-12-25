@@ -166,7 +166,8 @@ pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
     }
     out.push_str(r#","messages":["#)
     var talk = Conversation { out: move out }
-    for part in parts_of(request.items) {
+    let parts = parts_of(request.items)
+    for part in parts {
         match part {
             User(at) => {
                 let User { text, pictures } = request.items[at] else { continue }
@@ -201,7 +202,7 @@ pub fn request_body(request: ModelRequest, options: CodecOptions) -> String
             put_text(mut out, name)
             out.push('\}')
         } else if options.send_tool_choice {
-            out.push_str(r#","tool_choice":{"type":"auto"}"#)
+            out.push_str(if request.must_call { r#","tool_choice":{"type":"any"}"# } else { r#","tool_choice":{"type":"auto"}"# })
         }
     }
     put_settings(mut out, request, options)

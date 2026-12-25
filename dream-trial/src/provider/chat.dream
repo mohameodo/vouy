@@ -207,7 +207,8 @@ fn chat_text(request: ModelRequest, options: CodecOptions, use_completion_limit:
     head.push_str(",\"stream\":true,\"stream_options\":\{\"include_usage\":true\},\"messages\":[")
     var all = Messages { out: move head }
     var seen = 0usize
-    for part in parts_of(request.items) {
+    let parts = parts_of(request.items)
+    for part in parts {
         match part {
             User(at) => {
                 all.system(request.items[seen..at])
@@ -257,8 +258,15 @@ fn chat_text(request: ModelRequest, options: CodecOptions, use_completion_limit:
         }
         out.push(']')
         if options.send_tool_choice {
-            out.push_str(if request.required_tool is Some(_) { ",\"tool_choice\":\"required\"" } else { ",\"tool_choice\":\"auto\"" })
+            out.push_str(if request.required_tool is Some(_) || request.must_call { ",\"tool_choice\":\"required\"" } else { ",\"tool_choice\":\"auto\"" })
         }
+    }
+    if request.answer is Some(shape) {
+        out.push_str(r#","response_format":{"type":"json_schema","json_schema":{"name":"#)
+        put_text(mut out, shape.name)
+        out.push_str(r#","description":"#)
+        put_text(mut out, shape.description)
+        out.push_str(",\"schema\":{shape.schema}\}\}")
     }
     if request.max_output_tokens is Some(limit) {
         out.push_str(if use_completion_limit { ",\"max_completion_tokens\":" } else { ",\"max_tokens\":" })

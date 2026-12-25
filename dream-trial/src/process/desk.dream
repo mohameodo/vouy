@@ -1,11 +1,12 @@
 use std.rand.system_random
-use windows.place.is_here
+use windows.place.{is_here, is_powershell}
 use acp.cell.Cell
 use process.group.{Effort, KILL, MARK, TERMINATE, effort_of, file_of, group_lives, group_works, ignore_broken_pipes, kill_marked, number_of, signal_family, signal_group}
 use process.replay.{Spool, random_hex}
+use process.holder.HOLD
 use process.screen.Screen
 use process.startup.{
-    REPLAY_FAILED, Snapshot, capture, chosen_shell, command_environment, failure_notice, login_shell, plain_command, screen_script,
+    REPLAY_FAILED, Snapshot, capture, chosen_shell, command_environment, failure_notice, login_shell, plain_command, redefines_a_word, runs_more_first, screen_script,
     snapshot_command, snapshot_environment, snapshot_script, stamp_of, usable_shell
 }
 use std.checksum.{to_base64, to_hex}
@@ -32,6 +33,8 @@ const LOOK_STEP: Duration = millis(8)
 const QUIET_LIMIT: u64 = 120000
 const DOOR_STEPS: u32 = 500
 const SHORTEST_QUIET_LIMIT: u64 = 100
+const MOST_CLEARED: usize = 64
+const STARTUP_CHANGED: str = "vouy did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.\n"
 const GUARD: str = file_text! { "src/process/guard.txt" }
 
 @derive(Clone, Debug, Eq)
@@ -53,6 +56,7 @@ pub struct Order {
     pub on_screen: bool = false
     pub reload: bool = false
     pub timeout: Option<u64> = None
+    pub card: str = ""
 }
 
 pub enum Begun {
@@ -89,6 +93,11 @@ pub service Shells {
     fn find(owner: str, id: str) -> Option<u32>
     fn is_over(number: u32) -> bool
     fn is_on_screen(number: u32) -> bool
+    fn card(number: u32) -> String
+        needs Alloc
+    {
+        ""
+    }
     fn watch(number: u32, is_watched: bool)
     fn take_fresh(number: u32, mut into: Vec<u8>)
         needs Alloc
@@ -104,6 +113,11 @@ pub service Shells {
     fn close_owner(session: str)
     fn login() -> String
         needs Alloc
+    fn names_clear(owner: str, command: str) -> bool
+        fails Cancelled
+    {
+        false
+    }
     fn holder(token: str) -> Option<String>
         needs Alloc
     {
@@ -155,6 +169,7 @@ struct Entry {
     effort: Option<Effort> = None
     is_watched: bool = false
     token: String = ""
+    card: String = ""
 }
 
 impl Entry {
@@ -240,6 +255,14 @@ struct Startup {
     failed_stamp: String = ""
     is_busy: bool = false
     notice: String = ""
+    last_serial: u64 = 0
+    cleared: Vec<ClearedCommand> = []
+}
+
+struct ClearedCommand {
+    owner: String
+    command: String
+    serial: u64
 }
 
 struct Book {
@@ -272,15 +295,16 @@ pub struct Desk {
     orders: Channel<u32>
     guarded: Channel<Guarded>
     login: String
+    holder: String
 }
 
-pub fn new_desk() -> Desk
+pub fn new_desk(move holder: String = "") -> Desk
     needs Alloc, Io, Users
 {
     ignore_broken_pipes()
     Desk {
         door: Cell.of(Unserved), knocks: Channel.new(1), guests: Cell.of([]), book: Cell.of(Book {}), startup: Cell.of(Startup {}), orders: Channel.new(256), guarded: Channel.new(256),
-        login: login_shell()
+        login: login_shell(), holder: if is_here() { "" } else { move holder }
     }
 }
 
@@ -320,7 +344,7 @@ impl Shells for Desk {
                 book.entries.push(Entry {
                     number: book.next_number, owner: order.owner.to_string(), move id, command: order.command.to_string(),
                     folder: order.folder.to_string(), session_folder: order.session_folder.to_string(), shell: order.shell.to_string(),
-                    is_clean: order.is_clean, on_screen: order.on_screen, reload: order.reload, timeout: order.timeout,
+                    is_clean: order.is_clean, on_screen: order.on_screen, reload: order.reload, timeout: order.timeout, card: order.card.to_string(),
                     started: now, printed: now, ended: now, screen: if order.on_screen { Some(Screen.new()) } else { None }
                 })
                 book.next_number
@@ -347,6 +371,13 @@ impl Shells for Desk {
         needs Io
     {
         self.book.with(|mut book| if find_entry(book, number) is Some(i) { book.entries[i].on_screen } else { false })
+    }
+    fn card(self, number: u32) -> String
+        needs Alloc, Io
+    {
+        var name: String = ""
+        self.book.with(|mut book| if find_entry(book, number) is Some(i) { name.push_str(book.entries[i].card) })
+        move name
     }
     fn watch(self, number: u32, is_watched: bool)
         needs Io
@@ -492,6 +523,20 @@ impl Shells for Desk {
     {
         self.login.clone()
     }
+    fn names_clear(self, owner: str, command: str) -> bool
+        needs Alloc, Io, Proc, Fs, Env, Rand
+        fails Cancelled
+    {
+        let shell = usable_shell(self.login) else { return false }
+        if is_here() { return is_powershell(shell) }
+        let snapshot = snapshot_for(self, shell, false)? else { return false }
+        if runs_more_first(snapshot) || redefines_a_word(snapshot, command) { return false }
+        self.startup.with(|mut s| {
+            if s.cleared.len >= MOST_CLEARED { let _ = s.cleared.remove(0) }
+            s.cleared.push(ClearedCommand { owner: owner.to_string(), command: command.to_string(), serial: snapshot.serial })
+        })
+        true
+    }
     fn holder(self, token: str) -> Option<String>
         needs Alloc, Io
     {
@@ -598,6 +643,7 @@ struct Plan {
     words: Vec<String>
     variables: Vec<(String, String)>
     script: Option<String> = None
+    serial: u64 = 0
     marker: String = ""
     place: String = ""
 }
@@ -665,13 +711,14 @@ fn snapshot_for(desk: view Desk, shell: str, reload: bool) -> Option<Snapshot>
         true
     })
     if !must_capture { return ready }
-    let taken = capture(shell, random_hex(16)) catch {
+    var taken = capture(shell, random_hex(16)) catch {
         Failed(reason) => { note_failure(desk, stamp, reason); return None }
         Stopped => { desk.startup.with(|mut s| s.is_busy = false); fail Cancelled }
     }
-    let kept = taken.clone()
     desk.startup.with(|mut s| {
-        s.snapshot = Some(move kept)
+        s.last_serial += 1
+        taken.serial = s.last_serial
+        s.snapshot = Some(taken.clone())
         s.failed_stamp.clear()
         s.is_busy = false
     })
@@ -744,7 +791,7 @@ fn plan_for(desk: view Desk, job: Job, shell: str) -> Plan
             let nonce = random_hex(16)
             return Plan {
                 words: snapshot_command(shell, nonce), variables: snapshot_environment(snapshot, job.owner),
-                script: Some(snapshot_script(snapshot, job.command)), marker: "{REPLAY_FAILED}{nonce}"
+                script: Some(snapshot_script(snapshot, job.command)), serial: snapshot.serial, marker: "{REPLAY_FAILED}{nonce}"
             }
         }
     }
@@ -766,6 +813,23 @@ fn full_plan(job: Job, shell: str) -> Plan
     Plan { words: plain_command(shell, job.is_clean, job.on_screen, job.command), variables: command_environment(job.owner) }
 }
 
+fn cleared_with(desk: view Desk, job: Job) -> Option<u64>
+    needs Io
+{
+    if job.on_screen || job.is_clean || job.reload || !job.shell.is_empty() { return None }
+    desk.startup.with(|mut s| {
+        let at = s.cleared.iter().position(|c| c.owner == job.owner && c.command == job.command)?
+        Some(s.cleared.remove(at).serial)
+    })
+}
+
+fn refuse_changed(desk: view Desk, number: u32)
+    needs Alloc, Io
+{
+    change(desk, number, |mut e| e.keep_output(STARTUP_CHANGED.bytes()))
+    end_entry(desk, number, Completed, Some(Code(126)), "", "")
+}
+
 fn host(desk: view Desk, number: u32)
     needs Alloc, Io, Proc, Fs, Env, Rand
     fails Cancelled
@@ -775,8 +839,13 @@ fn host(desk: view Desk, number: u32)
         end_entry(desk, number, NotStarted, None, "UnsupportedShell", "")
         return
     }
+    let cleared = cleared_with(desk, job)
     let path = if may_see_door(desk, job.owner) { door_path(desk)? } else { "" }
     var plan = plan_for(desk, job, shell)?
+    if cleared is Some(serial) && serial != plan.serial {
+        refuse_changed(desk, number)
+        return
+    }
     if plan.words.is_empty() {
         end_entry(desk, number, NotStarted, None, "CommandStartFailed", "")
         return
@@ -786,6 +855,10 @@ fn host(desk: view Desk, number: u32)
     if !plan.place.is_empty() { Fs.remove_all(plan.place) else {} }
     if !must_repeat? { return }
     note_failure(desk, "{shell}:{stamp_of(shell)}", "the captured state could not be restored")
+    if cleared is Some(_) {
+        refuse_changed(desk, number)
+        return
+    }
     var again = full_plan(job, shell)
     add_door(desk, number, path, mut again.variables)
     let _ = run_child(desk, number, job, again)?
@@ -803,7 +876,12 @@ fn run_child(desk: view Desk, number: u32, job: Job, plan: Plan) -> bool
     needs Alloc, Io, Proc, Fs, Rand
     fails Cancelled
 {
-    let words: Vec<str> = plan.words.iter().map(|w| w.as_str()).collect()
+    var words: Vec<str> = []
+    if !desk.holder.is_empty() && Fs.exists(desk.holder) {
+        words.push(desk.holder.as_str())
+        words.push(HOLD)
+    }
+    for word in plan.words { words.push(word.as_str()) }
     let mark = random_hex(16)
     var pairs: Vec<(str, str)> = plan.variables.iter().filter(|v| v.0 != MARK).map(|v| (v.0.as_str(), v.1.as_str())).collect()
     if !is_here() { pairs.push((MARK, mark.as_str())) }

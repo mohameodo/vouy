@@ -1,0 +1,259 @@
+diff --git a/app/src/config.rs b/app/src/config.rs
+index a97482f..2af04f0 100644
+--- a/app/src/config.rs
++++ b/app/src/config.rs
+@@ -35,7 +35,13 @@ const BUILTIN: [(&str, &str, &str, &str); 2] = [
+ pub const PROTOCOLS: [(&str, &str); 3] = [("openai-chat-completions", "OpenAI compatible"), ("anthropic-messages", "Anthropic"), ("openai-responses", "OpenAI Responses")];
+ 
+ pub fn dir() -> PathBuf {
+-    dirs::home_dir().unwrap_or_default().join(".vouy")
++    let home = dirs::home_dir().unwrap_or_default();
++    moved_dir(std::env::var_os("VOUY_HOME"), &home).unwrap_or_else(|| home.join(".vouy"))
++}
++
++fn moved_dir(value: Option<std::ffi::OsString>, home: &Path) -> Option<PathBuf> {
++    let moved = value.map(PathBuf::from)?;
++    (moved.is_absolute() && moved.parent().is_some() && moved != home).then_some(moved)
+ }
+ 
+ fn read(path: &Path) -> Value {
+@@ -1468,6 +1474,18 @@ pub fn keep_awake() -> Option<Awake> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn the_data_folder_can_be_elsewhere() {
++        let home = std::env::temp_dir().join("home");
++        let other = home.join("other");
++        assert_eq!(moved_dir(Some(other.clone().into()), &home), Some(other));
++        assert_eq!(moved_dir(None, &home), None);
++        assert_eq!(moved_dir(Some("".into()), &home), None);
++        assert_eq!(moved_dir(Some("other".into()), &home), None);
++        assert_eq!(moved_dir(Some(home.clone().into()), &home), None);
++        assert_eq!(moved_dir(home.ancestors().last().map(|root| root.into()), &home), None);
++    }
++
+     #[test]
+     fn powershell_strings_survive_every_single_quote() {
+         assert_eq!(ps_quoted("it's don\u{2019}t"), "it''s don\u{2019}\u{2019}t");
+diff --git a/app/src/cu_linux_daemon.py b/app/src/cu_linux_daemon.py
+index 5261d02..d34a97c 100644
+--- a/app/src/cu_linux_daemon.py
++++ b/app/src/cu_linux_daemon.py
+@@ -26,7 +26,7 @@ import time
+ import urllib.request
+ 
+ HOME = os.path.expanduser("~")
+-VOUY_DIR = os.path.join(HOME, ".vouy")
++VOUY_DIR = os.environ.get("VOUY_HOME") or os.path.join(HOME, ".vouy")
+ CACHE_SCREEN = os.path.join(VOUY_DIR, "cache", "screen")
+ TOKEN_FILE = os.path.join(VOUY_DIR, "cu_portal_token")
+ os.makedirs(CACHE_SCREEN, exist_ok=True)
+diff --git a/app/src/cu_windows_daemon.ps1 b/app/src/cu_windows_daemon.ps1
+index b5153ea..e606f1a 100644
+--- a/app/src/cu_windows_daemon.ps1
++++ b/app/src/cu_windows_daemon.ps1
+@@ -602,7 +602,8 @@ function Handle-Request($req) {
+         Send-Overlay "screenshot" -1 -1 "Looking" "" 0 0
+         $rawW = if ($req.max_width) { [int]$req.max_width } else { 1280 }
+         $maxW = [Math]::Max(320, [Math]::Min(3840, $rawW))
+-        $dir = Join-Path $env:USERPROFILE ".vouy\cache\screen"
++        $data = if ($env:VOUY_HOME) { $env:VOUY_HOME } else { Join-Path $env:USERPROFILE ".vouy" }
++        $dir = Join-Path $data "cache\screen"
+         New-Item -ItemType Directory -Force -Path $dir | Out-Null
+         $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+         $path = Join-Path $dir "screen-$ts.jpg"
+diff --git a/app/src/engine.rs b/app/src/engine.rs
+index 396b776..9d654bd 100644
+--- a/app/src/engine.rs
++++ b/app/src/engine.rs
+@@ -78,7 +78,7 @@ fn read_json(path: PathBuf) -> Value {
+ 
+ fn environment() -> Vec<(String, String)> {
+     let home = dirs::home_dir().unwrap_or_default();
+-    let dir = home.join(".vouy");
++    let dir = crate::config::dir();
+     let mut env = vec![];
+     let (steps,tokens)=match crate::db::pref("run_budget").as_ref().and_then(Value::as_str) {
+         Some("quick") => ("6","32000"),
+@@ -682,7 +682,7 @@ const HOST_INSTRUCTIONS: &str = "Work fast and spend few steps. Before acting, k
+ 
+ /// Only for people who linked Telegram.
+ fn telegram_note() -> &'static str {
+-    if dirs::home_dir().is_some_and(|h| h.join(".vouy/telegram.json").is_file()) {
++    if crate::config::dir().join("telegram.json").is_file() {
+         " To reach the user on Telegram run `vouy telegram-send '<message>'`, with `--file <path>` for a file."
+     } else {
+         ""
+diff --git a/app/src/imessage_bridge.rs b/app/src/imessage_bridge.rs
+index aa2b0cf..91f998e 100644
+--- a/app/src/imessage_bridge.rs
++++ b/app/src/imessage_bridge.rs
+@@ -258,7 +258,7 @@ fn create_reminder_tide_in(tides_dir: &Path, when: &str, message: &str) -> Resul
+ 
+ fn handle_reminder(when: &str, message: &str) -> String {
+     let home = dirs::home_dir().unwrap_or_default();
+-    let tides_dir = home.join(".vouy/tides");
++    let tides_dir = crate::config::dir().join("tides");
+     match create_reminder_tide_in(&tides_dir, when, message) {
+         Ok(_) => {
+             let prompt = format!("Send a warm, concise iMessage reminder to the user: {message}");
+diff --git a/app/src/import.rs b/app/src/import.rs
+index 245dcb3..0e8e2d2 100644
+--- a/app/src/import.rs
++++ b/app/src/import.rs
+@@ -773,7 +773,7 @@ pub fn write_vouy_v2_session(sessions_root: &Path, session: &DiscoveredSession)
+ 
+ pub fn import_source(source: Source) -> Result<ImportReport, String> {
+     let home = dirs::home_dir().ok_or("Could not resolve home directory")?;
+-    let sessions_root = home.join(".vouy/sessions/v2");
++    let sessions_root = crate::config::dir().join("sessions/v2");
+     std::fs::create_dir_all(&sessions_root).map_err(|e| e.to_string())?;
+ 
+     let (sessions, projects) = discover_for_source(source, &home);
+diff --git a/app/src/linux_browser.py b/app/src/linux_browser.py
+index 9c2c3fc..f35a8ce 100644
+--- a/app/src/linux_browser.py
++++ b/app/src/linux_browser.py
+@@ -25,7 +25,7 @@ from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngin
+ from PySide6.QtWebEngineWidgets import QWebEngineView
+ 
+ 
+-CACHE_DIR = Path.home() / ".vouy" / "cache" / "preview"
++CACHE_DIR = Path(os.environ.get("VOUY_HOME") or Path.home() / ".vouy") / "cache" / "preview"
+ CACHE_DIR.mkdir(parents=True, exist_ok=True)
+ 
+ 
+diff --git a/app/src/markdown.rs b/app/src/markdown.rs
+index ec52082..8a011a1 100644
+--- a/app/src/markdown.rs
++++ b/app/src/markdown.rs
+@@ -1064,7 +1064,7 @@ pub(crate) fn favicon(host: &str) -> Option<std::path::PathBuf> {
+     if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+         return None;
+     }
+-    let dir = dirs::home_dir()?.join(".vouy/cache/favicons");
++    let dir = crate::config::dir().join("cache/favicons");
+     let path = dir.join(format!("{host}.ico"));
+     if let Ok(m) = std::fs::metadata(&path) {
+         return (m.len() > 0).then_some(path);
+diff --git a/app/src/model_catalog.rs b/app/src/model_catalog.rs
+index 4b4fb32..c23f635 100644
+--- a/app/src/model_catalog.rs
++++ b/app/src/model_catalog.rs
+@@ -147,7 +147,7 @@ fn installed(name: &str) -> bool {
+ }
+ 
+ pub fn fetch() -> Live {
+-    let dir = dirs::home_dir().unwrap_or_default().join(".vouy");
++    let dir = crate::config::dir();
+     let settings = read(&dir.join("settings.json"));
+     let keys = read(&dir.join("keys.json"));
+     let mut live = Live::default();
+diff --git a/app/src/threads.rs b/app/src/threads.rs
+index 8277b2d..3931a0b 100644
+--- a/app/src/threads.rs
++++ b/app/src/threads.rs
+@@ -213,7 +213,7 @@ fn append_v2_index_line(index_path: &Path, formatted_line: &str) -> Result<(), S
+ }
+ 
+ pub fn persist_title(id: &str, workspace: &str, title: &str, updated: u64, turns: usize) -> Result<(), String> {
+-    let root = dirs::home_dir().ok_or("Missing home directory")?.join(".vouy/sessions/v2");
++    let root = crate::config::dir().join("sessions/v2");
+     let line = serde_json::json!({
+         "op": "put", "id": id, "role": "root", "host": "app", "title": title,
+         "workspace": workspace, "origin": workspace, "created": updated,
+@@ -292,7 +292,7 @@ fn parse_index(text: &str) -> (HashMap<String, Thread>, bool) {
+ }
+ 
+ fn index_text() -> Option<String> {
+-    std::fs::read_to_string(dirs::home_dir()?.join(".vouy/sessions/v2/index.jsonl")).ok().filter(|t| !t.trim().is_empty())
++    std::fs::read_to_string(crate::config::dir().join("sessions/v2/index.jsonl")).ok().filter(|t| !t.trim().is_empty())
+ }
+ 
+ /// Archived chats by project, also of projects that were taken off the sidebar.
+@@ -575,8 +575,7 @@ pub fn set_archived(ids: &[String], archive: bool) -> Result<HashSet<String>, St
+ pub fn search_content(query: &str) -> std::collections::HashSet<String> {
+     let mut hits = std::collections::HashSet::new();
+     let q = query.to_lowercase();
+-    let Some(home) = dirs::home_dir() else { return hits };
+-    let Ok(rd) = std::fs::read_dir(home.join(".vouy/sessions/v2")) else { return hits };
++    let Ok(rd) = std::fs::read_dir(crate::config::dir().join("sessions/v2")) else { return hits };
+     for e in rd.flatten() {
+         let log = e.path().join("log.jsonl");
+         use std::io::BufRead;
+@@ -633,7 +632,7 @@ pub fn set_hidden(path: &str, hide: bool) {
+ 
+ /// Deletes chats for good: the index first, so a failure leaves them whole.
+ pub fn delete(ids: &[String]) -> Result<(), String> {
+-    let root = dirs::home_dir().ok_or("no home folder")?.join(".vouy/sessions/v2");
++    let root = crate::config::dir().join("sessions/v2");
+     erase(&root, ids)?;
+     let gone: HashSet<&String> = ids.iter().collect();
+     crate::db::replace_threads(crate::db::cached_threads().into_iter().filter(|r| !gone.contains(&r.id)).collect())?;
+diff --git a/app/src/tides.rs b/app/src/tides.rs
+index eb742a1..0d2b071 100644
+--- a/app/src/tides.rs
++++ b/app/src/tides.rs
+@@ -357,7 +357,7 @@ fn notifications_enabled() -> bool {
+ }
+ 
+ fn last_event_path() -> PathBuf {
+-    home().join(".vouy/monitors/last_event.json")
++    crate::config::dir().join("monitors/last_event.json")
+ }
+ 
+ fn write_last_event(id: &str, name: &str, ok: bool, ts: u64) {
+@@ -543,7 +543,7 @@ fn execute(t: &Tide) {
+ }
+ 
+ fn lock_file() -> Option<std::fs::File> {
+-    let dir = home().join(".vouy");
++    let dir = crate::config::dir();
+     let _ = std::fs::create_dir_all(&dir);
+     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("tides.lock")).ok()?;
+     file.try_lock().ok()?;
+@@ -662,7 +662,7 @@ fn unit_path() -> PathBuf {
+ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+ 
+ fn marker_path() -> PathBuf {
+-    home().join(".vouy/tides-background")
++    crate::config::dir().join("tides-background")
+ }
+ 
+ pub fn background_enabled() -> bool {
+@@ -681,7 +681,7 @@ fn xml(s: &str) -> String {
+ 
+ fn plist() -> String {
+     let bin = xml(&engine::binary().to_string_lossy());
+-    let log = xml(&home().join(".vouy/tides.log").to_string_lossy());
++    let log = xml(&crate::config::dir().join("tides.log").to_string_lossy());
+     format!(
+         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n<key>Label</key><string>{LABEL}</string>\n<key>ProgramArguments</key><array><string>{bin}</string><string>tides</string><string>serve</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ProcessType</key><string>Background</string>\n<key>StandardOutPath</key><string>{log}</string>\n<key>StandardErrorPath</key><string>{log}</string>\n</dict>\n</plist>\n"
+     )
+diff --git a/app/src/ui/text_input.rs b/app/src/ui/text_input.rs
+index 7e4ee72..67419aa 100644
+--- a/app/src/ui/text_input.rs
++++ b/app/src/ui/text_input.rs
+@@ -404,7 +404,7 @@ impl TextInput {
+             for entry in item.entries() {
+                 if let gpui::ClipboardEntry::Image(image) = entry {
+                     let ext = image.format.mime_type().rsplit('/').next().unwrap_or("png").replace("svg+xml", "svg");
+-                    let dir = dirs::home_dir().unwrap_or_default().join(".vouy").join("attachments");
++                    let dir = crate::config::dir().join("attachments");
+                     let _ = std::fs::create_dir_all(&dir);
+                     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                     let path = dir.join(format!("pasted-{stamp}.{ext}"));
+diff --git a/app/src/usage.rs b/app/src/usage.rs
+index 089af10..799a6d7 100644
+--- a/app/src/usage.rs
++++ b/app/src/usage.rs
+@@ -144,7 +144,7 @@ fn load_titles(root: &std::path::Path) -> HashMap<String, String> {
+ }
+ 
+ pub fn load() -> Summary {
+-    let root = dirs::home_dir().unwrap_or_default().join(".vouy/sessions/v2");
++    let root = crate::config::dir().join("sessions/v2");
+     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+     let week_start = now.saturating_sub(7 * 24 * 3600 * 1000);
+     let mut s = Summary { daily: vec![0; 280], ..Summary::default() };

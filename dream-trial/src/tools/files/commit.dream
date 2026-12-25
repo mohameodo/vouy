@@ -7,6 +7,7 @@ use text.diff.visible
 use tools.files.arguments.{BadCall, Change, WriteCall}
 use tools.files.matching.{Edit, EditError, MOST_CONTENT, apply_edits, uses_only_crlf, with_crlf}
 use tools.files.target.{Folder, Target, is_trust_file, relative_to, same_folders, test_context, workspace_root, writable}
+use windows.patience.move_place
 
 const CHUNK: usize = 65536
 const MOST_SHOWN_PATH: usize = 4096
@@ -263,7 +264,7 @@ fn put_in_place(context: ToolContext, p: Prepared, stage: str, made: [Made], mod
     check_stage(p, stage, first)?
     check_way(context, p, made)?
     check_entry(p)?
-    Fs.rename(stage, p.path) catch { _ => fail Failed }
+    move_place(stage, p.path) catch { _ => fail Failed }
 }
 
 fn undo_folders(made: [Made]) -> String

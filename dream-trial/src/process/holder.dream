@@ -1,0 +1,39 @@
+@trusted
+
+use process.group.signal_process
+use std.intrinsics.{c_call, on_macos, slice_ptr}
+use std.signal.Signals
+use std.sys
+
+pub const HOLD: str = "__vouy_hold_command__"
+const NOT_STARTED: i32 = 127
+
+fn answer_as_usual(signal: i32) {
+    if on_macos() {
+        c_call("signal", signal as usize, 0, 0, 0, 0, 0)
+        return
+    }
+    let answer = [0usize; 4]
+    sys.linux(13, signal as usize, slice_ptr(answer).address(), 0, 8, 0, 0)
+}
+
+pub fn hold(words: [str]) -> never
+    needs Alloc, Proc, Signals
+{
+    let started = try Proc.start(words)
+    let child = match move started {
+        Ok(c) => move c
+        Err(_) => Proc.exit(NOT_STARTED)
+    }
+    let ears = try Signals.watch([Terminate, Interrupt, Hangup])
+    let ended = try Proc.wait(move child)
+    let number = match ended {
+        Ok(Code(code)) => Proc.exit(code)
+        Ok(Signal(signal)) => signal
+        Err(_) => Proc.exit(NOT_STARTED)
+    }
+    if move ears is Ok(all) { Signals.unwatch(move all) }
+    answer_as_usual(number)
+    signal_process(Proc.id(), number)
+    Proc.exit(128 + number)
+}

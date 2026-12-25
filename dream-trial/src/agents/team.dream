@@ -95,6 +95,7 @@ pub service Team {
     fn started(child: str)
     fn stop_wanted(child: str)
         fails Cancelled
+    fn quits(child: str) -> bool { false }
     fn ended(child: str, end: ChildEnd)
 }
 
@@ -464,6 +465,10 @@ impl Team for TeamDesk {
     {
         while !self.state.look(|s| s.is_stopping(child)) { self.rest(self.state.look(|s| s.stop_door(child)))? }
     }
+
+    fn quits(self, child: str) -> bool
+        needs Io
+    { self.state.look(|s| s.is_quitting(child)) }
 
     fn ended(self, child: str, end: ChildEnd)
         needs Alloc, Io, TeamWatch

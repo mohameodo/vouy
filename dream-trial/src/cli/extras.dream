@@ -1,0 +1,150 @@
+use auth.access.{Login, Pass, open_pass}
+use auth.encoding.{pair, percent}
+use auth.fault.endpoint
+use auth.web.{Web, WebRequest}
+use cli.arguments.{Flag, Item, Reader, shown}
+use json.tree.{quoted, read_tree}
+
+const COMPLETION_USAGE: str = "usage: vouy completion bash|zsh|fish"
+const UPGRADE_USAGE: str = "usage: vouy upgrade [--channel <stable|dev>] [--json]"
+const UPGRADE_TEXT: str = "this is a trial of the Dream engine, and it does not replace itself. Nothing was changed. To get a newer version, download the newest trial build and install it over this one."
+const UPGRADE_FLAGS: [Flag] = [Flag { name: "--channel", takes_value: true }, Flag { name: "--json" }]
+const CREDITS_USAGE: str = "usage: vouy credits [--json]"
+const JSON_ONLY: [Flag] = [Flag { name: "--json" }]
+
+pub fn run_completion(words: [str]) -> i32
+    needs Alloc, Out, Err
+{
+    if words.len != 1 { Err.println(COMPLETION_USAGE); return 2 }
+    match words[0] {
+        "bash" => Out.print(file_text! { "assets/completion/bash.txt" })
+        "zsh" => Out.print(file_text! { "assets/completion/zsh.txt" })
+        "fish" => Out.print(file_text! { "assets/completion/fish.txt" })
+        other => {
+            Err.println("vouy completion: unknown shell {shown(other)}; choose bash, zsh, or fish\n{COMPLETION_USAGE}")
+            return 2
+        }
+    }
+    0
+}
+
+pub fn run_upgrade(words: [str], version: str) -> i32
+    needs Alloc, Out, Err
+{
+    let as_json = words.iter().any(|word| word == "--json")
+    var problem: String = ""
+    var wrong = false
+    var reader = Reader { words, flags: UPGRADE_FLAGS }
+    while !wrong {
+        let item = reader.next() catch { why => { problem = move why; wrong = true; break } }
+        match item {
+            None => break
+            Some(Item.Word(_)) => wrong = true
+            Some(Item.Option { name, value }) => if name == "--channel" && value != "stable" && value != "dev" { problem = "invalid value for --channel: {shown(value)}"; wrong = true }
+        }
+    }
+    if wrong {
+        if as_json { Out.println("\{\"kind\":\"upgrade\",\"error\":{quoted(if problem.is_empty() { "invalid arguments" } else { problem.as_str() })},\"code\":\"InvalidUpgradeArgs\"\}"); return 2 }
+        if !problem.is_empty() { Err.println("vouy upgrade: {problem}") }
+        Err.println(UPGRADE_USAGE)
+        return 2
+    }
+    if as_json { Out.println("\{\"kind\":\"upgrade\",\"current\":{quoted(version)},\"status\":\"failed\",\"error\":{quoted(UPGRADE_TEXT)}\}") } else { Err.println("vouy upgrade: {UPGRADE_TEXT}") }
+    1
+}
+
+struct Credits {
+    text: String = ""
+    json: String = ""
+}
+
+fn is_amount(text: str) -> bool {
+    let digits = text.strip_prefix("-").or(text)
+    if text.len > 32 || digits.is_empty() || digits == "." { return false }
+    digits.bytes().iter().all(|b| b.is_digit() || b == b'.') && digits.bytes().iter().filter(|b| b == b'.').count() <= 1
+}
+
+fn is_moment(text: str) -> bool {
+    !text.is_empty() && text.len <= 40 && text.bytes().iter().all(|b| b.is_digit() || b"TZ:.-+".contains(b))
+}
+
+fn read_credits(body: str) -> Credits
+    needs Alloc
+    fails String
+{
+    let root = read_tree(body) catch { _ => fail "invalid JSON response from gateway" }
+    if !root.is_object() { fail "unexpected response format from gateway" }
+    var out = Credits {}
+    let used = if root.text_at("total_used") is Some(text) { Some(text) } else { root.text_at("used") }
+    for (name, value) in [("balance", root.text_at("balance")), ("used", used), ("plan", root.text_at("plan"))] {
+        if value is Some(text) { out.text.push_str("[credits] {name}={shown(text)}\n") }
+        out.json.push_str(",\"{name}\":{if value is Some(text) { quoted(text) } else { "null".to_string() }}")
+    }
+    var pass: String = "null"
+    if root.get("token_pass") is Some(credit) && credit.is_object() {
+        let left = credit.text_at("remaining").or("")
+        let resets = credit.text_at("resets_at").or("")
+        if is_amount(left) { out.text.push_str("[credits] token_pass_remaining={left}\n") }
+        if is_moment(resets) { out.text.push_str("[credits] token_pass_resets_at={resets}\n") }
+        pass = "\{\"remaining\":{if is_amount(left) { quoted(left) } else { "null".to_string() }},\"resets_at\":{if is_moment(resets) { quoted(resets) } else { "null".to_string() }}\}"
+    }
+    out.json.push_str(",\"token_pass\":{pass}")
+    if out.text.is_empty() { out.text = "[credits] no data returned by gateway\n" }
+    out
+}
+
+fn ask_credits(root: str, provider: str) -> Credits
+    needs Alloc, Clock, Env, Fs, Io, Web
+    fails String
+{
+    if provider != "gateway" { fail "Credits are unavailable for the selected provider." }
+    let usual = "https://ai-gateway.vo.uy/coding-agent/v1/credits"
+    let base = endpoint("VOUY_TEST_GATEWAY_CREDITS_URL", usual) catch { _ => fail "failed to fetch credits from gateway" }
+    var token: String = Env.get("AI_GATEWAY_API_KEY").or("").trim().to_string()
+    var url = base.clone()
+    if token.is_empty() {
+        let pass = match try open_pass(Login.Woozlit, root) {
+            Ok(Some(found)) => found.clone()
+            Ok(None) => fail "sign in first: run vouy login woozlit, or set AI_GATEWAY_API_KEY"
+            Err(why) => fail Login.Woozlit.advice(why)
+        }
+        token = pass.token.clone()
+        if !pass.account.is_empty() { url = "{base}?teamId={percent(pass.account)}" }
+    }
+    let answer = Web.send(WebRequest { method: "GET", url: move url, headers: [pair("authorization", "Bearer {token}"), pair("accept", "application/json")] }) catch { _ => fail "failed to fetch credits from gateway" }
+    if answer.status != 200 { fail "the gateway refused the request (HTTP {answer.status})" }
+    read_credits(answer.body)?
+}
+
+pub fn run_credits(words: [str], root: str, provider: str) -> i32
+    needs Alloc, Clock, Env, Fs, Io, Out, Err, Web
+{
+    let as_json = words.iter().any(|word| word == "--json")
+    var reader = Reader { words, flags: JSON_ONLY }
+    while true {
+        let item = reader.next() catch { why => { Err.println("vouy credits: {why}\n{CREDITS_USAGE}"); return 2 } }
+        match item {
+            None => break
+            Some(Item.Word(_)) => { Err.println(CREDITS_USAGE); return 2 }
+            _ => {}
+        }
+    }
+    match try ask_credits(root, provider) {
+        Ok(found) => {
+            if as_json { Out.println("\{\"kind\":\"credits\"{found.json}\}") } else { Out.print(found.text) }
+            0
+        }
+        Err(why) => {
+            if as_json { Out.println("\{\"kind\":\"credits\",\"error\":{quoted(why)}\}") } else { Err.println("[credits] error: {shown(why)}") }
+            1
+        }
+    }
+}
+
+test "a credits reply keeps only plain amounts" {
+    let found = read_credits(r#"{"balance":"10","total_used":"2","plan":"pro","token_pass":{"remaining":"7.5","resets_at":"x<"}}"#)?
+    expect found.text == "[credits] balance=10\n[credits] used=2\n[credits] plan=pro\n[credits] token_pass_remaining=7.5\n"
+    expect found.json == r#","balance":"10","used":"2","plan":"pro","token_pass":{"remaining":"7.5","resets_at":null}"#
+    expect read_credits("\{\}")?.text == "[credits] no data returned by gateway\n"
+    expect !is_amount("1.2.3") && !is_amount("-") && is_amount("-1")
+}

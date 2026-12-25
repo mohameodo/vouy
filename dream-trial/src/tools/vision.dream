@@ -1,0 +1,392 @@
+use core.conversation.Picture
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, refused}
+use json.tree.{Tree, quoted, read_tree}
+use std.checksum.to_base64
+use std.os.{Info, IoError}
+use std.task.Cancelled
+use tools.files.picture.media_type
+use tools.files.target.{read_trouble, readable, workspace_root}
+
+const SCHEMA: str = r#"{"type":"object","properties":{"image_ids":{"type":"array","minItems":1,"items":{"type":"integer"}},"paths":{"type":"array","description":"Relative to the workspace, or ~/...","minItems":1,"items":{"type":"string"}},"focus":{"type":"string","description":"What to look for."}},"additionalProperties":false,"minProperties":2,"maxProperties":2,"required":["focus"]}"#
+const MOST_FOCUS: usize = 4096
+const MOST_PATH: usize = 4096
+const MOST_AT_ONCE: usize = 8
+const MOST_FILE: usize = 20 * 1024 * 1024
+pub const NOT_HERE: str = "Vision is unavailable for this request."
+const OUTAGE: str = "Tip: This model doesn’t support OCR, and Vision is unavailable right now. Try switching to a vision-capable model."
+const NONE_READ: str = "None of the requested images were read by Vision. You may retry Vision, change strategy, or answer without making visual claims."
+
+pub enum Saw {
+    Said(String)
+    Unreadable
+    Unavailable
+}
+
+pub service Eyes {
+    fn open() -> bool
+    fn most() -> usize
+    fn ask(words: str, shape: str, pictures: [Picture]) -> Saw
+        needs Alloc
+        fails Cancelled
+}
+
+pub service Album {
+    fn picture(id: usize) -> Option<Picture>
+        needs Alloc
+}
+
+pub enum Source {
+    Ids(Vec<usize>)
+    Paths(Vec<String>)
+}
+
+pub struct Look {
+    pub source: Source
+    pub focus: String
+}
+
+enum BadLook { Because(String) }
+
+enum Trouble {
+    Invalid
+    TooLong { size: usize, most: usize }
+    Outage
+    NoRecord
+}
+
+struct Record {
+    id: usize
+    found: String = ""
+    trouble: Option<Trouble> = None
+}
+
+pub fn face() -> ToolFace
+    needs Alloc
+{
+    ToolFace {
+        name: "vision"
+        description: "Look at images and return what is visible. Pass exactly one source, image_ids for images the user attached or paths for image files the user named, plus focus."
+        schema: SCHEMA.to_string()
+        title: "Inspecting"
+        kind: "other"
+    }
+}
+
+fn wrong(name: str, fix: str) -> BadLook
+    needs Alloc
+{
+    Because("vision arguments are invalid: {name}. {fix}")
+}
+
+fn is_unused(value: Tree) -> bool { value.is_nothing() || value.is_list() && value.items().is_empty() }
+
+pub fn read_look(arguments: str) -> Look
+    needs Alloc
+    fails BadLook
+{
+    let tree = read_tree(arguments) else { fail wrong("InvalidVisionJson", FORM) }
+    if !tree.is_object() { fail wrong("InvalidVisionRequest", FORM) }
+    var ids = tree.get("image_ids")
+    var paths = tree.get("paths")
+    var dropped = 0usize
+    if ids is Some(a) && paths is Some(b) {
+        if is_unused(a) {
+            ids = None
+            dropped = 1
+        } else if is_unused(b) {
+            paths = None
+            dropped = 1
+        }
+    }
+    if tree.members().len - dropped != 2 || ids.is_none() == paths.is_none() { fail wrong("InvalidVisionRequest", FORM) }
+    let focus = tree.text_at("focus") else { fail wrong("InvalidVisionRequest", FORM) }
+    if focus.trim().is_empty() { fail wrong("EmptyFocus", "Say what to look for in focus.") }
+    if focus.len > MOST_FOCUS { fail wrong("FocusTooLong", "Shorten focus.") }
+    if ids is Some(list) {
+        if !list.is_list() { fail wrong("InvalidVisionRequest", FORM) }
+        if list.items().is_empty() { fail wrong("EmptyImageIds", "List at least one image.") }
+        var all: Vec<usize> = []
+        for one in list.items() {
+            let id = one.whole().or(0)
+            if id <= 0 { fail wrong("InvalidImageId", "Image ids are positive integers.") }
+            if all.contains(id as usize) { fail wrong("DuplicateImageId", "List each image once.") }
+            all.push(id as usize)
+        }
+        return Look { source: Source.Ids(move all), focus: focus.to_string() }
+    }
+    let list = paths else { fail wrong("InvalidVisionRequest", FORM) }
+    if !list.is_list() { fail wrong("InvalidVisionRequest", FORM) }
+    if list.items().is_empty() { fail wrong("EmptyPaths", "List at least one image.") }
+    var all: Vec<String> = []
+    for one in list.items() {
+        let path = one.text().or("")
+        if path.trim().is_empty() || path.len > MOST_PATH { fail wrong("InvalidImagePath", "Each path must be a non-empty file path.") }
+        if all.iter().any(|p| p == path) { fail wrong("DuplicateImagePath", "List each image once.") }
+        all.push(path.to_string())
+    }
+    Look { source: Source.Paths(move all), focus: focus.to_string() }
+}
+
+const FORM: str = "Send focus and exactly one of paths or image_ids, each a list."
+
+fn real_paths(context: ToolContext, paths: [String]) -> Vec<String>
+    needs Alloc, Fs
+    fails BadLook
+{
+    let root = workspace_root(context)
+    var all: Vec<String> = []
+    for given in paths {
+        let path = readable(context, root, given) catch { e => fail Because(if e is NotFound { "Path not found" } else { read_trouble(e, given) }) }
+        let info = Fs.info(path) else { fail Because("Path not found") }
+        if info.kind != Regular { fail Because("Vision paths must reference regular files.") }
+        if all.contains(path) { fail Because("Vision paths must reference different files; two paths resolve to the same file.") }
+        all.push(move path)
+    }
+    move all
+}
+
+pub fn need(context: ToolContext, arguments: str) -> Need
+    needs Alloc, Fs
+{
+    let look = read_look(arguments) else { return Nothing }
+    let Paths(given) = look.source else { return Nothing }
+    let paths = real_paths(context, given) else { return Nothing }
+    LookAt { move paths }
+}
+
+pub fn preflight(context: ToolContext, arguments: str) -> Option<ToolOutput>
+    needs Alloc, Fs, Eyes
+{
+    if !Eyes.open() { return Some(refused(NOT_HERE)) }
+    let look = read_look(arguments) catch { Because(text) => return Some(refused(text)) }
+    if look.source is Paths(given) && try real_paths(context, given) is Err(Because(text)) { return Some(refused(text)) }
+    None
+}
+
+pub fn problem(arguments: str) -> Option<String>
+    needs Alloc
+{
+    match try read_look(arguments) {
+        Ok(_) => None
+        Err(Because(text)) => Some(text.clone())
+    }
+}
+
+fn path_failure(name: str) -> String
+    needs Alloc
+{
+    let head = r#"{"error":{"type":"tool_execution_failed","tool_name":"vision","message":"Vision could not load an approved image path.","details":{"error":"#
+    let tail = r#"},"suggestion":"Use an existing supported image under 20 MiB, or choose another image."}}"#
+    "{head}{quoted(name)}{tail}"
+}
+
+fn load(path: str) -> Vec<u8>
+    needs Alloc, Fs
+    fails IoError
+{
+    let file = Fs.open(path)?
+    defer Fs.close(move file)
+    var bytes: Vec<u8> = []
+    while bytes.len <= MOST_FILE { if Fs.read_more(file, mut bytes, MOST_FILE + 1 - bytes.len)? == 0 { break } }
+    bytes
+}
+
+fn load_picture(path: str) -> Picture
+    needs Alloc, Fs
+    fails BadLook
+{
+    let bytes = load(path) catch {
+        NotFound => fail Because(path_failure("FileNotFound"))
+        PermissionDenied => fail Because(path_failure("AccessDenied"))
+        _ => fail Because(path_failure("InputOutput"))
+    }
+    if bytes.len > MOST_FILE { fail Because(path_failure("ImageTooLarge")) }
+    let kind = media_type(bytes) else { fail Because(path_failure("UnsupportedImageType")) }
+    Picture { media_type: kind.to_string(), base64: to_base64(bytes) }
+}
+
+fn shape_for(count: usize) -> String
+    needs Alloc
+{
+    let head = r#"{"type":"object","properties":{"images":{"type":"array","minItems":"#
+    let middle = r#","maxItems":"#
+    let tail = r#","items":{"anyOf":[{"type":"object","properties":{"image_id":{"type":"integer"},"status":{"type":"string","enum":["ok"]},"summary":{"type":"string"},"visible_text":{"type":"array","items":{"type":"string"}},"details":{"type":"array","items":{"type":"string"}}},"required":["image_id","status","summary","visible_text","details"],"additionalProperties":false},{"type":"object","properties":{"image_id":{"type":"integer"},"status":{"type":"string","enum":["failed"]},"error":{"type":"string","enum":["vision_unavailable"]}},"required":["image_id","status","error"],"additionalProperties":false}]}}},"required":["images"],"additionalProperties":false}"#
+    "{head}{count}{middle}{count}{tail}"
+}
+
+fn without_fence(text: str) -> str from text {
+    let plain = text.trim()
+    let rest = plain.strip_prefix("```json") else { return text }
+    if !rest.starts_with("\n") && !rest.starts_with("\r") { return text }
+    let body = rest.strip_suffix("```") else { return text }
+    body.trim()
+}
+
+fn has_only(tree: Tree, names: [str]) -> bool {
+    tree.members().len == names.len && tree.members().iter().all(|m| names.contains(m.name.as_str()))
+}
+
+fn words_of(tree: Tree, name: str) -> Option<String>
+    needs Alloc
+{
+    let list = tree.get(name)?
+    if !list.is_list() { return None }
+    for one in list.items() { let _ = one.text()? }
+    Some(list.compact())
+}
+
+fn read_record(tree: Tree) -> Option<Record>
+    needs Alloc
+{
+    let id = tree.whole_at("image_id")?
+    if id <= 0 { return None }
+    match tree.text_at("status")? {
+        "ok" => {
+            if !has_only(tree, ["image_id", "status", "summary", "visible_text", "details"]) { return None }
+            let summary = tree.text_at("summary")?
+            if summary.trim().is_empty() { return None }
+            let shown = words_of(tree, "visible_text")?
+            let details = words_of(tree, "details")?
+            Some(Record { id: id as usize, found: "\"status\":\"ok\",\"summary\":{quoted(summary)},\"visible_text\":{shown},\"details\":{details}" })
+        }
+        "failed" => {
+            if !has_only(tree, ["image_id", "status", "error"]) || tree.text_at("error") != Some("vision_unavailable") { return None }
+            Some(Record { id: id as usize, trouble: Some(Outage) })
+        }
+        _ => None
+    }
+}
+
+fn read_records(text: str, wanted: [usize]) -> Option<Vec<Record>>
+    needs Alloc
+{
+    let tree = read_tree(without_fence(text)) else { return None }
+    if !tree.is_object() || !has_only(tree, ["images"]) { return None }
+    let list = tree.get("images")?
+    if !list.is_list() || list.items().is_empty() || list.items().len > MOST_AT_ONCE { return None }
+    var all: Vec<Record> = []
+    for one in list.items() {
+        let record = read_record(one)?
+        if !wanted.contains(record.id) || all.iter().any(|r| r.id == record.id) { return None }
+        all.push(move record)
+    }
+    Some(move all)
+}
+
+fn trouble_json(trouble: Trouble) -> String
+    needs Alloc
+{
+    let (code, message, advice): (str, String, str) = match trouble {
+        Invalid => ("provider_response_invalid", "Vision received an invalid provider response after one retry.", "Try a later explicit Vision call if useful, or continue without visual claims.")
+        TooLong { size, most } => ("output_limit_exceeded", "Vision produced {size} bytes; the configured budget is {most} bytes.", "Call Vision again with a narrower focus or fewer images.")
+        Outage => ("vision_unavailable", "Vision could not obtain a usable provider response.", "Retry later, change model or strategy, or continue without visual claims.")
+        NoRecord => ("missing_provider_record", "Vision returned no record for this image.", "Call Vision again for only this image if its evidence is still needed.")
+    }
+    "\"status\":\"failed\",\"error\":\{\"code\":\"{code}\",\"message\":{quoted(message)},\"retryable\":true,\"suggestion\":{quoted(advice)}\}"
+}
+
+fn look_once(focus: str, ids: [usize], pictures: [Picture]) -> Result<Vec<Record>, Trouble>
+    needs Alloc, Eyes
+    fails Cancelled
+{
+    var words: String = "Focus:\n{focus}\n\nRequested images:\n"
+    for (i, picture) in pictures.iter().enumerate() { words.push_str("- image_id={ids[i]} media_type={picture.media_type}\n") }
+    match Eyes.ask(words, shape_for(ids.len), pictures)? {
+        Unavailable => Err(Outage)
+        Unreadable => Err(Invalid)
+        Said(text) => {
+            if text.len > Eyes.most() { return Err(TooLong { size: text.len, most: Eyes.most() }) }
+            match read_records(text, ids) { Some(records) => Ok(move records), None => Err(Invalid) }
+        }
+    }
+}
+
+fn copy_of(trouble: Trouble) -> Trouble {
+    match trouble {
+        Invalid => Trouble.Invalid
+        TooLong { size, most } => Trouble.TooLong { size, most }
+        Outage => Trouble.Outage
+        NoRecord => Trouble.NoRecord
+    }
+}
+
+pub fn run(context: ToolContext, arguments: str) -> ToolOutput
+    needs Alloc, Fs, Album, Eyes
+    fails Cancelled
+{
+    if !Eyes.open() { return refused(NOT_HERE) }
+    let look = read_look(arguments) catch { Because(text) => return refused(text) }
+    var ids: Vec<usize> = []
+    var pictures: Vec<Picture> = []
+    match look.source {
+        Ids(given) => for id in given {
+            let picture = Album.picture(id) else { return refused("Vision request rejected before image access: UnauthorizedImageId") }
+            ids.push(id)
+            pictures.push(picture.clone())
+        }
+        Paths(given) => {
+            let paths = real_paths(context, given) catch { Because(text) => return refused(text) }
+            for (i, path) in paths.iter().enumerate() {
+                pictures.push(load_picture(path) catch { Because(text) => return refused(text) })
+                ids.push(i + 1)
+            }
+        }
+    }
+    var records: Vec<Record> = []
+    var at = 0usize
+    while at < ids.len {
+        let end = min(ids.len, at + MOST_AT_ONCE)
+        var said = look_once(look.focus, ids[at..end], pictures[at..end])?
+        if said is Err(Invalid) { said = look_once(look.focus, ids[at..end], pictures[at..end])? }
+        match move said {
+            Ok(found) => for record in move found { records.push(move record) }
+            Err(trouble) => for id in ids[at..end] { records.push(Record { id, trouble: Some(copy_of(trouble)) }) }
+        }
+        at = end
+    }
+    var parts: Vec<String> = []
+    var seen = 0usize
+    var down = 0usize
+    for id in ids {
+        let body: String = match records.iter().find(|r| r.id == id) {
+            Some(record) => match record.trouble {
+                Some(trouble) => {
+                    if trouble is Outage { down += 1 }
+                    trouble_json(trouble)
+                }
+                None => {
+                    seen += 1
+                    record.found.clone()
+                }
+            }
+            None => trouble_json(NoRecord)
+        }
+        parts.push("\{\"image_id\":{id},{body}\}")
+    }
+    var output = ToolOutput { text: "\{\"images\":[{parts.join(",")}]\}", failed: seen == 0 }
+    if down == ids.len {
+        output.warning = Some(OUTAGE.to_string())
+        output.aside = Some(NONE_READ.to_string())
+    }
+    move output
+}
+
+test "arguments of a look" {
+    expect read_look(r#"{"image_ids":[1,2],"focus":"x"}"#)?.source is Ids(ids) && ids == [1usize, 2]
+    expect read_look(r#"{"image_ids":[],"paths":["a"],"focus":"x"}"#)?.source is Paths(_)
+    let bad: Vec<(str, str)> = [
+        ("[", "InvalidVisionJson"), ("[]", "InvalidVisionRequest"), (r#"{"focus":"x"}"#, "InvalidVisionRequest"), (r#"{"image_ids":[1],"paths":["a"],"focus":"x"}"#, "InvalidVisionRequest"),
+        (r#"{"image_ids":[1]}"#, "InvalidVisionRequest"), (r#"{"image_ids":[],"focus":"x"}"#, "EmptyImageIds"), (r#"{"image_ids":[1,1],"focus":"x"}"#, "DuplicateImageId"),
+        (r#"{"image_ids":[-1],"focus":"x"}"#, "InvalidImageId"), (r#"{"image_ids":[1.5],"focus":"x"}"#, "InvalidImageId"), (r#"{"paths":[],"focus":"x"}"#, "EmptyPaths"),
+        (r#"{"paths":[1],"focus":"x"}"#, "InvalidImagePath"), (r#"{"paths":["a","a"],"focus":"x"}"#, "DuplicateImagePath"), (r#"{"paths":["a"],"focus":" "}"#, "EmptyFocus"),
+        (r#"{"paths":["a"],"focus":"x","more":1}"#, "InvalidVisionRequest")
+    ]
+    for (arguments, name) in bad { expect problem(arguments).or("") .starts_with("vision arguments are invalid: {name}. ") }
+}
+
+test "answers of the model that looks" {
+    let good = r#"{"images":[{"image_id":2,"status":"ok","summary":"a","visible_text":["b"],"details":[]}]}"#
+    expect read_records(good, [1, 2]).unwrap().len == 1 && read_records("```json\n{good}\n```", [2]) is Some(_)
+    for bad in ["", "null", "\{\}", r#"{"images":[]}"#, r#"{"images":[{"image_id":2}]}"#, r#"{"images":[{"image_id":2,"status":"failed","error":"x"}]}"#, r#"{"images":[{"image_id":2,"status":"ok","summary":" ","visible_text":[],"details":[]}]}"#, r#"{"images":[{"image_id":2,"status":"ok","summary":"a","visible_text":[1],"details":[]}]}"#] { expect read_records(bad, [2]) is None }
+    expect read_records(good, [1]) is None
+}

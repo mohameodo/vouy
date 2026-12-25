@@ -11,6 +11,8 @@ use std.checksum.to_hex
 use std.os.IoError
 use std.path.join
 use std.task.TaskIo
+use windows.place.is_here as windows_is_here
+use windows.patience.{keep_folder, move_place, open_place}
 
 pub const MOST_BLOB_BYTES: usize = 512 << 20
 const SNAPSHOT_EVERY: u64 = 65536
@@ -304,7 +306,22 @@ impl Store {
         }
         let trash = join(self.root, ".trash")
         let away = join(trash, "{id}.{random_hex()}")
-        self.move_away(folder, trash, away) catch { e => fail failed(e) }
+        if windows_is_here() && lock is Some(number) {
+            lock = None
+            free_lock(number, false)
+        }
+        self.move_away(folder, trash, away) catch {
+            e => {
+                if windows_is_here() && e is PermissionDenied && is_plain_file(path) {
+                    match try take_lock(path, 0, 1) {
+                        Ok(Some(number)) => free_lock(number, false)
+                        Ok(None) => fail Busy { pid: read_pid(path) }
+                        Err(_) => {}
+                    }
+                }
+                fail failed(e)
+            }
+        }
         append_to_index(self.root, gone_line(id, now_ms()))
         let _ = try Fs.remove_all(away)
     }
@@ -313,8 +330,8 @@ impl Store {
         fails IoError
     {
         make_folder(trash)?
-        Fs.rename(folder, away)?
-        Fs.sync_folder(self.root)?
+        move_place(folder, away)?
+        keep_folder(self.root)?
     }
     fn children_of(self, id: str) -> Vec<String>
         needs Alloc, Fs
@@ -488,11 +505,20 @@ impl Store {
                 if !is_plain_file(old) { continue }
                 if try Fs.create_hard_link(new, old) is Err(_) { create_file(new, 0o400, Fs.load(old)?)? }
             }
-            Fs.sync_folder(join(folder, "blobs"))?
+            keep_folder(join(folder, "blobs"))?
         }
         create_file(join(folder, "log.jsonl"), 0o600, text.bytes())?
         let lock_path = join(folder, "lock")
         create_file(lock_path, 0o600, [])?
+        if windows_is_here() {
+            self.put_in_place(folder, id)?
+            return self.hold_new(id) catch {
+                e => {
+                    let _ = try Fs.remove_all(self.folder(id))
+                    fail e
+                }
+            }
+        }
         let Some(lock) = take_lock(lock_path, 0, 1)? else { fail Busy }
         note_pid(lock, self.pid)
         let moved = try self.put_in_place(folder, id)
@@ -502,15 +528,25 @@ impl Store {
         }
         lock
     }
+    fn hold_new(self, id: str) -> i32
+        needs Alloc, Fs, Io
+        fails IoError
+    {
+        let path = join(self.folder(id), "lock")
+        let taken = to_the_end(|| take_lock(path, 20, 25)?)?
+        let Some(lock) = taken else { fail Busy }
+        note_pid(lock, self.pid)
+        lock
+    }
     fn put_in_place(self, folder: str, id: str)
         needs Alloc, Fs
         fails IoError
     {
-        Fs.sync_folder(folder)?
+        keep_folder(folder)?
         let place = self.folder(id)
         if Fs.exists(place) { fail AlreadyExists }
-        to_the_end(|| Fs.rename(folder, place)?)?
-        to_the_end(|| Fs.sync_folder(self.root)?)?
+        to_the_end(|| move_place(folder, place)?)?
+        to_the_end(|| keep_folder(self.root)?)?
     }
 }
 
@@ -518,7 +554,7 @@ fn cut_log(path: str, end: u64)
     needs Fs
     fails IoError
 {
-    let file = Fs.open(path, ReadWrite)?
+    let file = open_place(path)?
     defer Fs.close(move file)
     Fs.cut(file, end)?
     Fs.sync(file)?
@@ -1049,8 +1085,8 @@ fn store_blob(folder: str, path: str, bytes: [u8])
 {
     let pending = join(folder, ".pending.{random_hex()}.tmp")
     create_file(pending, 0o400, bytes)?
-    Fs.rename(pending, path)?
-    Fs.sync_folder(folder)?
+    move_place(pending, path)?
+    keep_folder(folder)?
 }
 
 fn message(kind: str, text: str) -> Record

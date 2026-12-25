@@ -1,0 +1,156 @@
+use cli.arguments.{Flag, Item, Reader, shown}
+use config.command.save_theme
+use config.home.Home
+use config.settings.{Origin, load_settings}
+use json.tree.quoted
+
+const USAGE: str = "usage: vouy theme [list|show|check <name|path>|set <name>|schema] [--json]"
+const FLAGS: [Flag] = [Flag { name: "--json" }]
+const RESERVED: [str] = ["off", "vouy", "light", "dark"]
+const OFFERED: [(str, str, str)] = [
+    ("off", "reserved", "the terminal's own colors"), ("vouy", "reserved", "vouy's own colors, the default"), ("geist", "shipped", "grays and teal, only colors from the Geist palette"),
+    ("breadbin", "shipped", "light blue and lavender, like an 8-bit home computer"), ("dotmatrix", "shipped", "olive greens, like a handheld game screen"), ("beige", "shipped", "cream, brown, and olive, like a beige PC")
+]
+const CHOICES: str = "off, vouy, light, dark, geist, breadbin, dotmatrix, or beige"
+const NO_FILES: str = "this engine does not read theme files yet, only the themes that vouy ships"
+
+struct Chosen {
+    value: String
+    origin: str
+}
+
+fn plain_name(raw: str) -> str {
+    for name in RESERVED { if name.eq_ignore_case(raw) { return name } }
+    raw
+}
+
+fn is_shipped(name: str) -> bool {
+    for (one, source, _) in OFFERED { if one == name && source == "shipped" { return true } }
+    false
+}
+
+fn light_from(text: str) -> Option<bool> {
+    let last = if text.rsplit_once(';') is Some((_, end)) { end } else { return None }
+    let number = last.trim().to_int<u32>(10)?
+    if number > 15 { None } else { Some(number == 7 || number == 15) }
+}
+
+fn chosen(home: Home, workspace: str) -> Chosen
+    needs Alloc, Env, Fs, Err
+    fails String
+{
+    let settings = load_settings(home, workspace) catch { e => fail "{e}" }
+    for note in settings.notes { Err.println("vouy: {note}") }
+    let asked = Env.get("VOUY_THEME").or("").trim()
+    if !asked.is_empty() { return Chosen { value: plain_name(asked).to_string(), origin: "env" } }
+    if settings.merged.get("theme") is Some(node) && node.text() is Some(name) && !name.is_empty() {
+        return Chosen { value: plain_name(name).to_string(), origin: if settings.origin("theme") == Workspace { "workspace" } else { "global" } }
+    }
+    Chosen { value: "vouy", origin: "default" }
+}
+
+fn list_themes(now: Chosen, as_json: bool) -> String
+    needs Alloc
+{
+    var rows: Vec<String> = []
+    for (name, source, about) in OFFERED {
+        let current = name == now.value
+        rows.push(if as_json { "\{\"name\":\"{name}\",\"source\":\"{source}\",\"mode\":\"both\",\"about\":{quoted(about)},\"file\":null,\"mod\":null,\"problem\":null,\"current\":{current}\}" } else { "{if current { "*" } else { " " }} {name}{" ".repeat(11usize -| name.len)}{about}" })
+    }
+    if as_json { "\{\"kind\":\"theme_list\",\"count\":{rows.len},\"capped\":false,\"themes\":[{rows.join(",")}]\}" } else { rows.join("\n") }
+}
+
+fn show_theme(now: Chosen, as_json: bool) -> String
+    needs Alloc, Env
+{
+    let pinned = now.value == "light" || now.value == "dark"
+    let seen = if pinned { Some(now.value == "light") } else { light_from(Env.get("COLORFGBG").or("")) }
+    let known = pinned || is_shipped(now.value) || RESERVED.contains(now.value)
+    let mode = if seen == Some(true) { "light" } else { "dark" }
+    let from = if pinned { "pin" } else if seen is Some(_) { "colorfgbg" } else { "unknown" }
+    let origin = if now.origin == "env" { "VOUY_THEME" } else { "settings.json" }
+    let why: String = if known { "" } else { "{origin} names {shown(now.value)}, but {NO_FILES}, so vouy shows its own colors" }
+    let seen_as = if known { now.value.as_str() } else { "vouy" }
+    if as_json {
+        let variable = if now.origin == "env" { ",\"variable\":\"VOUY_THEME\"" } else { "" }
+        let problem: String = if known { "" } else { "\{\"file\":null,\"key\":null,\"level\":\"error\",\"why\":{quoted(why)},\"issue\":null,\"value\":null,\"suggestion\":null\}" }
+        return "\{\"kind\":\"theme\",\"value\":{quoted(now.value)},\"origin\":\"{now.origin}\"{variable},\"shown\":{quoted(seen_as)},\"source\":\"{if is_shipped(now.value) { "shipped" } else { "reserved" }}\",\"file\":null,\"mod\":null,\"mode\":\"{mode}\",\"background\":null,\"terminal_mode\":{if seen is Some(_) { quoted(mode) } else { "null".to_string() }},\"terminal_mode_from\":\"{from}\",\"left_out\":0,\"problems\":[{problem}]\}"
+    }
+    let terminal: String = match from {
+        "pin" => "{mode}, fixed by the theme value"
+        "colorfgbg" => "{mode}, from COLORFGBG"
+        _ => "unknown: nothing says whether it is light or dark, so vouy shows dark colors"
+    }
+    let place = if now.origin == "default" { "the default" } else if now.origin == "env" { "from VOUY_THEME" } else { "from settings.json" }
+    var out: String = "theme     {shown(now.value)}, {place}\nshows     {shown(seen_as)}\nmode      {mode}\nterminal  {terminal}"
+    if !known { out.push_str("\n{why}") }
+    out
+}
+
+fn check_theme(home: Home, raw: str, as_json: bool) -> i32
+    needs Alloc, Fs, Out, Err
+{
+    let name = plain_name(raw)
+    let is_file = raw.contains("/") || raw.contains("\\") || raw.ends_with(".json")
+    var outcome = "missing"
+    var text: String = "no theme is named {shown(raw)} \u{b7} themes: {CHOICES}"
+    if RESERVED.contains(name) {
+        outcome = "reserved"
+        text = "{shown(raw)} is one of vouy's own theme values, with no file to check"
+    } else if is_shipped(name) {
+        outcome = "shipped"
+        text = "{name} is a theme vouy ships, with no file to check"
+    } else if is_file || Fs.exists(home.path("themes/{raw}.json")) || Fs.exists(home.path("themes/{raw}-dark.json")) || Fs.exists(home.path("themes/{raw}-light.json")) {
+        if as_json { Out.println("\{\"kind\":\"theme\",\"error\":{quoted(NO_FILES)},\"code\":\"Unsupported\"\}") } else { Err.println("vouy theme: {NO_FILES}") }
+        return 1
+    }
+    let is_fine = outcome != "missing"
+    if as_json {
+        let problem: String = if is_fine { "" } else { "\{\"file\":null,\"key\":null,\"level\":\"error\",\"why\":{quoted(text)},\"issue\":\"missing\",\"value\":null,\"suggestion\":null\}" }
+        Out.println("\{\"kind\":\"theme_check\",\"target\":{quoted(shown(raw))},\"outcome\":\"{outcome}\",\"summary\":{quoted(text)},\"errors\":{if is_fine { 0 } else { 1 }},\"warnings\":0,\"files\":[],\"problems\":[{problem}]\}")
+    } else {
+        Out.println(text)
+    }
+    if is_fine { 0 } else { 1 }
+}
+
+pub fn run_theme(words: [str], home: Home, workspace: str) -> i32
+    needs Alloc, Clock, Env, Fs, Out, Err, Rand
+{
+    var as_json = false
+    var said: Vec<str> = []
+    var reader = Reader { words, flags: FLAGS, dashes_are_words: true }
+    while true {
+        let item = reader.next() catch { why => { Err.println("vouy theme: {why}\n{USAGE}"); return 2 } }
+        match item {
+            None => break
+            Some(Item.Word(word)) => said.push(word)
+            _ => as_json = true
+        }
+    }
+    let verb = said.first().or("list")
+    let target = said.at(1).or("")
+    let fits = match verb {
+        "list" | "ls" | "show" => said.len <= 1
+        "schema" => said.len == 1 && !as_json
+        "check" | "set" => said.len == 2 && !target.is_empty()
+        _ => false
+    }
+    if !fits {
+        if as_json { Out.println("\{\"kind\":\"theme\",\"error\":\"invalid arguments\",\"code\":\"InvalidThemeArgs\"\}") } else { Err.println(USAGE) }
+        return 2
+    }
+    match verb {
+        "schema" => { Out.print(file_text! { "assets/theme_schema.json" }); return 0 }
+        "check" => return check_theme(home, target, as_json)
+        "set" => return save_theme(home, target, as_json)
+        _ => {}
+    }
+    let now = chosen(home, workspace) catch { why => { Err.println("vouy: {why}"); return 1 } }
+    Out.println(if verb == "show" { show_theme(now, as_json) } else { list_themes(now, as_json) })
+    0
+}
+
+test "the terminal says whether it is light" {
+    expect light_from("0;15") == Some(true) && light_from("15;0") == Some(false) && light_from("") is None && light_from("0;99") is None && light_from("0;default;7") == Some(true)
+}

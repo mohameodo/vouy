@@ -44,6 +44,15 @@ pub struct ModelRequest {
     pub most_input: Option<u64> = None
     pub effort_anchor: Option<String> = None
     pub effort_updates: Vec<(usize, String)> = []
+    pub must_call: bool = false
+    pub answer: Option<AnswerShape> = None
+}
+
+@derive(Clone, Debug)
+pub struct AnswerShape {
+    pub name: String
+    pub description: String
+    pub schema: String
 }
 
 @derive(Clone, Debug)

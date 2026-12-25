@@ -5,6 +5,7 @@ use std.checksum.to_hex
 use std.os.{IoError, MemFs}
 use tools.trouble.failed_with
 use tools.web.words.{head_of, is_digit, is_word, model_text, put_safe, scalar, terminal_safe, text_as_tree, trimmed}
+use windows.patience.rewrite
 
 pub const MOST_SHOWN: usize = 32 * 1024
 pub const MOST_UNSIZED_SHOWN: usize = 16 * 1024
@@ -470,7 +471,7 @@ pub fn put_blob(folder: str, bytes: [u8]) -> String
         Fs.create_dirs(home)?
         keep_private(home, 0o700)?
     }
-    Fs.replace(path, bytes)?
+    rewrite(path, bytes)?
     keep_private(path, 0o400)?
     name
 }

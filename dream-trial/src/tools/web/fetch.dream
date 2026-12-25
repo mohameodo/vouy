@@ -1,4 +1,4 @@
-use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, done, refused}
+use core.toolkit.{Need, ToolContext, ToolFace, ToolOutput, WebUse, done, refused}
 use json.tree.{quoted, read_tree}
 use std.address.{Address, Ip}
 use std.fakenet.{FakeNet, Weather}
@@ -282,7 +282,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
 {
     let target = read_wish(arguments) catch { Wrong(text) => return refused(text) }
     if PageCache.recall(target.url) is Some(page) {
-        if is_still_there(context, page) { return done(page_text(context, page, true)) }
+        if is_still_there(context, page) { return page_output(context, page, true) }
     }
     let got = retrieve(target) catch {
         Stopped => fail Cancelled
@@ -325,7 +325,7 @@ pub fn run(context: ToolContext, arguments: str) -> ToolOutput
                 }
             }
             if kind != Binary || page.blob is Some(_) { PageCache.keep(target.url, page) }
-            done(page_text(context, page, false))
+            page_output(context, page, false)
         }
     }
 }
@@ -346,6 +346,16 @@ fn is_still_there(context: ToolContext, page: Page) -> bool
     if page.kind != Binary { return true }
     let Some(blob) = page.blob else { return false }
     context.session_folder != "" && Fs.exists("{context.session_folder}/blobs/{blob}")
+}
+
+fn page_output(context: ToolContext, page: Page, from_cache: bool) -> ToolOutput
+    needs Alloc
+{
+    let is_binary = page.kind == Binary
+    let url = shown(page.url)
+    let artifact = if page.blob is Some(_) { "stored" } else if is_binary { "unavailable" } else { "none" }
+    let web = WebUse.Fetched { url: str.from_utf8_prefix(url.bytes()[..url.len.min(192)]).to_string(), bytes: if is_binary { page.size } else { page.content.len }, status: page.status, from_cache, artifact: artifact.to_string() }
+    ToolOutput { text: page_text(context, page, from_cache), web: Some(move web) }
 }
 
 fn page_text(context: ToolContext, page: Page, from_cache: bool) -> String

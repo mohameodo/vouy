@@ -14,7 +14,7 @@ use core.conversation.ToolCall
 use core.toolkit.{Need, ToolContext, ToolFace}
 use json.tree.{Tree, quoted, read_tree}
 use permissions.ask.{Answer, Held, Question, Reason, ask_params, label, denied_text, explain, held_text, read_answer}
-use permissions.decide.{Case, HookWish, Policy, Verdict, decide, git_may_start_programs, is_waved_through, with_command}
+use permissions.decide.{Case, HookWish, Policy, Verdict, decide, git_may_start_programs, is_routine, is_waved_through, with_command}
 use permissions.levels.{Level, builtin_level, host_level, read_approval}
 use permissions.rules.{Grant, Mode, remember}
 use permissions.safe.safe_text
@@ -100,7 +100,18 @@ impl Pool for ChatPool {
     }
 }
 
-struct Remembered { policy: view Cell<Policy> }
+struct Remembered { policy: view Cell<Policy>, child: bool, wish: Option<Mode> }
+
+fn rank(mode: Mode) -> u8 { match mode { Ask => 0, Auto => 1, Full => 2 } }
+
+pub fn child_mode(chat: Mode, wish: Option<Mode>) -> Mode {
+    let own = wish else { return chat }
+    if rank(own) > rank(chat) { chat } else { own }
+}
+
+test "a subagent never may more than its chat" {
+    expect child_mode(Ask, Some(Full)) == Ask && child_mode(Full, Some(Ask)) == Ask && child_mode(Auto, None) == Auto
+}
 
 impl Grants for Remembered {
     fn policy(self) -> Policy
@@ -108,11 +119,12 @@ impl Grants for Remembered {
     {
         var own = self.policy.look(|p| p.clone())
         own.grants = Pool.granted()
+        if self.child { own.mode = child_mode(Pool.mode(), self.wish) }
         own.clone()
     }
 }
 
-pub fn doorman_memory(policy: view Cell<Policy>) -> Remembered from policy { Remembered { policy } }
+pub fn doorman_memory(policy: view Cell<Policy>, child: bool, wish: Option<Mode>) -> Remembered from policy { Remembered { policy, child, wish } }
 
 fn copied(grants: [Grant]) -> Vec<Grant>
     needs Alloc
@@ -185,9 +197,10 @@ fn admitted(call: ToolCall, move command: Option<String>) -> Admission
     Run { move arguments }
 }
 
-fn question_title(tool: str, need: Need) -> String
+fn question_title(tool: str, need: Need, arguments: str) -> String
     needs Alloc
 {
+    if tool == "shell" && need is Nothing && try read_tree(arguments) is Ok(tree) && tree.text_at("action") is Some(action) && (action == "interact" || action == "stop") { return "shell {action}" }
     if need is WriteFile { .. } { "file_mutation" } else { label(tool, need) }
 }
 
@@ -262,7 +275,10 @@ impl Gate for Doorman {
         fails Cancelled
     {
         let policy = Grants.policy()
-        let case = self.case_of(call, need, wish, policy)
+        var case = self.case_of(call, need, wish, policy)
+        if policy.mode == Mode.Auto && !case.names_clear && need is RunCommand { command, .. } && is_routine(case) && decide(case, policy) is Review { .. } {
+            case.names_checked = Shells.names_clear(self.context.session_id, command)?
+        }
         let (grants, why): (Vec<Grant>, Option<String>) = match move decide(case, policy) {
             Allow { command } => return admitted(call, command.clone())
             Deny { reason } => return refuse(denied_text(call.name, reason))
@@ -294,7 +310,7 @@ impl Gate for Doorman {
             Stopped(why) => return Refuse { text: denied_text(call.name, User), feedback: Some("Request stopped: {why}"), retry: false }
         }
         let card = Bench.card(call.id, call.name, call.arguments)
-        let title: String = if card.server.is_empty() { question_title(call.name, need) } else { question_words(card.server, card.tool) }
+        let title: String = if card.server.is_empty() { question_title(call.name, need, call.arguments) } else { question_words(card.server, card.tool) }
         if !self.agent.is_empty() {
             Pool.lend("subagent:{self.agent}:{call.id}", grants)
             return match ask_parent(self.session, ParentAsk { label: move title, tool: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), explanation: why.clone(), server: card.server.clone(), server_tool: card.tool.clone() })? {
@@ -323,4 +339,8 @@ impl Gate for Doorman {
             Cancelled | Reject => refuse(denied_text(call.name, User))
         }
     }
+}
+
+test "a question about a running command names what is asked" {
+    expect question_title("shell", Need.Nothing, "\{\"action\":\"stop\"\}") == "shell stop" && question_title("shell", Need.Nothing, "[") == "shell"
 }

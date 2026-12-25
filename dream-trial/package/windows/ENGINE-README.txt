@@ -4,8 +4,10 @@ This is a trial, not an official release. It holds only the engine of Vouy,
 written in the Dream language. There is no window and no terminal interface.
 For the app take Vouy-Dream-windows-x86_64.zip.
 
-It was made on Linux and tried only in Wine, a program that imitates Windows.
-Nobody tried it on a real Windows computer.
+It was made on Linux and checked in Wine, a program that imitates Windows. An
+earlier version ran on one real Windows 11 computer, inside the app. Signing in
+to Grok worked, but saving a chat failed. That was repaired since, but the
+repair was not yet tried on real Windows.
 
 
 WARNINGS OF WINDOWS
@@ -47,7 +49,7 @@ LIMITS
 - Hooks run in PowerShell. Hooks written for a Unix shell do not work.
 - Signing in with Google needs a secret that only the real release has.
 - Real model providers were not called in the checks.
-- ARCHITECTURE.md in the source lists the known differences from the original.
+- KNOWN_DIFFERENCES.md in the source lists the known differences from the original.
 
 
 REMOVE

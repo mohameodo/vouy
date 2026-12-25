@@ -113,6 +113,7 @@ pub fn label(tool: str, need: Need) -> String
             let text = safe_text(detail, MOST_LABEL_BYTES).text
             if text == "" { named.to_string() } else { "{named} {text}" }
         }
+        LookAt { paths } => "{tool} {safe_text(paths.join(", "), MOST_LABEL_BYTES).text}"
         Nothing => tool.to_string()
     }
 }

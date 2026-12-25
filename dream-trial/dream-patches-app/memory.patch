@@ -1,0 +1,183 @@
+--- a/app/src/app.rs
++++ b/app/src/app.rs
+@@ -208,6 +208,7 @@
+     /// Next redraw of the moving sky.
+     pub sky_tick: Option<gpui::Task<()>>,
+     pub(crate) sky_ahead: Option<(bool, usize)>,
++    pub(crate) resting: Option<gpui::Task<()>>,
+     pub(crate) restoring: bool,
+     composer_chrome: ComposerChrome,
+     pub(crate) drafts: HashMap<String, String>,
+@@ -288,6 +289,7 @@
+             }
+         })
+         .detach();
++        crate::ram::watch(window, cx);
+         cx.set_global(crate::markdown::LinkRequest(None, 0));
+         cx.defer_in(window, |app, window, cx| {
+             app.start_tray(cx);
+@@ -588,6 +590,7 @@
+             onboarding_at: Instant::now(),
+             sky_tick: None,
+             sky_ahead: None,
++            resting: None,
+             restoring: false,
+             composer_chrome: ComposerChrome::default(),
+             drafts: HashMap::new(),
+--- a/app/src/backdrop.rs
++++ b/app/src/backdrop.rs
+@@ -46,6 +46,14 @@
+     }
+ }
+ 
++fn release_passed(dark: bool, last: usize, cx: &mut gpui::App) {
++    let near = |slot: usize| slot % 2 == dark as usize && (last + WAVE_STEPS - slot / 2) % WAVE_STEPS < 4;
++    let passed: Vec<Sky> = SKIES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().enumerate().filter(|(slot, _)| !near(*slot)).filter_map(|(_, sky)| sky.take()).collect();
++    for sky in passed {
++        cx.drop_image(sky, None);
++    }
++}
++
+ fn horizon(dark: bool, step: usize) -> Sky {
+     let slot = dark as usize + 2 * step;
+     if let Some(sky) = &SKIES.lock().unwrap_or_else(|e| e.into_inner())[slot] {
+@@ -87,7 +95,7 @@
+ }
+ 
+ impl VouyApp {
+-    pub(crate) fn render_dither_backdrop(&mut self, width:f32, height:f32, radii:(gpui::Pixels,gpui::Pixels), cx: &Context<Self>) -> AnyElement {
++    pub(crate) fn render_dither_backdrop(&mut self, width:f32, height:f32, radii:(gpui::Pixels,gpui::Pixels), cx: &mut Context<Self>) -> AnyElement {
+         let t = *Theme::get(cx);
+         let dark = t.canvas.l < 0.5;
+         let origin=self.sky_origin.clone();
+@@ -114,6 +122,7 @@
+             let next = (step + 2) % WAVE_STEPS;
+             if self.sky_ahead != Some((dark, next)) {
+                 self.sky_ahead = Some((dark, next));
++                release_passed(dark, next, cx);
+                 cx.background_executor().spawn(async move { horizon(dark, next); }).detach();
+             }
+         }
+--- a/app/src/main.rs
++++ b/app/src/main.rs
+@@ -60,6 +60,7 @@
+ mod notices;
+ mod oauth;
+ mod preview;
++mod ram;
+ mod remote_server;
+ mod review;
+ mod session;
+@@ -283,6 +284,7 @@
+         _ => {}
+     }
+     core_engine::run_if_requested_with(&args);
++    ram::keep_small();
+     let app = application().with_assets(assets::Assets);
+     app.on_reopen(|cx| {
+         if cx.windows().is_empty() {
+--- a/app/src/ram.rs
++++ b/app/src/ram.rs
+@@ -0,0 +1,102 @@
++use std::time::Duration;
++
++use gpui::{Context, Window};
++
++use crate::app::VouyApp;
++
++pub(crate) fn watch(window: &mut Window, cx: &mut Context<VouyApp>) {
++    settle(Duration::from_secs(8), cx);
++    cx.observe_window_activation(window, |app, window, cx| {
++        app.resting = (!window.is_window_active()).then(|| rest(cx));
++    })
++    .detach();
++}
++
++#[cfg(all(target_os = "linux", target_env = "gnu"))]
++pub(crate) fn keep_small() {
++    unsafe extern "C" {
++        fn mallopt(what: i32, value: i32) -> i32;
++    }
++    const TRIM_THRESHOLD: i32 = -1;
++    const MMAP_THRESHOLD: i32 = -3;
++    const ARENA_MAX: i32 = -8;
++    unsafe {
++        mallopt(ARENA_MAX, 2);
++        mallopt(MMAP_THRESHOLD, 128 * 1024);
++        mallopt(TRIM_THRESHOLD, 256 * 1024);
++    }
++}
++
++#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
++pub(crate) fn keep_small() {}
++
++fn settle(after: Duration, cx: &mut Context<VouyApp>) {
++    let pool = cx.background_executor().clone();
++    cx.background_executor()
++        .spawn(async move {
++            pool.timer(after).await;
++            give_back_free();
++        })
++        .detach();
++}
++
++fn rest(cx: &mut Context<VouyApp>) -> gpui::Task<()> {
++    let pool = cx.background_executor().clone();
++    cx.background_executor().spawn(async move {
++        let mut wait = Duration::from_secs(20);
++        loop {
++            pool.timer(wait).await;
++            give_back_free();
++            page_out();
++            wait = Duration::from_secs(600);
++        }
++    })
++}
++
++#[cfg(all(target_os = "linux", target_env = "gnu"))]
++fn give_back_free() {
++    unsafe extern "C" {
++        fn malloc_trim(pad: usize) -> i32;
++    }
++    unsafe { malloc_trim(0) };
++}
++
++#[cfg(target_os = "macos")]
++fn give_back_free() {
++    unsafe extern "C" {
++        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
++    }
++    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
++}
++
++#[cfg(windows)]
++fn give_back_free() {
++    #[repr(C)]
++    struct Optimize {
++        version: u32,
++        flags: u32,
++    }
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn HeapSetInformation(heap: *mut std::ffi::c_void, class: i32, info: *const Optimize, len: usize) -> i32;
++    }
++    const OPTIMIZE_RESOURCES: i32 = 3;
++    let how = Optimize { version: 1, flags: 0 };
++    unsafe { HeapSetInformation(std::ptr::null_mut(), OPTIMIZE_RESOURCES, &how, size_of::<Optimize>()) };
++}
++
++#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos", windows)))]
++fn give_back_free() {}
++
++#[cfg(windows)]
++fn page_out() {
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GetCurrentProcess() -> isize;
++        fn SetProcessWorkingSetSize(process: isize, least: usize, most: usize) -> i32;
++    }
++    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
++}
++
++#[cfg(not(windows))]
++fn page_out() {}

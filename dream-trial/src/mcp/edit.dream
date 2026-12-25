@@ -2,6 +2,7 @@ use auth.storage.{open_folder, take_hold, write_secret}
 use json.tree.{Member, Tree, quoted, read_tree}
 use mcp.config.{Choices, EntryProblem, Pair, misspelled_key, read_entry, repeats_a_key}
 use std.os.IoError
+use windows.patience.rewrite
 
 pub const MOST_FILE: u64 = 1048576
 const MOST_LEVELS: usize = 128
@@ -284,7 +285,7 @@ fn write_file(root: str, path: str, project: bool, text: str)
     fails EditFault
 {
     check_place(path)?
-    if project { Fs.replace(path, text.bytes()) catch { e => fail Why(io_why(e)) } } else {
+    if project { rewrite(path, text.bytes()) catch { e => fail Why(io_why(e)) } } else {
         write_secret(root, "mcp.json", text) catch { _ => fail Why("something went wrong") }
     }
 }

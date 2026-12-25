@@ -1,0 +1,335 @@
+use cli.arguments.shown
+use config.home.Home
+use json.tree.{Tree, quoted, read_tree}
+use session.files.{create_file, make_folder, now_ms, random_hex}
+use std.os.IoError
+use std.path.join
+use windows.patience.{drop_file, move_place}
+
+const USAGE: str = "usage: vouy crew list [--json]\n       vouy crew create <name> [--role R] [--personality P] [--model M] [--workspace DIR] [--avatar N] [--pinned] [--json]\n       vouy crew rm <id-or-name> [--json]\n       vouy crew pin <id-or-name> [--json]\n       vouy crew history <id-or-name> [--json]\n       vouy crew send <id-or-name> <message> [--json]"
+const MOST_MATES: usize = 64
+const MOST_ID: usize = 48
+const MOST_BYTES: u64 = 524288
+const ACCENT: i64 = 3900150
+
+@derive(Clone, Debug)
+struct Mate {
+    id: String
+    name: String
+    role: String
+    personality: String = ""
+    workspace: String = ""
+    instance: String = ""
+    pinned: bool = false
+    accent: i64 = ACCENT
+    avatar: i64 = 0
+    model: String = ""
+    status: String
+    last_message: String = ""
+    last_time: String = ""
+}
+
+@derive(Clone, Debug)
+struct Message {
+    id: String
+    from: String = ""
+    forwarded_to: String = ""
+    text: String = ""
+    at: i64 = 0
+}
+
+struct Order {
+    verb: str = "list"
+    target: str = ""
+    role: str = ""
+    personality: str = ""
+    workspace: str = ""
+    model: str = ""
+    avatar: i64 = 0
+    pinned: bool = false
+    as_json: bool = false
+    text: String = ""
+}
+
+fn safe_id(raw: str) -> String
+    needs Alloc
+{
+    var out: String = ""
+    for b in raw.bytes() {
+        if out.len >= MOST_ID { break }
+        if b.is_alnum() { out.push(b.to_lower() as char) } else if (b == b'-' || b == b'_' || b == b' ' || b >= 9 && b <= 13) && !out.is_empty() && !out.ends_with("-") { out.push('-') }
+    }
+    while out.ends_with("-") { out.truncate(out.len - 1) }
+    if out.is_empty() { "bot".to_string() } else { out }
+}
+
+fn trimmed(tree: Tree, key: str) -> String
+    needs Alloc
+{
+    tree.text_at(key).or("").trim().to_string()
+}
+
+fn read_list(path: str) -> Vec<Tree>
+    needs Alloc, Fs
+    fails String
+{
+    let info = match try Fs.link_info(path) {
+        Ok(info) => info
+        Err(NotFound) => return []
+        Err(_) => fail "Could not read Crew data"
+    }
+    if !(info.kind is Regular) || info.size > MOST_BYTES { fail "Could not read Crew data" }
+    let text = Fs.read_text(path) catch { _ => fail "Could not read Crew data" }
+    if text.trim().is_empty() { return [] }
+    let root = read_tree(text) catch { _ => fail "Could not read Crew data" }
+    let list = if root.is_list() { root.items() } else if root.get("bots") is Some(bots) { bots.items() } else { fail "Could not read Crew data" }
+    list.iter().map(|one| one.clone()).collect()
+}
+
+fn read_mates(home: Home) -> Vec<Mate>
+    needs Alloc, Fs
+    fails String
+{
+    var out: Vec<Mate> = []
+    let rows = read_list(home.path("crew.json"))?
+    for row in rows {
+        let id = trimmed(row, "id")
+        if id.is_empty() || out.len >= MOST_MATES { continue }
+        let name = trimmed(row, "name")
+        let instance = trimmed(row, "instance_id")
+        let status = trimmed(row, "status")
+        out.push(Mate {
+            name: if name.is_empty() { id.clone() } else { name }, id: id.clone(), role: row.text_at("role").or("Coworker").to_string(), personality: row.text_at("personality").or("").to_string(),
+            workspace: trimmed(row, "workspace"), pinned: row.truth_at("pinned").or(false), accent: row.whole_at("accent_hex").or(ACCENT).max(0) & 0xffffffff, avatar: row.whole_at("avatar_idx").or(0).max(0) % 4,
+            model: trimmed(row, "model"), status: if !status.is_empty() { status } else if instance.is_empty() { "Idle".to_string() } else { "Hosted".to_string() }, instance: instance.clone(),
+            last_message: row.text_at("last_message").or("").to_string(), last_time: row.text_at("last_time").or("").to_string()
+        })
+    }
+    out
+}
+
+fn or_null(text: str) -> String
+    needs Alloc
+{
+    if text.is_empty() { "null".to_string() } else { quoted(text) }
+}
+
+fn mate_fields(mate: Mate) -> Vec<(str, String)>
+    needs Alloc
+{
+    [
+        ("id", quoted(mate.id)), ("name", quoted(mate.name)), ("role", quoted(mate.role)), ("personality", quoted(mate.personality)), ("workspace", or_null(mate.workspace)), ("instance_id", or_null(mate.instance)),
+        ("pinned", "{mate.pinned}"), ("accent_hex", "{mate.accent}"), ("avatar_idx", "{mate.avatar}"), ("model", or_null(mate.model)), ("status", quoted(mate.status)), ("last_message", quoted(mate.last_message)), ("last_time", quoted(mate.last_time)),
+    ]
+}
+
+fn message_fields(message: Message) -> Vec<(str, String)>
+    needs Alloc
+{
+    [("id", quoted(message.id)), ("from_bot", or_null(message.from)), ("forwarded_to", or_null(message.forwarded_to)), ("text", quoted(message.text)), ("ts_ms", "{message.at}")]
+}
+
+fn one_line(fields: [(str, String)]) -> String
+    needs Alloc
+{
+    let parts: Vec<String> = fields.iter().map(|field| "\"{field.0}\":{field.1}").collect()
+    "\{{parts.join(",")}\}"
+}
+
+fn on_disk(rows: [Vec<(str, String)>]) -> String
+    needs Alloc
+{
+    if rows.is_empty() { return "[]".to_string() }
+    var parts: Vec<String> = []
+    for row in rows {
+        let lines: Vec<String> = row.iter().map(|field| "    \"{field.0}\": {field.1}").collect()
+        parts.push("  \{\n{lines.join(",\n")}\n  \}")
+    }
+    "[\n{parts.join(",\n")}\n]"
+}
+
+fn put_file(folder: str, fresh: str, name: str, text: str)
+    needs Alloc, Fs
+    fails IoError
+{
+    make_folder(folder)?
+    create_file(fresh, 0o600, text.bytes())?
+    move_place(fresh, join(folder, name))?
+}
+
+fn save(folder: str, name: str, text: str)
+    needs Alloc, Fs, Rand
+    fails String
+{
+    let fresh = join(folder, ".{name}.{random_hex()}")
+    if (try put_file(folder, fresh, name, text)) is Err(_) {
+        let _ = try Fs.remove(fresh)
+        fail "Could not save Crew data"
+    }
+}
+
+fn save_mates(home: Home, mates: [Mate])
+    needs Alloc, Fs, Rand
+    fails String
+{
+    let rows: Vec<Vec<(str, String)>> = mates.iter().map(|mate| mate_fields(mate)).collect()
+    save(home.root, "crew.json", on_disk(rows))?
+}
+
+fn find(mates: [Mate], wanted: str) -> Option<usize>
+    needs Alloc
+{
+    let name = wanted.trim()
+    let slug = safe_id(name)
+    for (i, mate) in mates.iter().enumerate() { if mate.id == name { return Some(i) } }
+    for (i, mate) in mates.iter().enumerate() { if mate.id == slug { return Some(i) } }
+    for (i, mate) in mates.iter().enumerate() { if mate.name.eq_ignore_case(name) { return Some(i) } }
+    None
+}
+
+fn read_messages(home: Home, id: str) -> Vec<Message>
+    needs Alloc, Fs
+    fails String
+{
+    let rows = read_list(home.path("crew/{safe_id(id)}.json"))?
+    var out: Vec<Message> = []
+    for row in rows {
+        let id = trimmed(row, "id")
+        if id.is_empty() { continue }
+        out.push(Message { id: id.clone(), from: trimmed(row, "from_bot"), forwarded_to: trimmed(row, "forwarded_to"), text: row.text_at("text").or("").to_string(), at: row.whole_at("ts_ms").or(0).max(0) })
+    }
+    out
+}
+
+fn prompt_for(mate: Mate, text: str) -> String
+    needs Alloc
+{
+    let scope: String = if mate.instance.is_empty() { "You are running locally in the user's Vouy workspace." } else { "You are running in hosted remote instance {mate.instance}." }
+    "You are {mate.name}, a human-like AI coworker on the user's team. Role: {mate.role}. Personality: {mate.personality} {scope} Reply warmly, concisely, and naturally like a real teammate. Never dump raw tool logs, shell traces, or noisy command output. Summarize what you did or found clearly, and if another teammate should handle a follow-up step, tag them with @Name (such as @Design mate or @QA mate).\n\nMessage from teammate:\n{text.trim()}"
+}
+
+fn read_order(words: [str]) -> Option<Order> from words
+    needs Alloc
+{
+    let verb = match words.first()? {
+        "rm" | "remove" => "remove"
+        "add" | "create" => "create"
+        "list" => "list"
+        "pin" => "pin"
+        "history" => "history"
+        "send" => "send"
+        _ => return None
+    }
+    var order = Order { verb }
+    var said: Vec<str> = []
+    var i = 1usize
+    while i < words.len {
+        let word = words[i]
+        i += 1
+        match word {
+            "--json" => { order.as_json = true; continue }
+            "--pinned" => { order.pinned = true; continue }
+            "--role" | "--personality" | "--model" | "--workspace" | "--folder" | "--avatar" => {
+                let value = words.at(i)?
+                i += 1
+                match word {
+                    "--role" => order.role = value
+                    "--personality" => order.personality = value
+                    "--model" => order.model = value
+                    "--avatar" => order.avatar = (value.to_int<u32>(10)? % 4) as i64
+                    _ => order.workspace = value
+                }
+                continue
+            }
+            _ => {}
+        }
+        if word.starts_with("--") { return None }
+        if verb == "create" || verb == "send" && !order.target.is_empty() { said.push(word) } else if order.target.is_empty() { order.target = word } else { return None }
+    }
+    order.text = said.join(" ")
+    Some(move order)
+}
+
+fn answer(order: Order, home: Home) -> String
+    needs Alloc, Clock, Fs, Rand
+    fails String
+{
+    var mates = read_mates(home)?
+    if order.verb == "list" {
+        if !order.as_json {
+            if mates.is_empty() { return "No Crew mates yet. Add one with `vouy crew create <name>`." }
+            let lines: Vec<String> = mates.iter().map(|mate| "{shown(mate.id)}  {shown(mate.name)}  ({shown(mate.role)}){if mate.pinned { "  [pinned]" } else { "" }}{if mate.model.is_empty() { "" } else { "  model:" }}{shown(mate.model)}").collect()
+            return lines.join("\n")
+        }
+        let rows: Vec<String> = mates.iter().map(|mate| one_line(mate_fields(mate))).collect()
+        return "\{\"bots\":[{rows.join(",")}]\}"
+    }
+    if order.verb == "create" {
+        let name = order.text.trim()
+        if name.is_empty() { fail "Give the mate a name" }
+        let role = order.role.trim()
+        let mate = Mate { id: safe_id(name), name: name.to_string(), role: if role.is_empty() { "Coworker".to_string() } else { role.to_string() }, personality: order.personality.trim().to_string(), workspace: order.workspace.trim().to_string(), pinned: order.pinned, avatar: order.avatar, model: order.model.trim().to_string(), status: "Idle" }
+        var placed = false
+        for i in 0..mates.len { if mates[i].id == mate.id { mates[i] = mate.clone(); placed = true; break } }
+        if !placed {
+            if mates.len >= MOST_MATES { fail "Too many Crew mates; remove one first" }
+            mates.push(mate.clone())
+        }
+        save_mates(home, mates)?
+        return "\{\"bot\":{one_line(mate_fields(mate))}\}"
+    }
+    if order.target.trim().is_empty() { fail "Name the mate by id or name" }
+    if order.verb == "send" && order.text.trim().is_empty() { fail "Include a message to send" }
+    let at = find(mates, order.target) else { fail "No Crew mate matches that id or name" }
+    let id = mates[at].id.clone()
+    match order.verb {
+        "remove" => {
+            mates.remove(at)
+            save_mates(home, mates)?
+            let _ = try drop_file(home.path("crew/{safe_id(id)}.json"))
+            "\{\"removed\":{quoted(id)}\}"
+        }
+        "pin" => {
+            mates[at].pinned = !mates[at].pinned
+            save_mates(home, mates)?
+            "\{\"bot\":{one_line(mate_fields(mates[at]))}\}"
+        }
+        "history" => {
+            let messages = read_messages(home, id)?
+            if !order.as_json {
+                if messages.is_empty() { return "No messages yet." }
+                let lines: Vec<String> = messages.iter().map(|one| "{if one.from.is_empty() { "you".to_string() } else { shown(one.from) }}: {one.text}").collect()
+                return lines.join("\n")
+            }
+            let rows: Vec<String> = messages.iter().map(|one| one_line(message_fields(one))).collect()
+            "\{\"bot_id\":{quoted(id)},\"messages\":[{rows.join(",")}]\}"
+        }
+        _ => {
+            let text = order.text.trim()
+            var messages = read_messages(home, id)?
+            let now = now_ms() as i64
+            let message = Message { id: "msg-{now}-{messages.len + 1}", text: text.to_string(), at: now }
+            messages.push(message.clone())
+            let rows: Vec<Vec<(str, String)>> = messages.iter().map(|one| message_fields(one)).collect()
+            save(home.path("crew"), "{safe_id(id)}.json", on_disk(rows))?
+            mates[at].last_message = text.to_string()
+            mates[at].last_time = "just now"
+            save_mates(home, mates)?
+            "\{\"bot\":{one_line(mate_fields(mates[at]))},\"message\":{one_line(message_fields(message))},\"prompt\":{quoted(prompt_for(mates[at], text))}\}"
+        }
+    }
+}
+
+pub fn run_crew(words: [str], home: Home) -> i32
+    needs Alloc, Clock, Fs, Out, Err, Rand
+{
+    let order = read_order(words) else { Err.println(USAGE); return 2 }
+    match try answer(order, home) {
+        Ok(text) => { Out.println(text); 0 }
+        Err(why) => { Err.println("vouy crew: {why}"); 1 }
+    }
+}
+
+test "names become safe ids" {
+    expect safe_id("Design Mate") == "design-mate" && safe_id("  ../x__y ") == "x-y" && safe_id("\u{e9}!") == "bot" && safe_id("a-") == "a"
+}
