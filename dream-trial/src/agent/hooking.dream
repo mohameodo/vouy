@@ -1,7 +1,8 @@
 use acp.cell.Cell
 use acp.client.Client
 use acp.updates
-use hooks.moments.{AfterTool, AtPrompt, BeforeTool, HookTurn, PermissionAnswer, Shown, ToolMoment, frame}
+use hooks.moments.{AfterTool, AtCompact, AtPrompt, BeforeTool, HookTurn, PermissionAnswer, Shown, ToolMoment, frame}
+use core.conversation.TokenUsage
 use std.task.Cancelled
 
 pub struct Chat {
@@ -17,7 +18,7 @@ pub service Hooks {
     fn permission(tool: ToolMoment, label: str) -> PermissionAnswer
         needs Alloc
         fails Cancelled
-    fn retry(tool: ToolMoment, why: str) -> bool
+    fn retry(tool: ToolMoment, why: str, given: usize) -> bool
         needs Alloc
         fails Cancelled
     fn after(tool: ToolMoment, output: str, failed: bool) -> AfterTool
@@ -29,12 +30,25 @@ pub service Hooks {
     fn stop(reply: str, continuations: u32) -> Option<String>
         needs Alloc
         fails Cancelled
+    fn asking(model: str, messages: usize)
+        fails Cancelled
+    fn answered(model: str, outcome: str, usage: TokenUsage)
+        fails Cancelled
+    fn waiting(kind: str, message: str)
+        fails Cancelled
+    fn compacting(trigger: str) -> bool
+        needs Alloc
+        fails Cancelled
+    fn compacted(trigger: str, removed_turns: usize, summary_bytes: usize)
+        needs Alloc
+        fails Cancelled
 }
+
+fn whole(count: Option<u64>) -> Option<i64> { Some(count? as i64) }
 
 pub struct TurnHooks {
     pub turn: HookTurn
     pub session: str
-    pub retries: Cell<usize>
 }
 
 pub fn show(session: str, shown: [Shown])
@@ -69,13 +83,12 @@ impl Hooks for TurnHooks {
         show(self.session, shown)
         answer.clone()
     }
-    fn retry(self, tool: ToolMoment, why: str) -> bool
+    fn retry(self, tool: ToolMoment, why: str, given: usize) -> bool
         needs Alloc, Client, Fs, Io, Proc, Env, Clock
         fails Cancelled
     {
         if !self.turn.home.enabled { return false }
-        let (again, shown) = self.turn.denied(tool, why, self.retries.look(|n| n))?
-        if again { self.retries.with(|mut n| n += 1) }
+        let (again, shown) = self.turn.denied(tool, why, given)?
         show(self.session, shown)
         again
     }
@@ -105,6 +118,44 @@ impl Hooks for TurnHooks {
         let (more, shown) = self.turn.stop(reply, continuations)?
         show(self.session, shown)
         more.clone()
+    }
+    fn asking(self, model: str, messages: usize)
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return }
+        show(self.session, self.turn.before_model(model, messages as i64)?)
+    }
+    fn answered(self, model: str, outcome: str, usage: TokenUsage)
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return }
+        show(self.session, self.turn.after_model(model, outcome, whole(usage.input), whole(usage.output))?)
+    }
+    fn waiting(self, kind: str, message: str)
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return }
+        self.turn.notification(kind, message)?
+    }
+    fn compacting(self, trigger: str) -> bool
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return true }
+        let told = self.turn.before_compact(trigger)?
+        show(self.session, told.shown)
+        if told.blocked is Some(text) { show(self.session, [Shown { warning: true, text: text.clone() }]) }
+        told.blocked is None
+    }
+    fn compacted(self, trigger: str, removed_turns: usize, summary_bytes: usize)
+        needs Alloc, Client, Fs, Io, Proc, Env, Clock
+        fails Cancelled
+    {
+        if !self.turn.home.enabled { return }
+        show(self.session, self.turn.after_compact(trigger, removed_turns as i64, summary_bytes as i64)?)
     }
 }
 

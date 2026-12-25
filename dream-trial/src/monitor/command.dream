@@ -1,0 +1,77 @@
+use config.home.find_home
+use json.tree.read_tree
+use monitor.tides.{TideRequest, answer}
+
+const USAGE: str = "usage: vouy tides list [--json]\n       vouy tides add <what to do> [--name N] [--folder DIR] [--model M] [--access read|edit|full] (--every 30m | --daily 08:00)\n       vouy tides rm|pause|resume <id>\n       vouy tides access <id> read|edit|full\n       vouy tides due | start <id> | finish <id> [--session S] [--status ok|failed]\n       vouy tides run <id> | serve   (Vouy app binary only)\n"
+
+fn read_words(words: [str]) -> Option<(TideRequest, bool)>
+    needs Alloc
+{
+    let verb = words.first()?
+    var ask = TideRequest { op: match verb { "add" => "create", "rm" => "remove", _ => verb.to_string() } }
+    var json = false
+    var said: Vec<str> = []
+    var i = 1usize
+    while i < words.len {
+        let word = words[i]
+        i += 1
+        if word == "--json" { json = true; continue }
+        if ["--name", "--folder", "--model", "--access", "--every", "--daily", "--session", "--status"].contains(word) {
+            let value = words.at(i)?.to_string()
+            i += 1
+            match word {
+                "--name" => { ask.name = move value }
+                "--folder" => { ask.workspace = move value }
+                "--model" => { ask.model = move value }
+                "--access" => { ask.access = move value }
+                "--session" => { ask.session = move value }
+                "--status" => { ask.status = move value }
+                _ => { ask.schedule = move value }
+            }
+            continue
+        }
+        if word.starts_with("--") { return None }
+        if ask.op == "create" { said.push(word); continue }
+        if ask.id.is_empty() { ask.id = word.to_string(); continue }
+        if ask.op != "access" || !ask.access.is_empty() { return None }
+        ask.access = word.to_string()
+    }
+    if !said.is_empty() { ask.prompt = said.join(" ") }
+    Some((move ask, json))
+}
+
+fn shown_list(text: str) -> String
+    needs Alloc
+{
+    let tree = read_tree(text) else { return "{text}\n" }
+    let tides = tree.get("tides") else { return "{text}\n" }
+    if tides.items().is_empty() { return "No Tides yet. Add one with `vouy tides add`.\n" }
+    var out: String = ""
+    for tide in tides.items() {
+        let paused = if tide.truth_at("paused").or(false) { "  (paused)" } else { "" }
+        out.push_str("{tide.text_at("id").or("")}  {tide.text_at("schedule").or("")}  {tide.text_at("name").or("")}{paused}\n  {tide.text_at("workspace").or("")}\n")
+    }
+    move out
+}
+
+pub fn run_tides(words: [str]) -> i32
+    needs Alloc, Clock, Env, Err, Fs, Out, Rand
+{
+    if words.first() is Some(verb) && (verb == "serve" || verb == "run") {
+        Err.println("vouy tides: serve and run start agent turns; run them with the Vouy app binary")
+        return 2
+    }
+    let (ask, json) = read_words(words) else { Err.print(USAGE); return 2 }
+    let home = find_home() else { Err.println("vouy tides: no home folder"); return 1 }
+    let text = answer(home.root, home.home, ask) catch { e => { Err.println("vouy tides: {e}"); return 1 } }
+    if json || ask.op != "list" { Out.println(text) } else { Out.print(shown_list(text)) }
+    0
+}
+
+test "the words of a Tide command" {
+    let (ask, json) = read_words(["add", "Look", "at it", "--every", "1h", "--json"])?
+    expect ask.op == "create" && ask.prompt == "Look at it" && ask.schedule == "1h" && json
+    let (access, _) = read_words(["access", "tide-1", "full"])?
+    expect access.id == "tide-1" && access.access == "full"
+    expect read_words([]) is None && read_words(["rm", "a", "b"]) is None && read_words(["list", "--what"]) is None && read_words(["add", "--name"]) is None
+}

@@ -3,8 +3,12 @@ use acp.client.{Client, Reply}
 use acp.host_tools.HostTool
 use acp.review.Reviews
 use acp.servers.question_words
+use acp.updates
 use agent.hooking.Hooks
-use agent.model.{Admission, Bench, Gate}
+use agents.desk.{ParentAsk, USER_REFUSED}
+use agents.team.{Checked, Team, ask_parent}
+use tools.registry.card_of
+use agent.model.{Admission, Bench, Book, Gate}
 use hooks.moments.ToolMoment
 use core.conversation.ToolCall
 use core.toolkit.{Need, ToolFace}
@@ -17,36 +21,133 @@ use process.desk.Shells
 use std.task.Cancelled
 use tools.shell.shell.{runs_plain, shell_path}
 
+const CHECK_ALLOWED: str = "The parent's check allowed this call."
+const CHECK_REFUSED: str = "The parent's check refused this call."
+
 pub struct Doorman {
     pub session: str
     pub workspace: str
     pub home: str
     pub guarded: view Vec<String>
     pub host: view Vec<HostTool>
+    pub agent: str
+}
+
+pub struct Lent {
+    pub key: String
+    pub grants: Vec<Grant>
 }
 
 pub service Grants {
     fn policy() -> Policy
         needs Alloc
-    fn keep(grants: [Grant])
 }
 
-struct Remembered { policy: view Cell<Policy> }
+pub service Pool {
+    fn granted() -> Vec<Grant>
+        needs Alloc
+    fn mode() -> Mode
+    fn keep(grants: [Grant])
+    fn lend(key: str, grants: [Grant])
+    fn knows(key: str) -> bool
+    fn settle(key: str, keep: bool)
+}
 
-impl Grants for Remembered {
-    fn policy(self) -> Policy
+pub struct ChatPool { pub policy: view Cell<Policy>, pub lent: view Cell<Vec<Lent>> }
+
+impl Pool for ChatPool {
+    fn granted(self) -> Vec<Grant>
         needs Alloc, Io
     {
-        self.policy.look(|p| p.clone())
+        self.policy.look(|p| p.grants.clone())
+    }
+    fn mode(self) -> Mode
+        needs Io
+    {
+        self.policy.look(|p| p.mode)
     }
     fn keep(self, grants: [Grant])
         needs Alloc, Io
     {
         self.policy.with(|mut p| remember(mut p.grants, grants))
     }
+    fn lend(self, key: str, grants: [Grant])
+        needs Alloc, Io
+    {
+        self.lent.with(|mut all| all.push(Lent { key: key.to_string(), grants: copied(grants) }))
+    }
+    fn knows(self, key: str) -> bool
+        needs Io
+    {
+        self.lent.look(|all| all.iter().any(|l| l.key == key))
+    }
+    fn settle(self, key: str, keep: bool)
+        needs Alloc, Io
+    {
+        let grants = self.lent.with(|mut all| {
+            let at = all.iter().position(|l| l.key == key)?
+            Some(all.remove(at).grants.clone())
+        }) else { return }
+        if keep { self.policy.with(|mut p| remember(mut p.grants, grants)) }
+    }
+}
+
+struct Remembered { policy: view Cell<Policy> }
+
+impl Grants for Remembered {
+    fn policy(self) -> Policy
+        needs Alloc, Io, Pool
+    {
+        var own = self.policy.look(|p| p.clone())
+        own.grants = Pool.granted()
+        own.clone()
+    }
 }
 
 pub fn doorman_memory(policy: view Cell<Policy>) -> Remembered from policy { Remembered { policy } }
+
+fn copied(grants: [Grant]) -> Vec<Grant>
+    needs Alloc
+{
+    var all: Vec<Grant> = []
+    for grant in grants { all.push(grant.clone()) }
+    move all
+}
+
+fn ask_client(question: Question) -> Option<Answer>
+    needs Alloc, Client
+{
+    match Client.request("session/request_permission", ask_params(question)) {
+        Result(text) => Some(read_answer(text))
+        Closed => None
+        _ => Some(Answer.Reject)
+    }
+}
+
+pub fn ask_person(session: str, agent: str, ask: ParentAsk) -> Checked
+    needs Alloc, Client, Pool
+    fails Cancelled
+{
+    let id: String = "subagent:{agent}:{ask.call}"
+    if !Pool.knows(id) { return Unchecked }
+    if Pool.mode() is Full {
+        Pool.settle(id, false)
+        return Allowed
+    }
+    var card = card_of(id, ask.tool, ask.arguments)
+    card.title = "{agent}: {card.title}"
+    Client.update(session, updates.tool_started(card))
+    let question = Question { session_id: session.to_string(), call_id: id.clone(), tool: ask.tool.clone(), title: ask.label.clone(), kind: card.kind.clone(), arguments: ask.arguments.clone(), explanation: None }
+    let answer = ask_client(question) else {
+        Pool.settle(id, false)
+        Client.update(session, updates.tool_ended(id, true, CHECK_REFUSED))
+        fail Cancelled {}
+    }
+    let allowed = answer is Once || answer is Session
+    Pool.settle(id, answer is Session)
+    Client.update(session, updates.tool_ended(id, !allowed, if allowed { CHECK_ALLOWED } else { CHECK_REFUSED }))
+    if allowed { Allowed } else { Checked.Refused(USER_REFUSED.to_string()) }
+}
 
 fn level_for(host: [HostTool], call: ToolCall) -> Level
     needs Alloc
@@ -79,7 +180,7 @@ fn question_title(tool: str, need: Need) -> String
 
 impl Gate for Doorman {
     fn admit(self, call: ToolCall, need: Need, wish: HookWish, moment: ToolMoment) -> Admission
-        needs Alloc, Bench, Client, Env, Fs, Io, Net, Grants, Hooks, Reviews, Shells
+        needs Alloc, Bench, Book, Client, Env, Fs, Io, Net, Grants, Pool, Hooks, Reviews, Shells, Team
         fails Cancelled
     {
         let policy = Grants.policy()
@@ -110,7 +211,8 @@ impl Gate for Doorman {
                     Stopped(held) => {
                         if !policy.can_ask || !held.is_unavailable() {
                             let why = match held { Caution { .. } => "review_caution", Incomplete => "review_evidence_incomplete", _ => "review_unavailable" }
-                            let again = why != "review_unavailable" && Hooks.retry(moment, why)?
+                            let again = why != "review_unavailable" && Hooks.retry(moment, why, Book.retries(0))?
+                            if again { let _ = Book.retries(1) }
                             return Refuse { text: held_text(call.name, held), feedback: None, retry: again }
                         }
                         (move grants, Some(explain(held)))
@@ -127,24 +229,29 @@ impl Gate for Doorman {
             Stopped(why) => return Refuse { text: denied_text(call.name, User), feedback: Some("Request stopped: {why}"), retry: false }
         }
         let card = Bench.card(call.id, call.name, call.arguments)
+        let title: String = if card.server.is_empty() { question_title(call.name, need) } else { question_words(card.server, card.tool) }
+        if !self.agent.is_empty() {
+            Pool.lend("subagent:{self.agent}:{call.id}", grants)
+            return match ask_parent(self.session, ParentAsk { label: move title, tool: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone() })? {
+                Allowed => admitted(call, None)
+                Denied { reason } => Refuse { text: denied_text(call.name, User), feedback: reason.clone(), retry: false }
+            }
+        }
         let question = Question {
             session_id: self.session.to_string(),
             call_id: call.id.clone(),
             tool: call.name.clone(),
-            title: if card.server.is_empty() { question_title(call.name, need) } else { question_words(card.server, card.tool) },
+            move title,
             move kind,
             arguments: call.arguments.clone(),
             explanation: move why
         }
-        let answer = match Client.request("session/request_permission", ask_params(question)) {
-            Result(text) => read_answer(text)
-            Closed => fail Cancelled {}
-            _ => Answer.Reject
-        }
+        Hooks.waiting("permission_prompt", "vouy needs your permission to continue")?
+        let answer = ask_client(question) else { fail Cancelled {} }
         match answer {
             Once => admitted(call, None)
             Session => {
-                Grants.keep(grants)
+                Pool.keep(grants)
                 admitted(call, None)
             }
             Cancelled | Reject => refuse(denied_text(call.name, User))

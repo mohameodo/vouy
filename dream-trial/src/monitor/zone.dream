@@ -1,0 +1,171 @@
+const ZONE_BYTES: u64 = 262144
+
+fn part_of(data: [u8], at: usize, size: usize) -> Option<[u8]> {
+    if at > data.len || size > data.len - at { return None }
+    Some(data[at..at + size])
+}
+
+fn number_at(data: [u8], at: usize, size: usize) -> Option<i64> {
+    let part = part_of(data, at, size)?
+    var value = if part.first()? >= 128 { -1i64 } else { 0i64 }
+    for byte in part { value = value << 8 | byte as i64 }
+    Some(value)
+}
+
+struct Counts {
+    end: usize
+    start: usize
+    times: usize
+    kinds: usize
+    size: usize
+}
+
+fn counts_at(data: [u8], start: usize, size: usize) -> Option<Counts> {
+    if part_of(data, start, 4)? != "TZif".bytes() { return None }
+    var found: [usize; 6] = [0; 6]
+    for i in 0..6 {
+        let value = number_at(data, start + 20 + i * 4, 4)?
+        if value < 0 || value > 100000 { return None }
+        found[i] = value as usize
+    }
+    let [ut, standard, leaps, times, kinds, letters] = found
+    let begin = start + 44
+    Some(Counts { end: begin + times * (size + 1) + kinds * 6 + letters + leaps * (size + 4) + standard + ut, start: begin, times, kinds, size })
+}
+
+pub fn offset_in(data: [u8], seconds: i64) -> Option<i64> {
+    let first = counts_at(data, 0, 4)?
+    let counts = if data.at(4)? >= b'2' { counts_at(data, first.end, 8)? } else { first }
+    let indexes = counts.start + counts.times * counts.size
+    let kinds = indexes + counts.times
+    var index = 0usize
+    var passed = 0usize
+    for i in 0..counts.times {
+        if number_at(data, counts.start + i * counts.size, counts.size)? > seconds { break }
+        index = data.at(indexes + i)? as usize
+        passed = i + 1
+    }
+    if passed == counts.times && counts.size == 8 {
+        let tail = str.from_utf8(data[min(counts.end, data.len)..]) else { return None }
+        if rule_offset(tail.trim(), seconds) is Some(offset) { return Some(offset) }
+    }
+    if index >= counts.kinds { return None }
+    number_at(data, kinds + index * 6, 4)
+}
+
+fn split_name(text: str) -> Option<(str, str)> {
+    if text.starts_with("<") { let (name, rest) = text[1..].split_once(">")?; return Some((name, rest)) }
+    let end = text.bytes().iter().position(|b| !(b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z')).or(text.len)
+    if end < 3 { return None }
+    Some((text[..end], text[end..]))
+}
+
+fn split_time(text: str) -> Option<(i64, str)> {
+    let minus = text.starts_with("-")
+    let bare = if minus || text.starts_with("+") { text[1..] } else { text }
+    let end = bare.bytes().iter().position(|b| !(b >= b'0' && b <= b'9' || b == b':')).or(bare.len)
+    var total = 0i64
+    var unit = 3600i64
+    for part in bare[..end].split(":") {
+        let value = part.to_i64()?
+        if value < 0 || value > 200 { return None }
+        total += value * unit
+        unit /= 60
+    }
+    Some((if minus { -total } else { total }, bare[end..]))
+}
+
+fn days_before(year: i64, month: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y.div_euclid(400)
+    let of_era = y - era * 400
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+
+fn year_of(seconds: i64) -> i64 {
+    var year = 1970 + seconds.div_euclid(31556952)
+    if days_before(year, 1) * 86400 > seconds { year -= 1 }
+    if days_before(year + 1, 1) * 86400 <= seconds { year += 1 }
+    year
+}
+
+fn change_at(rule: str, year: i64) -> Option<i64> {
+    let (day, time) = rule.split_once("/").or((rule, "2"))
+    let (after, rest) = split_time(time)?
+    if !rest.is_empty() { return None }
+    let (month_text, more) = day.strip_prefix("M")?.split_once(".")?
+    let (week_text, weekday_text) = more.split_once(".")?
+    let month = month_text.to_i64()?
+    let week = week_text.to_i64()?
+    let weekday = weekday_text.to_i64()?
+    if month < 1 || month > 12 || week < 1 || week > 5 || weekday < 0 || weekday > 6 { return None }
+    let first = days_before(year, month)
+    let next = if month == 12 { days_before(year + 1, 1) } else { days_before(year, month + 1) }
+    var found = first + (weekday - (first + 4).rem_euclid(7)).rem_euclid(7) + (week - 1) * 7
+    if found >= next { found -= 7 }
+    Some(found * 86400 + after)
+}
+
+pub fn rule_offset(rule: str, seconds: i64) -> Option<i64> {
+    let (_, after_name) = split_name(rule)?
+    let (west, after_standard) = split_time(after_name)?
+    let standard = -west
+    if after_standard.is_empty() { return Some(standard) }
+    let (_, after_summer) = split_name(after_standard)?
+    var summer = standard + 3600
+    var rest = after_summer
+    if !rest.starts_with(",") {
+        let (west_too, more) = split_time(rest)?
+        summer = -west_too
+        rest = more
+    }
+    let (from, to) = rest.strip_prefix(",")?.split_once(",")?
+    let year = year_of(seconds + standard)
+    let begin = change_at(from, year)? - standard
+    let end = change_at(to, year)? - summer
+    let is_summer = if begin < end { seconds >= begin && seconds < end } else { seconds >= begin || seconds < end }
+    Some(if is_summer { summer } else { standard })
+}
+
+fn zone_file(path: str, seconds: i64) -> Option<i64>
+    needs Alloc, Fs
+{
+    let info = Fs.info(path) else { return None }
+    if !(info.kind is Regular) || info.size > ZONE_BYTES { return None }
+    let data = Fs.load(path) else { return None }
+    offset_in(data, seconds)
+}
+
+pub fn local_offset(seconds: i64) -> i64
+    needs Alloc, Env, Fs
+{
+    let named = Env.get("TZ").or("")
+    let name = named.strip_prefix(":").or(named)
+    if name.is_empty() { return zone_file("/etc/localtime", seconds).or(0) }
+    if name.starts_with("/") { return zone_file(name, seconds).or(0) }
+    if !name.contains("..") && zone_file("/usr/share/zoneinfo/{name}", seconds) is Some(offset) { return offset }
+    rule_offset(name, seconds).or(0)
+}
+
+test "a zone rule knows summer time" {
+    let york = "EST5EDT,M3.2.0,M11.1.0"
+    expect rule_offset(york, 1704164645) == Some(-18000)
+    expect rule_offset(york, 1720000000) == Some(-14400)
+    expect rule_offset(york, 1710053999) == Some(-18000)
+    expect rule_offset(york, 1710054000) == Some(-14400)
+    expect rule_offset(york, 1730613599) == Some(-14400)
+    expect rule_offset(york, 1730613600) == Some(-18000)
+    let sydney = "AEST-10AEDT,M10.1.0,M4.1.0/3"
+    expect rule_offset(sydney, 1704164645) == Some(39600)
+    expect rule_offset(sydney, 1720000000) == Some(36000)
+    expect rule_offset("IST-5:30", 0) == Some(19800)
+    expect rule_offset("<-03>3", 0) == Some(-10800)
+    expect rule_offset("UTC0", 0) == Some(0)
+    expect rule_offset("nonsense/zone", 0) is None
+}
+
+test "damaged zone data gives nothing" {
+    expect offset_in([], 0) is None
+    expect offset_in("TZif2".bytes(), 0) is None
+}

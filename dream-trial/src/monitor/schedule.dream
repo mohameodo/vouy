@@ -1,0 +1,92 @@
+pub const DAY_MS: i64 = 86400000
+
+@derive(Clone, Debug, Eq)
+pub enum Schedule {
+    Every { ms: i64 }
+    Daily { minute: i64 }
+}
+
+fn digits(text: str) -> Option<i64> {
+    if text.is_empty() || text.len > 12 || !text.bytes().iter().all(|b| b >= b'0' && b <= b'9') { return None }
+    text.to_i64()
+}
+
+fn read_every(text: str) -> Option<i64> {
+    if text.len < 2 { return None }
+    let unit: i64 = match text.bytes()[text.len - 1] {
+        b's' => 1000
+        b'm' => 60000
+        b'h' => 3600000
+        b'd' => DAY_MS
+        _ => return None
+    }
+    let count = digits(text[..text.len - 1])?
+    if count > 30 * DAY_MS / unit || count * unit < 30000 { return None }
+    Some(count * unit)
+}
+
+fn read_daily(text: str) -> Option<i64> {
+    let bare = text.strip_prefix("daily").or(text).trim()
+    let (hours, minutes) = bare.split_once(":")?
+    if hours.len > 2 || minutes.len != 2 { return None }
+    let hour = digits(hours)?
+    let minute = digits(minutes)?
+    if hour > 23 || minute > 59 { return None }
+    Some(hour * 60 + minute)
+}
+
+pub fn read_schedule(raw: str) -> Option<Schedule> {
+    let text = raw.trim()
+    if text.contains(":") { return Some(Daily { minute: read_daily(text)? }) }
+    Some(Every { ms: read_every(text)? })
+}
+
+impl Schedule {
+    pub fn text(self) -> String
+        needs Alloc
+    {
+        match self {
+            Every { ms } => {
+                for (size, unit) in [(DAY_MS, "d"), (3600000i64, "h"), (60000i64, "m")] { if ms % size == 0 { return "{ms / size}{unit}" } }
+                "{ms / 1000}s"
+            }
+            Daily { minute } => "daily {minute / 60:02}:{minute % 60:02}"
+        }
+    }
+
+    pub fn first_run(self, now: i64, offset: i64) -> i64 {
+        match self {
+            Every { ms } => now + ms
+            Daily { minute } => {
+                let here = now + offset * 1000
+                let at = here - here.rem_euclid(DAY_MS) + minute * 60000
+                (if at <= here { at + DAY_MS } else { at }) - offset * 1000
+            }
+        }
+    }
+
+    pub fn next_run(self, now: i64, planned: i64, offset: i64) -> i64 {
+        if self is Every { ms } && now < planned && planned - now <= ms { return planned }
+        self.first_run(now, offset)
+    }
+}
+
+test "schedules are read, written and refused" {
+    for (raw, shown) in [("30s", "30s"), ("60m", "1h"), (" 90m ", "90m"), ("48h", "2d"), ("30d", "30d"), ("8:05", "daily 08:05"), ("daily 23:59", "daily 23:59")] {
+        let found = read_schedule(raw)
+        expect found is Some(s) && s.text() == shown
+    }
+    for raw in ["", "5", "m", "-5m", "1.5m", "5ms", "5M", "29s", "31d", "999999999999d", "24:00", "8:5", "25:00", "soon", "é"] { expect read_schedule(raw) is None }
+}
+
+test "the next run of a schedule" {
+    let daily = Schedule.Daily { minute: 480 }
+    expect daily.first_run(0, 0) == 28800000
+    expect daily.first_run(28800000, 0) == 28800000 + DAY_MS
+    expect daily.first_run(0, 3600) == 25200000
+    expect daily.first_run(0, -3600) == 32400000
+    let hourly = Schedule.Every { ms: 3600000 }
+    expect hourly.next_run(3700000, 3600000, 0) == 7300000
+    expect hourly.next_run(1000, 3600000, 0) == 3600000
+    expect hourly.next_run(0, 90000000, 0) == 3600000
+}

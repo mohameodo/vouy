@@ -1,0 +1,362 @@
+use json.tree.{Tree, quoted, read_tree}
+use monitor.schedule.{Schedule, read_schedule}
+use monitor.zone.local_offset
+
+const MOST_TIDES: usize = 16
+const FILE_BYTES: u64 = 98304
+const TEXT_BYTES: usize = 4096
+const FIELD_BYTES: usize = 512
+const NAME_BYTES: usize = 80
+
+@derive(Clone, Debug, Eq)
+pub enum TideTrouble {
+    BadSchedule
+    NoPrompt
+    NoId
+    LongPrompt
+    Unknown
+    UnknownWork
+    TooMany
+    NotSaved
+}
+
+impl Display for TideTrouble {
+    fn fmt(self, mut out: Fmt) {
+        out.write(match self {
+            BadSchedule => "The schedule must be an interval such as 30m, 2h or 1d, or a daily time such as 08:00"
+            NoPrompt => "A Tide needs something to do"
+            NoId => "Name the Tide with its id"
+            LongPrompt => "That prompt is too long"
+            Unknown => "No Tide has that id"
+            UnknownWork => "Unknown Tides operation"
+            TooMany => "Too many Tides; remove one first"
+            NotSaved => "Could not save the Tides"
+        })
+    }
+}
+
+@derive(Clone, Debug)
+pub struct TideRequest {
+    pub op: String = ""
+    pub id: String = ""
+    pub name: String = ""
+    pub prompt: String = ""
+    pub workspace: String = ""
+    pub model: String = ""
+    pub access: String = ""
+    pub schedule: String = ""
+    pub session: String = ""
+    pub status: String = ""
+}
+
+@derive(Clone, Debug)
+struct Tide {
+    id: String
+    name: String
+    prompt: String
+    schedule: String
+    workspace: String = ""
+    model: String = ""
+    access: String = ""
+    paused: bool = false
+    next_run: i64 = 0
+    last_run: i64 = 0
+    last_session: String = ""
+    last_status: String = ""
+}
+
+struct Book {
+    next_id: u64 = 1
+    tides: Vec<Tide> = []
+}
+
+pub fn read_request(tree: Tree) -> Option<TideRequest>
+    needs Alloc
+{
+    if !tree.is_object() { return None }
+    for name in ["op", "id", "name", "prompt", "workspace", "model", "access", "schedule", "session", "status"] {
+        if tree.get(name) is Some(value) && value.text() is None { return None }
+    }
+    Some(TideRequest {
+        op: tree.text_at("op").or("list").to_string(),
+        id: tree.text_at("id").or("").to_string(),
+        name: tree.text_at("name").or("").to_string(),
+        prompt: tree.text_at("prompt").or("").to_string(),
+        workspace: tree.text_at("workspace").or("").to_string(),
+        model: tree.text_at("model").or("").to_string(),
+        access: tree.text_at("access").or("").to_string(),
+        schedule: tree.text_at("schedule").or("").to_string(),
+        session: tree.text_at("session").or("").to_string(),
+        status: tree.text_at("status").or("").to_string()
+    })
+}
+
+fn cut(text: str, most: usize) -> str {
+    var end = min(text.len, most)
+    while end > 0 && !text.is_boundary(end) { end -= 1 }
+    text[..end]
+}
+
+fn access_level(text: str) -> str {
+    let word = text.trim()
+    if word.eq_ignore_case("edit") { "edit" } else if word.eq_ignore_case("full") { "full" } else { "read" }
+}
+
+fn field(item: Tree, name: str, most: usize) -> String
+    needs Alloc
+{
+    cut(item.text_at(name).or(""), most).to_string()
+}
+
+fn load_book(place: str) -> Book
+    needs Alloc, Fs
+{
+    var book = Book {}
+    let info = Fs.link_info(place) else { return move book }
+    if !(info.kind is Regular) || info.size > FILE_BYTES { return move book }
+    let text = Fs.read_text(place) else { return move book }
+    let tree = read_tree(text) else { return move book }
+    if tree.whole_at("next_id") is Some(next) && next > 0 { book.next_id = next as u64 }
+    let items = tree.get("monitors") else { return move book }
+    for item in items.items() {
+        if book.tides.len >= MOST_TIDES { break }
+        let prompt = field(item, "prompt", TEXT_BYTES)
+        let schedule = field(item, "every", 32)
+        if prompt.is_empty() || schedule.is_empty() { continue }
+        book.tides.push(Tide {
+            id: field(item, "id", 64),
+            name: field(item, "label", TEXT_BYTES),
+            move prompt,
+            move schedule,
+            workspace: field(item, "workspace", FIELD_BYTES),
+            model: field(item, "model", FIELD_BYTES),
+            access: field(item, "access", FIELD_BYTES),
+            paused: item.truth_at("paused").or(false),
+            next_run: max(0, item.whole_at("next_run_ms").or(0)),
+            last_run: max(0, item.whole_at("last_run_ms").or(0)),
+            last_session: field(item, "last_session", FIELD_BYTES),
+            last_status: field(item, "last_status", FIELD_BYTES)
+        })
+    }
+    move book
+}
+
+fn saved_text(book: Book) -> String
+    needs Alloc
+{
+    var out: String = "\{\n  \"next_id\": {book.next_id},\n  \"monitors\": ["
+    for (i, tide) in book.tides.iter().enumerate() {
+        out.push_str(if i == 0 { "\n    \{\n" } else { ",\n    \{\n" })
+        var lines: Vec<String> = []
+        for (name, value) in [("id", tide.id), ("label", tide.name), ("every", tide.schedule), ("prompt", tide.prompt)] { lines.push("\"{name}\": {quoted(value)}") }
+        if tide.next_run > 0 { lines.push("\"next_run_ms\": {tide.next_run}") }
+        for (name, value) in [("workspace", tide.workspace), ("model", tide.model), ("access", tide.access), ("last_session", tide.last_session), ("last_status", tide.last_status)] {
+            if !value.is_empty() { lines.push("\"{name}\": {quoted(cut(value, FIELD_BYTES))}") }
+        }
+        if tide.paused { lines.push("\"paused\": true") }
+        if tide.last_run > 0 { lines.push("\"last_run_ms\": {tide.last_run}") }
+        out.push_str("      ")
+        out.push_str(lines.join(",\n      "))
+        out.push_str("\n    \}")
+    }
+    out.push_str("\n  ]\n\}")
+    move out
+}
+
+fn save_book(root: str, book: Book)
+    needs Alloc, Fs, Rand
+    fails TideTrouble
+{
+    let folder = "{root}/monitors"
+    let place = "{folder}/tides.json"
+    if book.tides.is_empty() {
+        if try Fs.link_info(place) is Ok(_) { Fs.remove(place) else { fail NotSaved } }
+        return
+    }
+    Fs.create_dirs(folder) else { fail NotSaved }
+    let fresh = "{folder}/.tides.json.{Rand.next():016x}"
+    let file = Fs.open_with(fresh, CreateNew, 0o600) else { fail NotSaved }
+    let written = try Fs.write_all(file, saved_text(book).bytes())
+    let settled = try Fs.sync(file)
+    Fs.close(move file)
+    if written is Err(_) || settled is Err(_) || (try Fs.rename(fresh, place)) is Err(_) {
+        Fs.remove(fresh) else {}
+        fail NotSaved
+    }
+}
+
+fn or_null(text: str) -> String
+    needs Alloc
+{
+    if text.is_empty() { "null" } else { quoted(text) }
+}
+
+fn time_or_null(time: i64) -> String
+    needs Alloc
+{
+    if time > 0 { "{time}" } else { "null" }
+}
+
+fn tide_json(tide: Tide) -> String
+    needs Alloc
+{
+    let access: str = if tide.access.is_empty() { "read" } else { tide.access }
+    "\{\"id\":{quoted(tide.id)},\"name\":{quoted(tide.name)},\"prompt\":{or_null(tide.prompt)},\"workspace\":{or_null(tide.workspace)},\"model\":{or_null(tide.model)},\"access\":{quoted(access)},\"schedule\":{or_null(tide.schedule)},\"paused\":{tide.paused},\"nextRunMs\":{time_or_null(tide.next_run)},\"lastRunMs\":{time_or_null(tide.last_run)},\"lastSession\":{or_null(tide.last_session)},\"lastStatus\":{or_null(tide.last_status)}\}"
+}
+
+fn list_json(shown: [String]) -> String
+    needs Alloc
+{
+    "\{\"tides\":[{shown.join(",")}]\}"
+}
+
+fn new_tide(book: Book, ask: TideRequest, home: str, now: i64, offset: i64) -> Tide
+    needs Alloc
+    fails TideTrouble
+{
+    let prompt = ask.prompt.trim()
+    if prompt.is_empty() { fail NoPrompt }
+    if prompt.len > TEXT_BYTES { fail LongPrompt }
+    if book.tides.len >= MOST_TIDES { fail TooMany }
+    let schedule = read_schedule(ask.schedule) else { fail BadSchedule }
+    let name = if ask.name.trim().is_empty() { prompt } else { ask.name.trim() }
+    Tide {
+        id: "tide-{book.next_id}",
+        name: cut(name, NAME_BYTES).to_string(),
+        prompt: prompt.to_string(),
+        schedule: schedule.text(),
+        workspace: if ask.workspace.is_empty() { home.to_string() } else { ask.workspace.clone() },
+        model: ask.model.trim().to_string(),
+        access: access_level(ask.access).to_string(),
+        next_run: schedule.first_run(now, offset)
+    }
+}
+
+fn take_due(mut book: Book, now: i64, offset: i64) -> Vec<String>
+    needs Alloc
+{
+    var due: Vec<String> = []
+    for mut tide in book.tides.iter_mut() {
+        if tide.paused { continue }
+        let schedule = read_schedule(tide.schedule) else { continue }
+        if tide.next_run == 0 { tide.next_run = schedule.first_run(now, offset); continue }
+        if tide.next_run > now { continue }
+        tide.next_run = schedule.next_run(now, tide.next_run, offset)
+        tide.last_run = now
+        tide.last_status = "running"
+        due.push(tide_json(tide))
+    }
+    move due
+}
+
+fn change_tide(mut tide: Tide, ask: TideRequest, now: i64, offset: i64)
+    needs Alloc
+    fails TideTrouble
+{
+    match ask.op.as_str() {
+        "pause" => { tide.paused = true }
+        "resume" => {
+            if tide.paused && read_schedule(tide.schedule) is Some(schedule) { tide.next_run = schedule.first_run(now, offset) }
+            tide.paused = false
+        }
+        "access" => { tide.access = access_level(ask.access).to_string() }
+        "start" => {
+            tide.last_run = now
+            tide.last_status = "running"
+        }
+        "finish" => {
+            if !ask.session.is_empty() { tide.last_session = ask.session.clone() }
+            tide.last_status = if ask.status.is_empty() { "ok" } else { ask.status.clone() }
+        }
+        _ => fail UnknownWork
+    }
+}
+
+pub fn answer_at(root: str, home: str, ask: TideRequest, now: i64, offset: i64) -> String
+    needs Alloc, Fs, Rand
+    fails TideTrouble
+{
+    var book = load_book("{root}/monitors/tides.json")
+    match ask.op.as_str() {
+        "list" => {
+            let shown: Vec<String> = book.tides.iter().map(|t| tide_json(t)).collect()
+            return list_json(shown)
+        }
+        "create" => {
+            let tide = new_tide(book, ask, home, now, offset)?
+            let shown = "\{\"tide\":{tide_json(tide)}\}"
+            book.next_id += 1
+            book.tides.push(move tide)
+            save_book(root, book)?
+            return shown.to_string()
+        }
+        "due" => {
+            let due = take_due(mut book, now, offset)
+            save_book(root, book)?
+            return list_json(due)
+        }
+        _ => {}
+    }
+    if ask.id.is_empty() { fail NoId }
+    let at = book.tides.iter().position(|t| t.id == ask.id) else { fail Unknown }
+    if ask.op == "remove" {
+        book.tides.remove(at)
+        save_book(root, book)?
+        return "\{\"removed\":true\}"
+    }
+    change_tide(mut book.tides[at], ask, now, offset)?
+    let shown = "\{\"tide\":{tide_json(book.tides[at])}\}"
+    save_book(root, book)?
+    shown.to_string()
+}
+
+pub fn answer(root: str, home: str, ask: TideRequest) -> String
+    needs Alloc, Clock, Env, Fs, Rand
+    fails TideTrouble
+{
+    let time = Clock.time()
+    answer_at(root, home, ask, time.seconds * 1000 + (time.nanos / 1000000) as i64, local_offset(time.seconds))?
+}
+
+fn trial(root: str, now: i64, ask: TideRequest) -> String
+    needs Alloc, Fs, Rand
+{
+    match try answer_at(root, "/home/me", ask, now, 0) { Ok(text) => move text, Err(e) => "{e}" }
+}
+
+test "a Tide is created, listed, paused, resumed and removed" {
+    let root = Fs.create_temporary_dir("tides")?
+    let made = trial(root, 0, TideRequest { op: "create", prompt: "Summarize my email", workspace: "/work", model: "m1", schedule: "daily 8:00" })
+    expect made == r#"{"tide":{"id":"tide-1","name":"Summarize my email","prompt":"Summarize my email","workspace":"/work","model":"m1","access":"read","schedule":"daily 08:00","paused":false,"nextRunMs":28800000,"lastRunMs":null,"lastSession":null,"lastStatus":null}}"#
+    expect trial(root, 0, TideRequest { op: "access", id: "tide-1", access: "FULL" }).contains(r#""access":"full""#)
+    expect trial(root, 0, TideRequest { op: "access", id: "tide-1", access: "root" }).contains(r#""access":"read""#)
+    let second = trial(root, 1000, TideRequest { op: "create", name: "Bugs", prompt: "Find bugs", schedule: "60m" })
+    expect second.contains("tide-2") && second.contains(r#""schedule":"1h""#) && second.contains("/home/me")
+    expect trial(root, 0, TideRequest { op: "pause", id: "tide-2" }).contains(r#""paused":true"#)
+    expect trial(root, 5000, TideRequest { op: "resume", id: "tide-2" }).contains(r#""nextRunMs":3605000"#)
+    expect trial(root, 0, TideRequest { op: "remove", id: "tide-1" }) == r#"{"removed":true}"#
+    expect trial(root, 0, TideRequest { op: "remove", id: "tide-1" }) == "No Tide has that id"
+    expect trial(root, 0, TideRequest { op: "create", prompt: "x", schedule: "1d" }).contains("tide-3")
+}
+
+test "due Tides run once and skip paused ones" {
+    let root = Fs.create_temporary_dir("tides")?
+    for prompt in ["a", "b"] { trial(root, 0, TideRequest { op: "create", prompt: prompt.to_string(), schedule: "1h" }) }
+    trial(root, 0, TideRequest { op: "pause", id: "tide-2" })
+    expect trial(root, 1000, TideRequest { op: "due" }) == r#"{"tides":[]}"#
+    let due = trial(root, 3700000, TideRequest { op: "due" })
+    expect due.contains("tide-1") && !due.contains("tide-2") && due.contains(r#""lastStatus":"running""#)
+    expect trial(root, 3800000, TideRequest { op: "due" }) == r#"{"tides":[]}"#
+    expect trial(root, 0, TideRequest { op: "finish", id: "tide-1", session: "abc" }).contains(r#""lastSession":"abc","lastStatus":"ok""#)
+    expect trial(root, 0, TideRequest { op: "list" }).contains(r#""nextRunMs":7300000"#)
+}
+
+test "wrong Tides requests are refused" {
+    let root = Fs.create_temporary_dir("tides")?
+    expect trial(root, 0, TideRequest { op: "create", prompt: "  ", schedule: "1h" }) == "A Tide needs something to do"
+    expect trial(root, 0, TideRequest { op: "create", prompt: "x", schedule: "soon" }).starts_with("The schedule must be")
+    expect trial(root, 0, TideRequest { op: "pause" }) == "Name the Tide with its id"
+    trial(root, 0, TideRequest { op: "create", prompt: "x", schedule: "1h" })
+    expect trial(root, 0, TideRequest { op: "explode", id: "tide-1" }) == "Unknown Tides operation"
+    expect read_request(read_tree(r#"{"op":3}"#)?) is None
+}

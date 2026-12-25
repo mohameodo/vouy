@@ -1,4 +1,5 @@
-use std.task.Channel
+use std.task.{Cancelled, Channel}
+use std.time.millis
 
 pub struct Cell<T> { place: Channel<T> }
 
@@ -10,9 +11,20 @@ impl<T: Owned> Cell<T> {
         place.send(move value) else {}
         Cell { move place }
     }
+    fn wait_until_free(self)
+        needs Io
+    {
+        while self.place.len() == 0 {
+            let waiter = Io.spawn(|| {
+                if self.place.receive()? is Some(value) { self.place.send(move value) else {} }
+            })
+            Io.wait(move waiter) else {}
+        }
+    }
     pub fn with<R>(self, body: once fn(mut T) -> R) -> R
         needs Io
     {
+        self.wait_until_free()
         var value = self.place.receive_now() else { panic("a cell is in use") }
         let result = body(mut value)
         self.place.send(move value) else {}
@@ -21,6 +33,7 @@ impl<T: Owned> Cell<T> {
     pub fn look<R>(self, body: once fn(T) -> R) -> R
         needs Io
     {
+        self.wait_until_free()
         let value = self.place.receive_now() else { panic("a cell is in use") }
         let result = body(value)
         self.place.send(move value) else {}
@@ -32,4 +45,34 @@ test "a cell keeps its value between uses" {
     let cell = Cell.of([1i64, 2].to_vec())
     cell.with(|mut v| v.push(3))
     expect cell.with(|mut v| v.len) == 3
+}
+
+fn slow_push(cell: Cell<Vec<i64>>, value: i64)
+    needs Alloc, Io
+    fails Cancelled
+{
+    Io.yield()?
+    cell.with(|mut v| {
+        v.push(value)
+        Io.sleep(millis(5)) else {}
+        v.push(value)
+    })
+}
+
+test "a second task waits until the cell is free" {
+    let cell: Cell<Vec<i64>> = Cell.of([])
+    Io.both(|| slow_push(cell, 1)?, || slow_push(cell, 2)?)?
+    expect cell.look(|v| v[0] == v[1] && v[2] == v[3] && v.len == 4)
+}
+
+test "a cancelled task still gets the cell" {
+    let cell: Cell<Vec<i64>> = Cell.of([])
+    let slow = Io.spawn(|| slow_push(cell, 1)?)
+    Io.sleep(millis(1))?
+    let late = Io.spawn(|| { cell.with(|mut v| v.push(3)) })
+    Io.yield()?
+    Io.cancel(late)
+    Io.wait(move late)
+    Io.wait(move slow)?
+    expect cell.look(|v| v.len) == 3
 }

@@ -72,6 +72,8 @@ pub service Book {
     fn called(note: CallNote)
     fn fault(name: str)
     fn failed(name: str, arguments: str) -> u32
+    fn retries(more: usize) -> usize
+    fn served(name: str) -> bool
 }
 
 pub struct Carried {
@@ -117,4 +119,19 @@ pub service Gate {
 pub service Outline {
     fn request(greeting: bool, items: [Item], faces: [ToolFace]) -> ModelRequest
         needs Alloc
+}
+
+@derive(Clone, Debug)
+pub struct Reach {
+    pub held: Vec<usize> = []
+    pub rules: String = ""
+    pub reminder: String = ""
+}
+
+pub service News {
+    fn news()
+    fn reach(calls: [ToolCall])
+    fn reached() -> Reach
+        needs Alloc
+    fn settle(rules: str, reminder: str)
 }

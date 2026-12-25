@@ -4,7 +4,9 @@ use agent.route.{Keys, new_key_ring}
 use auth.web.{RealWeb, Web}
 use cli.ask.{AskEnd, AskWatch, Showing, start_ask}
 use cli.command.run_command
-use hooks.command.{NoServerTrust, ServerTrust}
+use hooks.command.ServerTrust
+use mcp.verbs
+use monitor.command.run_tides
 use process.desk.{Shells, new_desk}
 use tools.web.pages.{KeptPages, PageCache}
 use config.home.find_home
@@ -39,8 +41,28 @@ fn main(args: [str])
     provide Net = Tls { roots: move trust.roots }
     if command == "ask" { Proc.exit(answer_once(args[2..], folder, problem)?) }
     provide Web = RealWeb {}
-    provide ServerTrust = NoServerTrust {}
+    if command == "tides" { Proc.exit(run_tides(args[2..])) }
+    provide ServerTrust = SavedTrust {}
     Proc.exit(run_command(args[1..], folder))
+}
+
+struct SavedTrust {}
+
+impl ServerTrust for SavedTrust {
+    fn approve_all(self, workspace: str)
+        needs Alloc, Clock, Env, Fs, Rand
+        fails String
+    {
+        let home = find_home() catch { e => fail "{e}" }
+        verbs.approve_all(home, workspace) catch { e => fail "{e}" }
+    }
+    fn revoke_all(self, workspace: str) -> bool
+        needs Alloc, Clock, Env, Fs, Rand
+        fails String
+    {
+        let home = find_home() catch { e => fail "{e}" }
+        verbs.revoke_all(home, workspace) catch { e => fail "{e}" }
+    }
 }
 
 fn find_place() -> Place

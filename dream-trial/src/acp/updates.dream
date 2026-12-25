@@ -170,3 +170,19 @@ test "updates are the shapes of the real engine" {
     expect raw_input("nope") == "\{\}"
     expect tool_ended("a", false, "ok") == "\{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"a\",\"status\":\"completed\",\"content\":[\{\"type\":\"content\",\"content\":\{\"type\":\"text\",\"text\":\"ok\"\}\}]\}"
 }
+
+pub fn plain_failure(fault: str) -> String
+    needs Alloc
+{
+    let rest = fault.strip_prefix("HTTP ") else { return fault.to_string() }
+    let (status, body) = rest.split_once(':') else { return "API request failed · {fault}" }
+    let tree = read_tree(body.trim()) else { return "API request failed · HTTP {status} · {body.trim()}" }
+    let words: str = if tree.get("error") is Some(error) { error.text_at("message").or(error.text().or("")) } else { tree.text_at("message").or("") }
+    let kind: str = if tree.get("error") is Some(error) { error.text_at("type").or("") } else { "" }
+    if !words.is_empty() && !kind.is_empty() { return "API request failed · HTTP {status} · {kind}: {words}" }
+    if words.is_empty() { "API request failed · HTTP {status}" } else { "API request failed · HTTP {status} · {words}" }
+}
+
+test "a refused request is told in one line" {
+    expect plain_failure("HTTP 400: \{\"error\":\{\"message\":\"bad day\"\}\}") == "API request failed · HTTP 400 · bad day"
+}

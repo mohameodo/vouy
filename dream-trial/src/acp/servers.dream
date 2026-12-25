@@ -5,6 +5,7 @@ use mcp.post.Hub
 use mcp.search.McpToolbox
 use permissions.decide.{Policy, hidden}
 use std.task.Cancelled
+use tools.toolbox.{Described, NO_SERVERS_FOUND, ServerSearch, Toolbox}
 
 pub struct Shelf {
     pub hub: view Hub
@@ -81,12 +82,43 @@ impl Shelf {
         move out
     }
 
-    pub fn toolbox(self, name: Option<str>, behind: Vec<ToolFace>) -> McpToolbox
+    pub fn toolbox(self, name: Option<str>, behind: Vec<ToolFace>) -> ShelfBox
         needs Alloc, Io
         fails Cancelled
     {
         let seen = match name { Some(wanted) => self.awake(wanted)?, None => self.known()? }
-        McpToolbox { seen: seen.clone(), hidden: behind.clone() }
+        ShelfBox { empty: seen.servers.is_empty(), inner: McpToolbox { seen: seen.clone(), hidden: behind.clone() } }
+    }
+}
+
+pub struct ShelfBox { empty: bool, inner: McpToolbox }
+
+impl Toolbox for ShelfBox {
+    fn behind(self) -> Vec<ToolFace>
+        needs Alloc
+    {
+        self.inner.behind()
+    }
+    fn servers(self) -> Vec<String>
+        needs Alloc
+    {
+        self.inner.servers()
+    }
+    fn describe(self, name: str) -> Option<Described>
+        needs Alloc
+    {
+        self.inner.describe(name)
+    }
+    fn list_server(self, name: str) -> Option<String>
+        needs Alloc
+    {
+        self.inner.list_server(name)
+    }
+    fn search_servers(self, search: ServerSearch) -> String
+        needs Alloc
+    {
+        if self.empty { return NO_SERVERS_FOUND.to_string() }
+        self.inner.search_servers(search)
     }
 }
 

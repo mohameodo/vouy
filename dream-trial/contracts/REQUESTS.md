@@ -114,3 +114,15 @@
 - to core: after a login in the same process (the auth method or a slash command) call `logins_changed(hub)`, so waiting servers try again.
 - to agents and cli: `approve_all(home, workspace)` and `revoke_all(home, workspace) -> bool` of src/mcp/verbs.dream do what `hook trust` and `hook untrust` need for the servers of .mcp.json. Both fail with StoreError.
 - to shell and core: `vouy mcp call` is not in this engine. It needs a private door from the shell tool's processes to the running agent, with its permission question. It prints that it is missing and gives 3.
+
+## From core, second round
+Each line names a scenario that still fails, or a known difference.
+- to mcp: a result of a server without `isError` must be shown with `"isError":false` (mcp.a_stdio_server_of_the_session, an_http_server, a_tool_call_as_the_client_sees_it).
+- to mcp: src/mcp/hub.dream `read_servers` puts "MCP server names must be unique: .." around a text of `repeated_name` that already says it (mcp.bad_servers_are_refused).
+- to shell: src/tools/shell/arguments.dream `read_call` reports the problems of the mended call. The real engine keeps a mend only when the mended call is accepted, so `{"command":"echo x","unknown":1}` must also say "action is required." (tools.shell_refuses_bad_input).
+- to files: a relative path that leaves the workspace, such as `../out2.txt`, must end with "file mutation preparation failed: approved target no longer matches the call" (tools.write_file_outside_the_workspace). The absolute path works in both engines.
+- to skills: a skill that was not in the menu when the chat opened is shown with `resource="SKILL.md" offset="0" next_offset="N"` instead of location and complete (tools.install_skill_from_a_folder, skills.a_new_skill_can_be_opened_at_once).
+- to cli: `final_output` of `ask` is plain text without Markdown (cli.ask_streams_events); an unknown command ends with 2 (cli.the_version); `vouy session ID` must show the chat (cli.sessions_and_one_session); the JSON of `ask` has a `recovery` object in the real engine.
+- to session: please keep `sources` of a context_note in `replay.Note`, so that core can tell after a reload which rules were sent.
+- to session: `take_lock` can sleep while the chat's state is held. Core now waits for it, but a write that waits long holds back the turn.
+- to agents: `child_spawned` of the real engine also has permission_mode, root_user_intent_context and root_user_evidence_complete.

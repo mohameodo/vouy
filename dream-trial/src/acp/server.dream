@@ -2,14 +2,22 @@ use acp.blocks
 use acp.cell.Cell
 use acp.client.{Client, Reply}
 use acp.host_tools.{HostTool, read_host_tools}
-use acp.prompt.{Event, Frame, Hall, INTERNAL, INVALID_PARAMS, INVALID_REQUEST, Job, Work, info_text, prompt_task, stamp}
+use acp.prompt.{ChatFacts, Event, Frame, Hall, INTERNAL, INVALID_PARAMS, INVALID_REQUEST, Job, Work, chat_hooks, info_text, prompt_task, stamp}
+use acp.gate.{ChatPool, Pool}
+use agents.desk.ChildEnd
+use acp.nursery.{Base, Crib, Cribs, Nursery, Watcher, delivered_works, open_team}
 use acp.updates
+use agents.team.{ChildRunner, Team, TeamWatch, app_request, new_team, serve_team}
 use acp.wire.{Post, ToApp, ToWire, Wire, refuse_text, respond_text}
 use agent.compaction.summary_text
 use agent.compaction_checkpoint.saved_runtime_context
 use agent.context
 use agent.context.RuntimeState
 use agent.record_store.saved_records
+use agent.hooking.Chat
+use agent.hooking.show
+use hooks.event.Surface
+use hooks.moments.{Change, HookTurn}
 use agent.model.{Admission, Bench, Book, Gate, Model, Outline}
 use agent.talk
 use agent.talk.{InTalk, Steer, Talk}
@@ -23,8 +31,11 @@ use config.keep.{Shelf, new_shelf}
 use config.options.{Choice, Offers, apply_option, first_choice, write_modes, write_options}
 use config.settings.{Settings, binding_problem, is_built_in, load_settings, no_model_message}
 use config.connections.Connection
-use config.store.{Change, change_settings}
+use config.store
+use config.store.change_settings
 use config.tree.{Node, write_tree}
+use monitor.tides
+use monitor.tides.read_request
 use json.tree.{Tree, TreeError, quoted, read_tree}
 use permissions.decide.Policy
 use permissions.rules.{Mode, Rule, read_rules}
@@ -37,7 +48,7 @@ use session.replay.{items_of, restore}
 use session.store.{Host, Session, Store}
 use std.os.{File, FileKind, IoError}
 use std.task.{Cancelled, Channel, Task}
-use std.time.Time
+use std.time.{Time, seconds}
 use std.users.Users
 use tools.registry.{SavedCards, behind_names, front_names}
 use skills.commands
@@ -45,7 +56,6 @@ use process.desk.{Shells, new_desk}
 use tools.web.pages.{KeptPages, PageCache}
 use mcp.hub
 use mcp.hub.{McpError, SessionSetup}
-use mcp.post.new_hub
 use agent.route.{Keys, new_key_ring}
 use config.access.has_key
 
@@ -72,6 +82,8 @@ struct Open {
     offers: Offers
     choice: Choice
     client: String = ""
+    resumed: bool = false
+    profile: bool = false
 }
 
 struct App {
@@ -132,7 +144,7 @@ fn write_lines(wire: Wire, output: File)
 }
 
 fn start_prompt(hall: view Hall, number: usize, move job: Job) -> Running from (hall, job, Alloc)
-    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys
+    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Pool, Team
 {
     let (id, text, pictures) = (job.id.clone(), job.text.clone(), !job.pictures.is_empty())
     let work = Io.spawn(move || prompt_task(hall, number, job)?)
@@ -153,15 +165,20 @@ fn start_listing(hall: view Hall, number: usize, move connection: Connection, mo
     Io.spawn(move || list_task(hall, number, connection, root)?)
 }
 
-fn stop_prompt(hall: Hall from Alloc, app: App, move running: Running, answer: bool)
-    needs Alloc, Io, Fs, Clock, Rand, Post, Client
+fn stop_prompt(hall: Hall from Alloc, app: App, place: Place, move running: Running, answer: bool)
+    needs Alloc, Io, Fs, Proc, Env, Clock, Rand, Post, Client, Team
 {
     let Running { id, work, text, pictures, .. } = move running
     Io.cancel(work)
     if try Io.wait(move work) is Ok(_) { return }
-    hall.talk.with(|mut t| talk.stop_turn(mut t))
+    hall.seat.talk.with(|mut t| talk.stop_turn(mut t))
+    if app.open is Some(open) { Team.prompt_cancelled(open.id) }
     end_steering(hall)
     if !answer { return }
+    if app.open is Some(open) {
+        let hooks = open_hooks(hall, place, open)
+        if hooks.home.enabled { show(open.id, hooks.interrupt() else { [] }) }
+    }
     if app.open is Some(open) { Client.update(open.id, info_text(text, pictures)) }
     Post.put(respond_text(id, updates.prompt_result("cancelled", TokenUsage {})))
 }
@@ -244,6 +261,12 @@ fn asks_pages(params: Tree) -> bool {
     own.truth_at("historyPages").or(false)
 }
 
+fn asks_profile(params: Tree) -> bool {
+    let meta = params.get("_meta") else { return false }
+    let own = meta.get("vouy") else { return false }
+    own.truth_at("profileMcpServers").or(false)
+}
+
 fn with_pages(text: str, above: Option<String>, damaged: bool) -> String
     needs Alloc
 {
@@ -272,7 +295,7 @@ fn older_page(hall: Hall, app: App, params: Tree) -> String
     let cursor = pages.PageCursor.read((params.get("cursor") else { fail bad("Invalid history request") }).compact()) else { fail bad("Invalid history request") }
     if !(app.open is Some(open) && open.id == id) { fail bad("Session is not loaded") }
     provide CallFaces = SavedCards {}
-    let page = hall.talk.look(|t| older_of(t, cursor)) else { fail bad("Session has no history pages") }
+    let page = hall.seat.talk.look(|t| older_of(t, cursor)) else { fail bad("Session has no history pages") }
     var rows: Vec<String> = []
     for update in page.updates { rows.push("\{\"sessionId\":{quoted(id)},\"update\":{update}\}") }
     let above: String = if page.above is Some(next) { next.json() } else { "null" }
@@ -288,7 +311,7 @@ fn rename_chat(hall: Hall, app: App, params: Tree) -> String
     let title = (params.text_at("title") else { fail bad(wrong) }).trim()
     if title.is_empty() { fail bad(wrong) }
     if !(app.open is Some(open) && open.id == id) { fail bad("Session is not loaded") }
-    let saved = hall.talk.with(|mut t| if t.session is Some(mut session) { try session.rename(title) is Ok(_) } else { false })
+    let saved = hall.seat.talk.with(|mut t| if t.session is Some(mut session) { try session.rename(title) is Ok(_) } else { false })
     if !saved { fail bad("The session cannot be renamed") }
     "\{\}"
 }
@@ -368,7 +391,7 @@ fn connect_servers(hall: Hall, place: Place, id: str, folder: str, params: Tree)
     for name in front_names() { reserved.push(name.to_string()) }
     for name in behind_names() { reserved.push(name.to_string()) }
     let given: String = if params.get("mcpServers") is Some(list) && !list.is_nothing() { list.compact() } else { "" }
-    hub.open_session(hall.hub, SessionSetup { session: id.to_string(), workspace: folder.to_string(), home: place.home.root.clone(), user_home: place.home.home.clone(), servers: move given, move reserved }) catch {
+    hub.open_session(hall.common.hub, SessionSetup { session: id.to_string(), workspace: folder.to_string(), home: place.home.root.clone(), user_home: place.home.home.clone(), servers: move given, move reserved }) catch {
         Params(text) => fail bad(text)
         Stopped => fail refusal(INTERNAL, "The MCP servers could not be started")
     }
@@ -387,7 +410,7 @@ fn open_new(hall: Hall, place: Place, params: Tree) -> Open
     let session = store.create(folder, Host.Acp) catch { e => fail store_refusal(e) }
     let id = session.id.clone()
     connect_servers(hall, place, id, folder, params)?
-    hall.talk.with(|mut t| {
+    hall.seat.talk.with(|mut t| {
         talk.close(mut t)
         t = Talk { session: Some(move session) }
         save_choice(mut t, settings, choice)
@@ -396,9 +419,11 @@ fn open_new(hall: Hall, place: Place, params: Tree) -> Open
             if !client.is_empty() { own.set("client_prompt", quoted(client)) else {} }
         }
     })
-    hall.frame.with(|mut f| f = Frame {})
-    hall.policy.with(|mut p| p = Policy { move rules, can_ask: true })
-    Open { move id, workspace: move folder, move settings, offers: Offers {}, move choice, move client }
+    hall.seat.chat.with(|mut c| c = Chat {})
+    hall.lent.with(|mut all| all.clear())
+    hall.seat.frame.with(|mut f| f = Frame {})
+    hall.seat.policy.with(|mut p| p = Policy { move rules, can_ask: true })
+    Open { move id, workspace: move folder, move settings, offers: Offers {}, move choice, move client, profile: asks_profile(params) }
 }
 
 fn chosen_before(session: Session, settings: Settings) -> Option<Choice>
@@ -485,17 +510,20 @@ fn open_saved(hall: Hall, place: Place, params: Tree, shows: bool, paged: bool) 
     let summary: Option<String> = match history.summary { Some(saved) => Some(saved.text.clone()), None => None }
     let compactions = if history.summary is Some(saved) { saved.count as usize } else { 0 }
     let shown: Option<String> = match summary { Some(text) => Some(summary_text(text)), None => None }
-    let items = items_of(history, provider, choice.model, match shown { Some(text) => Some(text.as_str()), None => None })
+    let items = talk.with_notes(items_of(history, provider, choice.model, match shown { Some(text) => Some(text.as_str()), None => None }))
     let starts = talk.find_starts(items, history)
     let records = saved_records(session)
+    let delivered = delivered_works(session.log() else { [] })
     let frozen: Vec<String> = match summary { Some(text) => saved_runtime_context(text), None => [] }
-    hall.talk.with(|mut t| {
+    hall.seat.talk.with(|mut t| {
         talk.close(mut t)
-        t = Talk { session: Some(move session), move items, move starts, move summary, compactions, move records, title_asked: true, move provider, connection: choice.provider.clone(), model: choice.model.clone() }
+        t = Talk { session: Some(move session), move items, move starts, move summary, compactions, move records, move delivered, title_asked: true, move provider, connection: choice.provider.clone(), model: choice.model.clone() }
     })
-    hall.frame.with(|mut f| f = Frame { runtime: if frozen.is_empty() { RuntimeState {} } else { RuntimeState { frozen: Some(frozen.clone()) } } })
-    hall.policy.with(|mut p| p = Policy { move rules, can_ask: true })
-    Reopened { open: Open { id: id.to_string(), workspace: move folder, move settings, offers: Offers {}, move choice, client: move own_client }, history: move out, news: move news, move above, damaged, paged: shows && paged }
+    hall.seat.chat.with(|mut c| c = Chat {})
+    hall.lent.with(|mut all| all.clear())
+    hall.seat.frame.with(|mut f| f = Frame { runtime: if frozen.is_empty() { RuntimeState {} } else { RuntimeState { frozen: Some(frozen.clone()) } } })
+    hall.seat.policy.with(|mut p| p = Policy { move rules, can_ask: true })
+    Reopened { open: Open { id: id.to_string(), workspace: move folder, move settings, offers: Offers {}, move choice, client: move own_client, resumed: true, profile: asks_profile(params) }, history: move out, news: move news, move above, damaged, paged: shows && paged }
 }
 
 fn list_text(place: Place, params: Tree) -> String
@@ -527,7 +555,7 @@ fn list_text(place: Place, params: Tree) -> String
 }
 
 fn set_option(hall: Hall, place: Place, shelf: Shelf, mut app: App, params: Tree) -> String
-    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc
+    needs Alloc, Client, Io, Fs, Env, Clock, Rand, Net, Proc
     fails Refusal
 {
     if !params.is_object() { fail bad("Params must be object") }
@@ -541,11 +569,20 @@ fn set_option(hall: Hall, place: Place, shelf: Shelf, mut app: App, params: Tree
     }
     if app.open is Some(mut open) {
         let problem: Option<str> = match place.trust_problem { Some(text) => Some(text.as_str()), None => None }
-        apply_option(open.settings, shelf, place.home.home, mut open.offers, mut open.choice, id, value, problem) catch {
+        var trial = open.choice.clone()
+        apply_option(open.settings, shelf, place.home.home, mut open.offers, mut trial, id, value, problem) catch {
             Refused(e) => fail refusal(e.code, e.message, e.data.clone().or(""))
             Cancelled => fail refusal(REQUEST_CANCELLED, "Request cancelled")
         }
-        if id == "mode" { keep_mode(place, open.choice.mode) } else { hall.talk.with(|mut t| save_choice(mut t, open.settings, open.choice)) }
+        let hooks = open_hooks(hall, place, open)
+        if asked_change(hooks, open.id, open.choice, trial) else { None } is Some(why) { fail bad(why) }
+        let old = replace(mut open.choice, move trial)
+        if hooks.home.enabled && old.model != open.choice.model {
+            let (context, shown) = hooks.after_model_switch(old.model, open.choice.model) else { (None, []) }
+            show(open.id, shown)
+            if context is Some(text) { hall.seat.talk.with(|mut t| t.items.push(User { text: text.clone(), pictures: [] })) }
+        }
+        if id == "mode" { keep_mode(place, open.choice.mode) } else { hall.seat.talk.with(|mut t| save_choice(mut t, open.settings, open.choice)) }
         return "\{\"configOptions\":{write_options(open.settings, open.offers, open.choice)}\}"
     }
     fail bad("No active session")
@@ -554,7 +591,7 @@ fn set_option(hall: Hall, place: Place, shelf: Shelf, mut app: App, params: Tree
 fn keep_mode(place: Place, mode: str)
     needs Alloc, Fs, Clock, Rand, Io
 {
-    change_settings(place.home, [Change.Put { path: "permission_mode", value: Node.Text(mode.to_string()) }]) else {}
+    change_settings(place.home, [store.Change.Put { path: "permission_mode", value: Node.Text(mode.to_string()) }]) else {}
 }
 
 fn read_id(message: Tree) -> Option<String>
@@ -584,7 +621,15 @@ fn run_hall(input: File, output: File, place: Place)
     needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys
     fails IoError
 {
-    let hall = Hall { wire: Wire.open(), talk: Cell.of(Talk {}), events: Channel.new(256), policy: Cell.of(Policy {}), frame: Cell.of(Frame {}), hub: new_hub() }
+    let hall = Hall.new(256)
+    provide Post = ToWire { wire: hall.wire }
+    provide Client = ToApp { wire: hall.wire }
+    provide Pool = ChatPool { policy: hall.seat.policy, lent: hall.lent }
+    provide TeamWatch = Watcher { hall }
+    provide Team = new_team()
+    let ends: Cell<Vec<(String, ChildEnd)>> = Cell.of([])
+    provide Crib = Cribs { hall, place, ends }
+    provide ChildRunner = Nursery { place }
     Io.both(
         || write_lines(hall.wire, output)?,
         || {
@@ -594,10 +639,16 @@ fn run_hall(input: File, output: File, place: Place)
                 Io.cancel(desk)
                 Io.wait(move desk) else {}
             }
-            let servers = Io.spawn(|| hub.keep(hall.hub, place.home.root, "0.0.20")?)
+            let servers = Io.spawn(|| hub.keep(hall.common.hub, place.home.root, "0.0.20")?)
             defer {
+                let _ = Io.within(seconds(3), || hub.stop_all(hall.common.hub)?) else { None }
                 Io.cancel(servers)
                 Io.wait(move servers) else {}
+            }
+            let team = Io.spawn(|| serve_team()?)
+            defer {
+                Io.cancel(team)
+                Io.wait(move team) else {}
             }
             converse(hall, input, place)?
         }
@@ -670,7 +721,7 @@ fn steer(hall: Hall, app: App, id: str, params: Tree)
     if prompt.text.trim().is_empty() { fail bad("Steering prompt text cannot be empty") }
     if prompt.text.len > 65536 { fail bad("Steering prompt text exceeds the 64 KiB limit") }
     if prompt.text.trim() == "/compact" { fail refusal(INVALID_REQUEST, "Compaction cannot steer a running turn") }
-    let full = hall.talk.with(|mut t| {
+    let full = hall.seat.talk.with(|mut t| {
         if t.steers.len >= 32 { return true }
         t.steers.push(Steer { id: id.to_string(), text: prompt.text.clone() })
         false
@@ -704,6 +755,10 @@ fn slash_job(app: App, open: Open, place: Place, id: str, move work: Work) -> Jo
         workspace: open.workspace.clone(),
         system: None,
         bare: false,
+        hooks: open.settings.switch("experimental.hooks"),
+        resumed: open.resumed,
+        profile: open.profile,
+        surface: Surface.Acp,
         percent: open.settings.auto_compact_percent as u64,
         titles: false,
         move work
@@ -730,11 +785,11 @@ fn make_job(hall: Hall, app: App, place: Place, id: str, params: Tree) -> Job
         let route = open_route(open.settings, place.home.root, choice.provider, choice.model, choice.effort, place.trust_problem) catch { e => fail refusal(INTERNAL, "{e}") }
         let asks_served = route.asks_served
         let window = route.window
-        let tools_before = hall.talk.look(|t| t.items.iter().any(|i| i is Call(_)))
+        let tools_before = hall.seat.talk.look(|t| t.items.iter().any(|i| i is Call(_)))
         let greeting = context.is_greeting(prompt.text, tools_before, !prompt.pictures.is_empty() || !prompt.files.is_empty(), false)
         let mode = Mode.read(choice.mode).or(Mode.Auto)
-        hall.policy.with(|mut p| p.mode = mode)
-        let problem: Option<String> = hall.talk.with(|mut t| {
+        hall.seat.policy.with(|mut p| p.mode = mode)
+        let problem: Option<String> = hall.seat.talk.with(|mut t| {
             if t.session is Some(session) && binding_problem(open.settings, choice.provider, binding_of(session)) is Some(text) { return Some(text.to_string()) }
             match try talk.begin(mut t, prompt.text, prompt.pictures.clone()) {
                 Ok(_) => None
@@ -763,6 +818,10 @@ fn make_job(hall: Hall, app: App, place: Place, id: str, params: Tree) -> Job
             workspace: open.workspace.clone(),
             system: None,
             bare: false,
+            hooks: open.settings.switch("experimental.hooks"),
+            resumed: open.resumed,
+            profile: open.profile,
+            surface: Surface.Acp,
             percent: open.settings.auto_compact_percent as u64,
             titles: open.settings.switch("session_titles"),
             work: Turn(TurnJob {
@@ -787,11 +846,9 @@ fn make_job(hall: Hall, app: App, place: Place, id: str, params: Tree) -> Job
 }
 
 fn converse(hall: Hall from Alloc, input: File, place: Place)
-    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys
+    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Post, Client, Pool, Team, ChildRunner
     fails IoError
 {
-    provide Post = ToWire { wire: hall.wire }
-    provide Client = ToApp { wire: hall.wire }
     let shelf = new_shelf()
     var app = App {}
     var current: Vec<Running> = []
@@ -807,8 +864,12 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
         Io.cancel(reader)
         Io.wait(move reader) else {}
     }
-    defer hall.talk.with(|mut t| talk.close(mut t))
-    defer for running in move current { stop_prompt(hall, app, move running, false) }
+    defer {
+        if app.open is Some(open) { Team.close_root(open.id) else {} }
+        tell_end(hall, app, place, true)
+        hall.seat.talk.with(|mut t| talk.close(mut t))
+    }
+    defer for running in move current { stop_prompt(hall, app, place, move running, false) }
     while hall.events.receive()? is Some(event) {
         let line = match move event {
             InputOver => {
@@ -850,7 +911,7 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                     "$/cancel_request" => params.get("requestId") is Some(wanted) && wanted.compact() == current[0].id
                     _ => false
                 }
-                if ends { stop_prompt(hall, app, current.remove(0), true) }
+                if ends { stop_prompt(hall, app, place, current.remove(0), true) }
                 continue
             }
         }
@@ -875,7 +936,9 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
         }
         match method {
             "session/new" | "session/load" | "session/resume" => {
-                if !current.is_empty() { stop_prompt(hall, app, current.remove(0), true) }
+                if !current.is_empty() { stop_prompt(hall, app, place, current.remove(0), true) }
+                if app.open is Some(open) { Team.close_root(open.id) else {} }
+                tell_end(hall, app, place, false)
                 let named = method == "session/new"
                 let opened: Result<Reopened, Refusal> = if named {
                     match try open_new(hall, place, params) { Ok(open) => Ok(Reopened { move open }), Err(no) => Err(move no) }
@@ -903,7 +966,9 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                             let (known, number, root) = (connection.clone(), round, place.home.root.clone())
                             lister.push(start_listing(hall, number, move known, move root))
                         }
+                        open_team(hall, place, open.id, open.workspace)
                         app.open = Some(move open)
+                        keep_base(hall, app)
                     }
                     Err(no) => put_refusal(id, no)
                 }
@@ -921,16 +986,18 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                     Post.put(refuse_text(id, code, shown))
                     continue
                 }
-                if !current.is_empty() { stop_prompt(hall, app, current.remove(0), true) }
+                if !current.is_empty() { stop_prompt(hall, app, place, current.remove(0), true) }
                 if method == "session/cancel" {
                     Post.put(respond_text(id, "null"))
                     continue
                 }
+                tell_end(hall, app, place, false)
                 if app.open is Some(open) {
+                    Team.close_root(open.id) else {}
                     Shells.close_owner(open.id)
-                    hub.close_session(hall.hub, open.id)
+                    hub.close_session(hall.common.hub, open.id)
                 }
-                hall.talk.with(|mut t| {
+                hall.seat.talk.with(|mut t| {
                     talk.close(mut t)
                     t = Talk {}
                 })
@@ -950,12 +1017,25 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                     Post.put(refuse_text(id, INVALID_PARAMS, "Unknown mode"))
                     continue
                 }
-                if app.open is Some(mut open) { open.choice.mode = mode.to_string() }
+                if app.open is Some(mut open) {
+                    var trial = open.choice.clone()
+                    trial.mode = mode.to_string()
+                    let refusal = asked_change(open_hooks(hall, place, open), open.id, open.choice, trial) else { None }
+                    if refusal is Some(why) {
+                        Post.put(refuse_text(id, INVALID_PARAMS, why))
+                        continue
+                    }
+                    open.choice.mode = mode.to_string()
+                }
+                keep_base(hall, app)
                 keep_mode(place, mode)
                 Post.put(respond_text(id, "null"))
             }
             "session/set_config_option" => match try set_option(hall, place, shelf, mut app, params) {
-                Ok(text) => Post.put(respond_text(id, text))
+                Ok(text) => {
+                    keep_base(hall, app)
+                    Post.put(respond_text(id, text))
+                }
                 Err(no) => put_refusal(id, no)
             }
             "_vouy/session/history" => match try older_page(hall, app, params) {
@@ -966,6 +1046,17 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
                 Ok(text) => Post.put(respond_text(id, text))
                 Err(no) => put_refusal(id, no)
             }
+            "_vouy/tides" => match read_request(params) {
+                Some(ask) => match try tides.answer(place.home.root, place.home.home, ask) {
+                    Ok(text) => Post.put(respond_text(id, text))
+                    Err(why) => Post.put(refuse_text(id, INVALID_PARAMS, "{why}"))
+                }
+                None => Post.put(refuse_text(id, INVALID_PARAMS, "Invalid Tides request"))
+            }
+            "_vouy/subagent" => match app_request(params.compact()) {
+                Result(text) => Post.put(respond_text(id, text))
+                Refused(why) => Post.put(refuse_text(id, INVALID_PARAMS, why))
+            }
             "session/list" => match try list_text(place, params) {
                 Ok(text) => Post.put(respond_text(id, text))
                 Err(no) => put_refusal(id, no)
@@ -973,6 +1064,51 @@ fn converse(hall: Hall from Alloc, input: File, place: Place)
             _ => Post.put(refuse_text(id, NOT_FOUND, "Method not found"))
         }
     }
+}
+
+fn open_hooks(hall: Hall, place: Place, open: Open) -> HookTurn
+    needs Alloc, Io
+{
+    chat_hooks(hall.seat, ChatFacts { enabled: open.settings.switch("experimental.hooks"), home: place.home.home, root: place.home.root, workspace: open.workspace, session: open.id, mode: open.choice.mode, surface: Surface.Acp })
+}
+
+fn tell_end(hall: Hall, app: App, place: Place, at_exit: bool)
+    needs Alloc, Io, Fs, Proc, Env, Clock
+{
+    let open = app.open.as_view() else { return }
+    if !hall.seat.chat.look(|c| c.begun) { return }
+    var hooks = open_hooks(hall, place, open)
+    hooks.scope.turn_id = None
+    hooks.session_end(if at_exit { "exit" } else { "other" }, at_exit) else {}
+}
+
+fn asked_change(hooks: HookTurn, session: str, before: Choice, after: Choice) -> Option<String>
+    needs Alloc, Client, Io, Fs, Proc, Env, Clock
+    fails Cancelled
+{
+    if !hooks.home.enabled { return None }
+    var told: Vec<Change> = []
+    if before.model != after.model { told.push(hooks.before_model_switch(before.model, after.model)?) }
+    if before.mode != after.mode { told.push(hooks.config_change("permissions", "permission_mode", Some(before.mode), after.mode)?) }
+    if before.effort != after.effort { told.push(hooks.config_change("effort", "effort", Some(before.effort), after.effort)?) }
+    for (key, old, new) in [("fast_mode", before.fast, after.fast), ("ultrafast_mode", before.ultrafast, after.ultrafast)] {
+        if old != new { told.push(hooks.config_change("settings", key, Some(on_off(old)), on_off(new))?) }
+    }
+    for one in told {
+        show(session, one.shown)
+        if one.refusal is Some(why) { return Some(why.clone()) }
+    }
+    None
+}
+
+fn on_off(on: bool) -> str { if on { "on" } else { "off" } }
+
+fn keep_base(hall: Hall, app: App)
+    needs Alloc, Io
+{
+    let open = app.open.as_view() else { return }
+    let base = Base { session: open.id.clone(), settings: open.settings.clone(), choice: open.choice.clone(), workspace: open.workspace.clone(), client: open.client.clone(), instructions: app.instructions.clone(), terminal: app.terminal, with_profile: open.profile }
+    hall.common.base.with(|mut b| b = Some(base.clone()))
 }
 
 fn binding_of(session: Session) -> String
@@ -986,7 +1122,7 @@ fn binding_of(session: Session) -> String
 fn end_steering(hall: Hall)
     needs Alloc, Io, Post
 {
-    let (taken, left) = hall.talk.with(|mut t| (replace(mut t.taken, []), replace(mut t.steers, [])))
+    let (taken, left) = hall.seat.talk.with(|mut t| (replace(mut t.taken, []), replace(mut t.steers, [])))
     for steer in taken { Post.put(respond_text(steer.id, "\{\"stopReason\":\"end_turn\",\"_meta\":\{\"vouy\":\{\"steering\":\"absorbed\"\}\}\}")) }
     for steer in left { Post.put(refuse_text(steer.id, INVALID_REQUEST, "Steering prompt was not delivered because the turn ended first; send it as a new prompt")) }
 }

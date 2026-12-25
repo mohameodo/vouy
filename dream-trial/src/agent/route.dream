@@ -15,7 +15,7 @@ use provider.http.Endpoint
 use provider.retry.{RetryNote, RetryState, stream_with_retries}
 use provider.wire.{WireFormat, add_format_headers, open_codec}
 use std.task.Cancelled
-use std.time.seconds
+use std.time.{Instant, seconds}
 
 const AGENT: str = "vouy/0.0.20"
 
@@ -214,11 +214,11 @@ fn recovery(note: RetryNote) -> String
     "\{\"sessionUpdate\":\"session_info_update\",\"_meta\":\{\"vouy\":\{\"modelResponseRecovery\":\{\"state\":\"{state}\",\"attempt\":{note.attempt},\"cause\":{quoted(note.cause)}{message}\}\}\}\}"
 }
 
-fn failure_name(note: RetryNote) -> str {
-    if note.message is Some(text) {
-        if text.starts_with("stream stalled") || text.starts_with("Stream stalled") { return "StreamStalled" }
-        if text.contains("timed out") { return "Timeout" }
-    }
+const USUAL_STALL_MS: i64 = 600000
+
+fn failure_name(note: RetryNote, quiet_ms: i64, stall_ms: i64) -> str {
+    if note.message is Some(text) && text.contains("did not send a first response within") { return "Timeout" }
+    if note.cause == "dropped" && quiet_ms >= stall_ms { return "StreamStalled" }
     match note.cause.as_str() {
         "server" => "server_error"
         "dropped" => "ReadFailed"
@@ -229,14 +229,22 @@ fn failure_name(note: RetryNote) -> str {
 
 impl Model for OnRoute {
     fn stream(self, request: ModelRequest) -> ModelEnd
-        needs Alloc, Keys, Hear, Client, Net, Io, Env
+        needs Alloc, Keys, Hear, Client, Clock, Net, Io, Env
         fails Cancelled
     {
-        let each = |event: StreamEvent| Hear.event(event)
+        let stall_ms = match self.route.connection.timeouts.stall_ms { Some(ms) => ms as i64, None => USUAL_STALL_MS }
+        let last: Cell<Instant> = Cell.of(Clock.now())
+        let each = |event: StreamEvent| {
+            last.with(|mut at| at = Clock.now())
+            Hear.event(event)
+        }
         let tell = |note: RetryNote| {
             Client.update(self.session, recovery(note))
-            if note.state is Waiting { Hear.failed(failure_name(note)) }
-            if note.state is Retrying { Hear.again() }
+            if note.state is Waiting { Hear.failed(failure_name(note, Clock.now().since(last.look(|at| at)).as_millis(), stall_ms)) }
+            if note.state is Retrying {
+                last.with(|mut at| at = Clock.now())
+                Hear.again()
+            }
         }
         match send(self.route, request, None, each, tell)? {
             Done => Whole

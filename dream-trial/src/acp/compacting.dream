@@ -7,6 +7,7 @@ use agent.compaction_notes.{CompactTrouble, NoteAnswer, NotePrompt, NoteWriter}
 use agent.compaction_records.Records
 use agent.compaction_window.{Correction, Size, choose}
 use agent.estimate.text_tokens
+use agent.hooking.Hooks
 use agent.model.{Fit, Room}
 use agent.record_store.{RecordShelf, TalkRecords, TalkShelf, note_records}
 use agent.route.{Keys, Route, ask_text}
@@ -83,7 +84,7 @@ fn scaled(tokens: u64, correction: Option<Correction>) -> u64 {
 
 impl Squeeze {
     fn run(self, size: Size, running: bool)
-        needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env
+        needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env, Hooks
         fails CompactTrouble
     {
         let (turns, summary, count) = self.talk.look(|t| (talk.past_turns(t), t.summary.clone(), t.compactions))
@@ -107,6 +108,7 @@ impl Squeeze {
             try talk.adopt(mut t, made, running) is Ok(_)
         })
         if !saved { fail Unsaved }
+        Hooks.compacted(if running { "auto" } else { "manual" }, made.removed_turns, made.summary.len) else { fail Stopped }
     }
 
     pub fn has_old(self) -> bool
@@ -118,7 +120,7 @@ impl Squeeze {
     }
 
     pub fn by_command(self)
-        needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env
+        needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env, Hooks
         fails CompactTrouble
     {
         var size = Size.of(self.route.window, self.route.max_output, self.percent)
@@ -132,7 +134,7 @@ impl Squeeze {
 
 impl Room for Squeeze {
     fn fit(self, request: ModelRequest, overflow: bool) -> Fit
-        needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env
+        needs Alloc, Io, Fs, Clock, Rand, Keys, Net, Env, Hooks
         fails Cancelled
     {
         let (all, fixed) = request_size(request)
@@ -153,6 +155,7 @@ impl Room for Squeeze {
         match compact_choice(CompactSigns { size: size.clone(), something_old: old, overflow_pending: overflow }) {
             Leave => Fit.Fine
             CannotFit => Fit.Stuck(CompactTrouble.NoRoom)
+            Compact if !Hooks.compacting("auto")? => if overflow || size.too_large() { Fit.Stuck(CompactTrouble.NoRoom) } else { Fit.Fine }
             Compact => match try self.run(size, true) {
                 Ok(_) => Rebuilt
                 Err(Stopped) => fail Cancelled {}

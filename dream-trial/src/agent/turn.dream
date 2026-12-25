@@ -2,13 +2,13 @@ use acp.client.Client
 use acp.updates
 use acp.updates.TextEnd
 use agent.compaction.failure_text
-use agent.model.{Admission, Bench, Book, CallNote, DoneCall, DoneStep, Gate, Hear, Model, ModelEnd, Outline, Room}
+use agent.model.{Admission, Bench, Book, CallNote, DoneCall, DoneStep, Gate, Hear, Model, ModelEnd, News, Outline, Room}
 use core.conversation.{FinishReason, Item, ModelRequest, StreamEvent, TokenUsage, ToolCall}
 use core.toolkit.{Progress, ToolContext, ToolFace, ToolOutput, refused}
 use agent.hooking.{Hooks, retry_note, show}
 use hooks.moments.{Shown, ToolMoment}
 use hooks.shown.safe
-use json.tree.{Member, Tree, TreeError, read_tree}
+use json.tree.{Member, Tree, TreeError, quoted, read_tree}
 use permissions.decide.HookWish
 use std.task.Cancelled
 use std.time.Instant
@@ -218,7 +218,7 @@ fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     Some(x +| y)
 }
 
-fn total(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+pub fn total_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage {
     TokenUsage {
         input: sum(a.input, b.input),
         cached_input: sum(a.cached_input, b.cached_input),
@@ -316,7 +316,11 @@ struct Plan {
     trouble: Option<String> = None
     moment: ToolMoment
     wish: HookWish = Silent
+    is_held: bool = false
 }
+
+const NOT_REPORTED: str = "Tool completion was not reported"
+const HELD_BACK: str = "Scoped project instructions were added before execution. Review them and reissue this tool call if it is still appropriate."
 
 fn plan_call(job: TurnJob, given: ToolCall, mut aside: Aside) -> Plan
     needs Alloc, Bench, Hooks
@@ -329,7 +333,7 @@ fn plan_call(job: TurnJob, given: ToolCall, mut aside: Aside) -> Plan
         call.name = inner.name.clone()
         call.arguments = Bench.tidy(inner.name, inner.arguments)
     }
-    var moment = ToolMoment { name: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), inside_toolbox: carried }
+    let moment = ToolMoment { name: call.name.clone(), arguments: call.arguments.clone(), call: call.id.clone(), inside_toolbox: carried }
     var plan = Plan { move call, given: given.clone(), carried, move moment }
     if Bench.face(plan.call.name) is None || argument_trouble(plan.call.name, plan.call.arguments) is Some(_) { return move plan }
     let card = Bench.card(plan.call.id, plan.call.name, plan.call.arguments)
@@ -340,7 +344,7 @@ fn plan_call(job: TurnJob, given: ToolCall, mut aside: Aside) -> Plan
     let told = Hooks.before(plan.moment)?
     if told.stop is Some(why) && aside.stop is None { aside.stop = Some(why.clone()) }
     if told.blocked is Some(why) {
-        plan.trouble = Some(failure_json(plan.call.name, why, [], "Do not retry the same tool call unchanged. Adjust the request or use an allowed alternative."))
+        plan.trouble = Some(blocked_json(plan.call.name, why))
         return move plan
     }
     if told.context is Some(text) { aside.notes.push(text.clone()) }
@@ -355,6 +359,20 @@ fn plan_call(job: TurnJob, given: ToolCall, mut aside: Aside) -> Plan
         Unset => HookWish.Silent
     }
     move plan
+}
+
+fn blocked_json(tool: str, why: str) -> String
+    needs Alloc
+{
+    "\{\"error\":\{\"type\":\"tool_execution_failed\",\"tool_name\":{quoted(tool)},\"message\":{quoted(why)},\"suggestion\":\"Do not retry the same tool call unchanged. Adjust the request or use an allowed alternative.\"\}\}"
+}
+
+fn count_failure(call: ToolCall, mut output: ToolOutput)
+    needs Alloc, Book
+{
+    if !output.failed { return }
+    let times = Book.failed(call.name, call.arguments)
+    if times > 1 { output.text = "{output.text}\n\nThis exact call has already failed {times} times this turn with the same arguments. Do not retry it unchanged." }
 }
 
 fn carried_again(outer: str, inner: str) -> String
@@ -379,8 +397,12 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
         end_card(job.session, call.id, call.name, output)
         return move output
     }
+    if plan.is_held {
+        Client.update(job.session, updates.tool_ended(call.id, true, NOT_REPORTED))
+        return refused(HELD_BACK)
+    }
     let trouble = argument_trouble(call.name, call.arguments)
-    let known = Bench.face(call.name) is Some(_)
+    let known = Bench.face(call.name) is Some(_) && !(plan.carried && call.name == "toolbox")
     if !known || trouble is Some(_) {
         let output = if trouble is Some(text) && known {
             refused(text)
@@ -395,8 +417,10 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
     }
     var context = job.context.clone()
     context.call_id = call.id.clone()
-    if Bench.check(context, call.name, call.arguments) is Some(output) {
+    if Bench.check(context, call.name, call.arguments) is Some(found) {
+        var output = found.clone()
         end_card(job.session, call.id, call.name, output)
+        count_failure(call, mut output)
         return move output
     }
     let need = Bench.need(context, call.name, call.arguments)
@@ -419,16 +443,14 @@ fn run_call(job: TurnJob, plan: Plan, mut aside: Aside) -> ToolOutput
     if need is WriteFile { path } { context.approved_path = Some(path.clone()) }
     Client.update(job.session, updates.tool_running(call.id))
     provide Progress = ToCard { session: job.session, id: call.id }
+    if call.name == "ask_user_question" { Hooks.waiting("question", "vouy has a question for you")? }
     var output = Bench.run(context, call.name, arguments) else {
         Client.update(job.session, updates.tool_ended(call.id, true, "Cancelled"))
         fail Cancelled
     }
     end_card(job.session, call.id, call.name, output)
     if Client.wants_notices() { for text in output.notices { Client.update(job.session, updates.notice("info", text)) } }
-    if output.failed {
-        let times = Book.failed(call.name, call.arguments)
-        if times > 1 { output.text = "{output.text}\n\nThis exact call has already failed {times} times this turn with the same arguments. Do not retry it unchanged." }
-    }
+    count_failure(call, mut output)
     let told = Hooks.after(plan.moment, output.text, output.failed)?
     if told.output is Some(text) {
         output.text = Bench.capped(context, call.name, text)
@@ -493,8 +515,27 @@ fn finish_name(move reason: Option<FinishReason>) -> Option<String>
     }
 }
 
+fn chat_length(items: [Item]) -> usize {
+    var count = 0usize
+    var in_reply = false
+    for item in items {
+        match item {
+            System { .. } => {}
+            Assistant { .. } | Call(_) | Reasoning { .. } => {
+                if !in_reply { count += 1 }
+                in_reply = true
+            }
+            _ => {
+                count += 1
+                in_reply = false
+            }
+        }
+    }
+    count
+}
+
 fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
-    needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, Outline, Room, Net, Env
+    needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, News, Outline, Room, Net, Env
     fails Cancelled
 {
     var items = Book.items()
@@ -519,11 +560,13 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     }
     var heard = Heard {}
     var clock = Watch.start()
+    Hooks.asking(request.model, chat_length(request.items))?
     let end = {
         provide Hear = Listener { heard: mut heard, clock: mut clock, session: job.session, end: mut state.end }
         Model.stream(request)?
     }
     if end is Whole { Book.called(heard.note(clock.millis(), None)) }
+    Hooks.answered(request.model, if end is Whole { "completed" } else { "failed" }, heard.usage)?
     if heard.usage.input is Some(input) && job.window is Some(size) { Client.update(job.session, updates.usage_window(input +| heard.usage.output.or(0), size)) }
     match end {
         Refused { text, too_long } => {
@@ -543,8 +586,8 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     }
     state.overflow_used = false
     if heard.usage.input is Some(input) { Room.counted(input) }
-    state.usage = total(state.usage, heard.usage)
-    if heard.model is Some(served) && job.asks_served && !state.served_told && differs(request.model, served) {
+    state.usage = total_usage(state.usage, heard.usage)
+    if heard.model is Some(served) && job.asks_served && !state.served_told && differs(request.model, served) && Book.served(served) {
         state.served_told = true
         say(job.session, "info", "requested model \"{request.model}\", but the server answered with \"{served}\"", mut state.end)
     }
@@ -619,12 +662,23 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
     for i in 0..kept.len { if argument_trouble(kept[i].name, kept[i].arguments) is Some(_) { kept[i].arguments = "\{\}" } }
     Book.running(heard.text, replay, kept)
     var done: Vec<DoneCall> = []
+    var reached: Vec<ToolCall> = []
+    for plan in plans {
+        var call = plan.call.clone()
+        if plan.trouble is Some(_) { call.name = "" }
+        reached.push(move call)
+    }
+    News.reach(reached)
+    let reach = News.reached()
+    for i in reach.held { if i < plans.len { plans[i].is_held = true } }
     for i in 0..calls.len {
         let output = run_call(job, plans[i], mut aside)?
         done.push(DoneCall { call: kept[i].clone(), move output })
     }
     let ran = done.len
     Book.step(DoneStep { text: heard.text.clone(), reasoning: heard.reasoning.clone(), replay: heard.replay.clone(), calls: move done })
+    News.settle(reach.rules, reach.reminder)
+    if plans.iter().any(|p| p.call.name == "subagent") { News.news() }
     var moments: Vec<ToolMoment> = []
     for plan in plans { moments.push(plan.moment.clone()) }
     let told = Hooks.batch(moments)?
@@ -649,7 +703,7 @@ fn one_step(job: TurnJob, step: usize, mut state: Progressing) -> Next
 }
 
 pub fn run_turn(job: TurnJob) -> TurnEnd
-    needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, Outline, Room, Net, Env
+    needs Alloc, Io, Clock, Client, Rand, Book, Bench, Gate, Hooks, Model, News, Outline, Room, Net, Env
     fails Cancelled
 {
     var state = Progressing {}

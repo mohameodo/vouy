@@ -26,13 +26,13 @@ model stream, then each tool call in the order the model gave, then the next mod
 `read_tree(text) -> Tree fails TreeError` gives an owned tree (no leak on a Heap), keeps number text and member order, refuses more than 256 levels. `tree.get(name)`, `text_at`, `truth_at`, `whole_at`, `items()`, `members()`, `compact()`. `quoted(text)` gives a JSON string. Anyone may use it.
 
 ## State shared by tasks: src/acp/cell.dream
-`Cell.of(value)`, `cell.with(|mut v| ..)`. The body must not wait.
+`Cell.of(value)`, `cell.with(|mut v| ..)`, `cell.look(|v| ..)`. A second task waits until the cell is free, also when the body waits for a file or a lock. Never enter the same cell twice in one task: that hangs.
 
 ## State of out/vouy-dream
-Build with `./build.sh` (about 3 s, -O). Only core builds into out/; for your own experiments build elsewhere with `dream build -o`.
-Works: initialize, session/new, close, cancel, set_mode, prompt over plain http chat completions, host tools, clean end on stdin close.
-Being plugged in as modules land: saved sessions, transport with retries and TLS, settings, permissions, built-in tools.
+Build with `./build.sh` (-O, replaced atomically). Only core builds into out/; for your own experiments build elsewhere with `dream build -o`.
+All modules are plugged in: sessions, transport, settings, permissions, tools, servers, skills, hooks, subagents, compaction, `ask`, the commands and tides.
+ARCHITECTURE.md has the map of the program, the order of a prompt and the list of what is missing.
 
 ## Ports of the turn loop: src/agent/model.dream
-Services Model, Hear, Book, Bench, Gate, Outline. src/agent/turn.dream runs one prompt with them and with an Arena for each model step.
+Services Model, Hear, Book, Bench, Gate, Outline, Room, Hooks, News. src/agent/turn.dream runs one prompt with them and with an Arena for each model step.
 Subagents and `vouy ask` can call `run_turn` with their own handlers.

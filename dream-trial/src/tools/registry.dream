@@ -1,15 +1,21 @@
 use acp.client.Client
 use acp.host_tools.{HostTool, call_host_tool}
 use acp.updates.Card
+use agents.desk.refusal_of
+use agents.profiles.{Profile, allows_tool}
+use agents.subagent
+use agents.team.Team
+use agents.words.sentence
 use agent.model.{Bench, Carried}
 use core.toolkit.{Need, Progress, ToolContext, ToolFace, ToolOutput, refused}
-use json.tree.read_tree
+use json.tree.{Tree, read_tree}
 use acp.servers.{ServerTool, Shelf}
 use mcp.hub
 use permissions.decide.hidden
 use process.desk.Shells
 use session.pages.CallFaces
 use skills.install
+use std.hash.hash_of
 use std.macros.{MacroError, Parser, Tokens}
 use std.task.Cancelled
 use tools.files.{edit_file, read_file, write_file}
@@ -89,7 +95,7 @@ macro tool_table(input: Tokens) -> Code
             match name { $needs_of _ => Need.Nothing }
         }
         fn built_run(context: ToolContext, name: str, arguments: str) -> ToolOutput
-            needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Toolbox
+            needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Team, Toolbox
             fails Cancelled
         {
             match name { $runs _ => refused("Unsupported tool: {name}") }
@@ -104,6 +110,7 @@ tool_table! {
     edit_file edit_file front stamped
     write_file write_file front stamped
     shell shell front waits
+    subagent subagent front waits
     toolbox toolbox front plain
     update_plan plan front plain
     ask_user_question question front waits
@@ -127,17 +134,33 @@ pub fn behind_faces() -> Vec<ToolFace>
     move all
 }
 
+fn behind_names_text() -> Vec<String>
+    needs Alloc
+{
+    var all: Vec<String> = []
+    for name in behind_names() { all.push(name.to_string()) }
+    move all
+}
+
 pub struct Workshop {
     pub host: view Vec<HostTool>
     pub most_result: usize
     pub shelf: view Shelf
     pub bare: bool
+    pub child: Option<view Profile> = None
 }
 
 impl Workshop {
     fn host_tool(self, name: str) -> view HostTool? {
         for tool in self.host { if tool.name == name { return Some(tool) } }
         None
+    }
+    fn lets(self, name: str) -> bool
+        needs Alloc
+    {
+        let profile = self.child else { return true }
+        if name == "subagent" { return false }
+        allows_tool(profile, name, behind_names_text())
     }
     fn from_server(self, name: str) -> Option<ServerTool>
         needs Alloc, Io
@@ -172,9 +195,19 @@ fn host_face(tool: HostTool) -> ToolFace
     ToolFace { name: tool.name.clone(), description: tool.description.clone(), schema: tool.schema.clone(), title: "Running", kind: "other" }
 }
 
+fn fits_shell(tree: Tree) -> bool
+    needs Alloc
+{
+    let face = shell.face()
+    let schema = read_tree(face.schema) else { return false }
+    let known = schema.get("properties") else { return false }
+    tree.members().iter().all(|m| known.get(m.name) is Some(_))
+}
+
 pub fn card_of(id: str, name: str, arguments: str) -> Card
     needs Alloc
 {
+    if name == "subagent" { return Card { id: id.to_string(), name: name.to_string(), title: subagent.title(arguments), kind: "other", input: arguments.to_string() } }
     if name == "toolbox" {
         if toolbox.carried_call(arguments) is Some(carried) { return card_of(id, carried.name, carried.arguments) }
         return Card { id: id.to_string(), name: name.to_string(), title: toolbox.title(arguments), kind: "other", input: arguments.to_string(), internal: true }
@@ -201,18 +234,19 @@ impl Bench for Workshop {
         var all: Vec<ToolFace> = []
         if self.bare { return all }
         for name in front_names() {
-            if self.host_tool(name) is Some(_) || hidden(name, None, self.shelf.policy) { continue }
+            if self.host_tool(name) is Some(_) || hidden(name, None, self.shelf.policy) || !self.lets(name) { continue }
             if built_face(name) is Some(face) { all.push(move face) }
         }
         for tool in self.host { all.push(host_face(tool)) }
         let served = self.shelf.always() else { [] }
-        for face in served { all.push(face.clone()) }
+        for face in served { if self.lets(face.name) { all.push(face.clone()) } }
         move all
     }
     fn face(self, name: str) -> Option<ToolFace>
         needs Alloc, Io
     {
         if self.host_tool(name) is Some(tool) { return Some(host_face(tool)) }
+        if name != "subagent" && !self.lets(name) { return None }
         if self.from_server(name) is Some(found) { return Some(ToolFace { name: name.to_string(), description: found.description.clone(), schema: found.schema.clone(), title: found.title.clone(), kind: "other" }) }
         built_face(name)
     }
@@ -237,7 +271,7 @@ impl Bench for Workshop {
     {
         if arguments.trim().is_empty() { return "\{\}" }
         if self.host_tool(name) is Some(_) { return arguments.to_string() }
-        if name == "shell" && try read_tree(arguments) is Ok(tree) && tree.is_object() && tree.get("action") is None {
+        if name == "shell" && try read_tree(arguments) is Ok(tree) && tree.text_at("command") is Some(_) && tree.get("action") is None && fits_shell(tree) {
             let rest = tree.compact()
             return if rest == "\{\}" { "\{\"action\":\"run\"\}" } else { "\{\"action\":\"run\",{rest[1..]}" }
         }
@@ -270,7 +304,7 @@ impl Bench for Workshop {
         shorten(context, name, text, self.most_result)
     }
     fn run(self, context: ToolContext, name: str, arguments: str) -> ToolOutput
-        needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells
+        needs Alloc, Client, Clock, Env, Fs, Io, Net, PageCache, Proc, Progress, Rand, Records, Shells, Team
         fails Cancelled
     {
         if self.host_tool(name) is Some(tool) {
@@ -282,12 +316,22 @@ impl Bench for Workshop {
         if name == "shell" && try read_tree(arguments) is Ok(tree) && tree.text_at("command") is Some(command) && install.looks_like_install(command) {
             return install.run_command(context, command)?.clone()
         }
+        if self.child is Some(_) && name == "ask_user_question" {
+            return match question.for_parent(arguments) {
+                Answer(output) => output.clone()
+                Ask { message } => if refusal_of(Team.tell_parent(context.session_id, message, [])) is Some(why) { question.not_sent_to_parent(sentence(why)) } else { question.sent_to_parent() }
+            }
+        }
+        if self.child is Some(_) { Team.doing(context.session_id, Some(name)) }
+        defer if self.child is Some(_) { Team.doing(context.session_id, None) }
         var output = if self.from_server(name) is Some(_) {
             hub.call(self.shelf.hub, self.shelf.session, name, arguments, self.most_result)?
         } else {
             let wanted: Option<String> = if name == "toolbox" { server_wanted(arguments) } else { None }
+            var own = context.clone()
+            if name == "ask_user_question" { own.call_id = "{hash_of(context.call_id) % 1000000}" }
             provide Toolbox = self.shelf.toolbox(match wanted { Some(text) => Some(text.as_str()), None => None }, self.behind())?
-            built_run(context, name, arguments)?.clone()
+            built_run(own, name, arguments)?.clone()
         }
         if name != "read_tool_result" { output.text = shorten(context, name, output.text, self.most_result) }
         move output

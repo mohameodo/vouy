@@ -1,0 +1,311 @@
+use acp.cell.Cell
+use acp.client.Client
+use acp.prompt.{ChildPart, Common, Frame, Hall, Job, Seat, Work, drive}
+use acp.gate.{Pool, ask_person}
+use acp.server.{Place, provider_json}
+use acp.updates
+use agent.compaction.summary_text
+use agent.hooking.Chat
+use agent.record_store.saved_records
+use agent.route.{Keys, open_route}
+use agent.talk
+use agent.talk.Talk
+use agent.turn.{TurnEnd, TurnJob}
+use agents.desk.{ChildEnd, ChildRecord, ChildTurn, ParentAsk, RootFacts}
+use agents.reports.role_text
+use agents.team.{Checked, ChildHistory, ChildRunner, Team, TeamWatch, open_chat}
+use config.options.Choice
+use config.settings.Settings
+use core.toolkit.ToolContext
+use hooks.event.Surface
+use json.tree.{quoted, read_tree}
+use permissions.decide.Policy
+use permissions.rules.Mode
+use process.desk.Shells
+use session.files.StoreTrouble
+use session.fold.Record
+use session.journal
+use session.pages
+use session.pages.CallFaces
+use session.replay.{history_of, items_of, restore}
+use session.files.load_plain
+use session.store.{Host, Session, Store}
+use std.task.Cancelled
+use tools.registry.SavedCards
+use tools.web.pages.PageCache
+
+@derive(Clone)
+pub struct Base {
+    pub session: String
+    pub settings: Settings
+    pub choice: Choice
+    pub workspace: String
+    pub client: String
+    pub instructions: String
+    pub terminal: bool
+    pub with_profile: bool
+}
+
+pub fn revive(move session: Session, provider: str, model: str) -> Talk
+    needs Alloc, Clock, Fs, Io
+    fails StoreTrouble
+{
+    let history = restore(session) catch {
+        e => {
+            var unread = move session
+            unread.close() else {}
+            fail move e
+        }
+    }
+    let shown: Option<String> = match history.summary { Some(saved) => Some(summary_text(saved.text)), None => None }
+    let items = talk.with_notes(items_of(history, provider, model, match shown { Some(text) => Some(text.as_str()), None => None }))
+    let starts = talk.find_starts(items, history)
+    let records = saved_records(session)
+    let summary: Option<String> = match history.summary { Some(saved) => Some(saved.text.clone()), None => None }
+    Talk { session: Some(move session), move items, move starts, move records, move summary, title_asked: true }
+}
+
+pub struct Watcher { pub hall: view Hall }
+
+impl TeamWatch for Watcher {
+    fn changed(self, root: str, params: str)
+        needs Alloc, Client
+    {
+        Client.notify("_vouy/subagent/changed", params)
+    }
+    fn record(self, root: str, record: ChildRecord)
+        needs Alloc, Fs, Io, Clock
+    {
+        let line = if record.spawned {
+            Record.Spawned { child: record.child.clone(), work_id: record.work.clone(), data: record.data.clone() }
+        } else {
+            Record.Finished { child: record.child.clone(), work_id: record.work.clone(), outcome: record.outcome.clone(), data: record.data.clone() }
+        }
+        self.hall.seat.talk.with(|mut t| if t.session is Some(mut session) && session.id == root { session.write([line.clone()]) else {} })
+    }
+    fn check(self, root: str, agent: str, ask: ParentAsk) -> Checked
+        needs Alloc, Client, Pool
+        fails Cancelled
+    {
+        ask_person(root, agent, ask)?
+    }
+}
+
+fn setting_of(session: Session, name: str) -> Option<String>
+    needs Alloc
+{
+    let prefs = read_tree(session.setting("prefs")?) else { return None }
+    Some(prefs.text_at(name)?.to_string())
+}
+
+pub struct Nursery {
+    pub place: view Place
+}
+
+struct Bed {
+    route_model: String
+    effort: String
+    job: Job
+    turn: TurnJob
+}
+
+fn put_to_bed(hall: Hall, place: Place, seat: Seat, turn: ChildTurn) -> Bed
+    needs Alloc, Io, Fs, Env, Clock, Rand
+    fails String
+{
+    let base = hall.common.base.look(|b| if b is Some(own) && own.session == turn.root { Some(own.clone()) } else { None }) else { fail "the chat is closed" }
+    let store = Store.at(place.home.home, place.pid)
+    let provider = provider_json(base.settings, base.choice.provider)
+    let old = store.exists(turn.session)
+    let session = match if old { try store.open(turn.session, Host.Acp, None, Some(turn.root)) } else { try store.create(turn.workspace, Host.Acp, Some(turn.session.clone()), Some(turn.root.clone())) } {
+        Ok(found) => move found
+        Err(e) => fail "{e}"
+    }
+    let model: String = if turn.model is Some(name) { name.clone() } else { setting_of(session, "model").or(base.choice.model.clone()) }
+    let effort: String = if turn.effort is Some(name) { name.clone() } else { setting_of(session, "effort").or(base.choice.effort.clone()) }
+    var own = revive(move session, provider, model) catch { e => fail "{e}" }
+    own.provider = provider.clone()
+    own.connection = base.choice.provider.clone()
+    own.model = model.clone()
+    if own.session is Some(mut log) { journal.set_prefs(mut log, provider, model, effort, base.choice.fast) else {} }
+    let begun = try talk.begin(mut own, turn.text, [])
+    seat.talk.with(|mut t| t = move own)
+    if begun is Err(e) { fail "{e}" }
+    let mode = Mode.read(if turn.profile.permission_mode is Some(name) { name } else { base.choice.mode }).or(Mode.Auto)
+    seat.policy.with(|mut p| {
+        p = hall.seat.policy.look(|root| root.clone())
+        p.mode = mode
+    })
+    let route = open_route(base.settings, place.home.root, base.choice.provider, model, effort, place.trust_problem) catch { e => fail "{e}" }
+    let root = place.home.root
+    let work = TurnJob {
+        session: turn.session.clone(),
+        greeting: false,
+        most_steps: base.settings.max_agent_steps,
+        asks_served: route.asks_served,
+        window: route.window,
+        context: ToolContext {
+            workspace: turn.workspace.clone(), folder: turn.workspace.clone(), home: place.home.home.clone(), data_folder: root.clone(),
+            session_folder: store.folder(turn.session), session_id: turn.session.clone(), call_id: ""
+        }
+    }
+    let job = Job {
+        id: "", session: turn.session.clone(), text: turn.text.clone(), pictures: [], move route, model: model.clone(), effort: effort.clone(), mode,
+        instructions: base.instructions.clone(), client: base.client.clone(), terminal: base.terminal, host: [], guarded: ["{root}/hook-trust.json", "{root}/control"],
+        most_result: base.settings.max_tool_result_bytes, home: place.home.home.clone(), root: root.clone(), workspace: turn.workspace.clone(),
+        percent: base.settings.auto_compact_percent as u64, titles: false, system: None, bare: false, hooks: base.settings.switch("experimental.hooks"),
+        resumed: false, profile: base.with_profile, surface: Surface.Subagent, work: Work.Compact, served: turn.root.clone(),
+        child: Some(ChildPart { agent: turn.agent.clone(), profile: turn.profile.clone(), role: role_text(turn.agent, "main", turn.instructions) })
+    }
+    Bed { route_model: model.clone(), move effort, move job, turn: move work }
+}
+
+fn log_of(place: Place, child: str) -> Option<(String, Vec<u8>)>
+    needs Alloc, Fs
+{
+    let folder = Store.at(place.home.home, place.pid).folder(child)
+    let bytes = load_plain("{folder}/log.jsonl") else { return None }
+    Some((move folder, move bytes))
+}
+
+fn written(place: Place, child: str) -> String
+    needs Alloc, Fs
+{
+    let (folder, bytes) = log_of(place, child) else { return "" }
+    let history = history_of(folder, bytes) else { return "" }
+    for item in items_of(history, "", "").rev() { if item is Assistant { text, .. } && !text.trim().is_empty() { return text.clone() } }
+    ""
+}
+
+fn child_turn(hall: Hall, place: Place, turn: ChildTurn) -> ChildEnd
+    needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
+    fails Cancelled
+{
+    let seat = Seat.new()
+    defer seat.talk.with(|mut t| talk.close(mut t))
+    let bed = put_to_bed(hall, place, seat, turn) catch { why => return ChildEnd { outcome: Failed, text: "", cause: Some(why.to_string()) } }
+    seat.chat.with(|mut c| c = Chat { begun: true })
+    Client.update(turn.session, updates.user_text("child-{turn.session}-{seat.talk.look(|t| t.starts.len)}", turn.text))
+    defer Shells.close_owner(turn.session)
+    let ended = try drive(seat, hall.common, bed.job, bed.turn)
+    let files = seat.talk.look(|t| t.changed.clone())
+    match ended {
+        Ok(Stopped { usage, dropped, .. }) => {
+            seat.talk.with(|mut t| if dropped { talk.drop_turn(mut t) } else { talk.finish(mut t, usage) })
+            let (text, fault) = seat.talk.look(|t| (t.last_text.clone(), t.fault.clone()))
+            if dropped { return ChildEnd { outcome: Failed, move text, cause: Some("provider_http_error: {updates.plain_failure(fault)}"), move files } }
+            ChildEnd { outcome: Completed, move text, move files }
+        }
+        Ok(Failed) => {
+            let fault = seat.talk.with(|mut t| {
+                talk.drop_turn(mut t)
+                t.fault.clone()
+            })
+            ChildEnd { outcome: Failed, text: "", cause: Some(move fault), move files }
+        }
+        Err(_) => {
+            seat.talk.with(|mut t| talk.stop_turn(mut t))
+            fail Cancelled
+        }
+    }
+}
+
+pub service Crib {
+    fn sleep(turn: ChildTurn)
+        fails Cancelled
+    fn told(child: str) -> Option<ChildEnd>
+        needs Alloc
+    fn forget(child: str)
+}
+
+pub struct Cribs {
+    pub hall: view Hall
+    pub place: view Place
+    pub ends: view Cell<Vec<(String, ChildEnd)>>
+}
+
+impl Crib for Cribs {
+    fn sleep(self, turn: ChildTurn)
+        needs Alloc, Io, Fs, Env, Clock, Rand, Net, Proc, Shells, PageCache, Keys, Client, Pool, Team
+        fails Cancelled
+    {
+        let end = child_turn(self.hall, self.place, turn)?
+        self.ends.with(|mut all| all.push((turn.session.clone(), end.clone())))
+    }
+    fn told(self, child: str) -> Option<ChildEnd>
+        needs Alloc, Io
+    {
+        self.ends.look(|all| {
+            let at = all.iter().position(|e| e.0 == child)?
+            Some(all[at].1.clone())
+        })
+    }
+    fn forget(self, child: str)
+        needs Alloc, Io
+    {
+        self.ends.with(|mut all| all.retain(|e| e.0 != child))
+    }
+}
+
+impl ChildRunner for Nursery {
+    fn run(self, turn: ChildTurn) -> ChildEnd
+        needs Alloc, Crib
+        fails Cancelled
+    {
+        Crib.sleep(turn)?
+        let end = Crib.told(turn.session).or(ChildEnd { outcome: Failed, text: "" })
+        Crib.forget(turn.session)
+        move end
+    }
+    fn last_text(self, child: str) -> String
+        needs Alloc, Fs
+    {
+        written(self.place, child)
+    }
+    fn history(self, child: str) -> Option<ChildHistory>
+        needs Alloc, Fs
+    {
+        let (folder, bytes) = log_of(self.place, child)?
+        provide CallFaces = SavedCards {}
+        let page = pages.newest_of(folder, bytes, pages.PAGE_UPDATES, true)
+        var updates: Vec<String> = []
+        for update in page.updates { updates.push("\{\"sessionId\":{quoted(child)},\"update\":{update}\}") }
+        Some(ChildHistory { move updates, earlier: page.above is Some(_) })
+    }
+}
+
+pub fn open_team(hall: Hall, place: Place, id: str, workspace: str)
+    needs Alloc, Io, Team, ChildRunner
+{
+    let (records, delivered) = hall.seat.talk.look(|t| {
+        var records: Vec<ChildRecord> = []
+        var delivered: Vec<String> = []
+        if t.session is Some(session) {
+            for child in session.state.children {
+                records.push(ChildRecord { spawned: true, child: child.id.clone(), work: child.work_id.clone(), data: child.spawn_data.clone() })
+                if child.outcome is Some(outcome) { records.push(ChildRecord { spawned: false, child: child.id.clone(), work: child.work_id.clone(), outcome: outcome.clone(), data: child.finish_data.clone() }) }
+            }
+            delivered = t.delivered.clone()
+        }
+        (move records, move delivered)
+    })
+    open_chat(RootFacts { session: id.to_string(), workspace: workspace.to_string(), home: Some(place.home.root.clone()), move records, move delivered })
+}
+
+pub fn delivered_works(log: [u8]) -> Vec<String>
+    needs Alloc
+{
+    var all: Vec<String> = []
+    let text = str.from_utf8(log) else { return all }
+    for line in text.lines() {
+        if !line.contains("\"type\":\"child_report\"") { continue }
+        let tree = read_tree(line) else { continue }
+        if tree.text_at("type") == Some("child_report") && tree.get("data") is Some(data) && data.text_at("work_id") is Some(work) { all.push(work.to_string()) }
+    }
+    all
+}
+
+test "delivered reports are found in a log" {
+    let log = "\{\"kind\":\"item\",\"type\":\"child_report\",\"data\":\{\"child\":\"a\",\"work_id\":\"w\"\}\}\n\{\"kind\":\"item\",\"type\":\"user\",\"data\":\{\"text\":\"x\"\}\}\n"
+    expect delivered_works(log.bytes()) == ["w".to_string()]
+}
