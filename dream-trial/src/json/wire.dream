@@ -1,0 +1,36 @@
+use std.json.{Json, JsonError, Reader, Writer, parse}
+
+pub fn read_it<T: Json>(mut from: Reader) -> T
+    needs Alloc
+    fails JsonError
+{
+    T.read(mut from)?
+}
+
+fn wire(f: Field) -> str { if f.name.ends_with("_") { f.name[..f.name.len - 1] } else { f.name } }
+
+pub comptime fn derive_wire(t: Type) -> Code {
+    quote {
+        impl Json for $t {
+            fn write(self, mut out: Writer) needs Alloc {
+                out.begin_object()
+                $for f in t.fields {
+                    out.key($(wire(f)))
+                    self.$(Code.ident(f.name)).write(mut out)
+                }
+                out.end_object()
+            }
+            fn read(mut from: Reader) -> $t needs Alloc fails JsonError {
+                var it = $t {}
+                from.begin_object()?
+                while from.next_key()? is Some(k) {
+                    match k {
+                        $for f in t.fields { $(wire(f)) => { it.$(Code.ident(f.name)) = read_it<$(f.ty)>(mut from)? } }
+                        _ => from.skip_value()?
+                    }
+                }
+                it
+            }
+        }
+    }
+}

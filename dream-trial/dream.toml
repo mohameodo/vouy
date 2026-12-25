@@ -1,0 +1,9 @@
+[package]
+name = "vouy_engine"
+version = "0.0.1"
+
+
+[dependencies]
+http = "0.1.0"
+regex = "0.1.0"
+tls = "0.1.0"

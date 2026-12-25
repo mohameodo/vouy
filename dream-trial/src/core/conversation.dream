@@ -1,0 +1,71 @@
+@derive(Clone, Debug)
+pub struct Picture {
+    pub media_type: String
+    pub base64: String
+}
+
+@derive(Clone, Debug)
+pub struct ToolCall {
+    pub id: String
+    pub name: String
+    pub arguments: String
+}
+
+@derive(Clone, Debug)
+pub enum Item {
+    System { text: String }
+    User { text: String, pictures: Vec<Picture> }
+    Assistant { text: String, replay: Option<String> }
+    Reasoning { text: String, replay: Option<String> }
+    Call(ToolCall)
+    Result { call_id: String, name: String, text: String, failed: bool, pictures: Vec<Picture> }
+}
+
+@derive(Clone, Debug)
+pub struct ToolDefinition {
+    pub name: String
+    pub description: String
+    pub schema: String
+}
+
+@derive(Clone, Debug)
+pub struct ModelRequest {
+    pub model: String
+    pub items: Vec<Item>
+    pub tools: Vec<ToolDefinition>
+    pub effort: Option<String> = None
+    pub max_output_tokens: Option<u64> = None
+    pub required_tool: Option<String> = None
+}
+
+@derive(Clone, Debug)
+pub struct TokenUsage {
+    pub input: Option<u64> = None
+    pub cached_input: Option<u64> = None
+    pub cache_write: Option<u64> = None
+    pub output: Option<u64> = None
+    pub reasoning: Option<u64> = None
+}
+
+@derive(Clone, Debug, Eq)
+pub enum FinishReason {
+    Stop
+    ToolCalls
+    Length
+    ContentFilter
+    Other(String)
+}
+
+@derive(Clone, Debug)
+pub enum StreamEvent {
+    Served { model: Option<String>, generation: Option<String> }
+    Text(String)
+    Reasoning(String)
+    Replay(String)
+    CallStarted { index: u64, id: String, name: String }
+    CallArguments { index: u64, text: String }
+    CallEnded { index: u64 }
+    Usage(TokenUsage)
+    Finished(FinishReason)
+    Failed { code: Option<String>, message: String, retryable: bool }
+}

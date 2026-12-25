@@ -1,0 +1,20 @@
+use core.conversation.{Item, ModelRequest}
+use core.toolkit.{done, refused}
+
+fn main(args: [str])
+    needs Alloc, Out, Err, Proc
+{
+    if args.at(1) is Some("--version") {
+        Out.println("0.0.1")
+        return
+    }
+    Err.println("This engine does not know that command yet.")
+    Proc.exit(2)
+}
+
+test "the shared types can be made" {
+    let item = Item.User { text: "hi".to_string(), pictures: [] }
+    let request = ModelRequest { model: "m".to_string(), items: [move item], tools: [] }
+    expect request.items.len == 1
+    expect !done("ok").failed && refused("no").failed
+}

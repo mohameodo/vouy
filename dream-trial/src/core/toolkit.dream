@@ -1,0 +1,79 @@
+@derive(Clone, Debug)
+pub struct ToolContext {
+    pub workspace: String
+    pub folder: String
+    pub home: String
+    pub data_folder: String
+    pub session_folder: String
+    pub session_id: String
+    pub call_id: String
+}
+
+@derive(Clone, Debug)
+pub struct FileChange {
+    pub path: String
+    pub before: Option<String>
+    pub after: Option<String>
+}
+
+@derive(Clone, Debug)
+pub struct Location {
+    pub path: String
+    pub line: Option<u64> = None
+}
+
+@derive(Clone, Debug)
+pub struct ToolPicture {
+    pub media_type: String
+    pub base64: String
+}
+
+@derive(Clone, Debug)
+pub struct ToolOutput {
+    pub text: String
+    pub failed: bool = false
+    pub changes: Vec<FileChange> = []
+    pub locations: Vec<Location> = []
+    pub pictures: Vec<ToolPicture> = []
+}
+
+@derive(Clone, Debug, Eq)
+pub enum Need {
+    Nothing
+    ReadFile { path: String }
+    WriteFile { path: String }
+    RunCommand { command: String, folder: String }
+    Fetch { url: String }
+    Named { tool: String, detail: String }
+}
+
+@derive(Clone, Debug)
+pub struct ToolFace {
+    pub name: String
+    pub description: String
+    pub schema: String
+    pub title: String
+    pub kind: String
+}
+
+pub service Progress {
+    fn output(text: str)
+}
+
+pub struct Silent {}
+
+impl Progress for Silent {
+    fn output(self, text: str) {}
+}
+
+pub fn done(text: str) -> ToolOutput
+    needs Alloc
+{
+    ToolOutput { text: text.to_string() }
+}
+
+pub fn refused(text: str) -> ToolOutput
+    needs Alloc
+{
+    ToolOutput { text: text.to_string(), failed: true }
+}
