@@ -1,0 +1,200 @@
+From 06ecbb92b39dc1dfee3660d1008bf9507bad7259 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:29:40 +0000
+Subject: [PATCH 19/20] borrow: what a move closure takes only sometimes is
+ given back the other times
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/borrow/src/call.rs                     |   5 +-
+ crates/borrow/src/expr.rs                     |   4 +-
+ crates/borrow/src/regions.rs                  |  14 +++
+ .../heaps/closures_that_move_sometimes.dream  | 119 ++++++++++++++++++
+ 4 files changed, 138 insertions(+), 4 deletions(-)
+ create mode 100644 tests/heaps/closures_that_move_sometimes.dream
+
+diff --git a/crates/borrow/src/call.rs b/crates/borrow/src/call.rs
+index eb25abe..d0011c6 100644
+--- a/crates/borrow/src/call.rs
++++ b/crates/borrow/src/call.rs
+@@ -1179,7 +1179,10 @@ impl<'a> Checker<'a> {
+                     self.access(&pl, Access::Read, self.span(e));
+                     self.mask(pl.val, t)
+                 } else {
+-                    self.move_out(&pl, t, self.span(e))
++                    self.note_captured(&pl);
++                    let v = self.move_out(&pl, t, self.span(e));
++                    self.note_moved();
++                    v
+                 };
+                 captured = self.join(captured, v);
+                 let i = cap.local.0 as usize;
+diff --git a/crates/borrow/src/expr.rs b/crates/borrow/src/expr.rs
+index 7dbbf3d..52c14f8 100644
+--- a/crates/borrow/src/expr.rs
++++ b/crates/borrow/src/expr.rs
+@@ -286,9 +286,7 @@ impl<'a> Checker<'a> {
+         }
+         self.note_moving(pl, e);
+         let v = self.move_out(pl, t, self.span(e));
+-        if let Some(homes) = self.homes.as_mut() {
+-            homes.moving = false;
+-        }
++        self.note_moved();
+         v
+     }
+     pub fn read(&mut self, e: ExprId) -> Val {
+diff --git a/crates/borrow/src/regions.rs b/crates/borrow/src/regions.rs
+index 457a236..8af2563 100644
+--- a/crates/borrow/src/regions.rs
++++ b/crates/borrow/src/regions.rs
+@@ -126,6 +126,20 @@ impl Checker<'_> {
+         }
+         self.note(e, gone.is_empty(), c.val.home);
+     }
++    pub fn note_captured(&mut self, pl: &Place) {
++        if !self.is_body_local(pl.root) || !pl.path.is_root() {
++            return;
++        }
++        if let Some(homes) = self.homes.as_mut() {
++            homes.moving = true;
++            homes.left.insert(pl.root as usize);
++        }
++    }
++    pub fn note_moved(&mut self) {
++        if let Some(homes) = self.homes.as_mut() {
++            homes.moving = false;
++        }
++    }
+     pub fn note_moving(&mut self, pl: &Place, e: ExprId) {
+         if !self.is_body_local(pl.root) {
+             return;
+diff --git a/tests/heaps/closures_that_move_sometimes.dream b/tests/heaps/closures_that_move_sometimes.dream
+new file mode 100644
+index 0000000..d890c0a
+--- /dev/null
++++ b/tests/heaps/closures_that_move_sometimes.dream
+@@ -0,0 +1,119 @@
++use std.time.millis
++
++struct Job {
++    name: String
++    parts: Vec<String> = []
++}
++
++fn job(n: usize) -> Job
++    needs Alloc
++{
++    Job { name: "job {n}", parts: ["part {n}".to_string()] }
++}
++
++fn done(move job: Job) -> usize
++    needs Alloc
++{
++    job.name.len + job.parts.len
++}
++
++fn run<R>(body: once fn() -> R) -> R { body() }
++
++fn many(name: str) -> bool { name.len > 5 }
++
++fn in_a_loop(n: usize) -> usize
++    needs Alloc
++{
++    var sum = 0usize
++    for i in 0..n {
++        let job = job(i)
++        if i % 2 == 0 { sum += run(move || done(move job)) }
++    }
++    sum
++}
++
++fn on_one_way(n: usize) -> usize
++    needs Alloc
++    fails str
++{
++    let job = job(n)
++    if n == 1 { fail "one" }
++    if n == 2 { return run(move || done(move job)) }
++    let k = job.parts.len
++    if n == 3 { return k }
++    run(move || done(move job)) + k
++}
++
++fn a_part(n: usize) -> usize
++    needs Alloc
++{
++    let job = job(n)
++    if n > 1 {
++        return run(move || {
++            let name = move job.name
++            let parts = move job.parts
++            name.len + parts.len
++        })
++    }
++    job.name.len
++}
++
++fn filled_again(n: usize) -> usize
++    needs Alloc
++{
++    var it = job(n)
++    if n > 1 {
++        run(move || done(move it))
++        it = job(n + 10)
++    }
++    it.name.len
++}
++
++test "a loop" {
++    provide Alloc = Heap {}
++    expect in_a_loop(0) == 0 && in_a_loop(5) == 18
++}
++
++test "one way of several" {
++    provide Alloc = Heap {}
++    for n in 1..5 { _ = on_one_way(n) else { 0 } }
++    expect on_one_way(4)? == 7
++}
++
++test "one part after the other" {
++    provide Alloc = Heap {}
++    expect a_part(1) == 5 && a_part(2) == 6
++}
++
++test "a variable that is filled again" {
++    provide Alloc = Heap {}
++    expect filled_again(1) == 5 && filled_again(2) == 6
++}
++
++test "a task that is not started" {
++    provide Alloc = Heap {}
++    var sum = 0usize
++    Io.scope |mut tasks| {
++        for i in 0..4usize {
++            let job = job(i)
++            if i < 2 { tasks.spawn(move { _ = done(move job) }) }
++            sum += i
++        }
++    }
++    expect sum == 6
++}
++
++test "a loop of tasks that is cancelled" {
++    provide Alloc = Heap {}
++    _ = Io.within(millis(12), || {
++        Io.scope |mut tasks| {
++            var i = 0usize
++            loop {
++                i += 1
++                let job = job(i)
++                if i < 3 { tasks.spawn(move { _ = done(move job) }) }
++                Io.sleep(millis(2))?
++            }
++        }?
++    })?
++}
+-- 
+2.43.0
+

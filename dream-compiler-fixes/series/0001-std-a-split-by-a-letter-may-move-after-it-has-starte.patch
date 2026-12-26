@@ -1,0 +1,32 @@
+From dbcd9381ff6357a337e0e97cb54e05b27d95fc2a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 02:16:57 +0000
+Subject: [PATCH 01/20] std: a split by a letter may move after it has started
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ std/str.dream | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/std/str.dream b/std/str.dream
+index 38de423..a4cba68 100644
+--- a/std/str.dream
++++ b/std/str.dream
+@@ -67,8 +67,12 @@ impl Pattern for char {
+         if self.is_ascii() {
+             for i in byte_positions(str_bytes(text), self as u8) { yield (i, i + 1) }
+         } else {
++            let bytes = str_bytes(text)
+             let (letters, n) = letters_of(self)
+-            for i in places_of(str_bytes(text), letters[..n]) { yield (i, i + n) }
++            if n > bytes.len { return }
++            let pair = pair_of(letters[..n], bytes.len - n)
++            var places = Places {}
++            while next_place(mut places, bytes, letters[..n], pair) is Some(i) { yield (i, i + n) }
+         }
+     }
+     fn find_in(self, text: str) -> Option<(usize, usize)> {
+-- 
+2.43.0
+

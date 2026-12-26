@@ -1,0 +1,89 @@
+From 4237577892170106d609d7b00760a014f261c314 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:41 +0000
+Subject: [PATCH 16/20] sema: a field that is moved by its name is written out
+ with its value
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/dream/tests/agents.rs | 13 +++++++++++++
+ crates/sema/src/body/expr.rs |  8 +++++---
+ crates/sema/src/cx.rs        |  5 +++++
+ 3 files changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/crates/dream/tests/agents.rs b/crates/dream/tests/agents.rs
+index 229bed0..42d4224 100644
+--- a/crates/dream/tests/agents.rs
++++ b/crates/dream/tests/agents.rs
+@@ -96,6 +96,19 @@ fn a_clause_is_added_to_the_function_and_not_to_the_one_it_returns() {
+     assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "3 5 8 20\n");
+ }
+ 
++#[test]
++fn a_field_that_is_moved_by_its_name_is_written_out() {
++    let dir = with(
++        "written_out",
++        "struct P {\n    message: String\n    other: String?\n}\n\nfn main()\n    needs Alloc, Out\n{\n    let n = 1\n    let message = \"id {n}\"\n    let other = \"x{n}\".to_string()\n    let p = P { move message, move other }\n    Out.println(\"{p.message} {p.other:?}\")\n}\n",
++    );
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    assert!(fixed.contains("P { message: message.to_string(), other: Some("), "{fixed}");
++    assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "id 1 Some(\"x1\")\n");
++}
++
+ #[test]
+ fn what_renews_the_kept_state_beside_leaves_the_files_alone() {
+     let text = "fn main()\n    needs Out\n{\n    let mut n = 1\n    n += 1\n    Out.println(\"{n}\")\n}\n";
+diff --git a/crates/sema/src/body/expr.rs b/crates/sema/src/body/expr.rs
+index 44057ed..5ef5cee 100644
+--- a/crates/sema/src/body/expr.rs
++++ b/crates/sema/src/body/expr.rs
+@@ -1534,7 +1534,8 @@ impl<'a> Fcx<'a> {
+             };
+             out.push(FieldInit { field: i as u32, mode, value });
+             if self.ast.exprs[f.value].span == f.name.span {
+-                self.diags[found..].iter_mut().for_each(|d| write_out(d, f.name));
++                let whole = if f.mode == ast::Mode::Move { self.cx.at_word_before(f.name.span, "move") } else { f.name.span };
++                self.diags[found..].iter_mut().for_each(|d| write_out(d, f.name, whole));
+             }
+         }
+         self.check_struct_access(d, named, name_span, fields.is_empty() && base.is_none());
+@@ -1775,14 +1776,15 @@ impl<'a> Fcx<'a> {
+     }
+ }
+ 
+-fn write_out(d: &mut Diag, field: ast::Ident) {
++fn write_out(d: &mut Diag, field: ast::Ident, whole: Span) {
+     let Some(at) = d.fix.iter().position(|(s, text)| s.lo >= field.span.lo && s.hi <= field.span.hi && text != "move ") else { return };
+     let (span, text) = &mut d.fix[at];
+     if span.lo == field.span.lo {
+         text.insert_str(0, &format!("{}: ", field.sym));
++        span.lo = whole.lo;
+     } else {
+         *text = format!("{0}: {0}{text}", field.sym);
+-        *span = field.span;
++        *span = whole;
+     }
+ }
+ 
+diff --git a/crates/sema/src/cx.rs b/crates/sema/src/cx.rs
+index cdb79b9..f030930 100644
+--- a/crates/sema/src/cx.rs
++++ b/crates/sema/src/cx.rs
+@@ -454,6 +454,11 @@ impl<'a> Cx<'a> {
+             None => s,
+         }
+     }
++    pub fn at_word_before(&self, s: Span, word: &str) -> Span {
++        let whole = self.with_word_before(s, word);
++        let text = self.sm.text(whole);
++        Span::new(whole.lo + (text.len() - text.trim_start().len()) as u32, whole.hi)
++    }
+     pub fn unread_module_with(&self, ty: DefId, name: Symbol) -> Option<String> {
+         let home = self.sm.file(self.sm.file_of(self.p.defs[ty].span.lo)?);
+         let root = home.path.ancestors().nth(home.module.split('.').count())?;
+-- 
+2.43.0
+

@@ -1,0 +1,74 @@
+From b31904d92d737148489fad69a11cac99fe976b2a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:41 +0000
+Subject: [PATCH 17/20] sema: a call after an else is put behind parentheses
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/dream/tests/agents.rs | 13 +++++++++++++
+ crates/sema/src/body/mod.rs  | 14 +++++++++++---
+ 2 files changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/crates/dream/tests/agents.rs b/crates/dream/tests/agents.rs
+index 42d4224..b1542dc 100644
+--- a/crates/dream/tests/agents.rs
++++ b/crates/dream/tests/agents.rs
+@@ -109,6 +109,19 @@ fn a_field_that_is_moved_by_its_name_is_written_out() {
+     assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "id 1 Some(\"x1\")\n");
+ }
+ 
++#[test]
++fn a_call_behind_an_else_gets_parentheses() {
++    let dir = with(
++        "parentheses",
++        "fn owned(text: str?) -> String\n    needs Alloc\n{\n    let all: String = text else { \"none\" }\n    all\n}\n\nfn some(n: i64) -> String?\n    needs Alloc\n{\n    if n > 0 { \"more\" } else { \"less\" }\n}\n\nfn main()\n    needs Alloc, Out\n{\n    Out.println(\"{owned(None)} {owned(Some(\"a\"))} {some(1):?}\")\n}\n",
++    );
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    assert!(fixed.contains("(text else { \"none\" }).to_string()"), "{fixed}");
++    assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "none a Some(\"more\")\n");
++}
++
+ #[test]
+ fn what_renews_the_kept_state_beside_leaves_the_files_alone() {
+     let text = "fn main()\n    needs Out\n{\n    let mut n = 1\n    n += 1\n    Out.println(\"{n}\")\n}\n";
+diff --git a/crates/sema/src/body/mod.rs b/crates/sema/src/body/mod.rs
+index bef11d9..83ee4cb 100644
+--- a/crates/sema/src/body/mod.rs
++++ b/crates/sema/src/body/mod.rs
+@@ -721,12 +721,13 @@ impl<'a> Fcx<'a> {
+             }
+             (TyKind::Adt(o, args), _) if o == lang.option && self.fits_in(g, args[0]) => {
+                 let own = if self.is_lang(args[0], lang.string) && g == Ty::STR { ".to_string()" } else { "" };
+-                d = d.note("a value that is there is written `Some(..)`").insert_before(span, "Some(").insert_after(span, format!("{own})"));
++                let (open, close) = if !own.is_empty() && self.ends_loosely(span) { ("(", ")") } else { ("", "") };
++                d = d.note("a value that is there is written `Some(..)`").insert_before(span, format!("Some({open}")).insert_after(span, format!("{close}{own})"));
+             }
+             (_, TyKind::Adt(o, args)) if o == lang.option && args[0] == w => d = d.note("the value may be missing: handle it with `else { .. }`, or pass the `None` on with `?`"),
+             (_, TyKind::Adt(o, args)) if o == lang.result && args[0] == w => d = d.note("handle the error with `?`, `catch` or `else`"),
+-            (TyKind::Adt(o, _), TyKind::Str) if o == lang.string => d = d.note("a `String` owns its text; build one from the `str`").insert_after(span, ".to_string()"),
+-            (TyKind::Adt(o, _), TyKind::Opaque(..)) if o == lang.vec => d = d.note("an iterator makes its items when they are asked for; `.collect()` puts them into a `Vec`").insert_after(span, ".collect()"),
++            (TyKind::Adt(o, _), TyKind::Str) if o == lang.string => d = self.with_call(d.note("a `String` owns its text; build one from the `str`"), span, ".to_string()"),
++            (TyKind::Adt(o, _), TyKind::Opaque(..)) if o == lang.vec => d = self.with_call(d.note("an iterator makes its items when they are asked for; `.collect()` puts them into a `Vec`"), span, ".collect()"),
+             (TyKind::Adt(o, _), TyKind::Adt(found, _)) if o != found && found == lang.vec && let Some((items, maker)) = self.made_from_items(span, w) => {
+                 d = d.note(format!("`.collect()` makes a `Vec`; from an iterator `{maker}` makes this")).replace(span, format!("{maker}({items})"));
+             }
+@@ -761,6 +762,13 @@ impl<'a> Fcx<'a> {
+         let maker = ["from_iter", "from_chars"].into_iter().find(|n| self.cx.inherent.contains_key(&(head, Symbol::intern(n))))?;
+         Some((items, format!("{}.{maker}", self.cx.name(want.as_adt()?.0))))
+     }
++    fn with_call(&self, d: Diag, span: Span, call: &str) -> Diag {
++        if self.ends_loosely(span) { d.insert_before(span, "(").insert_after(span, format!("){call}")) } else { d.insert_after(span, call) }
++    }
++    fn ends_loosely(&self, span: Span) -> bool {
++        use ast::ExprKind::*;
++        self.ast.exprs.iter().any(|e| e.span == span && matches!(e.kind, Else { .. } | Catch { .. } | If { .. } | Match { .. } | Block { .. } | Binary(..) | Unary(..) | Cast(..) | Range { .. } | Move(_) | Closure { .. } | Comptime(_)))
++    }
+     fn with_cast(&self, d: Diag, span: Span, to: Ty) -> Diag {
+         let text = self.cx.sm.text(span);
+         if text.is_empty() || text.contains('\n') {
+-- 
+2.43.0
+

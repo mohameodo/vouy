@@ -1,0 +1,71 @@
+From 1f3513d3c20db1cd031412f8bbba56bba67de4db Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:41 +0000
+Subject: [PATCH 18/20] sema: a name with its whole path gets a use
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/dream/tests/agents.rs | 13 +++++++++++++
+ crates/sema/src/types.rs     | 16 +++++++++++++++-
+ 2 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/crates/dream/tests/agents.rs b/crates/dream/tests/agents.rs
+index b1542dc..585b241 100644
+--- a/crates/dream/tests/agents.rs
++++ b/crates/dream/tests/agents.rs
+@@ -122,6 +122,19 @@ fn a_call_behind_an_else_gets_parentheses() {
+     assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "none a Some(\"more\")\n");
+ }
+ 
++#[test]
++fn a_name_with_its_whole_path_gets_a_use() {
++    let dir = with("whole_path", "fn port(of: std.net.Listener) -> u16 { 1 }\n\nfn main() {}\n");
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    assert_eq!(fixed, "use std.net.Listener\n\nfn port(of: Listener) -> u16 { 1 }\n\nfn main() {}\n");
++    let text = "fn port(of: std.nothing.Listener) -> u16 { 1 }\n\nfn main() {}\n";
++    let dir = with("no_such_path", text);
++    dream(&dir, &["fix", "main.dream"]);
++    assert_eq!(std::fs::read_to_string(dir.join("main.dream")).unwrap(), text);
++}
++
+ #[test]
+ fn what_renews_the_kept_state_beside_leaves_the_files_alone() {
+     let text = "fn main()\n    needs Out\n{\n    let mut n = 1\n    n += 1\n    Out.println(\"{n}\")\n}\n";
+diff --git a/crates/sema/src/types.rs b/crates/sema/src/types.rs
+index ccc657f..927c6f0 100644
+--- a/crates/sema/src/types.rs
++++ b/crates/sema/src/types.rs
+@@ -341,12 +341,26 @@ impl Cx<'_> {
+         }
+     }
+ 
++    fn written_in_full(&self, scope: ScopeId, segs: &[ast::PathSeg]) -> Option<(String, Span)> {
++        let path = |n: usize| segs[..n].iter().map(|s| s.name.sym.as_str()).collect::<Vec<_>>().join(".");
++        (1..segs.len()).rev().find_map(|n| {
++            let module = self.modules.get(&Symbol::intern(&path(n)))?;
++            let name = segs[n].name;
++            let found = self.scopes[*self.module_scope.get(module)?].names.get(&name.sym)?.only_exported();
++            let is_free = [TY, VAL, MODULE].iter().all(|ns| self.lookup(scope, name.sym, *ns).is_empty());
++            (!found.is_empty() && is_free).then(|| (path(n + 1), Span::new(segs[0].name.span.lo, name.span.hi)))
++        })
++    }
+     pub fn module_path(&self, scope: ScopeId, segs: &[ast::PathSeg], diags: &mut Vec<Diag>) -> Option<(Names, usize)> {
+         let first = segs[0].name;
+         let n = self.lookup(scope, first.sym, MODULE);
+         if n.module.is_none() {
+             let d = Diag::error("E0101", first.span, format!("there is no module `{}` in scope", first.sym));
+-            diags.push(did_you_mean(d, self.suggest(scope, first.sym, MODULE)));
++            diags.push(match self.written_in_full(scope, segs) {
++                Some((path, at)) => self.with_use(d.note(format!("a name of another module is written without its path, below `use {path}`")), &path).replace(at, path.rsplit('.').next().unwrap_or(&path)),
++                None if first.sym.as_str() == "std" => d.note("bring the name into scope: `use std.module.Name` on a line at the top of the file"),
++                None => did_you_mean(d, self.suggest(scope, first.sym, MODULE)),
++            });
+             return None;
+         }
+         self.note_def(first, n.module);
+-- 
+2.43.0
+

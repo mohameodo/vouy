@@ -1,0 +1,192 @@
+From 2d9600ad52bd8617720f4e48f253db3df265c39e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 03:08:40 +0000
+Subject: [PATCH 12/20] borrow: what an inner arena did not make is given back
+ on every way out
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01A2hnahCsFj1j9LUVcjVSDT
+---
+ crates/borrow/src/check.rs                   |  8 +-
+ crates/borrow/src/expr.rs                    |  5 +-
+ crates/borrow/src/regions.rs                 |  2 +-
+ tests/heaps/ways_out_of_an_inner_arena.dream | 97 ++++++++++++++++++++
+ 4 files changed, 109 insertions(+), 3 deletions(-)
+ create mode 100644 tests/heaps/ways_out_of_an_inner_arena.dream
+
+diff --git a/crates/borrow/src/check.rs b/crates/borrow/src/check.rs
+index b703f5e..e625e98 100644
+--- a/crates/borrow/src/check.rs
++++ b/crates/borrow/src/check.rs
+@@ -157,6 +157,7 @@ pub struct Checker<'a> {
+     pub defers: Vec<Deferred>,
+     pub linears: Vec<LocalId>,
+     pub provides: Vec<(Ty, LocalId)>,
++    pub provided_at: Vec<u32>,
+     pub alloc_handlers: Vec<LocalId>,
+     pub facts: Vec<crate::apart::Fact>,
+     pub named: FxHashMap<u32, crate::apart::Named>,
+@@ -264,6 +265,7 @@ impl<'a> Checker<'a> {
+             defers: vec![],
+             linears: vec![],
+             provides: vec![],
++            provided_at: vec![0; b.locals.len()],
+             alloc_handlers: vec![],
+             facts: vec![],
+             named: FxHashMap::default(),
+@@ -375,6 +377,7 @@ impl<'a> Checker<'a> {
+         }
+         self.s.state.declare(i, c);
+         self.locals.push(l.0);
++        self.provided_at[l.0 as usize] = self.provides.len() as u32;
+         let local = &self.b.locals[l];
+         let k = self.props(local.ty);
+         if k & props::SLOTS != 0 || !c.place.is_empty() || !c.val.is_none() {
+@@ -565,7 +568,10 @@ impl<'a> Checker<'a> {
+     }
+ 
+     pub fn is_home(&mut self, home: Set) -> bool {
+-        let here = self.alloc_region();
++        self.is_home_after(self.provides.len(), home)
++    }
++    pub fn is_home_after(&mut self, provided: usize, home: Set) -> bool {
++        let here = self.alloc_region_after(provided);
+         self.union(home, here) == here
+     }
+ 
+diff --git a/crates/borrow/src/expr.rs b/crates/borrow/src/expr.rs
+index 6756999..7dbbf3d 100644
+--- a/crates/borrow/src/expr.rs
++++ b/crates/borrow/src/expr.rs
+@@ -1560,8 +1560,11 @@ impl<'a> Checker<'a> {
+         self.provides.push((service, handler));
+     }
+     pub fn alloc_region(&mut self) -> Set {
++        self.alloc_region_after(self.provides.len())
++    }
++    pub fn alloc_region_after(&mut self, provided: usize) -> Set {
+         let alloc = self.p.lang.items.get(&dream_base::sym::ALLOC).copied();
+-        let local = self.provides.iter().rev().find(|(s, _)| matches!(s.kind(), TyKind::Service(d, _) if Some(d) == alloc)).map(|x| x.1);
++        let local = self.provides[..provided].iter().rev().find(|(s, _)| matches!(s.kind(), TyKind::Service(d, _) if Some(d) == alloc)).map(|x| x.1);
+         match local {
+             Some(handler) => self.token(Token::Region { handler }),
+             None => self.token(Token::Caller { alloc: true }),
+diff --git a/crates/borrow/src/regions.rs b/crates/borrow/src/regions.rs
+index 7dfa128..457a236 100644
+--- a/crates/borrow/src/regions.rs
++++ b/crates/borrow/src/regions.rs
+@@ -179,7 +179,7 @@ impl Checker<'_> {
+                 continue;
+             }
+             let c = self.s.state.cells[l];
+-            if !self.is_home(c.val.home) {
++            if !self.is_home_after((self.provided_at[l] as usize).min(self.provides.len()), c.val.home) {
+                 self.homes.as_mut().unwrap().lasting.insert(l);
+             }
+             self.note_end(l);
+diff --git a/tests/heaps/ways_out_of_an_inner_arena.dream b/tests/heaps/ways_out_of_an_inner_arena.dream
+new file mode 100644
+index 0000000..b5aeb6c
+--- /dev/null
++++ b/tests/heaps/ways_out_of_an_inner_arena.dream
+@@ -0,0 +1,97 @@
++fn within_a_block(text: str) -> bool
++    needs Alloc
++{
++    let copy = text.to_string()
++    {
++        provide Alloc = Arena {}
++        let words: Vec<str> = text.words().collect()
++        if words.len == 0 { return false }
++        words[0] == copy
++    }
++}
++
++fn within_the_same_block(text: str) -> bool
++    needs Alloc
++{
++    let copy = text.to_string()
++    provide Alloc = Arena {}
++    let other = "{text}!"
++    if other.len > 100 { return false }
++    copy == text
++}
++
++fn within_a_turn(texts: [str]) -> usize
++    needs Alloc
++{
++    var n = 0usize
++    for t in texts {
++        let copy = t.to_string()
++        {
++            provide Alloc = Arena {}
++            let twice = "{t}{t}"
++            if twice.len == 2 { continue }
++            if twice.len > 100 { break }
++            n += copy.len
++        }
++    }
++    n
++}
++
++struct Long { len: usize }
++
++fn within_a_failure(text: str) -> usize
++    needs Alloc
++    fails Long
++{
++    let copy = text.to_string()
++    {
++        provide Alloc = Arena {}
++        let words: Vec<str> = text.words().collect()
++        if words.len > 1 { fail Long { len: words.len } }
++    }
++    copy.len
++}
++
++fn handed_back(text: str) -> String?
++    needs Alloc
++{
++    let copy = text.to_string()
++    {
++        provide Alloc = Arena {}
++        let words: Vec<str> = text.words().collect()
++        if words.len == 0 { return None }
++        if words.len == 1 { return Some(move copy) }
++    }
++    Some("{copy}!")
++}
++
++fn in_a_second_heap(text: str) -> bool
++    needs Alloc
++{
++    let outer = text.to_string()
++    {
++        provide Alloc = Heap {}
++        let inner = "{text}{text}"
++        if inner.len > 100 { return false }
++        inner.len == 2 * outer.len
++    }
++}
++
++test "what a function made before a smaller arena is given back" {
++    provide Alloc = Heap {}
++    let long = "x".repeat(200)
++    expect within_a_block("one") && !within_a_block(" ")
++    expect within_the_same_block("one") && !within_the_same_block(long)
++    expect within_a_turn(["ab", "c", "def"]) == 5
++    expect within_a_turn(["ab", long.as_str(), "def"]) == 2
++    expect within_a_failure("one")? == 3
++    expect try within_a_failure("one two") is Err(Long { len: 2 })
++    expect in_a_second_heap("one") && !in_a_second_heap(long)
++}
++
++test "what goes out of a smaller arena is given back once" {
++    provide Alloc = Heap {}
++    expect handed_back(" ") is None
++    expect handed_back("one")? == "one"
++    expect handed_back("one two")? == "one two!"
++}
+-- 
+2.43.0
+

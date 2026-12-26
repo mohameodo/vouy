@@ -1,0 +1,3534 @@
+diff --git a/crates/borrow/src/call.rs b/crates/borrow/src/call.rs
+index 5e6e40f..d0011c6 100644
+--- a/crates/borrow/src/call.rs
++++ b/crates/borrow/src/call.rs
+@@ -122,7 +122,7 @@ impl<'a> Checker<'a> {
+         let made = match (flow::callback_type(t, generics), t.kind()) {
+             (Some(ft), _) => Builder { p: self.p, props: &mut self.s.props }.of_callback(ft, generics),
+             (None, TyKind::Closure(_, i, _)) if (i as usize) < self.b.closures.len() => self.closure_contract(ClosureId(i)),
+-            _ => return Arc::new(Flow { result: [!0; 3], error: [!0; 3], item: [!0; 3], params: vec![], callbacks: vec![], wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![] }),
++            _ => return Arc::new(Flow { result: [!0; 3], error: [!0; 3], item: [!0; 3], params: vec![], callbacks: vec![], wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![], inside: None }),
+         };
+         let made = Arc::new(made);
+         self.s.callbacks.insert(t, made.clone());
+@@ -1179,7 +1179,10 @@ impl<'a> Checker<'a> {
+                     self.access(&pl, Access::Read, self.span(e));
+                     self.mask(pl.val, t)
+                 } else {
+-                    self.move_out(&pl, t, self.span(e))
++                    self.note_captured(&pl);
++                    let v = self.move_out(&pl, t, self.span(e));
++                    self.note_moved();
++                    v
+                 };
+                 captured = self.join(captured, v);
+                 let i = cap.local.0 as usize;
+diff --git a/crates/borrow/src/check.rs b/crates/borrow/src/check.rs
+index b703f5e..582d0d7 100644
+--- a/crates/borrow/src/check.rs
++++ b/crates/borrow/src/check.rs
+@@ -157,6 +157,7 @@ pub struct Checker<'a> {
+     pub defers: Vec<Deferred>,
+     pub linears: Vec<LocalId>,
+     pub provides: Vec<(Ty, LocalId)>,
++    pub provided_at: Vec<u32>,
+     pub alloc_handlers: Vec<LocalId>,
+     pub facts: Vec<crate::apart::Fact>,
+     pub named: FxHashMap<u32, crate::apart::Named>,
+@@ -226,7 +227,7 @@ impl<'a> Checker<'a> {
+         s.sets.clear();
+         s.tokens.clear(n);
+         let sig = instance.map_or_else(|| p.fns.get(&def), |i| Some(&i.sig));
+-        let flow = sig.map(|_| flows.of(p, &mut s.props, def));
++        let flow = sig.map(|_| flows.of(p, &mut s.props, def)).map(|f| f.inside.as_deref().unwrap_or(f));
+         let copied = sig.map_or(vec![], |s| numbers_for_copied(p, &s.generics));
+         let bounds = s.without.as_deref().unwrap_or(instance.map_or_else(|| p.bounds_of(def), |i| &i.sig.generics.bounds));
+         let told = flows.tell_more(p, bounds).then(|| Box::new(s.props.within(bounds.to_vec())));
+@@ -264,6 +265,7 @@ impl<'a> Checker<'a> {
+             defers: vec![],
+             linears: vec![],
+             provides: vec![],
++            provided_at: vec![0; b.locals.len()],
+             alloc_handlers: vec![],
+             facts: vec![],
+             named: FxHashMap::default(),
+@@ -375,6 +377,7 @@ impl<'a> Checker<'a> {
+         }
+         self.s.state.declare(i, c);
+         self.locals.push(l.0);
++        self.provided_at[l.0 as usize] = self.provides.len() as u32;
+         let local = &self.b.locals[l];
+         let k = self.props(local.ty);
+         if k & props::SLOTS != 0 || !c.place.is_empty() || !c.val.is_none() {
+@@ -565,7 +568,10 @@ impl<'a> Checker<'a> {
+     }
+ 
+     pub fn is_home(&mut self, home: Set) -> bool {
+-        let here = self.alloc_region();
++        self.is_home_after(self.provides.len(), home)
++    }
++    pub fn is_home_after(&mut self, provided: usize, home: Set) -> bool {
++        let here = self.alloc_region_after(provided);
+         self.union(home, here) == here
+     }
+ 
+diff --git a/crates/borrow/src/expr.rs b/crates/borrow/src/expr.rs
+index 6756999..52c14f8 100644
+--- a/crates/borrow/src/expr.rs
++++ b/crates/borrow/src/expr.rs
+@@ -286,9 +286,7 @@ impl<'a> Checker<'a> {
+         }
+         self.note_moving(pl, e);
+         let v = self.move_out(pl, t, self.span(e));
+-        if let Some(homes) = self.homes.as_mut() {
+-            homes.moving = false;
+-        }
++        self.note_moved();
+         v
+     }
+     pub fn read(&mut self, e: ExprId) -> Val {
+@@ -1560,8 +1558,11 @@ impl<'a> Checker<'a> {
+         self.provides.push((service, handler));
+     }
+     pub fn alloc_region(&mut self) -> Set {
++        self.alloc_region_after(self.provides.len())
++    }
++    pub fn alloc_region_after(&mut self, provided: usize) -> Set {
+         let alloc = self.p.lang.items.get(&dream_base::sym::ALLOC).copied();
+-        let local = self.provides.iter().rev().find(|(s, _)| matches!(s.kind(), TyKind::Service(d, _) if Some(d) == alloc)).map(|x| x.1);
++        let local = self.provides[..provided].iter().rev().find(|(s, _)| matches!(s.kind(), TyKind::Service(d, _) if Some(d) == alloc)).map(|x| x.1);
+         match local {
+             Some(handler) => self.token(Token::Region { handler }),
+             None => self.token(Token::Caller { alloc: true }),
+diff --git a/crates/borrow/src/flow.rs b/crates/borrow/src/flow.rs
+index 8eb0ce5..baf41be 100644
+--- a/crates/borrow/src/flow.rs
++++ b/crates/borrow/src/flow.rs
+@@ -102,6 +102,7 @@ pub struct Flow {
+     pub reads: u32,
+     pub unnamed: u32,
+     pub from: Vec<Origin>,
++    pub inside: Option<Box<Flow>>,
+ }
+ impl Flow {
+     pub fn sources(&self, into: u32) -> Option<u32> {
+@@ -439,7 +440,7 @@ impl Builder<'_> {
+         }
+         lent(sig.ret.subst(&known)) || sig.fails.iter().any(|t| lent(t.subst(&known)))
+     }
+-    pub fn lends_owners(&mut self, service: Ty) -> bool {
++    pub fn lends_owners(&mut self, service: Ty, hides: bool) -> bool {
+         let TyKind::Service(d, args) = service.kind() else { return true };
+         let Some(sv) = self.p.services.get(&d) else { return true };
+         if self.p.lang.items.get(&sym::ALLOC) == Some(&d) || self.hands_back(service) {
+@@ -450,7 +451,11 @@ impl Builder<'_> {
+                 let from_caller = self.needs_alloc(sig);
+                 let mut owns = |t: Ty| self.props.of(self.p, t.subst(args)) & props::O != 0;
+                 let shown = |t: Ty| callback_type(t, &sig.generics).map_or(&[][..], |f| f.params);
+-                !from_caller && (owns(sig.ret) || sig.generator.is_some_and(&mut owns) || sig.fails.iter().any(|t| owns(*t)) || sig.params.iter().any(|q| q.mode == Mode::Mut && owns(q.ty) || shown(q.ty).iter().any(|a| owns(a.1))))
++                let lent = match sig.ret.kind() {
++                    TyKind::Opaque(f, given) if !hides => self.p.opaque.get(&f).is_none_or(|o| owns(o.item.subst(given))),
++                    _ => (hides || sig.generator.is_none()) && owns(sig.ret),
++                };
++                !from_caller && (lent || sig.generator.is_some_and(&mut owns) || sig.fails.iter().any(|t| owns(*t)) || sig.params.iter().any(|q| q.mode == Mode::Mut && owns(q.ty) || shown(q.ty).iter().any(|a| owns(a.1))))
+             })
+         })
+     }
+@@ -521,7 +526,11 @@ impl Builder<'_> {
+         }
+         let hands_out = sig.needs.iter().any(|s| self.hands_out(*s));
+         let mut flow = Flow { hands_out, ..self.of_signature(&Signature { params: &params, ret: sig.ret, item: sig.generator, fails: &sig.fails, ambient, in_callback: false, handler: kept, allocates, keeps: sig.keeps, services: &sig.needs, from: from.iter().map(|o| if handler.is_some() && o.is_given_back() { Origin { from: o.from | 1, ..*o } } else { *o }).collect() }, &sig.generics) };
+-        if kept.is_none() && sig.params.len() <= MAX_PARAMS && ambient & SERVICES != 0 && !sig.needs.iter().any(|s| self.lends_owners(*s)) {
++        let hides = [sig.ret].iter().chain(&sig.fails).chain(sig.params.iter().map(|q| &q.ty)).any(|t| may_hide_an_iterator(self.p, *t));
++        if kept.is_none() && sig.params.len() <= MAX_PARAMS && ambient & SERVICES != 0 && !sig.needs.iter().any(|s| self.lends_owners(*s, hides)) {
++            if sig.needs.iter().any(|s| self.lends_owners(*s, true)) {
++                flow.inside = Some(Box::new(flow.clone()));
++            }
+             let given = flow.callbacks.iter_mut().flatten().flat_map(|c| &mut c.params).map(|a| &mut a.from);
+             let sinks = [&mut flow.result, &mut flow.error, &mut flow.item].into_iter().chain(&mut flow.params).chain(given);
+             sinks.for_each(|s| s[OWNED] &= !SERVICES);
+@@ -588,11 +597,11 @@ impl Builder<'_> {
+                 Some(Callback { params: vec![Argument { explicit: 0b111, from: open }; ft.params.len()], body: Box::new(self.of_callback(ft, generics)) })
+             });
+             let callbacks = callbacks.collect();
+-            return Flow { result: open, error: open, item: open, params: vec![open; n], callbacks, wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![] };
++            return Flow { result: open, error: open, item: open, params: vec![open; n], callbacks, wraps: 0, fresh: !0, built: !0, hands_out: false, places_as_views: true, refs: !0, reads: 0, unnamed: 0, from: vec![], inside: None };
+         }
+         let reads = sig.params.iter().enumerate().fold(0, |a, (i, q)| a | ((q.0 == Mode::Read) as u32) << i);
+         if generics.params.is_empty() && sig.handler.is_none() && self.carries_nothing(sig) {
+-            return Flow { result: [0; 3], error: [0; 3], item: [0; 3], params: vec![[0; 3]; n], callbacks: vec![None; n], wraps: 0, fresh: 0, built: 0, hands_out: false, places_as_views: false, refs: 0, reads, unnamed: 0, from: vec![] };
++            return Flow { result: [0; 3], error: [0; 3], item: [0; 3], params: vec![[0; 3]; n], callbacks: vec![None; n], wraps: 0, fresh: 0, built: 0, hands_out: false, places_as_views: false, refs: 0, reads, unnamed: 0, from: vec![], inside: None };
+         }
+         let mut cx = self.context(generics);
+         let mut told = generics.bounds.iter().any(|b| crate::shared::may_reach_channels(self.p, b.trait_.def)).then(|| self.props.within(generics.bounds.clone()));
+@@ -866,7 +875,7 @@ impl Builder<'_> {
+             }));
+         }
+         let wraps = shapes.iter().enumerate().fold(0, |a, (i, s)| a | (s.wraps as u32) << i);
+-        Flow { result, error, item, params, callbacks, wraps, fresh: made.fresh, built: made.built, hands_out: false, places_as_views: has_view(sig.ret) || item_ty.is_some_and(has_view), refs, reads, unnamed, from: sig.from.clone() }
++        Flow { result, error, item, params, callbacks, wraps, fresh: made.fresh, built: made.built, hands_out: false, places_as_views: has_view(sig.ret) || item_ty.is_some_and(has_view), refs, reads, unnamed, from: sig.from.clone(), inside: None }
+     }
+ }
+ 
+@@ -983,6 +992,9 @@ fn takes_callbacks(p: &Program, t: Ty, known: usize) -> bool {
+         _ => false,
+     })
+ }
++fn may_hide_an_iterator(p: &Program, t: Ty) -> bool {
++    holds_one(p, t, &|t| matches!(t.kind(), TyKind::Any(_) | TyKind::Fn(_) | TyKind::Closure(..) | TyKind::Opaque(..) | TyKind::Param(..) | TyKind::Assoc { .. }))
++}
+ fn holds_hidden(p: &Program, t: Ty) -> bool {
+     holds_one(p, t, &|t| matches!(t.kind(), TyKind::Any(_)))
+ }
+@@ -1126,6 +1138,9 @@ impl<'p> Flows<'p> {
+             if contract != d {
+                 let own = builder.of_fn(p.sig(d), &p.sig(d).from, None, false);
+                 (flow.fresh, flow.built) = (own.fresh, own.built);
++                if let Some(f) = &mut flow.inside {
++                    (f.fresh, f.built) = (own.fresh, own.built);
++                }
+             }
+             Box::new(flow)
+         })
+diff --git a/crates/borrow/src/regions.rs b/crates/borrow/src/regions.rs
+index 7dfa128..8af2563 100644
+--- a/crates/borrow/src/regions.rs
++++ b/crates/borrow/src/regions.rs
+@@ -126,6 +126,20 @@ impl Checker<'_> {
+         }
+         self.note(e, gone.is_empty(), c.val.home);
+     }
++    pub fn note_captured(&mut self, pl: &Place) {
++        if !self.is_body_local(pl.root) || !pl.path.is_root() {
++            return;
++        }
++        if let Some(homes) = self.homes.as_mut() {
++            homes.moving = true;
++            homes.left.insert(pl.root as usize);
++        }
++    }
++    pub fn note_moved(&mut self) {
++        if let Some(homes) = self.homes.as_mut() {
++            homes.moving = false;
++        }
++    }
+     pub fn note_moving(&mut self, pl: &Place, e: ExprId) {
+         if !self.is_body_local(pl.root) {
+             return;
+@@ -179,7 +193,7 @@ impl Checker<'_> {
+                 continue;
+             }
+             let c = self.s.state.cells[l];
+-            if !self.is_home(c.val.home) {
++            if !self.is_home_after((self.provided_at[l] as usize).min(self.provides.len()), c.val.home) {
+                 self.homes.as_mut().unwrap().lasting.insert(l);
+             }
+             self.note_end(l);
+diff --git a/crates/borrow/src/shared.rs b/crates/borrow/src/shared.rs
+index b231a76..a4a7b6e 100644
+--- a/crates/borrow/src/shared.rs
++++ b/crates/borrow/src/shared.rs
+@@ -66,7 +66,7 @@ impl<'a> Checker<'a> {
+         for t in memory {
+             let t = self.token(t);
+             let allowed = |c: &mut Self, slot: usize| !leaves || c.first_forbidden(t, c.flow.map_or(0, |f| f.result[slot]), false).is_none();
+-            let is_owner = t != other || needs.iter().any(|s| Builder { p: self.p, props: &mut self.s.props }.lends_owners(*s));
++            let is_owner = t != other || needs.iter().any(|s| Builder { p: self.p, props: &mut self.s.props }.lends_owners(*s, true));
+             if is_owner && allowed(self, OWNED) {
+                 v.owned = self.union(v.owned, t);
+             }
+diff --git a/crates/codegen/src/emit.rs b/crates/codegen/src/emit.rs
+index 4671a22..1287394 100644
+--- a/crates/codegen/src/emit.rs
++++ b/crates/codegen/src/emit.rs
+@@ -57,7 +57,7 @@ pub struct Emitter<'a, M: Machine> {
+     pub notes: M::Notes,
+     tables: Vec<(MBlock, u32)>,
+     addresses: Vec<(u32, Label)>,
+-    rest: std::ops::Range<u32>,
++    pub rest: std::ops::Range<u32>,
+     asked: BitSet,
+     tails: Vec<Tail>,
+ }
+diff --git a/crates/codegen/src/x64/emit.rs b/crates/codegen/src/x64/emit.rs
+index 3a58717..b606923 100644
+--- a/crates/codegen/src/x64/emit.rs
++++ b/crates/codegen/src/x64/emit.rs
+@@ -1,10 +1,11 @@
+ use super::{MASK_TEMP, MInst, Op, X64};
+ use crate::emit::{Assembler, Emit};
+-use crate::mir::{Class, Con, ConstLoad, MSym, Machine, NO_OPND, Remat, UpperHalves, cc};
++use crate::flow::Flow;
++use crate::mir::{Class, Con, ConstLoad, MFunc, MSym, Machine, NO_OPND, Remat, UpperHalves, VReg, cc};
+ use crate::resolve::{Loc, Step, Tie, tie};
+ use crate::x64::timing::{USED, feature, load};
+ use crate::x64::wide::has_masks;
+-use dream_base::Span;
++use dream_base::{BitSet, Span};
+ use dream_cpu::Feature;
+ use dream_ir::{GlobalId, PrivilegedOp, Sym, TrapCode};
+ use dream_x64::abi::Reg;
+@@ -358,6 +359,7 @@ impl Emit<X64> for Emitter<'_> {
+                 self.asm.crc32(Sz::Q, self.r(0), src);
+             }
+             Sha => {
++                self.leave_wide();
+                 self.tied(i);
+                 let (d, s) = (self.r(0), self.r(nd + 1));
+                 match i.sub {
+@@ -652,6 +654,23 @@ impl Emitter<'_> {
+         self.asm.vzeroupper();
+         self.also_changed = self.also_changed.union(X64::LOST_ENTERING_C);
+     }
++    fn leave_wide(&mut self) {
++        let (f, b) = (self.f, &self.f.blocks[self.at]);
++        let here = self.rest.start - 1;
++        let is_wide = |v: VReg| f.vregs[v].bytes > 16;
++        let touches = |i: u32| f.opnds(&f.insts[i as usize]).iter().any(|o| is_wide(o.v));
++        let before = (b.insts.start..here).rev().find(|i| f.insts[*i as usize].op == Op::Sha);
++        let stays_clear = before.is_some_and(|k| !(k..here).any(|i| touches(i) || matches!(f.insts[i as usize].op, Op::Call | Op::CallInd) || f.insts[i as usize].size > 16));
++        if stays_clear || (here..b.insts.end).any(touches) {
++            return;
++        }
++        let entered = self.notes.entered_wide.take().unwrap_or_else(|| entered_wide(f, self.fl));
++        let goes_on = f.succs[b.succs].iter().any(|s| entered.contains(s.block.0 as usize) || f.regs[s.args].iter().any(|v| is_wide(*v)));
++        self.notes.entered_wide = Some(entered);
++        if !goes_on {
++            self.clear_upper_halves();
++        }
++    }
+     fn incoming(&self, off: u32) -> i32 {
+         let below = if self.framed { self.frame.size + 8 * self.frame.saved.len() as u32 } else { 0 };
+         (below + 8 + off) as i32
+@@ -978,3 +997,40 @@ impl Emitter<'_> {
+         }
+     }
+ }
++
++#[derive(Default)]
++pub struct Notes {
++    entered_wide: Option<BitSet>,
++}
++
++fn entered_wide(f: &MFunc<X64>, fl: &Flow) -> BitSet {
++    let mut all = BitSet::default();
++    for v in (0..f.vregs.len() as u32).map(VReg).filter(|v| f.vregs[*v].bytes > 16) {
++        let (mut made, mut work) = (BitSet::default(), vec![]);
++        for (b, d) in f.blocks.iter_enumerated() {
++            let mut is_made = f.regs[d.params].contains(&v);
++            let mut is_used = false;
++            for i in d.insts.clone() {
++                let i = &f.insts[i as usize];
++                let ops = f.opnds(i);
++                is_used |= !is_made && ops[i.ndefs as usize..].iter().any(|o| o.v == v);
++                is_made |= ops[..i.ndefs as usize].iter().any(|o| o.v == v);
++            }
++            is_used |= !is_made && f.succs[d.succs].iter().any(|s| f.regs[s.args].contains(&v));
++            if is_made {
++                made.insert(b.0 as usize);
++            }
++            if is_used {
++                work.push(b);
++            }
++        }
++        let mut seen = BitSet::default();
++        while let Some(b) = work.pop() {
++            if seen.insert(b.0 as usize) {
++                all.insert(b.0 as usize);
++                work.extend(fl.preds(b).iter().map(|p| p.0).filter(|p| !made.contains(p.0 as usize)));
++            }
++        }
++    }
++    all
++}
+diff --git a/crates/codegen/src/x64/mod.rs b/crates/codegen/src/x64/mod.rs
+index b8aa6a2..8a6de1f 100644
+--- a/crates/codegen/src/x64/mod.rs
++++ b/crates/codegen/src/x64/mod.rs
+@@ -167,7 +167,7 @@ impl Machine for X64 {
+     type Op = Op;
+     type Vop = Vop;
+     type Asm = Asm;
+-    type Notes = ();
++    type Notes = emit::Notes;
+     const GPRS: RegSet = RegSet(0xffff);
+     const VECS: RegSet = RegSet(abi::RegSet::VECTORS.bits() as u128);
+     const HIGH_VECS: RegSet = RegSet(abi::RegSet::HIGH_VECTORS.bits() as u128);
+diff --git a/crates/codegen/tests/targets.rs b/crates/codegen/tests/targets.rs
+index 15020c6..6a93f6c 100644
+--- a/crates/codegen/tests/targets.rs
++++ b/crates/codegen/tests/targets.rs
+@@ -656,3 +656,14 @@ fn a_function_reads_where_it_jumps_to_before_it_gives_its_frame_back() {
+         assert_eq!(code.lines().any(|l| l.contains("jmp") && l.contains("PTR")), through_memory, "{code}");
+     }
+ }
++
++#[test]
++fn the_upper_halves_are_cleared_before_a_hash_unless_one_is_needed() {
++    let body = "b0:\n  v2 = load.i32x8 v0 + 0 align 4\n  store v2, v0 + 32 align 4\n  v3 = iconst.i64 0\n  v4 = load.i32x4 v0 + 64 align 4\n  v5 = load.i32x4 v0 + 80 align 4\n  jump b1(v3, v4, v5)\nb1(v6: i64, v7: i32x4, v8: i32x4):\n  v9 = sha.rounds v7, v8, v4\n  v10 = sha.rounds v8, v9, v5\n  v11 = digest.shamsg1 v9, v10\n  v12 = iconst.i64 1\n  v13 = add v6, v12\n  v14 = cmp.ne v13, v1\n  br v14, b1(v13, v10, v11), b2\nb2:\n  store v10, v0 + 96 align 4\n  store v11, v0 + 112 align 4\nREST  ret v3\n}\n";
++    let text = |rest: &str| format!("func @main(v0: ptr, v1: i64) -> i64 export {{\n{}", body.replace("REST", rest));
++    let needed = "  v15 = add v2, v2\n  store v15, v0 + 0 align 4\n";
++    for (rest, cleared) in [("", 1), (needed, 0)] {
++        let Some(code) = listing("hashes", "znver3", &text(rest)) else { return };
++        assert_eq!(code.matches("vzeroupper").count(), cleared, "{code}");
++    }
++}
+diff --git a/crates/dream/src/guide.rs b/crates/dream/src/guide.rs
+index 65b068a..fb0ed81 100644
+--- a/crates/dream/src/guide.rs
++++ b/crates/dream/src/guide.rs
+@@ -387,7 +387,8 @@ fills in; `$$name` is left to a `quote` inside the `quote`. A macro with `args:
+ service or method: with `-> Code` it adds items beside it, with `-> Item` it returns what stands there instead (`item.with_body(..)`, `item.add_field(..)`).
+ `Module.here().marked(\"name\")` lists what has the attribute. `file_text! { \"data/names.txt\" }`, `file_bytes!` and `Package.text(path)` read files of the package while compiling.
+ An error in generated code names the call, the generated line and where the macro writes it. `dream expand FILE` shows all of it. Macros come last: a function
+-is nearly always enough. More: `dream api Item Module Package Tokens Parser Code`.", [
++is nearly always enough. More: `dream api Item Module Package Tokens Parser Code`.
++`@json(\"type\")` before a field or a variant is its name in JSON, for a key that is a keyword or no name.", [
+         ("let p: Point = parse(", "JSON into any type that derives Json"),
+     ]),
+ ];
+diff --git a/crates/dream/tests/agents.rs b/crates/dream/tests/agents.rs
+index 1fc690d..585b241 100644
+--- a/crates/dream/tests/agents.rs
++++ b/crates/dream/tests/agents.rs
+@@ -80,6 +80,61 @@ fn fixes_are_applied_until_none_is_left() {
+     assert_eq!(dream(&dir, &["run", "main.dream"]).stdout, b"2\n");
+ }
+ 
++#[test]
++fn a_clause_is_added_to_the_function_and_not_to_the_one_it_returns() {
++    let dir = with(
++        "returned",
++        "struct Odd {}\n\nfn adder(k: i64) -> move fn(i64) -> i64 { move |x| x + k }\n\nfn picky(k: i64) -> move fn(i64) -> i64 { if k % 2 == 1 { fail Odd {} }; move |x| x + k }\n\nfn wrapped(k: i64) -> (move fn(i64) -> i64) { move |x| x - k }\n\nfn long(k: i64) -> move fn(i64) -> i64 {\n    let twice = k * 2\n    move |x| x * twice\n}\n\nfn main() {\n    let p = picky(4) else { return }\n    Out.println(\"{adder(1)(2)} {p(1)} {wrapped(1)(9)} {long(2)(5)}\")\n}\n",
++    );
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    for part in ["fn adder(k: i64) -> (move fn(i64) -> i64) needs Alloc {", "fn wrapped(k: i64) -> (move fn(i64) -> i64) needs Alloc {", "fn long(k: i64) -> move fn(i64) -> i64\n    needs Alloc\n{"] {
++        assert!(fixed.contains(part), "{part}: {fixed}");
++    }
++    assert!(fixed.contains("fn picky(k: i64) -> (move fn(i64) -> i64) needs Alloc fails Odd {") || fixed.contains("fn picky(k: i64) -> (move fn(i64) -> i64) fails Odd needs Alloc {"), "{fixed}");
++    assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "3 5 8 20\n");
++}
++
++#[test]
++fn a_field_that_is_moved_by_its_name_is_written_out() {
++    let dir = with(
++        "written_out",
++        "struct P {\n    message: String\n    other: String?\n}\n\nfn main()\n    needs Alloc, Out\n{\n    let n = 1\n    let message = \"id {n}\"\n    let other = \"x{n}\".to_string()\n    let p = P { move message, move other }\n    Out.println(\"{p.message} {p.other:?}\")\n}\n",
++    );
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    assert!(fixed.contains("P { message: message.to_string(), other: Some("), "{fixed}");
++    assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "id 1 Some(\"x1\")\n");
++}
++
++#[test]
++fn a_call_behind_an_else_gets_parentheses() {
++    let dir = with(
++        "parentheses",
++        "fn owned(text: str?) -> String\n    needs Alloc\n{\n    let all: String = text else { \"none\" }\n    all\n}\n\nfn some(n: i64) -> String?\n    needs Alloc\n{\n    if n > 0 { \"more\" } else { \"less\" }\n}\n\nfn main()\n    needs Alloc, Out\n{\n    Out.println(\"{owned(None)} {owned(Some(\"a\"))} {some(1):?}\")\n}\n",
++    );
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    assert!(fixed.contains("(text else { \"none\" }).to_string()"), "{fixed}");
++    assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "none a Some(\"more\")\n");
++}
++
++#[test]
++fn a_name_with_its_whole_path_gets_a_use() {
++    let dir = with("whole_path", "fn port(of: std.net.Listener) -> u16 { 1 }\n\nfn main() {}\n");
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    assert_eq!(fixed, "use std.net.Listener\n\nfn port(of: Listener) -> u16 { 1 }\n\nfn main() {}\n");
++    let text = "fn port(of: std.nothing.Listener) -> u16 { 1 }\n\nfn main() {}\n";
++    let dir = with("no_such_path", text);
++    dream(&dir, &["fix", "main.dream"]);
++    assert_eq!(std::fs::read_to_string(dir.join("main.dream")).unwrap(), text);
++}
++
+ #[test]
+ fn what_renews_the_kept_state_beside_leaves_the_files_alone() {
+     let text = "fn main()\n    needs Out\n{\n    let mut n = 1\n    n += 1\n    Out.println(\"{n}\")\n}\n";
+diff --git a/crates/lower/src/pat.rs b/crates/lower/src/pat.rs
+index c1269d0..9d894f6 100644
+--- a/crates/lower/src/pat.rs
++++ b/crates/lower/src/pat.rs
+@@ -559,9 +559,10 @@ impl<'a, 'c: 'a> Fx<'a, 'c> {
+                 match b.exprs[e].kind {
+                     ExprKind::Str(s) => Test::Str(s),
+                     ExprKind::Bytes(s) => Test::Bytes(s),
+-                    _ => match self.const_float(e) {
+-                        Some(f) => Test::Float(f.to_bits()),
+-                        None => {
++                    _ => match (self.const_float(e), self.const_text(e)) {
++                        (Some(f), _) => Test::Float(f.to_bits()),
++                        (None, Some(text)) => text,
++                        (None, None) => {
+                             self.unsupported("a pattern with this kind of constant");
+                             Test::Int(0)
+                         }
+@@ -597,6 +598,22 @@ impl<'a, 'c: 'a> Fx<'a, 'c> {
+             _ => None,
+         }
+     }
++    fn const_text(&self, e: ExprId) -> Option<Test> {
++        let (mut b, mut e, mut args) = (self.body(), e, self.frames[self.fr].args);
++        for _ in 0..24 {
++            match b.exprs[e].kind {
++                ExprKind::Str(s) => return Some(Test::Str(s)),
++                ExprKind::Bytes(s) => return Some(Test::Bytes(s)),
++                ExprKind::Const(d, a) => {
++                    let (d, given) = self.cx.given(d, self.cx.mono_list(a, args));
++                    (b, args) = (self.cx.bodies.body(d)?, given);
++                    e = b.value.0;
++                }
++                _ => return None,
++            }
++        }
++        None
++    }
+     pub fn const_int(&self, e: ExprId) -> Option<i128> {
+         if self.body().exprs[e].ty.is_float() {
+             return None;
+diff --git a/crates/sema/src/body/effects.rs b/crates/sema/src/body/effects.rs
+index 0e841fc..3a91f91 100644
+--- a/crates/sema/src/body/effects.rs
++++ b/crates/sema/src/body/effects.rs
+@@ -78,16 +78,29 @@ impl<'a> Fcx<'a> {
+         let indent = self.cx.sm.loc(self.cx.item(self.owner).span.lo).map_or(0, |l| l.col as usize - 1);
+         let (margin, word) = (" ".repeat(indent), clause.text());
+         let one_line = !self.cx.sm.text(Span::new(open.lo, self.cx.item(self.owner).span.hi)).contains('\n');
++        let has_clauses = f.needs.len() + f.fails.len() + f.requires.len() + f.ensures.len() > 0;
++        if one_line && !has_clauses && f.ret.is_some() && self.ends_in_a_function(f.ret) {
++            let ret = Span::new(self.ast.tys[f.ret].span.lo, before.hi);
++            return d.replace(ret, format!("({}) {word} {name}", self.cx.sm.text(ret)));
++        }
+         if one_line {
+             return d.insert_after(before.span(), format!(" {word} {name}"));
+         }
+-        let has_clauses = f.needs.len() + f.fails.len() + f.requires.len() + f.ensures.len() > 0;
+         if has_clauses {
+             return d.insert_after(before.span(), format!("\n{margin}    {word} {name}"));
+         }
+         d.replace(Span::new(before.hi, open.hi), format!("\n{margin}    {word} {name}\n{margin}{{"))
+     }
+ 
++    fn ends_in_a_function(&self, t: ast::TyId) -> bool {
++        let t = &self.ast.tys[t];
++        match t.kind {
++            ast::TyKind::Fn { .. } => !self.cx.sm.text(t.span).starts_with('('),
++            ast::TyKind::Mut(inner) | ast::TyKind::View(inner) | ast::TyKind::Shared(inner) => self.ends_in_a_function(inner),
++            _ => false,
++        }
++    }
++
+     pub fn listed_errors(&self) -> Vec<Ty> {
+         let mut out = vec![];
+         for f in self.frames.iter().rev() {
+diff --git a/crates/sema/src/body/expr.rs b/crates/sema/src/body/expr.rs
+index 44057ed..5ef5cee 100644
+--- a/crates/sema/src/body/expr.rs
++++ b/crates/sema/src/body/expr.rs
+@@ -1534,7 +1534,8 @@ impl<'a> Fcx<'a> {
+             };
+             out.push(FieldInit { field: i as u32, mode, value });
+             if self.ast.exprs[f.value].span == f.name.span {
+-                self.diags[found..].iter_mut().for_each(|d| write_out(d, f.name));
++                let whole = if f.mode == ast::Mode::Move { self.cx.at_word_before(f.name.span, "move") } else { f.name.span };
++                self.diags[found..].iter_mut().for_each(|d| write_out(d, f.name, whole));
+             }
+         }
+         self.check_struct_access(d, named, name_span, fields.is_empty() && base.is_none());
+@@ -1775,14 +1776,15 @@ impl<'a> Fcx<'a> {
+     }
+ }
+ 
+-fn write_out(d: &mut Diag, field: ast::Ident) {
++fn write_out(d: &mut Diag, field: ast::Ident, whole: Span) {
+     let Some(at) = d.fix.iter().position(|(s, text)| s.lo >= field.span.lo && s.hi <= field.span.hi && text != "move ") else { return };
+     let (span, text) = &mut d.fix[at];
+     if span.lo == field.span.lo {
+         text.insert_str(0, &format!("{}: ", field.sym));
++        span.lo = whole.lo;
+     } else {
+         *text = format!("{0}: {0}{text}", field.sym);
+-        *span = field.span;
++        *span = whole;
+     }
+ }
+ 
+diff --git a/crates/sema/src/body/mod.rs b/crates/sema/src/body/mod.rs
+index bef11d9..83ee4cb 100644
+--- a/crates/sema/src/body/mod.rs
++++ b/crates/sema/src/body/mod.rs
+@@ -721,12 +721,13 @@ impl<'a> Fcx<'a> {
+             }
+             (TyKind::Adt(o, args), _) if o == lang.option && self.fits_in(g, args[0]) => {
+                 let own = if self.is_lang(args[0], lang.string) && g == Ty::STR { ".to_string()" } else { "" };
+-                d = d.note("a value that is there is written `Some(..)`").insert_before(span, "Some(").insert_after(span, format!("{own})"));
++                let (open, close) = if !own.is_empty() && self.ends_loosely(span) { ("(", ")") } else { ("", "") };
++                d = d.note("a value that is there is written `Some(..)`").insert_before(span, format!("Some({open}")).insert_after(span, format!("{close}{own})"));
+             }
+             (_, TyKind::Adt(o, args)) if o == lang.option && args[0] == w => d = d.note("the value may be missing: handle it with `else { .. }`, or pass the `None` on with `?`"),
+             (_, TyKind::Adt(o, args)) if o == lang.result && args[0] == w => d = d.note("handle the error with `?`, `catch` or `else`"),
+-            (TyKind::Adt(o, _), TyKind::Str) if o == lang.string => d = d.note("a `String` owns its text; build one from the `str`").insert_after(span, ".to_string()"),
+-            (TyKind::Adt(o, _), TyKind::Opaque(..)) if o == lang.vec => d = d.note("an iterator makes its items when they are asked for; `.collect()` puts them into a `Vec`").insert_after(span, ".collect()"),
++            (TyKind::Adt(o, _), TyKind::Str) if o == lang.string => d = self.with_call(d.note("a `String` owns its text; build one from the `str`"), span, ".to_string()"),
++            (TyKind::Adt(o, _), TyKind::Opaque(..)) if o == lang.vec => d = self.with_call(d.note("an iterator makes its items when they are asked for; `.collect()` puts them into a `Vec`"), span, ".collect()"),
+             (TyKind::Adt(o, _), TyKind::Adt(found, _)) if o != found && found == lang.vec && let Some((items, maker)) = self.made_from_items(span, w) => {
+                 d = d.note(format!("`.collect()` makes a `Vec`; from an iterator `{maker}` makes this")).replace(span, format!("{maker}({items})"));
+             }
+@@ -761,6 +762,13 @@ impl<'a> Fcx<'a> {
+         let maker = ["from_iter", "from_chars"].into_iter().find(|n| self.cx.inherent.contains_key(&(head, Symbol::intern(n))))?;
+         Some((items, format!("{}.{maker}", self.cx.name(want.as_adt()?.0))))
+     }
++    fn with_call(&self, d: Diag, span: Span, call: &str) -> Diag {
++        if self.ends_loosely(span) { d.insert_before(span, "(").insert_after(span, format!("){call}")) } else { d.insert_after(span, call) }
++    }
++    fn ends_loosely(&self, span: Span) -> bool {
++        use ast::ExprKind::*;
++        self.ast.exprs.iter().any(|e| e.span == span && matches!(e.kind, Else { .. } | Catch { .. } | If { .. } | Match { .. } | Block { .. } | Binary(..) | Unary(..) | Cast(..) | Range { .. } | Move(_) | Closure { .. } | Comptime(_)))
++    }
+     fn with_cast(&self, d: Diag, span: Span, to: Ty) -> Diag {
+         let text = self.cx.sm.text(span);
+         if text.is_empty() || text.contains('\n') {
+diff --git a/crates/sema/src/cx.rs b/crates/sema/src/cx.rs
+index cdb79b9..f030930 100644
+--- a/crates/sema/src/cx.rs
++++ b/crates/sema/src/cx.rs
+@@ -454,6 +454,11 @@ impl<'a> Cx<'a> {
+             None => s,
+         }
+     }
++    pub fn at_word_before(&self, s: Span, word: &str) -> Span {
++        let whole = self.with_word_before(s, word);
++        let text = self.sm.text(whole);
++        Span::new(whole.lo + (text.len() - text.trim_start().len()) as u32, whole.hi)
++    }
+     pub fn unread_module_with(&self, ty: DefId, name: Symbol) -> Option<String> {
+         let home = self.sm.file(self.sm.file_of(self.p.defs[ty].span.lo)?);
+         let root = home.path.ancestors().nth(home.module.split('.').count())?;
+diff --git a/crates/sema/src/types.rs b/crates/sema/src/types.rs
+index ccc657f..927c6f0 100644
+--- a/crates/sema/src/types.rs
++++ b/crates/sema/src/types.rs
+@@ -341,12 +341,26 @@ impl Cx<'_> {
+         }
+     }
+ 
++    fn written_in_full(&self, scope: ScopeId, segs: &[ast::PathSeg]) -> Option<(String, Span)> {
++        let path = |n: usize| segs[..n].iter().map(|s| s.name.sym.as_str()).collect::<Vec<_>>().join(".");
++        (1..segs.len()).rev().find_map(|n| {
++            let module = self.modules.get(&Symbol::intern(&path(n)))?;
++            let name = segs[n].name;
++            let found = self.scopes[*self.module_scope.get(module)?].names.get(&name.sym)?.only_exported();
++            let is_free = [TY, VAL, MODULE].iter().all(|ns| self.lookup(scope, name.sym, *ns).is_empty());
++            (!found.is_empty() && is_free).then(|| (path(n + 1), Span::new(segs[0].name.span.lo, name.span.hi)))
++        })
++    }
+     pub fn module_path(&self, scope: ScopeId, segs: &[ast::PathSeg], diags: &mut Vec<Diag>) -> Option<(Names, usize)> {
+         let first = segs[0].name;
+         let n = self.lookup(scope, first.sym, MODULE);
+         if n.module.is_none() {
+             let d = Diag::error("E0101", first.span, format!("there is no module `{}` in scope", first.sym));
+-            diags.push(did_you_mean(d, self.suggest(scope, first.sym, MODULE)));
++            diags.push(match self.written_in_full(scope, segs) {
++                Some((path, at)) => self.with_use(d.note(format!("a name of another module is written without its path, below `use {path}`")), &path).replace(at, path.rsplit('.').next().unwrap_or(&path)),
++                None if first.sym.as_str() == "std" => d.note("bring the name into scope: `use std.module.Name` on a line at the top of the file"),
++                None => did_you_mean(d, self.suggest(scope, first.sym, MODULE)),
++            });
+             return None;
+         }
+         self.note_def(first, n.module);
+diff --git a/packages/http/dream.toml b/packages/http/dream.toml
+index 7ff0625..7ac8c80 100644
+--- a/packages/http/dream.toml
++++ b/packages/http/dream.toml
+@@ -1,7 +1,7 @@
+ [package]
+ name = "http"
+ version = "0.1.0"
+-public = ["http", "http.hpack", "http.httpwire", "http.page", "http.websocket"]
++public = ["http", "http.hpack", "http.httpwire", "http.page", "http.proxy", "http.websocket"]
+ gives_back = true
+ 
+ [from_std]
+diff --git a/packages/http/src/http.dream b/packages/http/src/http.dream
+index 63fed99..7ff90e2 100644
+--- a/packages/http/src/http.dream
++++ b/packages/http/src/http.dream
+@@ -2,6 +2,7 @@
+ 
+ use std.address.{Address, Ip, split_port}
+ use std.alloc.{Heap, give_bytes, take_bytes}
++use http.coding.{coding_of, decode}
+ use http.hall
+ use http.hall.{Guest, Hall}
+ use http.http2
+@@ -17,6 +18,7 @@ use std.json.{Json, JsonError, parse}
+ use std.net.{Listener, Net, Socket, forget_socket, read_part}
+ use std.os.{File, Fs, IoError}
+ use http.page
++use http.proxy.{Proxies, Proxy}
+ use std.task.{Cancelled, Channel, hold_cancelling, resume_cancelling, task_here}
+ use std.time.{Duration, Weekday, millis, nanos, seconds}
+ use http.websocket.{Inbox, Outbox, SocketSettings, accept_key, converse as converse_by_frames}
+@@ -1504,6 +1506,9 @@ pub struct ClientSettings {
+     time: Duration = seconds(30)
+     http2: bool = true
+     prior_knowledge: bool = false
++    proxies: Proxies = Proxies {}
++    redirects: usize = 0
++    decodes: bool = false
+ }
+ 
+ pub struct Response {
+@@ -1590,7 +1595,11 @@ fn listen(socket: Socket, mut raw: Block, mut end: usize, limits: Limits)
+ pub linear struct Connection {
+     socket: Socket
+     host: Block
+-    settings: ClientSettings
++    permission: Block
++    limits: Limits
++    time: Duration
++    decodes: bool
++    by_proxy: bool
+     raw: Block
+     raw_at: usize
+     raw_end: usize
+@@ -1614,7 +1623,18 @@ impl Connection {
+         fails IoError, HttpError
+     {
+         if host.len == 0 || !is_host(host) { fail BadAddress }
+-        let plain = Net.dial(host, port, settings.connect_time)?
++        let named: String = if host.contains(":") { "[{host}]" } else { host.to_string() }
++        let proxy = settings.proxies.of(host, port, secure)?
++        let by_proxy = !secure && !settings.prior_knowledge && proxy is Some(_)
++        let consent = if by_proxy && proxy is Some(p) { p.permission()? } else { None }
++        let plain = match proxy {
++            None => Net.dial(host, port, settings.connect_time)?
++            Some(p) => if by_proxy {
++                Net.dial(p.host, p.port, settings.connect_time)?
++            } else {
++                p.tunnel("{named}:{port}", settings.connect_time)?
++            }
++        }
+         let socket = if !secure {
+             move plain
+         } else if settings.http2 {
+@@ -1627,7 +1647,6 @@ impl Connection {
+             Ok(name) => name == Some("h2")
+             Err(e) => { Net.close(move socket); fail e }
+         }
+-        let named: String = if host.contains(":") { "[{host}]" } else { host.to_string() }
+         let shown: String = if port == if secure { 443 } else { 80 } {
+             move named
+         } else {
+@@ -1635,10 +1654,17 @@ impl Connection {
+         }
+         var kept = Block.new(shown.len)
+         kept.put_at(0, shown.bytes())
++        let said = consent.or("".to_string())
++        var permission = Block.new(said.len)
++        permission.put_at(0, said.bytes())
+         Connection {
+             socket: move socket,
+             host: move kept,
+-            settings,
++            permission: move permission,
++            limits: settings.limits,
++            time: settings.time,
++            decodes: settings.decodes,
++            by_proxy,
+             raw: Block.new(max(settings.limits.head, if streams { INTAKE } else { 4096 })),
+             raw_at: 0,
+             raw_end: 0,
+@@ -1658,8 +1684,9 @@ impl Connection {
+     pub fn close(move self)
+         needs Net
+     {
+-        let Connection { socket, host, raw, line, .. } = move self
++        let Connection { socket, host, permission, raw, line, .. } = move self
+         host.free()
++        permission.free()
+         raw.free()
+         if line != 0 { http2.end_line(line) }
+         Net.close(move socket)
+@@ -1678,9 +1705,20 @@ impl Connection {
+         fails HttpError
+     {
+         let root = check_call(call)?
+-        out.push_str("{call.method} {root}{call.target} HTTP/1.1\r\nHost: ")
+-        out.push_str(str.from_utf8(self.host.all()) else { "" })
+-        out.push_str("\r\n")
++        let host = str.from_utf8(self.host.all()) else { "" }
++        out.push_str("{call.method} ")
++        if self.by_proxy {
++            out.push_str("http://{host}")
++            if call.target != "*" { out.push_str("{root}{call.target}") }
++        } else {
++            out.push_str("{root}{call.target}")
++        }
++        out.push_str(" HTTP/1.1\r\nHost: {host}\r\n")
++        if self.permission.size > 0 {
++            out.push_str("Proxy-Authorization: ")
++            out.push_str(str.from_utf8(self.permission.all()) else { "" })
++            out.push_str("\r\n")
++        }
+         for (name, value) in call.headers {
+             out.push_str("{name}: ")
+             out.push_str(value)
+@@ -1722,7 +1760,7 @@ impl Connection {
+         needs Net, Io
+         fails IoError
+     {
+-        let usual = max(self.settings.limits.head, 4096)
++        let usual = max(self.limits.head, 4096)
+         if self.raw.size > usual {
+             self.raw.free()
+             self.raw = Block.new(usual)
+@@ -1735,7 +1773,7 @@ impl Connection {
+                 Net.write_both(self.socket, head, body)?
+                 is_whole = true
+             },
+-            || listen(self.socket, mut self.raw, mut self.raw_end, self.settings.limits)?
++            || listen(self.socket, mut self.raw, mut self.raw_end, self.limits)?
+         )?
+         if !is_whole { fail BrokenPipe }
+     }
+@@ -1884,7 +1922,7 @@ impl Connection {
+             loop {
+                 let whole = head.read(
+                     self.raw.all()[self.raw_at..self.raw_end],
+-                    self.settings.limits
++                    self.limits
+                 ) catch { e => fail refusal(e) }
+                 if whole { break }
+                 if self.raw_at > 0 {
+@@ -1908,7 +1946,7 @@ impl Connection {
+             self.body = if head_only || has_no_body(head.status) {
+                 Body {}
+             } else if head.chunked {
+-                Body.chunked(self.settings.limits.body)
++                Body.chunked(self.limits.body)
+             } else if head.length is Some(n) {
+                 Body.sized(n)
+             } else {
+@@ -1939,7 +1977,7 @@ impl Connection {
+                 ) catch { e => { self.reusable = false; fail refusal(e) } }
+                 self.raw_at += taken
+                 self.received += given as u64
+-                if self.received > self.settings.limits.body {
++                if self.received > self.limits.body {
+                     self.reusable = false
+                     fail TooLarge
+                 }
+@@ -1961,14 +1999,22 @@ impl Connection {
+         needs Net, Io, Alloc
+         fails IoError, HttpError
+     {
+-        let limit = self.settings.time
+-        let done = Io.within(limit, || self.collect(call)?) catch {
++        let limit = self.time
++        var headers = call.headers.to_vec()
++        if self.decodes && !headers.iter().any(|h| h.0.eq_ignore_case("accept-encoding")) {
++            headers.push(("Accept-Encoding", "gzip"))
++        }
++        let done = Io.within(limit, || self.collect(Call { headers, ..call })?) catch {
+             Cancelled.Cancelled => fail IoError.Cancelled
+             e @ IoError => fail e
+             e @ HttpError => fail e
+         }
+         match move done {
+-            Some(response) => move response
++            Some(response) => if self.decodes {
++                decoded(move response, self.limits.body)?
++            } else {
++                move response
++            }
+             None => {
+                 self.reusable = false
+                 fail IoError.TimedOut
+@@ -1997,6 +2043,86 @@ impl Connection {
+     }
+ }
+ 
++fn decoded(move response: Response, most: u64) -> Response
++    needs Alloc
++    fails HttpError
++{
++    if response.body.len == 0 || response.status == 206 { return move response }
++    let named = coding_of(response.header("content-encoding") else { return move response })
++    let Some(coding) = named else { return move response }
++    let body = decode(coding, response.body, most)?
++    var fields: Vec<Field> = []
++    for f in response.fields {
++        let name = checked_text_of(response.bytes, f.name, f.name_end)
++        if name.eq_ignore_case("content-encoding") || name.eq_ignore_case("content-length") {
++            continue
++        }
++        fields.push(f)
++    }
++    Response {
++        status: response.status,
++        bytes: response.bytes.clone(),
++        fields: move fields,
++        move body
++    }
++}
++
++const KEPT_ELSEWHERE: [str] = [
++    "accept", "accept-encoding", "accept-language", "content-encoding", "content-language",
++    "content-type", "user-agent"
++]
++
++fn is_listed(name: str, list: [str]) -> bool { list.iter().any(|own| name.eq_ignore_case(own)) }
++
++fn without_dots(path: str) -> String
++    needs Alloc
++{
++    var parts: Vec<str> = []
++    let segments: Vec<str> = path.split('/').collect()
++    for (i, part) in segments.iter().enumerate() {
++        let is_last = i + 1 == segments.len
++        if part == ".." {
++            if parts.len > 1 { parts.truncate(parts.len - 1) }
++            if is_last { parts.push("") }
++        } else if part == "." {
++            if is_last { parts.push("") }
++        } else {
++            parts.push(part)
++        }
++    }
++    parts.join("/")
++}
++
++fn redirected(from: Url, location: str) -> String
++    needs Alloc
++{
++    let (place, _) = location.split_once('#').or((location, ""))
++    let scheme = if from.secure { "https" } else { "http" }
++    if place.split_once(':') is Some((name, rest)) {
++        if name.eq_ignore_case("http") || name.eq_ignore_case("https") {
++            let lower = if name.len == 5 { "https" } else { "http" }
++            return "{lower}:{rest}"
++        }
++        if !name.contains("/") && !name.contains("?") { return place.to_string() }
++    }
++    if place.starts_with("//") { return "{scheme}:{place}" }
++    let host: String = if from.host.contains(":") { "[{from.host}]" } else { from.host.to_string() }
++    let root: String = "{scheme}://{host}:{from.port}"
++    let (path, query) = from.target.split_once('?').or((from.target, ""))
++    if place.len == 0 { return "{root}{from.target}" }
++    if place.starts_with("?") { return "{root}{if path.len > 0 { path } else { "/" }}{place}" }
++    let (way, asked) = match place.split_once('?') {
++        Some((way, asked)) => (way, "?{asked}")
++        None => (place, "")
++    }
++    let whole: String = if way.starts_with("/") {
++        way.to_string()
++    } else {
++        "{path.rsplit_once('/').or(("", path)).0}/{way}"
++    }
++    "{root}{without_dots(whole)}{asked}"
++}
++
+ pub fn fetch(
+     url: str,
+     call: Call = Call {},
+@@ -2006,10 +2132,42 @@ pub fn fetch(
+     fails IoError, HttpError
+ {
+     if Net.is_of_page() { return fetch_by_page(url, call, settings)? }
+-    let at = Url.parse(url)?
++    var place = url.to_string()
++    var headers = call.headers.to_vec()
++    var (method, body, left) = (call.method, call.body, settings.redirects)
++    loop {
++        let at = Url.parse(place)?
++        let response = fetch_once(at, Call { method, headers, body, target: at.target }, settings)?
++        if left == 0 || !([301u16, 302, 303, 307, 308].contains(response.status)) {
++            return move response
++        }
++        let next = redirected(at, response.header("location") else { return move response })
++        let to = Url.parse(next)?
++        if at.secure && !to.secure { return move response }
++        left -= 1
++        let becomes_get =
++            response.status == 303 && method != "HEAD" || response.status < 303 && method == "POST"
++        if becomes_get {
++            method = "GET"
++            body = []
++            headers.retain(
++                |h| !is_listed(h.0, ["content-type", "content-encoding", "content-language"])
++            )
++        }
++        if !to.host.eq_ignore_case(at.host) || to.port != at.port || to.secure != at.secure {
++            headers.retain(|h| is_listed(h.0, KEPT_ELSEWHERE))
++        }
++        place = move next
++    }
++}
++
++fn fetch_once(at: Url, call: Call, settings: ClientSettings) -> Response
++    needs Net, Io, Alloc
++    fails IoError, HttpError
++{
+     var connection = Connection.open(at.host, at.port, settings, at.secure)?
+     defer connection.close()
+-    connection.exchange(Call { target: at.target, ..call })?
++    connection.exchange(call)?
+ }
+ 
+ fn fetch_by_page(url: str, call: Call, settings: ClientSettings) -> Response
+diff --git a/packages/http/src/http/coding.dream b/packages/http/src/http/coding.dream
+new file mode 100644
+index 0000000..3a6761d
+--- /dev/null
++++ b/packages/http/src/http/coding.dream
+@@ -0,0 +1,89 @@
++use std.checksum.adler32
++use std.deflate.deflate
++use std.gzip.{Gunzip, GzipError, gzip}
++use http.HttpError
++
++const GZIP_HEAD: [u8] = b"\x1f\x8b\x08\0\0\0\0\0\0\xff"
++
++@derive(Eq)
++pub enum Coding {
++    Gzip
++    Deflate
++}
++
++pub fn coding_of(name: str) -> Option<Coding> {
++    let name = name.trim()
++    if name.eq_ignore_case("gzip") || name.eq_ignore_case("x-gzip") { return Some(Gzip) }
++    if name.eq_ignore_case("deflate") { Some(Deflate) } else { None }
++}
++
++pub fn decode(coding: Coding, body: [u8], most: u64) -> Vec<u8>
++    needs Alloc
++    fails HttpError
++{
++    match coding {
++        Gzip => {
++            var out: Vec<u8> = []
++            unpack(body, most, mut out) catch {
++                e @ HttpError => fail e
++                _ => fail Malformed
++            }
++            out
++        }
++        Deflate => unwrap_deflate(body, most)?
++    }
++}
++
++fn unpack(data: [u8], most: u64, mut out: Vec<u8>)
++    needs Alloc
++    fails HttpError, GzipError
++{
++    var reader = Gunzip.new(data)
++    loop {
++        let part = reader.next()?
++        if part.len == 0 { return }
++        if out.len as u64 + part.len as u64 > most { fail TooLarge }
++        out.extend(part)
++    }
++}
++
++fn unwrap_deflate(body: [u8], most: u64) -> Vec<u8>
++    needs Alloc
++    fails HttpError
++{
++    if body.len < 6 || body[0] & 15 != 8 || body[1] & 32 != 0 { fail Malformed }
++    if (body[0] as u32 * 256 + body[1] as u32) % 31 != 0 { fail Malformed }
++    var wrapped = Vec<u8>.with_capacity(body.len + 16)
++    wrapped.extend(GZIP_HEAD)
++    wrapped.extend(body[2..])
++    wrapped.extend([0u8; 4])
++    var out: Vec<u8> = []
++    match try unpack(wrapped, most, mut out) {
++        Ok(_) | Err(GzipError.BadChecksum) => {}
++        Err(e @ HttpError) => fail e
++        Err(_) => fail Malformed
++    }
++    if body[body.len - 4..] != adler32(out).to_be_bytes() { fail Malformed }
++    out
++}
++
++test "bodies are decoded up to a limit" {
++    let text = "all of this repeats. ".repeat(20000)
++    let packed = gzip(text.bytes())
++    expect decode(Gzip, packed, 1_000_000)? == text.bytes()
++    expect decode(Gzip, packed, text.len as u64)?.len == text.len
++    expect try decode(Gzip, packed, text.len as u64 - 1) is Err(TooLarge)
++    expect try decode(Gzip, packed[..packed.len - 9], 1_000_000) is Err(Malformed)
++    expect try decode(Gzip, text.bytes(), 1_000_000) is Err(Malformed)
++
++    var wrapped = b"\x78\x9c".to_vec()
++    wrapped.extend(deflate(text.bytes()))
++    wrapped.extend(adler32(text.bytes()).to_be_bytes())
++    expect decode(Deflate, wrapped, 1_000_000)? == text.bytes()
++    expect try decode(Deflate, wrapped, 1000) is Err(TooLarge)
++    expect try decode(Deflate, wrapped[..wrapped.len - 1], 1_000_000) is Err(Malformed)
++    expect decode(Deflate, b"\x78\x9c\x03\0\0\0\0\x01", 10)? == b""
++    wrapped[wrapped.len - 1] ^= 1
++    expect try decode(Deflate, wrapped, 1_000_000) is Err(Malformed)
++    expect coding_of(" X-GZIP ") == Some(Gzip) && coding_of("br") is None
++}
+diff --git a/packages/http/src/http/proxy.dream b/packages/http/src/http/proxy.dream
+new file mode 100644
+index 0000000..e26d7c8
+--- /dev/null
++++ b/packages/http/src/http/proxy.dream
+@@ -0,0 +1,242 @@
++use std.address.{Address, Ip, split_port}
++use std.checksum.to_base64
++use http.{HttpError, decode_text}
++use http.httpwire.{Head, Kind, Limits, is_host}
++use std.net.{Net, Socket}
++use std.os.{Env, IoError}
++use std.task.Cancelled
++use std.time.{Duration, seconds}
++
++const MOST_OF_ANSWER: usize = 8192
++
++pub struct Proxies {
++    plain: str = ""
++    secure: str = ""
++    without: str = ""
++}
++
++@derive(Eq, Debug)
++pub struct Proxy {
++    host: str
++    port: u16
++    user: Option<str> = None
++}
++
++impl Proxies {
++    pub fn from_env() -> Proxies
++        needs Env
++    {
++        let all = one_of("all_proxy", "ALL_PROXY")
++        let plain = if Env.get("REQUEST_METHOD") is Some(_) {
++            Env.get("http_proxy").or("")
++        } else {
++            one_of("http_proxy", "HTTP_PROXY")
++        }
++        let secure = one_of("https_proxy", "HTTPS_PROXY")
++        Proxies {
++            plain: if plain.len > 0 { plain } else { all },
++            secure: if secure.len > 0 { secure } else { all },
++            without: one_of("no_proxy", "NO_PROXY")
++        }
++    }
++    pub fn of(self, host: str, port: u16, secure: bool) -> Option<Proxy> from self
++        fails HttpError
++    {
++        let text = if secure { self.secure } else { self.plain }
++        if text.len == 0 || is_near(host) || is_left_out(self.without, host, port) { return None }
++        Some(Proxy.parse(text)?)
++    }
++}
++
++fn one_of(first: str, second: str) -> str
++    needs Env
++{
++    let found = Env.get(first).or("").trim()
++    if found.len > 0 { found } else { Env.get(second).or("").trim() }
++}
++
++impl Proxy {
++    pub fn parse(text: str) -> Proxy
++        fails HttpError
++    {
++        let rest = match text.split_once("://") {
++            Some((scheme, rest)) => {
++                if !scheme.eq_ignore_case("http") { fail BadAddress }
++                rest
++            }
++            None => text
++        }
++        let place = match rest.split_once('/') {
++            Some((place, after)) => { if after.len > 0 { fail BadAddress }; place }
++            None => rest
++        }
++        let (user, whole) = match place.rsplit_once('@') {
++            Some((user, whole)) => (Some(user), whole)
++            None => (None, place)
++        }
++        let (host, port) = split_port(whole).or((
++            whole.strip_prefix("[").and_then(|x| x.strip_suffix("]")).or(whole),
++            80
++        ))
++        let is_right = if whole.starts_with("[") {
++            Ip.parse(host) is Some(V6(_))
++        } else {
++            host.len > 0 && is_host(host) && !host.contains(":") && !host.contains("[")
++        }
++        if !is_right || port == 0 { fail BadAddress }
++        Proxy { host, port, user }
++    }
++    pub fn permission(self) -> Option<String>
++        needs Alloc
++        fails HttpError
++    {
++        let user = self.user?
++        let (name, password) = user.split_once(':').or((user, ""))
++        let name = decode_text(name, false) else { fail BadAddress }
++        let password = decode_text(password, false) else { fail BadAddress }
++        let both: String = "{name}:{password}"
++        let coded = to_base64(both.bytes())
++        Some("Basic {coded}")
++    }
++    pub fn tunnel(self, to: str, limit: Duration = seconds(10)) -> Socket
++        needs Net, Io, Alloc
++        fails IoError, HttpError
++    {
++        var ask: String = "CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n"
++        if self.permission()? is Some(permission) {
++            ask.push_str("Proxy-Authorization: {permission}\r\n")
++        }
++        ask.push_str("\r\n")
++        let socket = Net.dial(self.host, self.port, limit)?
++        let answer = try Io.within(limit, || {
++            Net.write_all(socket, ask.bytes())?
++            read_consent(socket)?
++        })
++        let problem: HttpError = match answer {
++            Ok(Some(status)) => {
++                if status >= 200 && status < 300 { return move socket }
++                Refuse(status)
++            }
++            Ok(None) => TimedOut
++            Err(Cancelled.Cancelled) => { Net.close(move socket); fail IoError.Cancelled }
++            Err(e @ IoError) => { Net.close(move socket); fail e }
++            Err(e @ HttpError) => e
++        }
++        Net.close(move socket)
++        fail problem
++    }
++}
++
++fn read_consent(socket: Socket) -> u16
++    needs Net
++    fails IoError, HttpError
++{
++    var room = [0u8; MOST_OF_ANSWER]
++    var end = 0usize
++    while !room[..end].ends_with(b"\r\n\r\n") {
++        if end == room.len { fail HeadTooLarge }
++        let n = Net.read(socket, mut room[end..end + 1])?
++        if n == 0 { fail Ended }
++        end += n
++    }
++    provide Alloc = Arena {}
++    var head = Head {}
++    head.begin(Response)
++    let is_whole = head.read(room[..end], Limits { head: MOST_OF_ANSWER }) catch { _ => false }
++    if !is_whole { fail Malformed }
++    head.status
++}
++
++fn is_near(host: str) -> bool {
++    if Ip.parse(host) is Some(ip) { return ip.is_loopback() }
++    host.eq_ignore_case("localhost") || ends_with_name(host, "localhost")
++}
++
++fn ends_with_name(host: str, name: str) -> bool {
++    let (h, n) = (host.bytes(), name.bytes())
++    if h.len <= n.len || h[h.len - n.len - 1] != b'.' { return false }
++    h[h.len - n.len..].iter().zip(n.iter()).all(|(a, b)| a.to_lower() == b.to_lower())
++}
++
++fn is_left_out(list: str, host: str, port: u16) -> bool {
++    let own = Ip.parse(host)
++    for part in list.split(',') {
++        let entry = part.trim()
++        if entry.len == 0 { continue }
++        if entry == "*" { return true }
++        if entry.split_once('/') is Some((from, bits)) {
++            if own is Some(ip) && Ip.parse(from) is Some(net) && bits.to_usize() is Some(n) {
++                if starts_alike(ip, net, n) { return true }
++            }
++            continue
++        }
++        if Ip.parse(entry) is Some(ip) {
++            if own == Some(ip) { return true }
++            continue
++        }
++        let (name, only) = match split_port(entry) {
++            Some((name, only)) => (name, Some(only))
++            None => (entry, None)
++        }
++        if only is Some(p) && p != port { continue }
++        let name = name.strip_prefix("*").or(name)
++        let name = name.strip_prefix(".").or(name)
++        if name.len > 0 && (host.eq_ignore_case(name) || ends_with_name(host, name)) { return true }
++    }
++    false
++}
++
++fn starts_alike(a: Ip, b: Ip, bits: usize) -> bool {
++    match (a, b) {
++        (V4(x), V4(y)) => bits <= 32 && are_alike(x, y, bits)
++        (V6(x), V6(y)) => bits <= 128 && are_alike(x, y, bits)
++        _ => false
++    }
++}
++
++fn are_alike(a: [u8], b: [u8], bits: usize) -> bool {
++    for i in 0..min(min(a.len, b.len), (bits + 7) / 8) {
++        let left = bits - i * 8
++        let mask = if left >= 8 { 0xffu8 } else { 0xffu8 << (8 - left as u32) }
++        if (a[i] ^ b[i]) & mask != 0 { return false }
++    }
++    true
++}
++
++test "which proxy stands before a host" {
++    let all = Proxies {
++        plain: "http://one.test:3128/",
++        secure: "u%40x:p%3Aw@two.test:8080",
++        without: "internal.test, .dot.test,*.star.test,ported.test:8443, 10.0.0.0/9,192.168.1.7,fd00::/8"
++    }
++    let one = Proxy { host: "one.test", port: 3128 }
++    let two = Proxy { host: "two.test", port: 8080, user: Some("u%40x:p%3Aw") }
++    expect all.of("a.test", 80, false)? == Some(one)
++    expect all.of("a.test", 443, true)? == Some(two)
++    expect two.permission()? == Some("Basic dUB4OnA6dw==".to_string())
++    expect one.permission()? is None
++    for host in [
++        "internal.test", "a.Internal.test", "dot.test", "a.dot.test", "a.star.test", "10.127.0.1",
++        "192.168.1.7", "fd12::1", "localhost", "x.localhost", "127.0.0.2", "::1"
++    ] { expect all.of(host, 443, true)? is None }
++    for host in ["xinternal.test", "ported.test", "10.128.0.1", "192.168.1.8", "fc00::1"] {
++        expect all.of(host, 443, true)? == Some(two)
++    }
++    expect all.of("ported.test", 8443, true)? is None
++    expect Proxies { secure: "one.test", without: "*" }.of("a.test", 443, true)? is None
++    expect Proxies {}.of("a.test", 443, true)? is None
++}
++
++test "addresses of proxies" {
++    expect Proxy.parse("p.test")? == Proxy { host: "p.test", port: 80 }
++    expect Proxy.parse("HTTP://[::1]:3128")? == Proxy { host: "::1", port: 3128 }
++    for bad in [
++        "https://p.test",
++        "socks5://p.test:1080",
++        "p.test:0",
++        "p.test/x",
++        "p test",
++        "http://",
++        "u:p@"
++    ] { expect try Proxy.parse(bad) is Err(BadAddress) }
++}
+diff --git a/packages/http/src/http/websocket.dream b/packages/http/src/http/websocket.dream
+index de96fe3..31dd6fc 100644
+--- a/packages/http/src/http/websocket.dream
++++ b/packages/http/src/http/websocket.dream
+@@ -7,6 +7,7 @@ use std.lock.Lock
+ use std.net.{Net, Socket, socket_of_page}
+ use std.os.IoError
+ use http.page
++use http.proxy.Proxies
+ use std.task.{Cancelled, Channel}
+ use std.time.{Duration, seconds}
+ 
+@@ -38,6 +39,7 @@ pub struct SocketSettings {
+     write_time: Duration = seconds(30)
+     origins: [str] = []
+     protocol: str = ""
++    proxies: Proxies = Proxies {}
+ }
+ 
+ pub enum Message {
+@@ -655,7 +657,11 @@ pub fn connect<E: Owned>(
+     }
+     let plain: String = if secure { "https://{rest}" } else { "http://{rest}" }
+     let at = Url.parse(plain)?
+-    let socket = if secure {
++    let named: String = if at.host.contains(":") { "[{at.host}]" } else { at.host.to_string() }
++    let socket = if settings.proxies.of(at.host, at.port, secure)? is Some(proxy) {
++        let plain = proxy.tunnel("{named}:{at.port}", settings.write_time)?
++        if secure { Net.secure(move plain, Some(at.host))? } else { move plain }
++    } else if secure {
+         Net.dial_secure(at.host, at.port)?
+     } else {
+         Net.dial(at.host, at.port)?
+@@ -664,7 +670,6 @@ pub fn connect<E: Owned>(
+     var seed = [0u8; 16]
+     for i in 0..4usize { seed.write(i * 4, Rand.next() as u32) }
+     let key = to_base64(seed)
+-    let named: String = if at.host.contains(":") { "[{at.host}]" } else { at.host.to_string() }
+     let host: String = if at.port == if secure { 443 } else { 80 } {
+         move named
+     } else {
+diff --git a/std/dream.assume b/std/dream.assume
+index 3688939..4727364 100644
+--- a/std/dream.assume
++++ b/std/dream.assume
+@@ -379,6 +379,7 @@ outside std.sys: vfork
+ outside std.sys: vm_region_64
+ outside std.sys: vsyslog
+ outside std.sys: wait4
++outside std.sys: waitid
+ outside std.sys: write
+ outside std.sys: writev
+ outside std.task: call_addr
+@@ -2589,7 +2590,12 @@ std.os.OsFs.info_of: ready(into, 1)
+ std.os.OsFs.info_raw: ready(into, 1)
+ std.os.OsFs.link_info_raw: ready(into, 1)
+ std.os.OsFs.size: ready(into, 1)
++std.os.OsIn.give_back: lasting(addr_of(self.others), 1)
+ std.os.OsIn.held: ready(int_to_ptr(self.buffer), self.end)
++std.os.OsIn.keep: apart(int_to_ptr(self.buffer), slice_ptr(begun), begun.len)
++std.os.OsIn.keep: inside(int_to_ptr(self.buffer), begun.len)
++std.os.OsIn.keep: mine(int_to_ptr(self.buffer), self.room)
++std.os.OsIn.let_others_end: lasting(addr_of(self.others), 1)
+ std.os.Pages.bytes: ready(ptr_cast(slice_ptr(self.held)), self.held.len * PAGE)
+ std.os.Pages.change: alone(ptr_cast(slice_ptr(self.held)), self.held.len * PAGE)
+ std.os.Pages.change: ready(ptr_cast(slice_ptr(self.held)), self.held.len * PAGE)
+@@ -3018,6 +3024,8 @@ std.sys.load_and_memory: inside(words, 1)
+ std.sys.load_and_memory: within(words, 13)
+ std.sys.load_and_memory: within(words, 4)
+ std.sys.load_and_memory: within(words, 8)
++std.sys.look_at_end: aligned(status)
++std.sys.look_at_end: inside(int_to_ptr(status), 1)
+ std.sys.map: ensures failed(result) || protection != READ_WRITE || aligned_to(result as usize, 4096) && result != 0 && mine(int_to_ptr(result as usize), bytes) && ready(int_to_ptr(result as usize), bytes)
+ std.sys.map: ensures failed(result) || protection == READ_WRITE || result != 0 && owned(int_to_ptr(result as usize), bytes) && ready(int_to_ptr(result as usize), bytes)
+ std.sys.map_file: ensures failed(result) || result != 0 && owned(int_to_ptr(result as usize), len) && ready(int_to_ptr(result as usize), len)
+@@ -3787,8 +3795,6 @@ std.windows.forget_thread_of_c: ready(ptr_add(block, 12), 1)
+ std.windows.forget_thread_of_c: within(block, 11)
+ std.windows.given_to_worker: inside(word_of_process(BOARD), 1)
+ std.windows.given_to_worker: inside(word_of_process(SEAT), 1)
+-std.windows.has_ended: aligned(status)
+-std.windows.has_ended: inside(int_to_ptr(status), 1)
+ std.windows.heard_changes: aligned(at)
+ std.windows.heard_changes: ready(watch, 1)
+ std.windows.hearing_at: aligned(atomic_load(word_of_process(HEARINGS)))
+@@ -3841,6 +3847,8 @@ std.windows.list_size: ready(ptr_add(int_to_ptr(list), i), 1)
+ std.windows.list_size: within(int_to_ptr(list), i)
+ std.windows.listen_for_changes: aligned(at)
+ std.windows.listen_for_changes: ready(int_to_ptr(at), 1)
++std.windows.look_at_end: aligned(status)
++std.windows.look_at_end: inside(int_to_ptr(status), 1)
+ std.windows.make_link: inside(ptr_add(at, count as usize), 1)
+ std.windows.make_link: inside(ptr_add(at, i), 1)
+ std.windows.make_link: inside(ptr_add(near_at, start + 1), 1)
+diff --git a/std/json.dream b/std/json.dream
+index 2269a60..13f7c0b 100644
+--- a/std/json.dream
++++ b/std/json.dream
+@@ -3,8 +3,8 @@ use std.float.{digits, f64_from_decimal, more_digits, parse_f32, parse_f64_prefi
+ use std.fmt.{Debug, Display, Fmt}
+ use std.intrinsics.{ctz, str_from_bytes}
+ use std.jsonindex.{
+-    AFTER_PLAIN, Cell, DEEPEST, Index, LINKS, LONGEST_QUICK, Level, Nesting, Shelf, plain_end,
+-    print_some, quick_scalar, read_as_tree
++    AFTER_PLAIN, Cell, Copied, DEEPEST, Index, LINKS, LONGEST_QUICK, Level, Nesting, Shelf,
++    plain_end, print_some, quick_scalar, read_as_tree
+ }
+ pub use std.jsonindex.{Fields, Items, Value}
+ use std.map.Map
+@@ -1118,6 +1118,78 @@ impl Value {
+     }
+ }
+ 
++@sealed
++pub struct Document { held: Copied }
++
++impl Document {
++    pub fn parse(text: str) -> Document
++        needs Alloc
++        fails JsonError
++    {
++        Self.parse_bytes(text.bytes())?
++    }
++    pub fn parse_bytes(bytes: [u8]) -> Document
++        needs Alloc
++        fails JsonError
++    {
++        match Self.within(bytes, 0) {
++            Ok(document) => document
++            Err(Some(at)) => fail BadNumber { at }
++            Err(None) => fail first_mistake(bytes)
++        }
++    }
++    fn within(bytes: [u8], from: usize) -> Result<Document, Option<usize>>
++        needs Alloc
++    {
++        let keep = |value: Value| Document.of(value)
++        provide Alloc = Arena {}
++        match try parse_bytes<Value>(bytes) {
++            Ok(value) => Ok(keep(value))
++            Err(BadNumber { at }) => Err(Some(at + from))
++            Err(_) => Err(None)
++        }
++    }
++    pub fn of(value: Value) -> Document
++        needs Alloc
++    {
++        Document { held: Copied.of(value) }
++    }
++    pub fn value(self) -> Value from self { self.held.value() }
++}
++
++impl Clone for Document {
++    fn clone(self) -> Document
++        needs Alloc
++    {
++        Document.of(self.value())
++    }
++}
++
++impl Eq for Document { fn eq(self, other: Document) -> bool { self.value() == other.value() } }
++
++impl Debug for Document { fn debug(self, mut out: Fmt) { self.value().debug(mut out) } }
++
++impl Json for Document {
++    fn write(self, mut out: Writer)
++        needs Alloc
++    {
++        self.value().write(mut out)
++    }
++    fn read(mut from: Reader) -> Document
++        needs Alloc
++        fails JsonError
++    {
++        let (at, b) = from.next()?
++        if b | 32 != b'\{' && b != b'"' { return Document.of(Value.read(mut from)?) }
++        from.skip_value()?
++        match Self.within(from.text[at..max(at, from.place())], at) {
++            Ok(document) => document
++            Err(Some(at)) => fail BadNumber { at }
++            Err(None) => fail from.mistake()
++        }
++    }
++}
++
+ impl Eq for Value {
+     fn eq(self, other: Value) -> bool {
+         match (self, other) {
+@@ -1753,22 +1825,67 @@ impl<A: Json, B: Json> Json for (A, B) {
+ }
+ 
+ comptime fn known_key(name: str) -> Code {
++    if name.chars().any(|c| c == '"' || c == '\\' || c < ' ') { return quote { out.key($name) } }
+     let quoted: String = "\"{name}\":"
+     quote { out.known_key($(quoted.as_str())) }
+ }
+ 
+-comptime fn write_fields(fields: [Field], value: fn(Field) -> Code) -> Code {
++comptime fn key_of(attr: Option<Attr>, name: str) -> str
++    fails MacroError
++{
++    let Some(attr) = attr else { return name }
++    if attr.args.len != 1 || attr.args[0].kind != TokenKind.Str {
++        fail MacroError { msg: "expected `@json(\"..\")`", span: attr.span }
++    }
++    attr.args[0].text
++}
++
++comptime fn keys_of(fields: [Field]) -> Vec<str>
++    fails MacroError
++{
++    var keys: Vec<str> = []
++    for f in fields {
++        let key = key_of(f.attr("json"), f.name)?
++        if keys.contains(key) {
++            fail MacroError { msg: "another field has the key `{key}` too", span: f.span }
++        }
++        keys.push(key)
++    }
++    keys
++}
++
++comptime fn names_of(variants: [Variant]) -> Vec<str>
++    fails MacroError
++{
++    var names: Vec<str> = []
++    for v in variants {
++        let name = key_of(v.attr("json"), v.name)?
++        if names.contains(name) {
++            fail MacroError { msg: "another variant has the name `{name}` too", span: v.span }
++        }
++        names.push(name)
++    }
++    names
++}
++
++comptime fn write_fields(fields: [Field], value: fn(Field) -> Code) -> Code
++    fails MacroError
++{
++    let keys = keys_of(fields)?
+     quote {
+         out.begin_object()
+         $for f in fields {
+-            $(known_key(f.name))
++            $(known_key(keys[f.index]))
+             $(value(f)).write(mut out)
+         }
+         out.end_object()
+     }
+ }
+ 
+-comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
++comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code
++    fails MacroError
++{
++    let keys = keys_of(fields)?
+     let slots = fields.iter().map(|f| Code.ident("slot{f.index}")).collect()
+     let values = fields
+         .iter()
+@@ -1776,7 +1893,7 @@ comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
+             if f.default is Some(d) {
+                 quote { $(slots[f.index]) else { $d } }
+             } else {
+-                quote { or_absent(move $(slots[f.index]), $(f.name), from)? }
++                quote { or_absent(move $(slots[f.index]), $(keys[f.index]), from)? }
+             }
+         })
+         .collect()
+@@ -1788,7 +1905,7 @@ comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
+             let key = from.next_key()? else { break }
+             match key {
+                 $for f in fields {
+-                    $(f.name) if $(slots[f.index]) is None => {
++                    $(keys[f.index]) if $(slots[f.index]) is None => {
+                         $(slots[f.index]) = Some(read_as<$(f.ty)>(mut from)?)
+                         missing -= 1
+                     }
+@@ -1801,10 +1918,12 @@ comptime fn read_fields(fields: [Field], build: fn(Vec<Code>) -> Code) -> Code {
+     }
+ }
+ 
+-comptime fn write_variant(v: Variant) -> Code {
+-    if v.fields.len == 0 { return quote { out.string($(v.name)) } }
++comptime fn write_variant(v: Variant, name: str) -> Code
++    fails MacroError
++{
++    if v.fields.len == 0 { return quote { out.string($name) } }
+     let body = if v.fields[0].name != "0" {
+-        write_fields(v.fields, |f| Code.ident("a{f.index}"))
++        write_fields(v.fields, |f| Code.ident("a{f.index}"))?
+     } else if v.fields.len == 1 {
+         quote { $(Code.ident("a0")).write(mut out) }
+     } else {
+@@ -1819,14 +1938,16 @@ comptime fn write_variant(v: Variant) -> Code {
+     }
+     quote {
+         out.begin_object()
+-        $(known_key(v.name))
++        $(known_key(name))
+         $body
+         out.end_object()
+     }
+ }
+ 
+-comptime fn read_variant(t: Type, v: Variant) -> Code {
+-    if v.fields[0].name != "0" { return read_fields(v.fields, |values| rebuild(t, v, values)) }
++comptime fn read_variant(t: Type, v: Variant) -> Code
++    fails MacroError
++{
++    if v.fields[0].name != "0" { return read_fields(v.fields, |values| rebuild(t, v, values))? }
+     if v.fields.len == 1 { return rebuild(t, v, [quote { read_as<$(v.fields[0].ty)>(mut from)? }]) }
+     let slots = v.fields.iter().map(|f| Code.ident("part{f.index}")).collect()
+     quote {
+@@ -1840,8 +1961,11 @@ comptime fn read_variant(t: Type, v: Variant) -> Code {
+     }
+ }
+ 
+-pub comptime fn derive_json(t: Type) -> Code {
++pub comptime fn derive_json(t: Type) -> Code
++    fails MacroError
++{
+     if t.kind is Enum {
++        let names = names_of(t.variants)?
+         let plain = t.variants.iter().filter(|v| v.fields.len == 0).collect()
+         let full = t.variants.iter().filter(|v| v.fields.len > 0).collect()
+         return quote {
+@@ -1850,7 +1974,7 @@ pub comptime fn derive_json(t: Type) -> Code {
+                     needs Alloc
+                 {
+                     match self {
+-                        $for v in t.variants { $(variant_pattern(v, "a")) => { $(write_variant(v)) } }
++                        $for v in t.variants { $(variant_pattern(v, "a")) => { $(write_variant(v, names[v.index])?) } }
+                     }
+                 }
+                 fn read(mut from: Reader) -> $t
+@@ -1860,7 +1984,7 @@ pub comptime fn derive_json(t: Type) -> Code {
+                     $if plain.len > 0 {
+                         if from.peek()? == b'"' {
+                             return match from.string()? {
+-                                $for v in plain { $(v.name) => $(rebuild(t, v, [])) }
++                                $for v in plain { $(names[v.index]) => $(rebuild(t, v, [])) }
+                                 _ => fail UnknownVariant { at: from.place() }
+                             }
+                         }
+@@ -1869,7 +1993,7 @@ pub comptime fn derive_json(t: Type) -> Code {
+                         from.begin_object()?
+                         let name = from.next_key()? else { fail UnknownVariant { at: from.place() } }
+                         let value = match name {
+-                            $for v in full { $(v.name) => { $(read_variant(t, v)) } }
++                            $for v in full { $(names[v.index]) => { $(read_variant(t, v)?) } }
+                             _ => fail UnknownVariant { at: from.place() }
+                         }
+                         if from.next_key()? is Some(_) { fail Unexpected { at: from.place(), wanted: "one variant" } }
+@@ -1884,13 +2008,13 @@ pub comptime fn derive_json(t: Type) -> Code {
+             fn write(self, mut out: Writer)
+                 needs Alloc
+             {
+-                $(write_fields(t.fields, |f| quote { self.$(Code.ident(f.name)) }))
++                $(write_fields(t.fields, |f| quote { self.$(Code.ident(f.name)) })?)
+             }
+             fn read(mut from: Reader) -> $t
+                 needs Alloc
+                 fails JsonError
+             {
+-                $(read_fields(t.fields, |values| quote { $t { $for f in t.fields { $(Code.ident(f.name)): $(values[f.index]), } } }))
++                $(read_fields(t.fields, |values| quote { $t { $for f in t.fields { $(Code.ident(f.name)): $(values[f.index]), } } })?)
+             }
+         }
+     }
+@@ -2012,6 +2136,32 @@ test "derived" {
+     expect try parse<Event>("\"Go\"") is Err(UnknownVariant { .. })
+ }
+ 
++@derive(Eq, Json, Debug)
++struct Part {
++    @json("type") kind: String
++    @json("a \"b\"\n") odd: u8 = 1
++    id: u8 = 2
++}
++
++@derive(Eq, Json, Debug)
++enum Answer {
++    @json("in_progress") Running
++    @json("tool call") Call { @json("type") kind: u8, id: u8 }
++    @json("text") Say(String)
++}
++
++test "names of their own" {
++    let part = parse<Part>("\{\"type\":\"text\",\"kind\":3,\"a \\\"b\\\"\\n\":4\}")?
++    expect part == Part { kind: "text".to_string(), odd: 4 }
++    expect part.to_json() == "\{\"type\":\"text\",\"a \\\"b\\\"\\n\":4,\"id\":2\}"
++    expect parse<Part>(part.to_json())? == part
++    expect try parse<Part>("\{\"kind\":\"text\"\}") is Err(MissingField { name: "type", .. })
++    let answers: Vec<Answer> = [Answer.Running, Call { kind: 1, id: 2 }, Say("hi".to_string())]
++    let text = "[\"in_progress\",\{\"tool call\":\{\"type\":1,\"id\":2\}\},\{\"text\":\"hi\"\}]"
++    expect answers.to_json() == text && parse<Vec<Answer>>(text)? == answers
++    expect try parse<Answer>("\"Running\"") is Err(UnknownVariant { .. })
++}
++
+ test "bytes that are no text are no document" {
+     expect parse_bytes<Vec<u8>>(b" [1, 2]\n")? == [1u8, 2]
+     expect try parse_bytes<String>(b"\"caf\xc3\xa9 \xff\"") is Err(BadText { at: 7 })
+diff --git a/std/jsonindex.dream b/std/jsonindex.dream
+index 6bb31ba..55b9ed1 100644
+--- a/std/jsonindex.dream
++++ b/std/jsonindex.dream
+@@ -1538,6 +1538,99 @@ impl Shelf {
+     }
+ }
+ 
++@internal
++@sealed
++pub struct Copied {
++    root: Room
++    cells: Vec<Room>
++    texts: Vec<u8>
++}
++
++struct Extent {
++    cells: usize = 0
++    bytes: usize = 0
++}
++
++impl Copied {
++    @internal
++    pub fn of(value: Value) -> Copied
++        needs Alloc
++    {
++        let root = value.closed()
++        var extent = Extent {}
++        root.measure(mut extent)
++        var copied = Copied {
++            root: Room { head: NULL, body: 0 }
++            cells: Vec.with_capacity(extent.cells)
++            texts: Vec.with_capacity(extent.bytes)
++        }
++        let copy = copied.copy(root)
++        copied.root = copy
++        copied
++    }
++    fn copy(mut self, from: Cell) -> Room
++        needs Alloc
++    {
++        let head = from.head & ~PLAIN
++        match from.head & 7 {
++            TEXT => {
++                let at = self.texts.len
++                self.texts.extend(from.many<u8>())
++                Room { head, body: (slice_ptr(self.texts).address() + at) as u64 }
++            }
++            LIST | OBJECT => {
++                let first = self.cells.len
++                let inner = from.many<Cell>()
++                for _ in inner { self.cells.push(Room { head: NULL, body: 0 }) }
++                for (i, cell) in inner.iter().enumerate() {
++                    let copy = self.copy(cell)
++                    self.cells[first + i] = copy
++                }
++                Room {
++                    head,
++                    body: (slice_ptr(self.cells).address() + first * size_of<Room>()) as u64
++                }
++            }
++            _ => Room { head, body: from.body }
++        }
++    }
++    @internal
++    pub fn value(self) -> Value from self {
++        Cell { head: self.root.head, body: self.root.body, of: [] }.open()
++    }
++}
++
++impl Cell {
++    fn measure(self, mut into: Extent) {
++        match self.head & 7 {
++            TEXT => into.bytes += (self.head >> 8) as usize
++            LIST | OBJECT => {
++                into.cells += (self.head >> 8) as usize
++                for inner in self.many<Cell>() { inner.measure(mut into) }
++            }
++            _ => {}
++        }
++    }
++}
++
++impl Value {
++    fn closed(self) -> Cell {
++        match self {
++            Null => Cell.null()
++            Bool(x) => Cell.bool(x)
++            Int(x) => Cell.int(x)
++            Number(x) => Cell.number(x)
++            Text(x) => Cell.text(x, false)
++            List(Items { cells }) => {
++                Cell.frame(false, 0, 0).filled(slice_ptr(cells).address(), cells.len)
++            }
++            Object(Fields { cells }) => {
++                Cell.frame(true, 0, 0).filled(slice_ptr(cells).address(), cells.len)
++            }
++        }
++    }
++}
++
+ @internal
+ pub enum Stop {
+     Finished
+diff --git a/std/os.dream b/std/os.dream
+index ab263ac..92b800f 100644
+--- a/std/os.dream
++++ b/std/os.dream
+@@ -1,8 +1,8 @@
+ use std.fmt.{Debug, Display, Fmt}
+ use std.intrinsics.{
+     addr_of, addr_of_mut, call_addr, fn_addr, int_to_ptr, mut_slice_from_raw, on_android, on_bsd,
+-    on_freebsd, on_macos, on_windows, ptr_set, simd_load, slice_from_raw, slice_ptr, str_from_bytes,
+-    thread_ptr
++    on_freebsd, on_macos, on_windows, ptr_set, publish, simd_load, slice_from_raw, slice_ptr,
++    str_from_bytes, thread_ptr
+ }
+ use std.map.Map
+ use std.option.Option
+@@ -25,7 +25,10 @@ use std.space.{LONGEST_PATH, SystemPath}
+ use std.room.Space as Blank
+ use std.string.String
+ use std.sys
+-use std.task.{forget_fd, has_tasks, pause, wait_for, works_alone}
++use std.task.{
++    Channel, Queue, TaskIo, forget_fd, has_tasks, pause, stop_if_cancelled, wait_for, wait_in,
++    wake_all_in, works_alone
++}
+ use std.time.{Duration, Instant, Time}
+ use std.vec.Vec
+ 
+@@ -2587,8 +2590,11 @@ pub service In {
+ @sealed
+ pub struct OsIn {
+     buffer: usize = NO_BUFFER
++    room: usize = IN_BUFFER
+     end: usize = 0
+     place: Place = Place {}
++    is_taken: bool = false
++    others: Queue = Queue { first: 0, last: 0 }
+ }
+ 
+ const IN_BUFFER: usize = 65536
+@@ -2598,12 +2604,62 @@ impl OsIn {
+     fn refill(mut self) -> bool
+         fails IoError
+     {
+-        if self.buffer == NO_BUFFER { self.buffer = map_memory(IN_BUFFER) }
++        if self.buffer == NO_BUFFER { self.buffer = map_memory(self.room) }
+         self.place = Place {}
+         self.end = 0
+-        self.end = retrying(|| sys.read(0, self.buffer, IN_BUFFER))?
++        self.end = run(Request {
++            code: READ,
++            fd: 0,
++            at: self.buffer,
++            len: self.room,
++            extra: AT_ITS_PLACE
++        })?
+         self.end > 0
+     }
++    fn refill_or_keep(mut self, begun: [u8]) -> bool
++        fails IoError
++    {
++        self.refill() catch {
++            e => {
++                if e is Cancelled { self.keep(begun) }
++                fail e
++            }
++        }
++    }
++    @cold
++    fn keep(mut self, begun: [u8]) {
++        if begun.len > self.room {
++            unmap_memory(self.buffer, self.room)
++            self.room = begun.len.next_multiple_of(IN_BUFFER)
++            self.buffer = map_memory(self.room)
++        }
++        int_to_ptr<u8>(self.buffer).copy_from(slice_ptr(begun), begun.len)
++        self.end = begun.len
++    }
++    @cold
++    @noinline
++    fn let_others_end(mut self)
++        fails IoError
++    {
++        while self.is_taken {
++            stop_if_cancelled()?
++            wait_in(addr_of_mut(mut self.others))
++            publish()
++        }
++    }
++    @inline
++    fn begin(mut self)
++        fails IoError
++    {
++        if self.is_taken { self.let_others_end()? }
++    }
++    fn take(mut self) { self.is_taken = has_tasks() }
++    fn give_back(mut self) {
++        if !self.is_taken { return }
++        self.is_taken = false
++        publish()
++        wake_all_in(addr_of_mut(mut self.others))
++    }
+     fn held(self) -> [u8] {
+         if self.buffer == 0 { return [] }
+         slice_from_raw(int_to_ptr<u8>(self.buffer), self.end)
+@@ -2631,10 +2687,13 @@ impl In for OsIn {
+     fn read(mut self, mut into: [u8]) -> usize
+         fails IoError
+     {
++        self.begin()?
+         if self.place.at == self.end {
+-            if into.len >= IN_BUFFER {
+-                let (at, len) = (slice_ptr(into).address(), into.len)
+-                let n = retrying(|| sys.read(0, at, len))?
++            self.take()
++            defer self.give_back()
++            if into.len >= self.room {
++                let (at, len) = (slice_ptr(into).address(), min(into.len, LONGEST))
++                let n = run(Request { code: READ, fd: 0, at, len, extra: AT_ITS_PLACE })?
+                 assert n <= into.len
+                 return n
+             }
+@@ -2651,6 +2710,7 @@ impl In for OsIn {
+         fails IoError
+     {
+         line.clear()
++        self.begin()?
+         for _ in 0..2 {
+             let held = self.held()
+             if next_line(held, mut self.place) is Some((start, end)) {
+@@ -2659,9 +2719,14 @@ impl In for OsIn {
+             }
+             verify(held, mut self.place)
+         }
++        self.take()
++        defer self.give_back()
+         var any = false
+         loop {
+-            if self.place.at == self.end && !more_or_nothing(try self.refill(), mut line)? { break }
++            if self.place.at == self.end {
++                let filled = try self.refill_or_keep(line.bytes)
++                if !more_or_nothing(filled, mut line)? { break }
++            }
+             any = true
+             let at = self.place.at
+             let (used, done) = take_line(self.held()[at..], mut line)
+@@ -3672,3 +3737,74 @@ test "names that are no text" {
+     provide Fs = MemFs {}
+     expect try Fs.open_raw(name) is Err(NotText) && try Fs.read_link("x") is Err(NotSupported)
+ }
++
++fn exercise_input_beside_tasks(fd: usize)
++    needs Alloc, Io, In, Fs
++    fails IoError, Cancelled
++{
++    let to = File { fd: fd as i32 }
++    defer Fs.close(move to)
++    let long = "0123456789".repeat(20000)
++    let milli = Duration { nanos: 1_000_000 }
++    let ticks = Channel<bool>.new(5)
++    var line: String = ""
++    Io.both(
++        || {
++            expect In.read_line(mut line)? && line == "first" && ticks.len() == 5
++        },
++        || {
++            for _ in 0..5 {
++                Io.sleep(milli)?
++                ticks.send(true) else {}
++            }
++            Fs.write_all(to, b"first\nbeg")?
++        }
++    )?
++    expect Io.within(milli, || In.read_line(mut line)?)? is None
++    Fs.write_all(to, b"un\n")?
++    expect In.read_line(mut line)? && line == "begun"
++    let late = Io.within(Duration { nanos: 50 * milli.nanos }) || {
++        Io.both(|| In.read_line(mut line)?, || Fs.write_all(to, long.bytes())?)?
++    }?
++    expect late is None
++    Fs.write_all(to, b"\n")?
++    expect In.read_line(mut line)? && line == long
++    let (words, _) = Io.both(
++        || Io.map([1, 2, 3], 3, |_| {
++            var own: String = ""
++            In.read_line(mut own)?
++            own.len
++        })?,
++        || {
++            for part in ["a", "bcd\nef", "\nghi", "jk\n"] {
++                Io.sleep(milli)?
++                Fs.write_all(to, part.bytes())?
++            }
++        }
++    )?
++    expect words.iter().sum() == 11 && words.contains(4) && words.contains(2)
++}
++
++fn put_in_place_of_input(fd: i32) {
++    if fd == 0 { return }
++    sys.close(0)
++    sys.duplicate_above(fd as usize, 0)
++    sys.close(fd as usize)
++}
++
++test "input that is awaited holds up no other task" {
++    if on_windows() || on_bsd() { return }
++    provide Fs = OsFs {}
++    let before = sys.duplicate_above(0, 3)
++    for on_epoll in [false, true] {
++        provide Io = if on_epoll { TaskIo.on_epoll() } else { TaskIo.new() }
++        provide In = OsIn {}
++        forget_fd(0)
++        var ends = [0i32; 2]
++        let at = addr_of_mut(mut ends).cast<i32>()
++        expect sys.open_pipe(at) == 0
++        put_in_place_of_input(at.load())
++        exercise_input_beside_tasks(at.add(1).load() as usize)?
++    }
++    if before >= 0 { put_in_place_of_input(before as i32) }
++}
+diff --git a/std/process.dream b/std/process.dream
+index 9a0dbf9..e8f5aac 100644
+--- a/std/process.dream
++++ b/std/process.dream
+@@ -4,7 +4,7 @@ use std.intrinsics.{
+ }
+ use std.machine.{beginning_of, kilobytes_after}
+ use std.option.Option
+-use std.os.{Env, File, Fs, IoError, OsEnv, OsFs, blame, check, on_path, retrying}
++use std.os.{Env, File, Fs, IoError, OsEnv, OsFs, blame, check, on_path, place_for_test, retrying}
+ use std.rt.{
+     env_block, map_memory, text_of_system, unmap_memory, write_and_exit, write_pending_output
+ }
+@@ -132,6 +132,7 @@ struct Held {
+     number: usize
+     leads: bool
+     ended: Option<(Ending, Usage)> = None
++    is_kept: bool = false
+     ends: [i32; 4]
+     screen: usize = 0
+ }
+@@ -561,6 +562,7 @@ impl Ends {
+                     open_pipe()?
+                 }
+                 let (ours, theirs) = if number == 0 {
++                    sys.answer_broken_pipes_with_errors()
+                     (pipe.to, pipe.from)
+                 } else {
+                     (pipe.from, pipe.to)
+@@ -594,15 +596,14 @@ fn usage_of(used: [u64; 18]) -> Usage {
+     }
+ }
+ 
+-fn collect(number: usize, waits: bool) -> Option<(Ending, Usage)>
++fn collect(number: usize, waits: bool, keeps: bool = false) -> Option<(Ending, Usage)>
+     fails IoError
+ {
+     var status = Status { word: 0 }
+     var used = [0u64; 18]
+     let (into, usage) = (addr_of_mut(mut status), addr_of_mut(mut used))
+-    if retrying(|| sys.has_ended(number, into.address(), usage.address(), waits))? == 0 {
+-        return None
+-    }
++    let look = if keeps { sys.look_at_end } else { sys.has_ended }
++    if retrying(|| look(number, into.address(), usage.address(), waits))? == 0 { return None }
+     let (word, used) = (into.load().word, usage.load())
+     let usage = Usage { dumped: word & 128 != 0, ..usage_of(used) }
+     Some((if word & 127 == 0 { Code(word >> 8 & 255) } else { Signal(word & 127) }, usage))
+@@ -637,24 +638,27 @@ fn watch_child(number: usize) -> isize {
+     -1
+ }
+ 
+-fn await_child(number: usize, limit: u64) -> Option<(Ending, Usage)>
++fn await_child(number: usize, limit: u64, keeps: bool = false) -> Option<(Ending, Usage)>
+     fails IoError
+ {
+-    if limit == NO_LIMIT && !has_tasks() { return collect(number, true)? }
+-    if collect(number, false)? is Some(done) { return Some(done) }
++    if limit == NO_LIMIT && !has_tasks() { return collect(number, true, keeps)? }
++    if collect(number, false, keeps)? is Some(done) { return Some(done) }
+     if limit == 0 { return None }
+     let handle = watch_child(number)
+-    if handle < 0 { return collect(number, true)? }
++    if handle < 0 { return collect(number, true, keeps)? }
+     defer close_file(handle as i32)
+     if !wait_ready_within(handle as i32, false, limit)? { return None }
+-    collect(number, true)?
++    collect(number, true, keeps)?
+ }
+ 
+ impl Held {
+     fn look(mut self, limit: u64) -> Option<Ending>
+         fails IoError
+     {
+-        if self.ended is None { self.ended = await_child(self.number, limit)? }
++        if self.ended is None {
++            self.ended = await_child(self.number, limit, keeps: self.leads)?
++            self.is_kept = self.leads && self.ended is Some(_)
++        }
+         if self.ended is Some((ending, _)) { Some(ending) } else { None }
+     }
+ }
+@@ -1086,7 +1090,9 @@ impl Proc for OsProc {
+         fails IoError
+     {
+         let end = if nanos_of(limit) == NO_LIMIT { NO_LIMIT } else { now() +| nanos_of(limit) }
+-        let child = begin_child(command, Piped, Piped, Piped, folder, environment, Ours, true, [])?
++        let leads = end != NO_LIMIT
++        let group = if leads { Own } else { Ours }
++        let child = begin_child(command, Piped, Piped, Piped, folder, environment, group, true, [])?
+         let Child { held: Held { number, ends, .. } } = move child
+         let (to, from, also) = (ends[0] as usize, ends[1] as usize, ends[2] as usize)
+         defer sys.close(from)
+@@ -1108,12 +1114,12 @@ impl Proc for OsProc {
+                 Captured { ending, code: ending.as_code(), out: move out, err: move err }
+             }
+             Ok(None) => {
+-                finish(number, false, 0)
++                finish(number, leads, 0)
+                 blame(command[0], TimedOut)
+                 fail TimedOut
+             }
+             Err(e) => {
+-                finish(number, false, 0)
++                finish(number, leads, 0)
+                 fail e
+             }
+         }
+@@ -1137,8 +1143,10 @@ impl Proc for OsProc {
+     {
+         let Child { held } = move child
+         close_ends(held)
+-        let Held { number, leads, ended, .. } = held
+-        if ended is Some(done) { return done }
++        let Held { number, leads, ended, is_kept, .. } = held
++        if ended is Some(done) {
++            return if is_kept { collect(number, true)?.or(done) } else { done }
++        }
+         match try await_child(number, NO_LIMIT) {
+             Ok(Some(done)) => done
+             Ok(None) => fail TimedOut
+@@ -1176,21 +1184,28 @@ impl Proc for OsProc {
+     fn tell(self, child: Child, signal: Signal)
+         fails IoError
+     {
+-        let Held { number, leads, ended, .. } = child.held
+-        if ended is Some(_) { fail NotFound }
++        let Held { number, leads, ended, is_kept, .. } = child.held
++        if ended is Some(_) && !is_kept { fail NotFound }
+         retrying(|| sys.tell_process(number, leads, signal.number() as usize))?
+     }
+     fn stop(self, move child: Child, grace: Duration) -> Ending {
+         let Child { held } = move child
+         close_ends(held)
+-        let Held { number, leads, ended, .. } = held
+-        if ended is Some((ending, _)) { return ending }
++        let Held { number, leads, ended, is_kept, .. } = held
++        if ended is Some((ending, _)) {
++            if is_kept { finish(number, leads, 0) }
++            return ending
++        }
+         finish(number, leads, nanos_of(grace)).0
+     }
+     fn leave(self, move child: Child) {
+         let Child { held } = move child
+         close_ends(held)
+-        if held.ended is None { sys.let_go(held.number) }
++        if held.is_kept {
++            collect(held.number, true) else {}
++        } else if held.ended is None {
++            sys.let_go(held.number)
++        }
+     }
+ }
+ 
+@@ -1410,6 +1425,80 @@ test "a time limit ends the command" {
+     expect now() - start < 5_000_000_000
+ }
+ 
++fn lives(number: str) -> bool
++    needs Alloc, Proc
++    fails IoError
++{
++    let known = Proc.run(["ps", "-o", "stat=", "-p", number]) catch {
++        NotFound => return sys.tell_process(number.to_i64().or(0) as usize, false, 0) == 0
++        e => fail e
++    }
++    !known.out.trim().starts_with("Z") && known.code == 0
++}
++
++fn all_end(numbers: [str]) -> bool
++    needs Alloc, Proc
++    fails IoError
++{
++    let end = now() + 5_000_000_000
++    for number in numbers {
++        while lives(number)? {
++            if now() > end { return false }
++            Proc.run(["sleep", "0.01"])?
++        }
++    }
++    true
++}
++
++test "a time limit ends the children of the command too" {
++    provide Proc = OsProc {}
++    if on_windows() { return }
++    provide Fs = OsFs {}
++    let place = place_for_test("grandchildren")
++    defer try Fs.remove(place)
++    for ending in ["sleep 30", "exit 0"] {
++        let script = "sleep 30 & echo $! > {place}; {ending}"
++        let limit = Duration { nanos: 300_000_000 }
++        expect try Proc.run(["sh", "-c", script], limit: limit) is Err(TimedOut)
++        expect all_end([Fs.read_text(place)?.trim()])?
++    }
++    let done = Proc.run(["sh", "-c", "echo $$; ps -o pgid= -p $$ || echo $$"], limit: seconds(20))?
++    let words: Vec<str> = done.out.words().collect()
++    expect words.len == 2 && words[0] == words[1]
++}
++
++test "a group is told and stopped after its leader has ended" {
++    provide Proc = OsProc {}
++    if on_windows() { return }
++    provide Fs = OsFs {}
++    for told in [true, false] {
++        for way in 0..3 {
++            let script = "sleep 30 >&- & echo $!; exit 3"
++            var child = Proc.start(["sh", "-c", script], out: Piped, group: Own)?
++            let text = try Fs.read_all(child.out())
++            let number = if text is Ok(shown) { shown.trim() } else { "0" }
++            let ending = try Proc.wait_within(mut child, seconds(20))
++            let again = try Proc.wait_within(mut child, seconds(20))
++            let lived = try lives(number)
++            let sent = if told { try Proc.tell(child, Kill) } else { Ok(()) }
++            match way {
++                0 => expect Proc.stop(move child) == Code(3)
++                1 => expect Proc.wait(move child)? == Code(3)
++                _ => Proc.leave(move child)
++            }
++            sent?
++            expect ending? == Some(Code(3)) && again? == Some(Code(3)) && lived?
++            expect number != "0"
++            if told || way == 0 {
++                expect all_end([number])?
++            } else {
++                expect lives(number)?
++                sys.tell_process(number.to_i64()? as usize, false, 9)
++            }
++        }
++    }
++}
++
+ test "children are asked to stop and then made to" {
+     provide Proc = OsProc {}
+     if on_windows() { return }
+@@ -1599,3 +1688,25 @@ test "a child has the files it is given and no other" {
+     provide Fs = OsFs {}
+     if try exercise_files() is Err(_) { expect false }
+ }
++
++fn exercise_a_deaf_command()
++    needs Proc, Fs, Alloc
++    fails IoError
++{
++    var child = Proc.start(["true"], input: Piped)?
++    let input = child.take_input()
++    defer Fs.close(move input)
++    Proc.wait(move child)?
++    expect try Fs.write_all(input, b"x") is Err(BrokenPipe)
++    let heard = Proc.run(["sh", "-c", "kill -PIPE $$; echo late"])?
++    expect heard.out == "" && heard.ending is Signal(13)
++}
++
++test "writing to a command that has ended is an error" {
++    if on_windows() { return }
++    provide Proc = OsProc {}
++    provide Fs = OsFs {}
++    exercise_a_deaf_command()?
++    provide Io = TaskIo.new()
++    exercise_a_deaf_command()?
++}
+diff --git a/std/str.dream b/std/str.dream
+index 38de423..a4cba68 100644
+--- a/std/str.dream
++++ b/std/str.dream
+@@ -67,8 +67,12 @@ impl Pattern for char {
+         if self.is_ascii() {
+             for i in byte_positions(str_bytes(text), self as u8) { yield (i, i + 1) }
+         } else {
++            let bytes = str_bytes(text)
+             let (letters, n) = letters_of(self)
+-            for i in places_of(str_bytes(text), letters[..n]) { yield (i, i + n) }
++            if n > bytes.len { return }
++            let pair = pair_of(letters[..n], bytes.len - n)
++            var places = Places {}
++            while next_place(mut places, bytes, letters[..n], pair) is Some(i) { yield (i, i + n) }
+         }
+     }
+     fn find_in(self, text: str) -> Option<(usize, usize)> {
+diff --git a/std/sys.dream b/std/sys.dream
+index 191043d..eeeffcd 100644
+--- a/std/sys.dream
++++ b/std/sys.dream
+@@ -391,6 +391,18 @@ fn answer_broken_pipes(how: usize, before: usize) {
+     }
+ }
+ 
++pub fn answer_broken_pipes_with_errors() {
++    if on_macos() || on_windows() || on_wasm() || on_bare() { return }
++    var given = [0usize; 4]
++    let at = addr_of_mut(mut given)
++    if on_freebsd() {
++        c_call("sigaction", 13, 0, at.address(), 0, 0, 0)
++    } else {
++        linux(13, 13, 0, at.address(), 8, 0, 0)
++    }
++    if at.load()[0] == AS_USUAL { answer_broken_pipes(IGNORED, 0) }
++}
++
+ fn quietly(act: fn() -> isize) -> isize {
+     const BROKEN_PIPE_BIT: u64 = 1 << 12
+     if on_macos() || on_windows() || on_wasm() { return act() }
+@@ -3476,6 +3488,38 @@ pub fn has_ended(child: usize, status: usize, usage: usize, waits: bool) -> isiz
+     }
+ }
+ 
++pub fn look_at_end(child: usize, status: usize, usage: usize, waits: bool) -> isize {
++    const LEAVES_IT_ON_FREEBSD: usize = 8
++    const LEAVES_IT_ON_MACOS: usize = 0x24
++    const LEAVES_IT_ON_LINUX: usize = 0x100_0004
++    const EXITED: i32 = 1
++    const DUMPED: i32 = 3
++    if on_windows() { return windows.look_at_end(child, status, usage, waits) }
++    let at_once = if waits { 0usize } else { 1 }
++    if on_freebsd() {
++        let how = LEAVES_IT_ON_FREEBSD | at_once
++        return short(c_call("wait4", child, status, how, usage, 0, 0))
++    }
++    var about = [0i32; 32]
++    let into = addr_of_mut(mut about)
++    let at = into.address()
++    let done = if on_macos() {
++        short(c_call("waitid", 1, child, at, LEAVES_IT_ON_MACOS | at_once, 0, 0))
++    } else {
++        linux(247, 1, child, at, LEAVES_IT_ON_LINUX | at_once, usage, 0)
++    }
++    if done < 0 { return done }
++    let about = into.load()
++    let (number, value) = if on_macos() { (about[3], about[5]) } else { (about[4], about[6]) }
++    let word = match about[2] {
++        EXITED => (value & 255) << 8
++        DUMPED => value & 127 | 128
++        _ => value & 127
++    }
++    int_to_ptr<i32>(status).store(word)
++    number as isize
++}
++
+ pub fn memory_in_usage(usage: [u64; 18]) -> u64 {
+     if on_macos() { usage[4] } else { usage[4] * 1024 }
+ }
+diff --git a/std/task.dream b/std/task.dream
+index 0b091f6..214e283 100644
+--- a/std/task.dream
++++ b/std/task.dream
+@@ -3081,6 +3081,21 @@ fn wake_one(q: ptr<Queue>)
+     if first != 0 { work_on(active_loop(), |mut l| l.wake(first)) }
+ }
+ 
++@internal
++pub fn wait_in(q: ptr<Queue>)
++    requires lasting(q, 1)
++{
++    push_back(q, this_task())
++    suspend()
++}
++
++@internal
++pub fn wake_all_in(q: ptr<Queue>)
++    requires lasting(q, 1)
++{
++    if q.peek().first != 0 { work_on(active_loop(), |mut l| l.wake_all(q)) }
++}
++
+ enum TestError { Broken }
+ 
+ fn broken()
+diff --git a/std/windows.dream b/std/windows.dream
+index e4d5140..fde4dfb 100644
+--- a/std/windows.dream
++++ b/std/windows.dream
+@@ -3502,6 +3502,12 @@ fn status_of(code: u32) -> usize {
+ }
+ 
+ pub fn has_ended(child: usize, status: usize, usage: usize, waits: bool) -> isize {
++    let seen = look_at_end(child, status, usage, waits)
++    if seen > 0 { let_go(child) }
++    seen
++}
++
++pub fn look_at_end(child: usize, status: usize, usage: usize, waits: bool) -> isize {
+     let process = child_at(child).process
+     if waits { wait_for(process) } else if !is_signaled(process) { return 0 }
+     var code = [0u32; 2]
+@@ -3511,14 +3517,14 @@ pub fn has_ended(child: usize, status: usize, usage: usize, waits: bool) -> isiz
+     let is_hang_up = code == INTERRUPTED_BY_CONSOLE && child_at(child).lost_screen
+     int_to_ptr<u32>(status).store(if is_hang_up { 1 } else { status_of(code) as u32 })
+     usage_of(process, usage)
+-    let_go(child)
+     1
+ }
+ 
+ pub fn tell_process(child: usize, whole_group: bool, signal: usize) -> isize {
+     const BREAK: usize = 1
+     let known = child_at(child)
+-    if is_signaled(known.process) { return 0 }
++    let has_job = whole_group && known.job != 0
++    if !has_job && is_signaled(known.process) { return 0 }
+     match signal {
+         2 | 15 if whole_group => {
+             let ok = windows_call("GenerateConsoleCtrlEvent@kernel32", [BREAK, known.id])
+@@ -3530,7 +3536,7 @@ pub fn tell_process(child: usize, whole_group: bool, signal: usize) -> isize {
+         _ => return -95
+     }
+     let code = MARK_OF_SIGNAL as usize | signal
+-    if whole_group && known.job != 0 {
++    if has_job {
+         return done(windows_call("TerminateJobObject@kernel32", [known.job, code]))
+     }
+     done(windows_call("TerminateProcess@kernel32", [known.process, code]))
+diff --git a/tests/fail/a_service_that_lists_what_it_owns.dream b/tests/fail/a_service_that_lists_what_it_owns.dream
+new file mode 100644
+index 0000000..7a962a7
+--- /dev/null
++++ b/tests/fail/a_service_that_lists_what_it_owns.dream
+@@ -0,0 +1,69 @@
++struct Output {
++    texts: Vec<String>
++}
++
++struct Shown {
++    texts: Vec<str>
++}
++
++struct Kept {
++    count: move fn() -> usize
++}
++
++service Names {
++    fn all() -> Iter<str>
++}
++
++service Texts {
++    fn all() -> Iter<String>
++}
++
++service Bench {
++    fn owned() -> Output
++        needs Alloc
++    fn shown() -> Shown
++        needs Alloc
++    fn kept() -> Kept
++        needs Alloc
++}
++
++fn owned() -> Output
++    needs Alloc, Texts
++{
++    Output { texts: Texts.all().collect() }
++}
++
++fn shown() -> Shown
++    needs Alloc, Names
++{
++    Shown { texts: Names.all().collect() }
++}
++
++fn kept() -> Kept
++    needs Alloc, Names
++{
++    let n = Names.all().count()
++    Kept { count: move || n }
++}
++
++struct Workshop {}
++
++impl Bench for Workshop {
++    fn owned(self) -> Output
++        needs Alloc, Texts
++    {
++        owned()
++    }
++    fn shown(self) -> Shown
++        needs Alloc, Names
++    {
++        shown()
++    }
++    fn kept(self) -> Kept
++        needs Alloc, Names
++    {
++        kept()
++    }
++}
++
++fn main() {}
+diff --git a/tests/fail/a_service_that_lists_what_it_owns.expect b/tests/fail/a_service_that_lists_what_it_owns.expect
+new file mode 100644
+index 0000000..cd64ef6
+--- /dev/null
++++ b/tests/fail/a_service_that_lists_what_it_owns.expect
+@@ -0,0 +1,22 @@
++error[E0504]: the result keeps memory of a service that may end earlier
++  --> tests/fail/a_service_that_lists_what_it_owns.dream:55:9
++   |
++55 |         owned()
++   |         ^^^^^^^
++   = copy it, or store it in memory from the same `Alloc`
++
++error[E0504]: the result keeps memory of a service that may end earlier
++  --> tests/fail/a_service_that_lists_what_it_owns.dream:60:9
++   |
++60 |         shown()
++   |         ^^^^^^^
++   = copy it, or store it in memory from the same `Alloc`
++
++error[E0504]: the result keeps memory of a service that may end earlier
++  --> tests/fail/a_service_that_lists_what_it_owns.dream:65:9
++   |
++65 |         kept()
++   |         ^^^^^^
++   = copy it, or store it in memory from the same `Alloc`
++
++3 errors; `dream explain E0504` tells more
+diff --git a/tests/fail/derive_json_names.dream b/tests/fail/derive_json_names.dream
+new file mode 100644
+index 0000000..d8b83d2
+--- /dev/null
++++ b/tests/fail/derive_json_names.dream
+@@ -0,0 +1,20 @@
++use std.json.Json
++
++@derive(Json)
++struct Two {
++    @json("type") kind: u8
++    @json("type") other: u8 = 1
++}
++
++@derive(Json)
++struct Bare {
++    @json(type) kind: u8
++}
++
++@derive(Json)
++enum Event {
++    @json("stop") Stop
++    @json("stop") Halt(u8)
++}
++
++fn main() {}
+diff --git a/tests/fail/derive_json_names.expect b/tests/fail/derive_json_names.expect
+new file mode 100644
+index 0000000..57cdbde
+--- /dev/null
++++ b/tests/fail/derive_json_names.expect
+@@ -0,0 +1,19 @@
++error[E0311]: another field has the key `type` too
++ --> tests/fail/derive_json_names.dream:6:19
++  |
++6 |     @json("type") other: u8 = 1
++  |                   ^^^^^
++
++error[E0311]: expected `@json("..")`
++  --> tests/fail/derive_json_names.dream:11:6
++   |
++11 |     @json(type) kind: u8
++   |      ^^^^
++
++error[E0311]: another variant has the name `stop` too
++  --> tests/fail/derive_json_names.dream:17:19
++   |
++17 |     @json("stop") Halt(u8)
++   |                   ^^^^
++
++3 errors; `dream explain E0311` tells more
+diff --git a/tests/heaps/closures_that_move_sometimes.dream b/tests/heaps/closures_that_move_sometimes.dream
+new file mode 100644
+index 0000000..d890c0a
+--- /dev/null
++++ b/tests/heaps/closures_that_move_sometimes.dream
+@@ -0,0 +1,119 @@
++use std.time.millis
++
++struct Job {
++    name: String
++    parts: Vec<String> = []
++}
++
++fn job(n: usize) -> Job
++    needs Alloc
++{
++    Job { name: "job {n}", parts: ["part {n}".to_string()] }
++}
++
++fn done(move job: Job) -> usize
++    needs Alloc
++{
++    job.name.len + job.parts.len
++}
++
++fn run<R>(body: once fn() -> R) -> R { body() }
++
++fn many(name: str) -> bool { name.len > 5 }
++
++fn in_a_loop(n: usize) -> usize
++    needs Alloc
++{
++    var sum = 0usize
++    for i in 0..n {
++        let job = job(i)
++        if i % 2 == 0 { sum += run(move || done(move job)) }
++    }
++    sum
++}
++
++fn on_one_way(n: usize) -> usize
++    needs Alloc
++    fails str
++{
++    let job = job(n)
++    if n == 1 { fail "one" }
++    if n == 2 { return run(move || done(move job)) }
++    let k = job.parts.len
++    if n == 3 { return k }
++    run(move || done(move job)) + k
++}
++
++fn a_part(n: usize) -> usize
++    needs Alloc
++{
++    let job = job(n)
++    if n > 1 {
++        return run(move || {
++            let name = move job.name
++            let parts = move job.parts
++            name.len + parts.len
++        })
++    }
++    job.name.len
++}
++
++fn filled_again(n: usize) -> usize
++    needs Alloc
++{
++    var it = job(n)
++    if n > 1 {
++        run(move || done(move it))
++        it = job(n + 10)
++    }
++    it.name.len
++}
++
++test "a loop" {
++    provide Alloc = Heap {}
++    expect in_a_loop(0) == 0 && in_a_loop(5) == 18
++}
++
++test "one way of several" {
++    provide Alloc = Heap {}
++    for n in 1..5 { _ = on_one_way(n) else { 0 } }
++    expect on_one_way(4)? == 7
++}
++
++test "one part after the other" {
++    provide Alloc = Heap {}
++    expect a_part(1) == 5 && a_part(2) == 6
++}
++
++test "a variable that is filled again" {
++    provide Alloc = Heap {}
++    expect filled_again(1) == 5 && filled_again(2) == 6
++}
++
++test "a task that is not started" {
++    provide Alloc = Heap {}
++    var sum = 0usize
++    Io.scope |mut tasks| {
++        for i in 0..4usize {
++            let job = job(i)
++            if i < 2 { tasks.spawn(move { _ = done(move job) }) }
++            sum += i
++        }
++    }
++    expect sum == 6
++}
++
++test "a loop of tasks that is cancelled" {
++    provide Alloc = Heap {}
++    _ = Io.within(millis(12), || {
++        Io.scope |mut tasks| {
++            var i = 0usize
++            loop {
++                i += 1
++                let job = job(i)
++                if i < 3 { tasks.spawn(move { _ = done(move job) }) }
++                Io.sleep(millis(2))?
++            }
++        }?
++    })?
++}
+diff --git a/tests/heaps/json_and_clones.dream b/tests/heaps/json_and_clones.dream
+index 5d5b0e3..179182c 100644
+--- a/tests/heaps/json_and_clones.dream
++++ b/tests/heaps/json_and_clones.dream
+@@ -1,5 +1,5 @@
+ use std.json
+-use std.json.Json
++use std.json.{Document, Json, Value}
+ 
+ @derive(Json, Clone, Eq)
+ struct Entry { term: u64, number: u64, text: String }
+@@ -96,3 +96,68 @@ test "clone" {
+     log.clear()
+     expect c.len == 2
+ }
++
++@derive(Json, Eq)
++struct Question {
++    id: i64
++    params: Document? = None
++}
++
++fn shows_the_value_of(document: Document, text: str) -> bool {
++    provide Alloc = Arena {}
++    let value = Value.parse(text) else { return false }
++    document.value() == value &&
++        document.to_json() == value.to_json() &&
++        "{document:?}" == "{value:?}"
++}
++
++fn same_as_a_value(text: str) -> bool
++    needs Alloc
++{
++    let first = Document.parse(text) else { return false }
++    let second = first.clone()
++    shows_the_value_of(first, text) && second == first
++}
++
++fn is_read_in_a_question(params: str) -> bool
++    needs Alloc
++{
++    let whole: String = "\{\"id\":1,\"params\": {params} ,\"other\":2\}"
++    let read: Question = json.parse(whole) else { return false }
++    let own = Document.parse(params) else { return false }
++    if read.params is Some(found) { found == own } else { params == "null" }
++}
++
++fn mistake_in(params: str) -> String
++    needs Alloc
++{
++    match try json.parse<Question>("\{\"id\":1,\"params\":{params}\}") {
++        Ok(_) => "none".to_string()
++        Err(e) => e.to_string()
++    }
++}
++
++const NESTED: str =
++    "\{\"a\":[1,-2.5,\"x\\n\u{e9}\",\{\},[],\{\"b\":[null,true]\}],\"c\":\"long enough to be kept\"\}"
++
++test "a document gives back what it holds" {
++    provide Alloc = Heap {}
++    for text in ["7", "\"a\\nb\"", NESTED, "[ ]", "null", "[[[\"\"]]]"] {
++        expect same_as_a_value(text) && is_read_in_a_question(text)
++    }
++    expect mistake_in("[1 2]") == "expected `,` at byte 20"
++    expect mistake_in("[1e999]") == "invalid or out of range number at byte 18"
++    expect mistake_in("[\"\\u\"]") == "unexpected end of JSON at byte 24"
++    expect try Document.parse("[1,") is Err(UnexpectedEnd { at: 3 })
++    expect try Document.parse_bytes(b"[\"\xff\"]") is Err(BadText { .. })
++}
++
++test "a part of a document is a document of its own" {
++    provide Alloc = Heap {}
++    let part = {
++        let whole = Document.parse(NESTED) else { panic("no") }
++        let list = whole.value().get("a") else { panic("no list") }
++        Document.of(list.at(5) else { panic("no object") })
++    }
++    expect part.to_json() == "\{\"b\":[null,true]\}"
++}
+diff --git a/tests/heaps/ways_out_of_an_inner_arena.dream b/tests/heaps/ways_out_of_an_inner_arena.dream
+new file mode 100644
+index 0000000..b5aeb6c
+--- /dev/null
++++ b/tests/heaps/ways_out_of_an_inner_arena.dream
+@@ -0,0 +1,97 @@
++fn within_a_block(text: str) -> bool
++    needs Alloc
++{
++    let copy = text.to_string()
++    {
++        provide Alloc = Arena {}
++        let words: Vec<str> = text.words().collect()
++        if words.len == 0 { return false }
++        words[0] == copy
++    }
++}
++
++fn within_the_same_block(text: str) -> bool
++    needs Alloc
++{
++    let copy = text.to_string()
++    provide Alloc = Arena {}
++    let other = "{text}!"
++    if other.len > 100 { return false }
++    copy == text
++}
++
++fn within_a_turn(texts: [str]) -> usize
++    needs Alloc
++{
++    var n = 0usize
++    for t in texts {
++        let copy = t.to_string()
++        {
++            provide Alloc = Arena {}
++            let twice = "{t}{t}"
++            if twice.len == 2 { continue }
++            if twice.len > 100 { break }
++            n += copy.len
++        }
++    }
++    n
++}
++
++struct Long { len: usize }
++
++fn within_a_failure(text: str) -> usize
++    needs Alloc
++    fails Long
++{
++    let copy = text.to_string()
++    {
++        provide Alloc = Arena {}
++        let words: Vec<str> = text.words().collect()
++        if words.len > 1 { fail Long { len: words.len } }
++    }
++    copy.len
++}
++
++fn handed_back(text: str) -> String?
++    needs Alloc
++{
++    let copy = text.to_string()
++    {
++        provide Alloc = Arena {}
++        let words: Vec<str> = text.words().collect()
++        if words.len == 0 { return None }
++        if words.len == 1 { return Some(move copy) }
++    }
++    Some("{copy}!")
++}
++
++fn in_a_second_heap(text: str) -> bool
++    needs Alloc
++{
++    let outer = text.to_string()
++    {
++        provide Alloc = Heap {}
++        let inner = "{text}{text}"
++        if inner.len > 100 { return false }
++        inner.len == 2 * outer.len
++    }
++}
++
++test "what a function made before a smaller arena is given back" {
++    provide Alloc = Heap {}
++    let long = "x".repeat(200)
++    expect within_a_block("one") && !within_a_block(" ")
++    expect within_the_same_block("one") && !within_the_same_block(long)
++    expect within_a_turn(["ab", "c", "def"]) == 5
++    expect within_a_turn(["ab", long.as_str(), "def"]) == 2
++    expect within_a_failure("one")? == 3
++    expect try within_a_failure("one two") is Err(Long { len: 2 })
++    expect in_a_second_heap("one") && !in_a_second_heap(long)
++}
++
++test "what goes out of a smaller arena is given back once" {
++    provide Alloc = Heap {}
++    expect handed_back(" ") is None
++    expect handed_back("one")? == "one"
++    expect handed_back("one two")? == "one two!"
++}
+diff --git a/tests/packages/proxies.dream b/tests/packages/proxies.dream
+new file mode 100644
+index 0000000..883560c
+--- /dev/null
++++ b/tests/packages/proxies.dream
+@@ -0,0 +1,311 @@
++use std.address.Address
++use std.checksum.adler32
++use std.deflate.deflate
++use std.fakenet.FakeNet
++use std.gzip.gzip
++use http.{Call, ClientSettings, HttpError, Reply, Request, Response, Settings, fetch, serve}
++use http.httpwire.Limits
++use http.proxy.Proxies
++use http.websocket.{Message, SocketSettings, connect}
++use std.net.{Listener, Net, Socket}
++use std.os.{FakeEnv, IoError}
++use std.rand.Random
++use std.task.{Cancelled, Channel, Task, TaskIo}
++use std.time.{Duration, millis}
++
++struct Silent {}
++
++impl Err for Silent {
++    fn print(self, text: str) {}
++}
++
++const PERMISSION: str = "Basic dUB4OnA6dw=="
++
++fn read_head(socket: Socket) -> String
++    needs Net, Alloc
++    fails IoError
++{
++    var head: Vec<u8> = []
++    var one = [0u8; 1]
++    while !head.ends_with(b"\r\n\r\n") {
++        if Net.read(socket, mut one)? == 0 { fail UnexpectedEnd }
++        head.push(one[0])
++    }
++    String.from_utf8(move head) else { "" }
++}
++
++fn pass_on(near: Socket, first: str, to: u16)
++    needs Net, Io, Alloc
++    fails IoError
++{
++    let far = Net.connect(Address.local(to))?
++    defer Net.close(move far)
++    if first.len > 0 {
++        Net.write_all(far, first.bytes())?
++    } else {
++        Net.write_all(near, b"HTTP/1.1 200 Connection established\r\nVia: a test\r\n\r\n")?
++    }
++    Io.both(|| { Net.relay(near, far)?; Net.finish(far)? }, || {
++        Net.relay(far, near)?;
++        Net.finish(near)?
++    })?
++}
++
++fn stand_between(listener: Listener, asked: Channel<String>)
++    needs Net, Io, Alloc
++    fails IoError, Cancelled
++{
++    loop {
++        let near = Net.accept(listener)?
++        defer Net.close(move near)
++        let head = read_head(near)?
++        asked.send(head.clone()) catch { _ => return }
++        if head.contains("refused.test") {
++            Net.write_all(near, b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")?
++            continue
++        }
++        if head.contains("silent.test") { Io.sleep(millis(200))?; continue }
++        if head.starts_with("CONNECT ") {
++            try pass_on(near, "", 80)
++        } else {
++            try pass_on(near, head, 80)
++        }
++    }
++}
++
++fn answer(request: Request, mut reply: Reply)
++    needs Net, Io, Clock, Rand
++    fails IoError, HttpError
++{
++    provide Alloc = Arena {}
++    let text = "a text that repeats itself. ".repeat(3000)
++    match request.path {
++        "/zipped" => {
++            if request.header("accept-encoding") is None { return reply.text(text)? }
++            reply.header("Content-Encoding", "gzip")?
++            reply.send("text/plain", gzip(text.bytes()))?
++        }
++        "/deflated" => {
++            var body = b"\x78\x9c".to_vec()
++            body.extend(deflate(text.bytes()))
++            body.extend(adler32(text.bytes()).to_be_bytes())
++            reply.header("Content-Encoding", "deflate")?
++            reply.send("text/plain", body)?
++        }
++        "/unknown" => {
++            reply.header("Content-Encoding", "br")?
++            reply.send("text/plain", b"as it is")?
++        }
++        "/to" => {
++            let query = request.query
++            let (status, place) = query.split_once('=').or(("302", "/"))
++            reply.status(status.to_u32().or(302) as u16)?
++            reply.header("Location", place)?
++            reply.text("elsewhere")?
++        }
++        "/round" => {
++            reply.status(302)?
++            reply.header("Location", "round")?
++            reply.text("again")?
++        }
++        "/socket" => reply.websocket(request, SocketSettings {}) |mut inbox, mut outbox| {
++            if inbox.receive()? is Some(Text(heard)) { outbox.text("heard {heard}")? }
++        }?
++        _ => {
++            var names: Vec<str> = []
++            for (name, _) in request.headers() { names.push(name) }
++            reply.text("{request.method} {request.header("host").or("")} {request.path}?{request.query} {names.join(",")} {request.body.len}")?
++        }
++    }
++}
++
++fn with_servers<E>(body: once fn(Channel<String>, u16) fails E)
++    needs Net, Io, Alloc, Clock
++    fails E, IoError
++{
++    provide Err = Silent {}
++    provide Rand = Random.new(3)
++    let origin = Net.listen(Address.local(80))?
++    defer Net.unlisten(move origin)
++    let between = Net.listen(Address.local(3128))?
++    defer Net.unlisten(move between)
++    let asked: Channel<String> = Channel.new(100)
++    let origins: Task<(), _> = Io.spawn(|| {
++        serve(origin, Settings {}, |request, mut reply| answer(request, mut reply)?)?
++    })
++    let proxy: Task<(), _> = Io.spawn(|| stand_between(between, asked)?)
++    let done = try body(asked, 3128)
++    Io.cancel(origins)
++    Io.cancel(proxy)
++    try Io.wait(move origins)
++    try Io.wait(move proxy)
++    done?
++}
++
++const BY_PROXY: Proxies = Proxies {
++    plain: "http://u%40x:p%3Aw@127.0.0.1:3128",
++    secure: "http://u%40x:p%3Aw@127.0.0.1:3128",
++    without: "near.test"
++}
++
++test "a plain request is handed to the proxy whole" {
++    provide Io = TaskIo.with_fake_time()
++    let net = FakeNet.new()
++    provide Net = net.handler()
++    with_servers(|asked, _| {
++        let settings = ClientSettings { proxies: BY_PROXY }
++        let got = fetch("http://far.test/a?b", Call { headers: [("X-Own", "1")] }, settings)?
++        expect got.text()? == "GET far.test /a?b Host,Proxy-Authorization,X-Own 0"
++        let heard = asked.receive()?.or("".to_string())
++        expect heard.starts_with("GET http://far.test/a?b HTTP/1.1\r\nHost: far.test\r\n")
++        expect heard.contains("\r\nProxy-Authorization: {PERMISSION}\r\n")
++        expect heard.contains("\r\nX-Own: 1\r\n")
++        expect fetch("http://refused.test/", Call {}, settings)?.status == 407
++    })?
++    expect net.open_sockets() == 0
++}
++
++test "a request to another host goes through a tunnel" {
++    provide Io = TaskIo.with_fake_time()
++    let net = FakeNet.new()
++    provide Net = net.handler()
++    provide Rand = Random.new(5)
++    with_servers(|asked, _| {
++        let streams = ClientSettings { proxies: BY_PROXY, prior_knowledge: true }
++        for i in 0..2 {
++            expect fetch("http://far.test/a", Call { method: "POST", body: b"abc" }, streams)?
++                .text()?
++                .starts_with("POST far.test /a? ")
++            expect asked.receive()?.or("".to_string()) ==
++                "CONNECT far.test:80 HTTP/1.1\r\nHost: far.test:80\r\nProxy-Authorization: {PERMISSION}\r\n\r\n"
++        }
++        expect try fetch("http://refused.test/", Call {}, streams) is Err(Refuse(407))
++        expect try fetch("https://refused.test/", Call {}, streams) is Err(Refuse(407))
++        let quick = ClientSettings { proxies: BY_PROXY, connect_time: millis(50) }
++        expect try fetch("https://silent.test/", Call {}, quick) is Err(HttpError.TimedOut)
++        for _ in 0..3 { asked.receive()? }
++
++        var heard = ""
++        connect(
++            "ws://far.test/socket",
++            SocketSettings { proxies: BY_PROXY },
++            |mut inbox, mut outbox| {
++                outbox.text("you")?
++                if inbox.receive()? is Some(Text(text)) { heard = text.to_string() }
++            }
++        )?
++        expect heard == "heard you"
++        expect asked.receive()?.or("".to_string()).starts_with("CONNECT far.test:80 ")
++    })?
++    expect net.open_sockets() == 0
++}
++
++test "proxies as the environment names them" {
++    provide Io = TaskIo.with_fake_time()
++    let net = FakeNet.new()
++    provide Net = net.handler()
++    net.add_name("near.test", Address.local(80).ip)
++    with_servers(|asked, _| {
++        provide Env = FakeEnv {
++            entries: [
++                ("HTTP_PROXY", "127.0.0.1:3128"),
++                ("https_proxy", "one.test"),
++                ("HTTPS_PROXY", "two.test"),
++                ("NO_PROXY", "near.test")
++            ]
++        }
++        let proxies = Proxies.from_env()
++        expect proxies.secure == "one.test"
++        let settings = ClientSettings { proxies }
++        expect fetch("http://near.test/", Call {}, settings)?
++            .text()?
++            .starts_with("GET near.test /? ")
++        expect fetch("http://127.0.0.1/", Call {}, settings)?.status == 200
++        expect fetch("http://far.test/", Call {}, settings)?.status == 200
++        expect asked.receive()?.or("".to_string()).starts_with("GET http://far.test/ ")
++        provide Env = FakeEnv { entries: [("REQUEST_METHOD", "GET"), ("HTTP_PROXY", "evil.test")] }
++        expect Proxies.from_env().plain == ""
++        provide Env = FakeEnv { entries: [("ALL_PROXY", "p.test")] }
++        expect Proxies.from_env().plain == "p.test" && Proxies.from_env().secure == "p.test"
++    })?
++}
++
++test "answers that point elsewhere are followed" {
++    provide Io = TaskIo.with_fake_time()
++    let net = FakeNet.new()
++    provide Net = net.handler()
++    net.add_name("here.test", Address.local(80).ip)
++    net.add_name("there.test", Address.local(80).ip)
++    with_servers(|_, _| {
++        let follows = ClientSettings { redirects: 5 }
++        let secrets = [
++            ("Authorization", "a"),
++            ("X-Api-Key", "b"),
++            ("Accept", "c"),
++            ("Content-Type", "d")
++        ]
++        let call = Call { method: "POST", headers: secrets, body: b"abc" }
++        expect fetch("http://here.test/to?302=/x")?.status == 302
++        for (from, to) in [
++            ("/to?302=/x", "GET here.test /x? host,authorization,x-api-key,accept 0"),
++            ("/to?301=x?y=z", "GET here.test /x?y=z host,authorization,x-api-key,accept 0"),
++            ("/to?303=//there.test/x", "GET there.test /x? host,accept 0"),
++            (
++                "/to?307=./a/../b/.",
++                "POST here.test /b/? host,authorization,x-api-key,accept,content-type,content-length 3"
++            ),
++            (
++                "/to?308=HTTP://there.test/x",
++                "POST there.test /x? host,accept,content-type,content-length 3"
++            ),
++            (
++                "/to?308=http://HERE.test:80",
++                "POST HERE.test /? host,authorization,x-api-key,accept,content-type,content-length 3"
++            )
++        ] {
++            let got = fetch("http://here.test{from}", call, follows)?.text()?.to_lower()
++            expect got == to.to_lower()
++        }
++        let round = fetch("http://here.test/round", Call {}, follows)?
++        expect round.status == 302 && round.body == b"again"
++        expect fetch("http://here.test/to?304=/x", Call {}, follows)?.status == 304
++        expect try fetch(
++            "http://here.test/to?302=ftp://there.test/",
++            Call {},
++            follows
++        ) is Err(BadAddress)
++    })?
++}
++
++test "bodies come unpacked when that is asked for" {
++    provide Io = TaskIo.with_fake_time()
++    let net = FakeNet.new()
++    provide Net = net.handler()
++    with_servers(|_, _| {
++        let text = "a text that repeats itself. ".repeat(3000)
++        for streams in [false, true] {
++            let packed = ClientSettings { prior_knowledge: streams }
++            let plain = ClientSettings { decodes: true, ..packed }
++            for path in ["zipped", "deflated"] {
++                let got = fetch("http://127.0.0.1/{path}", Call {}, plain)?
++                expect got.text()? == text && got.header("content-encoding") is None
++                expect got.header("content-length") is None
++                expect got.header("Content-Type") == Some("text/plain")
++            }
++            expect fetch("http://127.0.0.1/zipped", Call {}, packed)?.text()? == text
++            let raw = fetch(
++                "http://127.0.0.1/zipped",
++                Call {
++                    headers: [("Accept-Encoding", "gzip")]
++                },
++                packed
++            )?
++            expect raw.body.len < 2000 && raw.header("content-encoding") == Some("gzip")
++            let other = fetch("http://127.0.0.1/unknown", Call {}, plain)?
++            expect other.body == b"as it is" && other.header("content-encoding") == Some("br")
++            expect fetch("http://127.0.0.1/zipped", Call { method: "HEAD" }, plain)?.body.len == 0
++            let small = ClientSettings { limits: Limits { body: 5000 }, ..plain }
++            expect try fetch("http://127.0.0.1/zipped", Call {}, small) is Err(TooLarge)
++        }
++    })?
++}
+diff --git a/tests/packages/tls_sessions.dream b/tests/packages/tls_sessions.dream
+index 7562b9b..488ea54 100644
+--- a/tests/packages/tls_sessions.dream
++++ b/tests/packages/tls_sessions.dream
+@@ -3,7 +3,8 @@ use tls.certificates.{Identity, Roots}
+ use std.checksum.from_base64
+ use std.fakenet.{FakeNet, Weather}
+ use http.{Call, ClientSettings, Connection, HttpError, Settings, fetch, serve}
+-use std.net.{Net, OsNet, Socket}
++use http.proxy.Proxies
++use std.net.{Listener, Net, OsNet, Socket}
+ use std.os.{FakeClock, IoError, MemFs, Reason}
+ use std.rand.Random
+ use std.task.{Cancelled, Task, TaskIo}
+@@ -396,6 +397,56 @@ test "http and https beside each other" {
+     try Io.wait(move servers)
+ }
+ 
++fn stand_between(listener: Listener)
++    needs Net, Io, Alloc
++    fails IoError, Cancelled
++{
++    loop {
++        let near = Net.accept(listener)?
++        defer Net.close(move near)
++        var (head, one): (Vec<u8>, [u8; 1]) = ([], [0])
++        while !head.ends_with(b"\r\n\r\n") {
++            if Net.read(near, mut one)? == 0 { return }
++            head.push(one[0])
++        }
++        assert head.starts_with(b"CONNECT other.test:443 ")
++        let far = Net.connect(Address.local(443))?
++        defer Net.close(move far)
++        Net.write_all(near, b"HTTP/1.1 200 X\r\n\r\n")?
++        try Io.both(|| { Net.relay(near, far)?; Net.finish(far)? }, || {
++            Net.relay(far, near)?;
++            Net.finish(near)?
++        })
++    }
++}
++
++test "a server is secured through a tunnel of a proxy" {
++    provide Io = TaskIo.with_fake_time()
++    provide Clock = FakeClock { start: NOW }
++    provide Err = Silent {}
++    let net = FakeNet.new()
++    provide Net = net.handler()
++    let between = Net.listen(Address.local(3128))?
++    defer Net.unlisten(move between)
++    let proxy: Task<(), _> = Io.spawn(|| stand_between(between)?)
++    provide Net = Tls { identities: [person(OTHER, OTHER_KEY)], roots: roots() }
++    let secure = Net.listen_secure(Address.local(443))?
++    defer Net.unlisten(move secure)
++    let page = long_text(50_000)
++    let server: Task<(), _> = Io.spawn(|| {
++        serve(secure, Settings {}, |request, mut reply| reply.send("a/b", page)?)?
++    })
++    let proxies = Proxies { secure: "127.0.0.1:3128" }
++    for http2 in [false, true] {
++        expect fetch("https://other.test/", Call {}, ClientSettings { http2, proxies })?.body ==
++            page
++    }
++    Io.cancel(server)
++    Io.cancel(proxy)
++    try Io.wait(move server)
++    try Io.wait(move proxy)
++}
++
+ test "what is passed on is read and secured again" {
+     provide Io = TaskIo.with_fake_time()
+     provide Clock = FakeClock { start: NOW }
+diff --git a/tests/run/a_service_that_lists_views.dream b/tests/run/a_service_that_lists_views.dream
+new file mode 100644
+index 0000000..cda53ee
+--- /dev/null
++++ b/tests/run/a_service_that_lists_views.dream
+@@ -0,0 +1,49 @@
++struct Output {
++    text: String
++}
++
++service Names {
++    fn all() -> Iter<str>
++}
++
++service Bench {
++    fn run(name: str) -> Output
++        needs Alloc
++}
++
++struct Workshop {}
++
++struct Few {
++    names: [str; 2]
++}
++
++impl Names for Few {
++    fn all(self) -> Iter<str> {
++        for n in self.names { yield n }
++    }
++}
++
++fn built(name: str) -> Output
++    needs Alloc, Names
++{
++    Output { text: "{name} of {Names.all().count()}: {Names.all().first() else { "" }}" }
++}
++
++impl Bench for Workshop {
++    fn run(self, name: str) -> Output
++        needs Alloc, Names
++    {
++        built(name)
++    }
++}
++
++fn main()
++    needs Out, Alloc
++{
++    provide Names = Few { names: ["ann", "bob"] }
++    let out = {
++        provide Bench = Workshop {}
++        Bench.run("a")
++    }
++    Out.println(out.text)
++}
+diff --git a/tests/run/a_service_that_lists_views.expect b/tests/run/a_service_that_lists_views.expect
+new file mode 100644
+index 0000000..59a0fc4
+--- /dev/null
++++ b/tests/run/a_service_that_lists_views.expect
+@@ -0,0 +1 @@
++a of 2: ann
+diff --git a/tests/run/a_task_ends_beside_a_service_that_lists.dream b/tests/run/a_task_ends_beside_a_service_that_lists.dream
+new file mode 100644
+index 0000000..48443e4
+--- /dev/null
++++ b/tests/run/a_task_ends_beside_a_service_that_lists.dream
+@@ -0,0 +1,65 @@
++use std.task.{Cancelled, Channel, Task}
++
++service Names {
++    fn all() -> Iter<str>
++}
++
++struct Few {}
++
++impl Names for Few {
++    fn all(self) -> Iter<str> {
++        yield "ann"
++        yield "bob"
++    }
++}
++
++struct Hall {
++    lines: Channel<String>
++    done: Channel<String>
++}
++
++linear struct Running {
++    name: String
++    work: Task<(), Cancelled>
++}
++
++fn stop(hall: Hall from Alloc, move running: Running)
++    needs Alloc, Io
++{
++    let Running { name, work } = move running
++    Io.cancel(work)
++    Io.wait(move work) else {}
++    hall.done.send(move name) else {}
++}
++
++fn count(hall: Hall)
++    needs Alloc, Io, Names
++    fails Cancelled
++{
++    Io.yield()?
++    hall.done.send("{Names.all().count()}".to_string()) else {}
++}
++
++fn serve(hall: Hall from Alloc)
++    needs Alloc, Io, Names
++    fails Cancelled
++{
++    var current: Vec<Running> = []
++    defer for running in move current { stop(hall, move running) }
++    hall.lines.close()
++    while hall.lines.receive_now() is Some(line) {
++        let work = Io.spawn(|| count(hall)?)
++        current.push(Running { name: move line, work: move work })
++        Io.yield()?
++    }
++}
++
++fn main()
++    needs Alloc, Io, Out
++{
++    provide Names = Few {}
++    let hall = Hall { lines: Channel.new(4), done: Channel.new(4) }
++    hall.lines.send("one".to_string()) else {}
++    serve(hall) else {}
++    while hall.done.receive_now() is Some(line) { Out.println(line) }
++}
+diff --git a/tests/run/a_task_ends_beside_a_service_that_lists.expect b/tests/run/a_task_ends_beside_a_service_that_lists.expect
+new file mode 100644
+index 0000000..cecccc8
+--- /dev/null
++++ b/tests/run/a_task_ends_beside_a_service_that_lists.expect
+@@ -0,0 +1,2 @@
++2
++one
+diff --git a/tests/run/a_text_constant_in_a_pattern.dream b/tests/run/a_text_constant_in_a_pattern.dream
+new file mode 100644
+index 0000000..880fa96
+--- /dev/null
++++ b/tests/run/a_text_constant_in_a_pattern.dream
+@@ -0,0 +1,57 @@
++const KEY: str = "k"
++const SAME: str = KEY
++const MAGIC: [u8] = b"\x7fELF"
++
++trait Named {
++    const NAME: str
++}
++
++struct Dog {}
++struct Cat {}
++
++impl Named for Dog {
++    const NAME: str = "dog"
++}
++
++impl Named for Cat {
++    const NAME: str = "cat"
++}
++
++fn which(text: str) -> str {
++    match text {
++        "a" => "a letter"
++        SAME => "the key"
++        "kk" => "two"
++        _ => "other"
++    }
++}
++
++fn is_named<T: Named>(text: str) -> bool {
++    match text {
++        T.NAME => true
++        _ => false
++    }
++}
++
++fn is_program(bytes: [u8]) -> bool {
++    match bytes {
++        MAGIC => true
++        _ => false
++    }
++}
++
++fn found(text: Option<str>) -> bool {
++    match text {
++        Some(KEY) => true
++        _ => false
++    }
++}
++
++fn main()
++    needs Out
++{
++    for text in ["a", "k", "kk", "x", ""] { Out.println("{text}: {which(text)}") }
++    Out.println("{is_named<Dog>("dog")} {is_named<Cat>("dog")} {"k" is KEY}")
++    Out.println("{is_program(b"\x7fELF")} {is_program(b"ELF")}")
++    Out.println("{found(Some("k"))} {found(Some("a"))} {found(None)}")
++}
+diff --git a/tests/run/a_text_constant_in_a_pattern.expect b/tests/run/a_text_constant_in_a_pattern.expect
+new file mode 100644
+index 0000000..d6b5bce
+--- /dev/null
++++ b/tests/run/a_text_constant_in_a_pattern.expect
+@@ -0,0 +1,8 @@
++a: a letter
++k: the key
++kk: two
++x: other
++: other
++true false true
++true false
++true false false

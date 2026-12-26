@@ -1,0 +1,80 @@
+diff --git a/crates/dream/tests/agents.rs b/crates/dream/tests/agents.rs
+index 1fc690d..229bed0 100644
+--- a/crates/dream/tests/agents.rs
++++ b/crates/dream/tests/agents.rs
+@@ -80,6 +80,22 @@ fn fixes_are_applied_until_none_is_left() {
+     assert_eq!(dream(&dir, &["run", "main.dream"]).stdout, b"2\n");
+ }
+ 
++#[test]
++fn a_clause_is_added_to_the_function_and_not_to_the_one_it_returns() {
++    let dir = with(
++        "returned",
++        "struct Odd {}\n\nfn adder(k: i64) -> move fn(i64) -> i64 { move |x| x + k }\n\nfn picky(k: i64) -> move fn(i64) -> i64 { if k % 2 == 1 { fail Odd {} }; move |x| x + k }\n\nfn wrapped(k: i64) -> (move fn(i64) -> i64) { move |x| x - k }\n\nfn long(k: i64) -> move fn(i64) -> i64 {\n    let twice = k * 2\n    move |x| x * twice\n}\n\nfn main() {\n    let p = picky(4) else { return }\n    Out.println(\"{adder(1)(2)} {p(1)} {wrapped(1)(9)} {long(2)(5)}\")\n}\n",
++    );
++    let o = dream(&dir, &["fix", "main.dream"]);
++    let fixed = std::fs::read_to_string(dir.join("main.dream")).unwrap();
++    assert_eq!(o.status.code(), Some(0), "{}{}{fixed}", stdout(&o), stderr(&o));
++    for part in ["fn adder(k: i64) -> (move fn(i64) -> i64) needs Alloc {", "fn wrapped(k: i64) -> (move fn(i64) -> i64) needs Alloc {", "fn long(k: i64) -> move fn(i64) -> i64\n    needs Alloc\n{"] {
++        assert!(fixed.contains(part), "{part}: {fixed}");
++    }
++    assert!(fixed.contains("fn picky(k: i64) -> (move fn(i64) -> i64) needs Alloc fails Odd {") || fixed.contains("fn picky(k: i64) -> (move fn(i64) -> i64) fails Odd needs Alloc {"), "{fixed}");
++    assert_eq!(stdout(&dream(&dir, &["run", "main.dream"])), "3 5 8 20\n");
++}
++
+ #[test]
+ fn what_renews_the_kept_state_beside_leaves_the_files_alone() {
+     let text = "fn main()\n    needs Out\n{\n    let mut n = 1\n    n += 1\n    Out.println(\"{n}\")\n}\n";
+diff --git a/crates/sema/src/body/effects.rs b/crates/sema/src/body/effects.rs
+index 0e841fc..3a91f91 100644
+--- a/crates/sema/src/body/effects.rs
++++ b/crates/sema/src/body/effects.rs
+@@ -78,16 +78,29 @@ impl<'a> Fcx<'a> {
+         let indent = self.cx.sm.loc(self.cx.item(self.owner).span.lo).map_or(0, |l| l.col as usize - 1);
+         let (margin, word) = (" ".repeat(indent), clause.text());
+         let one_line = !self.cx.sm.text(Span::new(open.lo, self.cx.item(self.owner).span.hi)).contains('\n');
++        let has_clauses = f.needs.len() + f.fails.len() + f.requires.len() + f.ensures.len() > 0;
++        if one_line && !has_clauses && f.ret.is_some() && self.ends_in_a_function(f.ret) {
++            let ret = Span::new(self.ast.tys[f.ret].span.lo, before.hi);
++            return d.replace(ret, format!("({}) {word} {name}", self.cx.sm.text(ret)));
++        }
+         if one_line {
+             return d.insert_after(before.span(), format!(" {word} {name}"));
+         }
+-        let has_clauses = f.needs.len() + f.fails.len() + f.requires.len() + f.ensures.len() > 0;
+         if has_clauses {
+             return d.insert_after(before.span(), format!("\n{margin}    {word} {name}"));
+         }
+         d.replace(Span::new(before.hi, open.hi), format!("\n{margin}    {word} {name}\n{margin}{{"))
+     }
+ 
++    fn ends_in_a_function(&self, t: ast::TyId) -> bool {
++        let t = &self.ast.tys[t];
++        match t.kind {
++            ast::TyKind::Fn { .. } => !self.cx.sm.text(t.span).starts_with('('),
++            ast::TyKind::Mut(inner) | ast::TyKind::View(inner) | ast::TyKind::Shared(inner) => self.ends_in_a_function(inner),
++            _ => false,
++        }
++    }
++
+     pub fn listed_errors(&self) -> Vec<Ty> {
+         let mut out = vec![];
+         for f in self.frames.iter().rev() {
+diff --git a/std/str.dream b/std/str.dream
+index 38de423..a4cba68 100644
+--- a/std/str.dream
++++ b/std/str.dream
+@@ -67,8 +67,12 @@ impl Pattern for char {
+         if self.is_ascii() {
+             for i in byte_positions(str_bytes(text), self as u8) { yield (i, i + 1) }
+         } else {
++            let bytes = str_bytes(text)
+             let (letters, n) = letters_of(self)
+-            for i in places_of(str_bytes(text), letters[..n]) { yield (i, i + n) }
++            if n > bytes.len { return }
++            let pair = pair_of(letters[..n], bytes.len - n)
++            var places = Places {}
++            while next_place(mut places, bytes, letters[..n], pair) is Some(i) { yield (i, i + n) }
+         }
+     }
+     fn find_in(self, text: str) -> Option<(usize, usize)> {
