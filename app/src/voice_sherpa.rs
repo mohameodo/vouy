@@ -315,6 +315,7 @@ fn threads(most: usize) -> c_int {
 
 /// Streaming speech recognition.
 pub struct Ear {
+    pub hearing: std::path::PathBuf,
     lib: Arc<Sherpa>,
     ear: Handle,
 }
@@ -337,7 +338,7 @@ impl Ear {
         if ear.is_null() {
             return Err("The voice models could not be loaded. Install them again.".into());
         }
-        Ok(Self { lib, ear })
+        Ok(Self { lib, ear, hearing: files.hearing.clone() })
     }
 
     pub fn take(self: &Arc<Self>, language: &str) -> Take {

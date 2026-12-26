@@ -184,12 +184,13 @@ fn isVouy(w: api.HWND) bool {
 /// The window to work in: the one in front, or the first controllable one behind Vouy.
 fn target(arena: std.mem.Allocator) Failure!?api.HWND {
     if (api.GetForegroundWindow()) |front| if (!isVouy(front) and allowedOk(front)) return front;
-    for (try windows(arena)) |w| {
+    const available = try windows(arena);
+    for (available) |w| {
         if (isVouy(w.handle) or api.IsIconic(w.handle) != 0) continue;
         if (shell.startsWith(w.app, api.wide("explorer")) and shell.startsWith(w.title, api.wide("Program Manager"))) continue;
         if (allowedOk(w.handle)) return w.handle;
     }
-    for (try windows(arena)) |w| if (!isVouy(w.handle) and api.IsIconic(w.handle) == 0) return w.handle;
+    for (available) |w| if (!isVouy(w.handle) and api.IsIconic(w.handle) == 0) return w.handle;
     return null;
 }
 

@@ -38,12 +38,45 @@ fn wave(x: f32, y: f32, phase: f32) -> f32 {
 type Sky = std::sync::Arc<gpui::RenderImage>;
 static SKIES: std::sync::Mutex<[Option<Sky>; WAVE_STEPS * 2]> = std::sync::Mutex::new([const { None }; WAVE_STEPS * 2]);
 
-/// Lets go of the sky once no page shows it.
-pub(crate) fn release_sky(cx: &mut gpui::App) {
-    let kept: Vec<Sky> = SKIES.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().filter_map(Option::take).collect();
-    for sky in kept {
-        cx.drop_image(sky, None);
+// Keep the previous frame, the two blending frames and one prefetched frame.
+// Release GPU resources outside the lock, since the renderer can re-enter GPUI.
+fn retain_skies(cx: &mut gpui::App, keep: impl Fn(usize) -> bool) {
+    let mut removed = Vec::new();
+    {
+        let mut skies = SKIES.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, sky) in skies.iter_mut().enumerate() {
+            if !keep(slot) && let Some(image) = sky.take() {
+                removed.push(image);
+            }
+        }
     }
+    for image in removed {
+        cx.drop_image(image, None);
+    }
+}
+
+pub(crate) fn release_sky(cx: &mut gpui::App) {
+    retain_skies(cx, |_| false);
+}
+
+fn in_wave(slot: usize, dark: bool, next: usize) -> bool {
+    slot % 2 == dark as usize && (next + WAVE_STEPS - slot / 2) % WAVE_STEPS < 4
+}
+
+#[test]
+fn backdrop_frame_budget() {
+    let frame = draw_horizon(false, 0);
+    let bytes = frame.as_bytes(0).unwrap().len();
+    for dark in [true, false] {
+        for step in 0..WAVE_STEPS {
+            let keep = |slot| in_wave(slot, dark, (step + 2) % WAVE_STEPS);
+            assert_eq!((0..WAVE_STEPS * 2).filter(|&i| keep(i)).count(), 4);
+            assert!(keep(step * 2 + dark as usize));
+            assert!(keep(((step + 1) % WAVE_STEPS) * 2 + dark as usize));
+        }
+    }
+    assert_eq!(bytes, 560 * 280 * 4);
+    println!("RGBA bytes per theme: full cycle {}, rolling {}, still {}", bytes * WAVE_STEPS, bytes * 4, bytes);
 }
 
 fn horizon(dark: bool, step: usize) -> Sky {
@@ -87,7 +120,7 @@ fn draw_horizon(dark: bool, step: usize) -> Sky {
 }
 
 impl VouyApp {
-    pub(crate) fn render_dither_backdrop(&mut self, width:f32, height:f32, radii:(gpui::Pixels,gpui::Pixels), cx: &Context<Self>) -> AnyElement {
+    pub(crate) fn render_dither_backdrop(&mut self, width:f32, height:f32, radii:(gpui::Pixels,gpui::Pixels), cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let dark = t.canvas.l < 0.5;
         let origin=self.sky_origin.clone();
@@ -109,12 +142,15 @@ impl VouyApp {
         let step = position.floor() as usize % WAVE_STEPS;
         let swell = position.fract();
         let outgoing = (1. - swell) / (1. - swell * if dark {0.64} else {0.39});
-        if self.pixel_active {
-            // One step ahead, so the next one is ready when the sky reaches it.
-            let next = (step + 2) % WAVE_STEPS;
-            if self.sky_ahead != Some((dark, next)) {
-                self.sky_ahead = Some((dark, next));
+        let key = (dark, step, self.pixel_active);
+        if self.sky_cache_key != Some(key) {
+            self.sky_cache_key = Some(key);
+            if self.pixel_active {
+                let next = (step + 2) % WAVE_STEPS;
+                retain_skies(cx, |slot| in_wave(slot, dark, next));
                 cx.background_executor().spawn(async move { horizon(dark, next); }).detach();
+            } else {
+                retain_skies(cx, |slot| slot == dark as usize + 2 * step);
             }
         }
         let glyphs=b" =+xX0S8#@";
@@ -159,7 +195,7 @@ impl VouyApp {
                 app.sky_hover=Some((pos.x.into(),pos.y.into(),std::time::Instant::now()));
             }))
             .child(gpui::img(horizon(dark,step)).opacity(outgoing).absolute().inset_0().size_full().rounded_tl(radii.0).rounded_tr(radii.1).object_fit(gpui::ObjectFit::Fill))
-            .child(gpui::img(horizon(dark,(step+1)%WAVE_STEPS)).absolute().inset_0().size_full().rounded_tl(radii.0).rounded_tr(radii.1).object_fit(gpui::ObjectFit::Fill).opacity(swell))
+            .when(swell > 0., |d| d.child(gpui::img(horizon(dark,(step+1)%WAVE_STEPS)).absolute().inset_0().size_full().rounded_tl(radii.0).rounded_tr(radii.1).object_fit(gpui::ObjectFit::Fill).opacity(swell)))
             .child(div().absolute().left(px(-64.)).right(px(-64.)).top(px(-32.)).bottom(px(-32.))
                 .child(div().absolute().inset_0().font_family("Geist Mono").text_size(px(14.)).line_height(px(18.))
                     .whitespace_nowrap().text_color(gpui::rgb(if dark {0xd6f4ff}else{0x14389c})).children(lines)))

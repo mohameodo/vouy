@@ -180,7 +180,6 @@ public class VouyBlueOverlay : Form {
     private string _calloutLabel = "";
     private DateTime _calloutUntil = DateTime.MinValue;
     private DateTime _lastAction = DateTime.MinValue;
-    private double _pulse = 0.0;
     private System.Windows.Forms.Timer _timer;
 
     protected override CreateParams CreateParams {
@@ -190,6 +189,34 @@ public class VouyBlueOverlay : Form {
             return cp;
         }
     }
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr value);
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmFlush();
+
+    // A PowerShell script block on a raw STA thread has no runspace. Create
+    // both the form and its native handle on the UI thread before dispatch.
+    public static VouyBlueOverlay StartOverlay() {
+        VouyBlueOverlay form = null;
+        var ready = new ManualResetEventSlim(false);
+        var thread = new Thread(() => {
+            try {
+                try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) {}
+                var window = new VouyBlueOverlay();
+                var handle = window.Handle;
+                form = window;
+                ready.Set();
+                Application.Run();
+            } catch (Exception) { ready.Set(); }
+        });
+        thread.IsBackground = true;
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return ready.Wait(2000) ? form : null;
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
 
     public VouyBlueOverlay() {
         this.Text = "Vouy Computer Use Overlay";
@@ -215,12 +242,12 @@ public class VouyBlueOverlay : Form {
             _pill = "";
             _callout = RectangleF.Empty;
             _calloutUntil = DateTime.MinValue;
+            _timer.Interval = 16;
             if (!_timer.Enabled) _timer.Start();
             return;
         }
         _targetAlpha = 1f;
         _lastAction = DateTime.UtcNow;
-        _pulse = 1.0;
         if (!string.IsNullOrEmpty(status)) _status = status.Length > 44 ? status.Substring(0, 44) : status;
         if (x >= 0 && y >= 0) {
             _tx = (float)x; _ty = (float)y;
@@ -237,6 +264,7 @@ public class VouyBlueOverlay : Form {
             this.Bounds = Screen.PrimaryScreen.Bounds;
             this.Show();
         }
+        _timer.Interval = 16;
         if (!_timer.Enabled) _timer.Start();
         this.Invalidate();
     }
@@ -261,11 +289,22 @@ public class VouyBlueOverlay : Form {
 
     private void TickAnim() {
         if (_targetAlpha > 0f && (DateTime.UtcNow - _lastAction).TotalSeconds > 11.0) _targetAlpha = 0f;
+        if (_timer.Interval != 16) {
+            if (_targetAlpha == 0f) _timer.Interval = 16;
+            else {
+                bool expired = false;
+                if (_pill.Length > 0 && DateTime.UtcNow >= _pillUntil) { _pill = ""; expired = true; }
+                if (!_callout.IsEmpty && DateTime.UtcNow >= _calloutUntil) { _callout = RectangleF.Empty; expired = true; }
+                if (expired) this.Invalidate();
+                return;
+            }
+        }
         _alpha += (_targetAlpha - _alpha) * 0.16f;
         this.Opacity = Math.Min(1.0, _alpha * 0.92);
         _cx += (_tx - _cx) * 0.24f;
         _cy += (_ty - _cy) * 0.24f;
-        _pulse = Math.Max(0.0, _pulse - 0.04);
+        if (_targetAlpha > 0 && _alpha > 0.995f && Math.Abs(_tx - _cx) < 0.25 && Math.Abs(_ty - _cy) < 0.25)
+            _timer.Interval = 250;
         if (_alpha < 0.02f && _targetAlpha == 0f) {
             _timer.Stop();
             this.Hide();
@@ -302,8 +341,11 @@ public class VouyBlueOverlay : Form {
                 using (var rim = new Pen(blueSky, 1.6f))
                 using (var dot = new SolidBrush(Color.FromArgb(255, 47, 110, 245)))
                 using (var fg = new SolidBrush(Color.FromArgb(255, 15, 23, 42))) {
-                    g.FillRectangle(bg, px, py, bw, bh);
-                    g.DrawRectangle(rim, px, py, bw, bh);
+                    using (var shape = Pill(px, py, Math.Max(bw, bh), bh)) {
+                        g.SmoothingMode = SmoothingMode.None;
+                        g.FillPath(bg, shape);
+                        g.DrawPath(rim, shape);
+                    }
                     g.FillEllipse(dot, px + 11f, py + bh / 2f - 4f, 8f, 8f);
                     g.DrawString(_pill, font, fg, px + 24f, py + 6f);
                 }
@@ -349,16 +391,7 @@ function Test-SafeHttpUrl($u) {
 }
 
 $script:overlay = $null
-$script:overlayReady = New-Object System.Threading.ManualResetEventSlim($false)
-$overlayThread = New-Object System.Threading.Thread([System.Threading.ThreadStart]{
-    $script:overlay = New-Object VouyBlueOverlay
-    $script:overlayReady.Set()
-    [System.Windows.Forms.Application]::Run()
-})
-$overlayThread.SetApartmentState([System.Threading.ApartmentState]::STA)
-$overlayThread.IsBackground = $true
-$overlayThread.Start()
-$script:overlayReady.Wait(2000) | Out-Null
+try { [void][VouyBlueOverlay]::SetThreadDpiAwarenessContext([IntPtr](-4)) } catch {}
 
 function Resolve-XY($rx, $ry) {
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -373,6 +406,9 @@ function Resolve-XY($rx, $ry) {
 function Send-Overlay($op, $x, $y, $status, $text, $w, $h) {
     # What Vouy says it is doing, in the person's language.
     if ($script:doing -and $op -notin @("hide", "pill", "callout", "highlight", "point")) { $status = $script:doing }
+    if ($null -eq $script:overlay -and $op -ne "hide") {
+        $script:overlay = [VouyBlueOverlay]::StartOverlay()
+    }
     if ($null -ne $script:overlay) {
         $script:overlay.Send($op, $x, $y, $status, $text, $w, $h)
     }
@@ -599,31 +635,46 @@ function Handle-Request($req) {
         return @{ ok = $false; error = "Could not find UI element matching '$needle'" }
     }
     if ($action -eq "screenshot") {
-        Send-Overlay "screenshot" -1 -1 "Looking" "" 0 0
         $rawW = if ($req.max_width) { [int]$req.max_width } else { 1280 }
         $maxW = [Math]::Max(320, [Math]::Min(3840, $rawW))
         $dir = Join-Path $env:USERPROFILE ".vouy\cache\screen"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         $path = Join-Path $dir "screen-$ts.jpg"
-        $bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        if ($null -ne $script:overlay -and $script:overlay.IsHandleCreated) { $script:overlay.SetCapturing($true); Start-Sleep -Milliseconds 60 }
-        try { $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size) }
-        finally { if ($null -ne $script:overlay -and $script:overlay.IsHandleCreated) { $script:overlay.SetCapturing($false) } }
-        $g.Dispose()
-        $outW = $b.Width; $outH = $b.Height
-        if ($b.Width -gt $maxW) {
-            $outW = $maxW
-            $outH = [Math]::Max(1, [int]([double]$b.Height * $maxW / $b.Width))
-            $resized = New-Object System.Drawing.Bitmap($outW, $outH)
-            $rg = [System.Drawing.Graphics]::FromImage($resized)
-            $rg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-            $rg.DrawImage($bmp, 0, 0, $outW, $outH)
-            $rg.Dispose(); $bmp.Dispose(); $bmp = $resized
+        $outW = [Math]::Min($b.Width, $maxW)
+        $outH = [Math]::Max(1, [int]([double]$b.Height * $outW / $b.Width))
+        $bmp = $g = $scaled = $rg = $null
+        $hide = $null -ne $script:overlay -and $script:overlay.IsHandleCreated
+        try {
+            $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+                if ($hide) {
+                    $script:overlay.SetCapturing($true)
+                    if ([VouyBlueOverlay]::DwmFlush() -lt 0) { Start-Sleep -Milliseconds 40 }
+                }
+                $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+            } finally {
+                if ($hide) { $script:overlay.SetCapturing($false) }
+                $g.Dispose()
+                $g = $null
+            }
+            if ($b.Width -gt $outW) {
+                $scaled = [System.Drawing.Bitmap]::new($outW, $outH)
+                $rg = [System.Drawing.Graphics]::FromImage($scaled)
+                $rg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBilinear
+                $rg.DrawImage($bmp, 0, 0, $outW, $outH)
+                $rg.Dispose()
+                $rg = $null
+                $scaled.Save($path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            } else {
+                $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            }
+        } finally {
+            foreach ($resource in @($rg, $scaled, $g, $bmp)) {
+                if ($null -ne $resource) { $resource.Dispose() }
+            }
         }
-        $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-        $bmp.Dispose()
         Get-ChildItem -Path $dir -Filter "screen-*.jpg" | Sort-Object LastWriteTime -Descending | Select-Object -Skip 12 | Remove-Item -Force -ErrorAction SilentlyContinue
         return @{ ok = $true; path = $path; image_width = $outW; image_height = $outH; screen_width = $b.Width; screen_height = $b.Height }
     }

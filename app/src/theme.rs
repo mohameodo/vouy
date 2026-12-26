@@ -307,12 +307,20 @@ pub fn set_custom(bg: u32, text: u32, accent: u32) {
     let _ = crate::db::set_pref("accent", serde_json::Value::Null);
 }
 
+pub fn glass_input() -> bool {
+    crate::db::pref("glass_input").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn wallpaper_strength() -> u64 {
+    crate::db::pref("wallpaper_strength").and_then(|v| v.as_u64()).unwrap_or(65).min(100)
+}
+
 pub fn bg_image() -> Option<std::path::PathBuf> {
     crate::db::pref("bg_image").and_then(|v| v.as_str().map(std::path::PathBuf::from)).filter(|p| p.is_file())
 }
 
 pub fn reset(cx: &mut App) {
-    for k in ["accent", "custom_theme", "bg_image", "blur", "companion_alpha", "idle_pixel", "use_account_name", "dither_backdrop", "show_task_title", "rounded_canvas", "float_panel", "home_vouy"] {
+    for k in ["accent", "custom_theme", "bg_image", "glass_input", "wallpaper_strength", "blur", "companion_alpha", "idle_pixel", "use_account_name", "dither_backdrop", "show_task_title", "rounded_canvas", "float_panel", "home_vouy"] {
         let _ = crate::db::set_pref(k, serde_json::Value::Null);
     }
     Theme::apply("dark", cx);

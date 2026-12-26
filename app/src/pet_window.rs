@@ -142,8 +142,58 @@ mod imp {
         cx.spawn(async move |_| f()).detach();
     }
 
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const u32, size: u32) -> i32;
+    }
+
+    // GPUI's transparent popup may still inherit an overlapped caption, border
+    // and shadow. Leave the DirectComposition surface and its alpha untouched.
+    fn frameless(hwnd: isize) {
+        const STYLE: i32 = -16;
+        const CAPTION_AND_FRAME: isize = 0x00c4_0000;
+        const POPUP: isize = 0x8000_0000u32 as isize;
+        const FRAME_CHANGED: u32 = 0x20;
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, STYLE);
+            SetWindowLongPtrW(hwnd, STYLE, (style & !CAPTION_AND_FRAME) | POPUP);
+            // Disable non-client rendering, OS rounding and the Win11 border.
+            for (attribute, value) in [(2, 1u32), (33, 1), (34, 0xffff_fffe)] {
+                DwmSetWindowAttribute(hwnd, attribute, &value, 4);
+            }
+            SetWindowPos(hwnd, 0, 0, 0, 0, 0, NO_SIZE | NO_MOVE | NO_ORDER | NO_ACTIVATE | FRAME_CHANGED);
+        }
+    }
+
+    pub fn pill(window: &Window, radius: f32, cx: &App) {
+        if let Some(id) = id(window) {
+            free(cx, move || {
+                frameless(id as isize);
+                clip_pill(id, radius);
+            });
+        }
+    }
+
+    pub fn clip_pill(id: usize, radius: f32) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+        let mut rect = Edges::default();
+        unsafe {
+            if GetWindowRect(id as isize, &mut rect) == 0 { return; }
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            if w <= 0 || h <= 0 { return; }
+            let diameter = ((2. * radius * scale(id)).round() as i32).min(w).min(h);
+            let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
+            if !region.is_invalid() && SetWindowRgn(HWND(id as *mut _), Some(region), true) == 0 {
+                // Ownership transfers to Windows only on success.
+                let _ = DeleteObject(region.into());
+            }
+        }
+    }
+
     pub fn setup(id: usize, top: bool, keys: bool, _: Rect, cx: &App) {
         free(cx, move || unsafe {
+            frameless(id as isize);
             if !keys {
                 SetWindowLongPtrW(id as isize, EX_STYLE, GetWindowLongPtrW(id as isize, EX_STYLE) | EX_NO_ACTIVATE);
             }

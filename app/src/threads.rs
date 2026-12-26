@@ -70,7 +70,9 @@ pub fn norm_path(p: &str) -> String {
         bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
     };
 
-    while s.len() > 1 && (s.ends_with('/') || ((cfg!(windows) || is_windows_drive || unc) && s.ends_with(' '))) {
+    // Unix paths can come from imported sessions even on Windows.
+    let windows_path = is_windows_drive || unc || (cfg!(windows) && !raw.starts_with('/'));
+    while s.len() > 1 && (s.ends_with('/') || (windows_path && s.ends_with(' '))) {
         let bytes = s.as_bytes();
         if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
             break;
@@ -81,7 +83,7 @@ pub fn norm_path(p: &str) -> String {
         s.pop();
     }
 
-    if cfg!(windows) || is_windows_drive || unc {
+    if windows_path {
         s.to_lowercase()
     } else {
         s

@@ -767,12 +767,16 @@ impl VouyApp {
 
     pub fn connect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
         let (name, default_model) = match binary {
+            "gemini" => ("gemini-cli", "default".to_string()),
+            "codex-acp" => ("codex-acp", "default".to_string()),
+            "copilot" => ("copilot-acp", "default".to_string()),
+            "vouy-acp" => ("custom-acp", "default".to_string()),
             "agy" => {
                 let first = crate::cli_bridge::agy_models().into_iter().next().map(|(id, _)| id).unwrap_or_default();
                 (crate::cli_bridge::AGY_PROVIDER, first)
             }
             "opencode" => {
-                let first = crate::cli_bridge::opencode_models().into_iter().next().map(|(id, _)| id).unwrap_or_default();
+                let first = "default".to_string();
                 (crate::cli_bridge::OPENCODE_PROVIDER, first)
             }
             _ => (crate::cli_bridge::CLAUDE_PROVIDER, crate::cli_bridge::CLAUDE_DEFAULT_MODEL.to_string()),
@@ -801,6 +805,10 @@ impl VouyApp {
 
     fn disconnect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
         let name = match binary {
+            "gemini" => "gemini-cli",
+            "codex-acp" => "codex-acp",
+            "copilot" => "copilot-acp",
+            "vouy-acp" => "custom-acp",
             "agy" => crate::cli_bridge::AGY_PROVIDER,
             "opencode" => crate::cli_bridge::OPENCODE_PROVIDER,
             _ => crate::cli_bridge::CLAUDE_PROVIDER,
@@ -882,6 +890,10 @@ impl VouyApp {
             let connected = status_entry.is_some_and(|(ok, _)| *ok);
             let provider_id = match c.binary {
                 "claude" => Some(crate::cli_bridge::CLAUDE_PROVIDER),
+                "gemini" => Some("gemini-cli"),
+                "codex-acp" => Some("codex-acp"),
+                "copilot" => Some("copilot-acp"),
+                "vouy-acp" => Some("custom-acp"),
                 "agy" => Some(crate::cli_bridge::AGY_PROVIDER),
                 "opencode" => Some(crate::cli_bridge::OPENCODE_PROVIDER),
                 _ => None,
@@ -897,17 +909,18 @@ impl VouyApp {
             let command = c.command;
             let install_url = c.install_url;
             let binary = c.binary;
-            let action = if connected && in_picker {
+            let acp = matches!(binary, "gemini" | "codex-acp" | "copilot" | "vouy-acp");
+            let action = if in_picker {
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Connected")))
+                    .child(div().text_size(px(12.5)).text_color(t.muted).child(tr(if acp { "ACP" } else { "Connected" })))
                     .child(button(SharedString::from(format!("cli-disc-{binary}")), tr("Disconnect"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
                         this.disconnect_cli_provider(binary, cx);
                     })))
                     .into_any_element()
-            } else if connected {
+            } else if connected || (acp && installed) {
                 div()
                     .flex()
                     .items_center()
@@ -917,7 +930,7 @@ impl VouyApp {
                             this.connect_cli_provider(binary, cx);
                         })))
                     })
-                    .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("Connected")))
+                    .child(div().text_size(px(12.5)).text_color(t.muted).child(tr(if acp { "ACP" } else { "Connected" })))
                     .into_any_element()
             } else if installed {
                 button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx)
@@ -938,21 +951,11 @@ impl VouyApp {
                     .flex()
                     .gap(px(6.))
                     .child(button(SharedString::from(format!("cli-inst-{binary}")), tr("Install"), false, cx).on_click(move |_, _, cx| cx.open_url(install_url)))
-                    .child(button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
-                        this.prefs.cli_checked = false;
-                        match crate::integrations::launch(command) {
-                            Ok(()) => {
-                                this.prefs.status = Some((true, format!("Opened terminal for `{command}`")));
-                                this.watch_cli_login(binary, cx);
-                            }
-                            Err(e) => this.engine_error = Some(format!("{command}: {e}")),
-                        }
-                        cx.notify();
-                    })))
                     .into_any_element()
             };
             let brand = match c.binary {
                 "agy" => "gemini",
+                "codex-acp" => "openai",
                 "muse" => "meta",
                 other => other,
             };
@@ -1156,21 +1159,23 @@ impl VouyApp {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = rx.await else { return };
             let Some(src) = paths.first().cloned() else { return };
-            let ok = src.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"));
-            let _ = this.update(cx, |app, cx| {
-                if !ok {
-                    app.done(Err(tr("Choose a PNG, JPEG, WebP or GIF image")), "", false, cx);
-                    return;
+            let result = cx.background_executor().spawn(async move {
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") {
+                    return Err(tr("Choose a PNG, JPEG, WebP or GIF image").to_string());
                 }
                 let dir = crate::config::dir().join("backgrounds");
-                let _ = std::fs::create_dir_all(&dir);
-                let dest = dir.join(src.file_name().unwrap_or_default());
-                match std::fs::copy(&src, &dest) {
-                    Ok(_) => {
-                        let _ = crate::db::set_pref("bg_image", serde_json::json!(dest.to_string_lossy()));
-                        crate::theme::Theme::refresh(cx);
-                    }
-                    Err(e) => app.done(Err(e.to_string()), "", false, cx),
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                // Unique asset paths keep GPUI from reusing an older same-name image.
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+                let dest = dir.join(format!("wallpaper-{stamp}.{ext}"));
+                std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+                crate::db::set_pref("bg_image", serde_json::json!(dest.to_string_lossy()))
+            }).await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(()) => crate::theme::Theme::refresh(cx),
+                    Err(e) => app.done(Err(e), "", false, cx),
                 }
                 cx.notify();
             });
@@ -1286,11 +1291,13 @@ impl VouyApp {
         let image_name = image.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
         out.push(self.group(
             "Background image",
-            vec![self.row(tr("Picture behind your chats"), Some(image_name.unwrap_or_else(|| tr("None"))), image_action.into_any_element(), cx).into_any_element()],
+            vec![self.row(tr("Custom background instead of ASCII horizon"), Some(image_name.unwrap_or_else(|| tr("None"))), image_action.into_any_element(), cx).into_any_element()],
             cx,
         ));
         let rounded = crate::theme::rounded_canvas();
         let dither = crate::theme::dither_backdrop();
+        let glass = crate::theme::glass_input();
+        let strength = crate::theme::wallpaper_strength();
         let blur = crate::theme::blur();
         let show_title = crate::theme::show_task_title();
         out.push(self.group(
@@ -1313,7 +1320,7 @@ impl VouyApp {
                     let _ = crate::db::set_pref("float_panel", serde_json::json!(!crate::theme::float_panel()));
                     cx.notify();
                 })).into_any_element(), cx).into_any_element(),
-                self.row(tr("ASCII horizon"), Some(tr("Move the pointer over the letters or click for a ripple")), toggle("dither-bg", dither, cx).on_click(cx.listener(move |_, _, _, cx| {
+                self.row(tr("ASCII horizon"), Some(tr(if image.is_some() { "Paused while a custom background is selected" } else { "Move the pointer over the letters or click for a ripple" })), toggle("dither-bg", dither, cx).on_click(cx.listener(move |_, _, _, cx| {
                     let _ = crate::db::set_pref("dither_backdrop", serde_json::json!(!dither));
                     cx.notify();
                 })).into_any_element(), cx).into_any_element(),
@@ -1322,6 +1329,16 @@ impl VouyApp {
                         let _=crate::db::set_pref("idle_pixel",serde_json::json!(!crate::theme::idle_pixel()));
                         cx.notify();
                     })).into_any_element(),cx).into_any_element(),
+                self.row(tr("Wallpaper visibility"), Some(tr("Click to cycle through 35%, 65%, 85% and 100%")),
+                    button("wallpaper-strength", format!("{strength}%"), false, cx).on_click(cx.listener(move |_, _, _, cx| {
+                        let next = match strength { 35 => 65, 65 => 85, 85 => 100, _ => 35 };
+                        let _ = crate::db::set_pref("wallpaper_strength", serde_json::json!(next));
+                        cx.notify();
+                    })).into_any_element(), cx).into_any_element(),
+                self.row(tr("Glass input bar"), Some(tr("Show the background through the message and voice controls")), toggle("glass-input", glass, cx).on_click(cx.listener(move |_, _, _, cx| {
+                    let _ = crate::db::set_pref("glass_input", serde_json::json!(!glass));
+                    cx.notify();
+                })).into_any_element(), cx).into_any_element(),
                 self.row(tr("See-through sidebar"), Some(tr("Let the desktop show through the sidebar")), toggle("blur", blur, cx).on_click(cx.listener(move |_, _, window, cx| {
                     let _ = crate::db::set_pref("blur", serde_json::json!(!blur));
                     window.refresh();

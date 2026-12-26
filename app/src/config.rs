@@ -540,7 +540,7 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
             });
             (defaults, meta)
         }
-        "claude-code" | "antigravity" => {
+        "claude-code" | "antigravity" | "opencode" | "gemini-cli" | "codex-acp" | "copilot-acp" | "custom-acp" => {
             let defaults = json!({
                 "context_window": 200000,
                 "max_output_tokens": 16384,

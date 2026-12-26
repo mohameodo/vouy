@@ -252,33 +252,94 @@ fn tokenize(text: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Settings with the same subject and a different final scalar are revisions.
+/// Keep the history intact for listing, editing and undo.
+fn setting_key(row: &MemoryRow) -> Option<String> {
+    if row.category != "fact" { return None; }
+    if let Some(key) = row.tags.split_whitespace().find_map(|t| t.strip_prefix("setting:")).filter(|k| !k.is_empty()) {
+        return Some(format!("{}:setting:{}", row.scope, key.to_lowercase()));
+    }
+    let (key, value) = row.content.trim_end_matches(['.', ' ', ';']).rsplit_once(' ')?;
+    if key.split_whitespace().count() < 3 || value.is_empty()
+        || !value.bytes().all(|b| b.is_ascii_digit() || b == b'.') { return None; }
+    Some(format!("{}:{}", row.scope, key.to_lowercase()))
+}
+
+fn event_date(tags: &str) -> Option<&str> {
+    let date = tags.split_whitespace().find_map(|tag| tag.strip_prefix("date:"))?;
+    (date.len() == 10 && date.bytes().enumerate().all(|(i, c)| {
+        if i == 4 || i == 7 { c == b'-' } else { c.is_ascii_digit() }
+    })).then_some(date)
+}
+
+fn search_content(row: &MemoryRow) -> String {
+    match event_date(&row.tags) {
+        Some(date) => format!("[{date}] {}", row.content),
+        None => row.content.clone(),
+    }
+}
+
 pub fn retrieve_relevant(rows: &[MemoryRow], cwd: &str, query: &str, max_items: usize, max_bytes: usize) -> Vec<MemoryRow> {
-    let q_tokens = tokenize(query);
+    ranked(rows, cwd, query, max_items, max_bytes, false)
+}
+
+fn ranked(rows: &[MemoryRow], cwd: &str, query: &str, max_items: usize, max_bytes: usize, search: bool) -> Vec<MemoryRow> {
+    let mut q_tokens = tokenize(query);
+    if search {
+        q_tokens.retain(|w| !matches!(w.as_str(), "who" | "which" | "where" | "does" | "did" | "has" | "tell" | "please"));
+    }
+    // A named subject in a direct question must appear in the result.
+    // Matching only a generic term like "service" can attribute another
+    // project's settings to an unknown project.
+    let names: HashSet<String> = query.split_whitespace().skip(1)
+        .filter(|w| search && w.starts_with(char::is_uppercase))
+        .flat_map(tokenize).filter(|w| q_tokens.contains(w)).collect();
     let project = project_of(cwd);
-    let mut scored: Vec<(i32, &MemoryRow)> = rows
+    let mut latest = std::collections::HashMap::new();
+    for row in rows.iter().filter(|r| r.enabled && r.applies_to(&project)) {
+        if let Some(key) = setting_key(row) {
+            let stamp = (event_date(&row.tags), row.updated_ms, row.id);
+            let best = latest.entry(key).or_insert(stamp);
+            *best = (*best).max(stamp);
+        }
+    }
+    let mut strongest = 0;
+    let mut scored: Vec<(i32, &MemoryRow, i32)> = rows
         .iter()
         .filter(|r| r.enabled)
         .filter(|r| r.applies_to(&project))
-        .map(|r| {
+        .filter(|r| setting_key(r).is_none_or(|key| latest[&key].2 == r.id))
+        .filter_map(|r| {
             let mut score: i32 = if r.scope == "project" { 4 } else { 1 };
             if r.category == "profile" || r.category == "preference" {
                 score += 2;
             }
+            let mut overlap = 0;
             if !q_tokens.is_empty() {
                 let hay = tokenize(&format!("{} {} {}", r.content, r.tags, r.category));
-                let overlap = q_tokens.intersection(&hay).count() as i32;
+                overlap = q_tokens.intersection(&hay).count() as i32;
+                if search && (overlap == 0 || !names.is_subset(&hay)) {
+                    return None;
+                }
                 score += overlap * 3;
+            } else if search && !query.trim().is_empty() && !r.content.to_lowercase().contains(&query.to_lowercase()) {
+                return None;
             }
-            (score, r)
+            strongest = strongest.max(overlap);
+            Some((score, r, overlap))
         })
         .collect();
 
+    // Avoid padding a precise answer with notes matching only a peripheral term.
+    if search && strongest >= 3 {
+        scored.retain(|(_, _, overlap)| overlap * 2 >= strongest);
+    }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.updated_ms.cmp(&a.1.updated_ms)));
 
     let mut out = Vec::new();
     let mut seen=HashSet::new();
     let mut bytes = 0usize;
-    for (_, row) in scored {
+    for (_, row, _) in scored {
         if out.len() >= max_items {
             break;
         }
@@ -397,11 +458,13 @@ pub fn run_tool(args: &Value, cwd: &str) -> Result<String, String> {
         "search" => {
             let query = args["query"].as_str().unwrap_or("");
             let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 25) as usize;
-            let all = list_all();
-            let matches = retrieve_relevant(&all, cwd, query, limit, 4000);
-            let rows: Vec<Value> = matches
-                .into_iter()
-                .map(|r| json!({"id": r.id, "scope": r.scope, "category": r.category, "content": r.content, "tags": r.tags}))
+            let mut all = list_all();
+            if let Some(day) = args["date"].as_str() {
+                all.retain(|r| event_date(&r.tags) == Some(day));
+            }
+            let matches = ranked(&all, cwd, query, limit, 4000, true);
+            let rows: Vec<Value> = matches.into_iter()
+                .map(|r| json!({"id": r.id, "scope": r.scope, "category": r.category, "content": search_content(&r), "tags": r.tags}))
                 .collect();
             Ok(serde_json::to_string_pretty(&json!({"query": query, "matches": rows})).unwrap_or_default())
         }
@@ -573,5 +636,50 @@ mod tests {
             assert!(saved.applies_to(cwd), "{cwd}");
         }
         assert!(!saved.applies_to(r"C:\Users\Me\App2"));
+    }
+}
+
+#[test]
+fn revisions_keep_history_and_distinct_settings() {
+    let make = |id: i64, text: &str| MemoryRow {
+        id, scope: "global".into(), project_path: String::new(), category: "fact".into(),
+        content: text.into(), tags: String::new(), enabled: true, created_ms: 1, updated_ms: 1,
+    };
+    let rows = [make(1, "The worker pool size is 4."), make(2, "The worker timeout is 30."), make(3, "The worker pool size is 8.")];
+    let found = retrieve_relevant(&rows, "", "worker", 8, 4000);
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|r| r.id != 1));
+    assert_eq!(event_date("date:2025-11-18"), Some("2025-11-18"));
+    assert_eq!(event_date("date:unknown"), None);
+    assert!(ranked(&rows, "", "What is the Orion worker timeout?", 8, 4000, true).is_empty());
+    assert_eq!(ranked(&rows, "", "timeout", 8, 4000, true).len(), 1);
+    let mut first = make(4, "Apollo uses a compact layout");
+    first.tags = "setting:apollo.layout date:2024-01-01".into();
+    let mut second = make(5, "A wide layout is enabled for Apollo");
+    second.tags = "setting:apollo.layout date:2024-01-02".into();
+    let rows = [second, first];
+    assert_eq!(ranked(&rows, "", "Which layout for Apollo?", 8, 4000, true).len(), 1);
+    assert!(ranked(&rows, "", "Does Apollo work with Orion?", 8, 4000, true).is_empty());
+}
+
+/// Isolated integration driver for external memory benchmarks. No real profile,
+/// migrations, credentials or model requests. Run as the sole test in its process.
+#[test]
+#[ignore]
+fn isolated_tool_stdio() {
+    use std::io::{BufRead, Write};
+    if std::env::var_os("VOUY_MEMORY_TEST_STDIO").is_none() { return; }
+    crate::db::isolated_memory_store();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let args: Value = serde_json::from_str(&line).unwrap();
+        let result = if args["action"] == "_test_date_counts" {
+            let facts: Vec<_> = list_all().into_iter().filter(|r| r.category == "fact").collect();
+            let dated = facts.iter().filter(|r| event_date(&r.tags).is_some()).count();
+            Ok(json!([dated, facts.len()]).to_string())
+        } else {
+            run_tool(&args, "")
+        };
+        println!("\nVOUY {}", serde_json::to_string(&result).unwrap());
+        std::io::stdout().flush().unwrap();
     }
 }

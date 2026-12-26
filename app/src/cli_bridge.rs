@@ -169,7 +169,7 @@ pub fn start() {
     });
     PORT.store(p, Ordering::Relaxed);
     // The port and the secret can differ from the saved address.
-    crate::config::refresh_bridge_urls(&[CLAUDE_PROVIDER, AGY_PROVIDER, OPENCODE_PROVIDER], base_url_for, answers);
+    crate::config::refresh_bridge_urls(&[CLAUDE_PROVIDER, AGY_PROVIDER, "gemini-cli", "codex-acp", "copilot-acp", "custom-acp", OPENCODE_PROVIDER], base_url_for, answers);
     // Warm binary & model caches in the background so UI/model lookups stay instant.
     std::thread::spawn(|| {
         let _ = cached_binary("claude");
@@ -494,7 +494,7 @@ fn parse_route<'a>(path: &'a str, secret: &str) -> Option<(Option<Cli>, &'a str)
     if secret.is_empty() || !same_secret(given, secret) {
         return None;
     }
-    for (name, cli) in [(AGY_PROVIDER, Cli::Agy), (CLAUDE_PROVIDER, Cli::Claude), (OPENCODE_PROVIDER, Cli::OpenCode)] {
+    for (name, cli) in [(AGY_PROVIDER, Cli::Agy), (CLAUDE_PROVIDER, Cli::Claude), ("gemini-cli", Cli::Gemini), ("codex-acp", Cli::Codex), ("copilot-acp", Cli::Copilot), ("custom-acp", Cli::Custom), (OPENCODE_PROVIDER, Cli::OpenCode)] {
         if let Some(sub) = rest.strip_prefix(name).and_then(|r| r.strip_prefix('/')) {
             return Some((Some(cli), sub));
         }
@@ -514,6 +514,10 @@ fn respond(stream: &mut TcpStream, status: &str, body: &Value) {
 enum Cli {
     Claude,
     Agy,
+    Gemini,
+    Codex,
+    Copilot,
+    Custom,
     OpenCode,
 }
 
@@ -523,6 +527,10 @@ impl Cli {
             Cli::Claude => "claude",
             Cli::Agy => "agy",
             Cli::OpenCode => "opencode",
+            Cli::Custom => "vouy-acp",
+            Cli::Copilot => "copilot",
+            Cli::Codex => "codex-acp",
+            Cli::Gemini => "gemini",
         }
     }
 
@@ -531,6 +539,10 @@ impl Cli {
             Cli::Claude => "Claude Code",
             Cli::Agy => "Antigravity",
             Cli::OpenCode => "OpenCode",
+            Cli::Custom => "Custom ACP",
+            Cli::Copilot => "Copilot CLI",
+            Cli::Codex => "Codex ACP",
+            Cli::Gemini => "Gemini CLI",
         }
     }
 
@@ -539,6 +551,10 @@ impl Cli {
             Cli::Claude => "Run `claude` once in a terminal to sign in, then send again.",
             Cli::Agy => "Run `agy login` in a terminal to sign in, then send again.",
             Cli::OpenCode => "Run `opencode auth login` in a terminal to sign in, then send again.",
+            Cli::Custom => "Set up Custom ACP in your terminal before sending again.",
+            Cli::Copilot => "Set up Copilot CLI in your terminal before sending again.",
+            Cli::Codex => "Set up Codex ACP in your terminal before sending again.",
+            Cli::Gemini => "Set up Gemini CLI in your terminal before sending again.",
         }
     }
 }
@@ -814,7 +830,12 @@ fn effort_for(cli: Cli, model: &str, effort: &str) -> Option<String> {
 }
 
 fn arguments(plan: &Plan) -> Vec<String> {
-    // Antigravity and OpenCode get model, effort and mode through ACP.
+    match plan.cli {
+        Cli::Gemini => return vec!["--acp".into()],
+        Cli::Copilot => return vec!["--acp".into(), "--stdio".into()],
+        Cli::Codex | Cli::Custom => return vec![],
+        _ => {}
+    }
     if matches!(plan.cli, Cli::Agy | Cli::OpenCode) {
         return vec!["acp".into()];
     }
@@ -860,7 +881,7 @@ fn blocks(cli: Cli, parts: &[Part]) -> Vec<Value> {
         .map(|p| match (p, cli) {
             (Part::Text(t), _) => json!({"type": "text", "text": t}),
             (Part::Image { mime, data }, Cli::Claude) => json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}),
-            (Part::Image { mime, data }, Cli::Agy | Cli::OpenCode) => json!({"type": "image", "mimeType": mime, "data": data}),
+            (Part::Image { mime, data }, _) => json!({"type": "image", "mimeType": mime, "data": data}),
         })
         .collect()
 }
@@ -991,7 +1012,7 @@ impl Driver {
     fn new(plan: &Plan) -> Self {
         match plan.cli {
             Cli::Claude => Self::Claude(claude::Reader::new(&plan.model, plan.access)),
-            Cli::Agy | Cli::OpenCode => Self::Agy(agy::Reader::new(plan.cli, &plan.model, plan.effort.clone(), plan.access, &plan.folder.to_string_lossy())),
+            _ => Self::Agy(agy::Reader::new(plan.cli, &plan.model, plan.effort.clone(), plan.access, &plan.folder.to_string_lossy())),
         }
     }
 
@@ -1550,7 +1571,7 @@ fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
     let bad = |stream: &mut TcpStream, code: &str, message: String| respond(stream, "400 Bad Request", &json!({"error": {"message": message, "type": "cli_error", "code": code}}));
     let Ok(req) = serde_json::from_slice::<Value>(body) else { return bad(stream, "invalid_request_error", "The request isn't valid JSON.".into()) };
     let asked = req["model"].as_str().unwrap_or("").to_string();
-    let named = [("antigravity/", Cli::Agy), ("claude-code/", Cli::Claude), ("opencode/", Cli::OpenCode)].into_iter().find_map(|(p, c)| asked.strip_prefix(p).map(|m| (c, m.to_string())));
+    let named = [("antigravity/", Cli::Agy), ("claude-code/", Cli::Claude), ("gemini-cli/", Cli::Gemini), ("codex-acp/", Cli::Codex), ("copilot-acp/", Cli::Copilot), ("custom-acp/", Cli::Custom), ("opencode/", Cli::OpenCode)].into_iter().find_map(|(p, c)| asked.strip_prefix(p).map(|m| (c, m.to_string())));
     let (cli, model) = match (route, named) {
         (Some(c), Some((n, m))) if c == n => (c, m),
         (Some(c), _) => (c, asked.clone()),
@@ -1603,16 +1624,56 @@ fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
     run(&mut plan, &turn, &mut reply, LIMITS);
 }
 
+type AcpCatalog = HashMap<&'static str, Vec<(String, String)>>;
+static ACP_MODELS: OnceLock<Mutex<AcpCatalog>> = OnceLock::new();
+
+fn remember_models(cli: Cli, session: &Value) {
+    let mut models = Vec::new();
+    for item in session["models"]["availableModels"].as_array().into_iter().flatten() {
+        if let Some(id) = item["modelId"].as_str() {
+            models.push((id.to_owned(), item["name"].as_str().unwrap_or(id).to_owned()));
+        }
+    }
+    if let Some(config) = model_config(session) {
+        for item in config["options"].as_array().into_iter().flatten() {
+            if let Some(id) = item["value"].as_str() && !models.iter().any(|(m, _)| m == id) {
+                models.push((id.to_owned(), item["name"].as_str().unwrap_or(id).to_owned()));
+            }
+        }
+    }
+    if !models.is_empty() {
+        ACP_MODELS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(cli.binary(), models);
+    }
+}
+
+fn model_config(session: &Value) -> Option<&Value> {
+    session["configOptions"].as_array()?.iter().find(|c| c["category"] == "model" || c["id"] == "model")
+}
+
 fn models(route: Option<Cli>) -> Value {
     let mut data = vec![];
-    for (cli, provider) in [(Cli::Agy, AGY_PROVIDER), (Cli::Claude, CLAUDE_PROVIDER), (Cli::OpenCode, OPENCODE_PROVIDER)] {
+    for (cli, provider) in [(Cli::Agy, AGY_PROVIDER), (Cli::Claude, CLAUDE_PROVIDER), (Cli::Gemini, "gemini-cli"), (Cli::Codex, "codex-acp"), (Cli::Copilot, "copilot-acp"), (Cli::Custom, "custom-acp"), (Cli::OpenCode, OPENCODE_PROVIDER)] {
         if route.is_some_and(|r| r != cli) || cached_binary(cli.binary()).is_none() {
             continue;
         }
         let list = match cli {
             Cli::Agy => agy_models(),
             Cli::Claude => claude_models(),
-            Cli::OpenCode => opencode_models(),
+            Cli::OpenCode => {
+                let known = ACP_MODELS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(cli.binary()).cloned();
+                let mut items = known.unwrap_or_else(opencode_models);
+                if !items.iter().any(|(id, _)| id == "default") {
+                    items.insert(0, ("default".into(), "OpenCode default".into()));
+                }
+                items
+            }
+            _ => {
+                let mut items = vec![("default".into(), format!("{} default", cli.label()))];
+                if let Some(known) = ACP_MODELS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).get(cli.binary()) {
+                    items.extend(known.iter().filter(|(id, _)| id != "default").cloned());
+                }
+                items
+            }
         };
         for (id, label) in list {
             let id = if route.is_some() { id } else { format!("{provider}/{id}") };

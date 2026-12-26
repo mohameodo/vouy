@@ -701,7 +701,6 @@ impl VouyApp {
                     .items_center()
                     .px(px(10.))
                     .map(crate::ui::window_drag)
-                    .when(cfg!(windows), |d| d.child(crate::ui::mark(28., t.text).ml(px(4.))))
                     .when(cfg!(target_os = "linux"), |d| d.child(div().pl(px(6.)).child(crate::ui::wordmark(13., t.text))))
                     .child(div().flex_1().h_full().map(crate::ui::titlebar_space))
                     .child(self.nav_arrows(cx))
@@ -1131,7 +1130,6 @@ impl VouyApp {
                 let left_pad = if cfg!(target_os = "macos") { if rounded { 88. - gap } else { 94. - gap } } else { 12. };
                 d.pl(px(left_pad))
                     .gap(px(4.))
-                    .when(cfg!(windows), |d| d.child(crate::ui::mark(28., t.text)))
                     .child(crate::ui::title_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
                     .child(crate::ui::title_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
                     .child(self.nav_arrows(cx))

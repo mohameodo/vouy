@@ -758,6 +758,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.TooDeep => "the file " ++ too_deep_words,
         error.HomeNotSet => io_mod.no_home_dir_reason,
         error.AccessDenied => "permission denied",
+        error.PrivateStatePermissionsUnsupported => "the profile or lock file is not private; restrict its permissions to the current user and system administrators",
         error.DurablePathUnsafe => "an MCP config file " ++ not_plain_words,
         error.SymLinkLoop => "an MCP config file " ++ link_loop_words,
         error.StreamTooLong => "an MCP config file " ++ too_large_words,

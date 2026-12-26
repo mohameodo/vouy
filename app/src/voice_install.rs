@@ -72,10 +72,23 @@ const VAD: Pack = Pack {
     size: 643854,
     archive: false,
 };
-const PACKS: [&Pack; 4] = [&LIBRARY, &VAD, &VOICE, &HEARING];
+// Smaller streaming chunks on Windows. The older pack stays usable offline.
+const LIVE_HEARING: Pack = Pack {
+    folder: "nemotron-3.5-160ms",
+    url: "asr-models/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-160ms-int8-2026-06-11.tar.bz2",
+    sha256: "a81909a1780d84cff16d73c15e13e67d9d81d8839faf14870d507d8499f7a61a",
+    size: 475273363,
+    archive: true,
+};
+const PACKS: [&Pack; 4] = [&LIBRARY, &VAD, &VOICE, if cfg!(windows) { &LIVE_HEARING } else { &HEARING }];
+
+#[cfg(windows)]
+pub fn live_installed() -> bool {
+    files().is_some_and(|f| f.hearing.starts_with(root().join(LIVE_HEARING.folder)))
+}
 
 static STATUS: Mutex<Install> = Mutex::new(Install { running: false, step: String::new(), error: None });
-static FOUND: Mutex<Option<Files>> = Mutex::new(None);
+static FOUND: Mutex<Option<(std::time::Instant, Option<Files>)>> = Mutex::new(None);
 
 fn root() -> PathBuf {
     crate::config::dir().join("voice")
@@ -88,10 +101,14 @@ fn library_names() -> [&'static str; 2] {
 /// The installed files, or nothing when any is missing.
 pub fn files() -> Option<Files> {
     let mut found = FOUND.lock().unwrap();
-    if found.is_none() {
-        *found = look(&root());
+    if let Some((checked, files)) = &*found {
+        if files.is_some() || checked.elapsed().as_secs() < 5 {
+            return files.clone();
+        }
     }
-    found.clone()
+    let files = look(&root());
+    *found = Some((std::time::Instant::now(), files.clone()));
+    files
 }
 
 fn look(root: &Path) -> Option<Files> {
@@ -101,7 +118,7 @@ fn look(root: &Path) -> Option<Files> {
     Some(Files {
         library: library?,
         runtime: runtime?,
-        hearing: folder(&HEARING, "encoder.int8.onnx")?,
+        hearing: folder(PACKS[3], "encoder.int8.onnx").or_else(|| folder(&HEARING, "encoder.int8.onnx"))?,
         voice: folder(&VOICE, "vocoder.int8.onnx")?,
         vad: find(&at(&VAD), "silero_vad.onnx", 1)?,
     })
@@ -179,6 +196,7 @@ fn run(root: &Path) -> Result<(), String> {
         }
         before += pack.size;
     }
+    *FOUND.lock().unwrap() = None;
     if files().is_none() {
         return Err("The voice models could not be loaded. Install them again.".into());
     }

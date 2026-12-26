@@ -379,6 +379,12 @@ impl Store {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) fn isolated_memory_store() {
+    assert!(STORE.set(Store::memory().unwrap()).is_ok(), "requires a fresh test process");
+    set_pref("memory_md_migrated", Value::Bool(true)).unwrap();
+}
+
 fn store() -> &'static Store {
     STORE.get_or_init(|| {
         let dir = crate::config::dir();

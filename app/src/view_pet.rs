@@ -784,7 +784,7 @@ fn options(r: Rect, focus: bool, top: bool) -> WindowOptions {
         is_minimizable: false,
         inactive_frame_interval: Some(Duration::from_millis(16)),
         window_background: WindowBackgroundAppearance::Transparent,
-        window_decorations: if cfg!(target_os = "linux") { Some(gpui::WindowDecorations::Client) } else { None },
+        window_decorations: if cfg!(any(windows, target_os = "linux")) { Some(gpui::WindowDecorations::Client) } else { None },
         app_id: Some("uy.vo.app.pet".into()),
         ..Default::default()
     }
@@ -1240,6 +1240,18 @@ fn open_bubble(id: String, pet: Pet, view: Entity<PetView>, talk: Talk, chat: Op
             b.native = native::id(window);
             if let Some(n) = b.native {
                 native::setup(n, top, keys, Rect::default(), cx);
+                #[cfg(windows)]
+                let mut clipped = None;
+                #[cfg(windows)]
+                cx.observe_window_bounds(window, move |bubble: &mut Bubble, window, cx| {
+                    let shape = (window.viewport_size(), window.scale_factor());
+                    if clipped == Some(shape) { return; }
+                    clipped = Some(shape);
+                    let radius = bubble.glass.map_or(PILL / 2., |(r, _)| r);
+                    if let Some(id) = native::id(window) {
+                        cx.defer(move |_| native::clip_pill(id, radius));
+                    }
+                }).detach();
             }
             if keys {
                 let focus = if b.talk == Talk::Menu { b.focus.clone() } else { b.input.focus_handle(cx) };
@@ -1531,6 +1543,8 @@ impl Render for Bubble {
         if self.glass != Some((round, t.is_dark())) && let Some(n) = self.native {
             self.glass = Some((round, t.is_dark()));
             native::glass(n, round, t.is_dark());
+            #[cfg(windows)]
+            cx.defer(move |_| native::clip_pill(n, round));
         }
         let wide = self.pill_width(window, cx);
         // One shape. Over the system's glass a thin coat of the menu colour keeps the

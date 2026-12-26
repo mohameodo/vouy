@@ -1112,6 +1112,7 @@ mod tests {
         for bad in ["DELETE FROM t", "DROP TABLE t", "ATTACH 'b.db' AS b"] { assert!(run("sqlite_query", &json!({"path": "a.db", "sql": bad}), cwd).is_err(), "{bad}") }
         assert_eq!(db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert!(!d.join("b.db").exists());
+        drop(db); // Windows keeps the file locked until the connection closes.
         std::fs::remove_dir_all(d).unwrap();
     }
 

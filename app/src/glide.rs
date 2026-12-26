@@ -570,7 +570,7 @@ impl<'a> Run<'a> {
     fn rest(&self, ms: u64) {
         let end = Instant::now() + Duration::from_millis(ms);
         while !self.stopped() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(ms.min(20)));
+            std::thread::sleep(end.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
         }
     }
 

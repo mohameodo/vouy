@@ -25,9 +25,11 @@ const patience = 9000;
 /// The controls of a window. They stay valid until the next call. Null when the
 /// window does not answer.
 pub fn read(window: api.HWND, max: usize) ?[]const Item {
-    const job = worker.begin(patience) orelse return null;
+    // An unresponsive provider may still own the worker after the previous
+    // read timed out. Do not block every subsequent observation for nine seconds.
+    const job = worker.begin(150) orelse return null;
     job.* = .{ .task = .read, .window = window, .max = max };
-    return if (worker.finish(patience)) job.items else null;
+    return if (worker.finish(2400)) job.items else null;
 }
 
 /// Presses a control without the mouse. False when it takes a real click.
@@ -72,7 +74,7 @@ fn run(job: *Job) void {
     const u = uia orelse return;
     switch (job.task) {
         .read => {
-            _ = memory.reset(.retain_capacity);
+            _ = memory.reset(.{ .retain_with_limit = 512 * 1024 });
             job.items = readAll(u, job.window.?, job.max) catch &.{};
         },
         .press => job.pressed = pressKept(u, job.handle),

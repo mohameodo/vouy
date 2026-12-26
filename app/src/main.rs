@@ -62,6 +62,7 @@ mod multimodal;
 mod notices;
 mod oauth;
 mod preview;
+mod ram;
 mod remote_server;
 mod review;
 mod session;
@@ -286,6 +287,7 @@ fn main() {
         _ => {}
     }
     core_engine::run_if_requested_with(&args);
+    ram::keep_small();
     let app = application().with_assets(assets::Assets);
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {

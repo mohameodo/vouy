@@ -1847,11 +1847,12 @@ fn openOrCreateVerifiedPrivateChild(parent: std.Io.Dir, name: []const u8) !Verif
         .follow_symlinks = false,
     }) catch |err| switch (err) {
         error.FileNotFound => blk: {
-            parent.createDir(zio, name, private_dir_permissions) catch |create_err| switch (create_err) {
+            if (parent.createDir(zio, name, private_dir_permissions)) |_| {
+                created = true;
+            } else |create_err| switch (create_err) {
                 error.PathAlreadyExists => {},
                 else => return create_err,
-            };
-            created = true;
+            }
             break :blk try parent.openDir(zio, name, .{
                 .iterate = true,
                 .follow_symlinks = false,
@@ -1862,6 +1863,14 @@ fn openOrCreateVerifiedPrivateChild(parent: std.Io.Dir, name: []const u8) !Verif
     };
     errdefer dir.close(zio);
 
+    // NTFS creates a directory with its parent's ACL. Only initialize a new
+    // private directory. Never rewrite permissions on an existing shared path.
+    if (comptime builtin.os.tag == .windows and @hasDecl(@import("root"), "vouy_embedded")) {
+        const acl = struct {
+            extern fn vouy_secure_new_directory(handle: std.os.windows.HANDLE) c_int;
+        };
+        if (created and acl.vouy_secure_new_directory(dir.handle) == 0) return error.PrivateStatePermissionsUnsupported;
+    }
     dir.setPermissions(zio, private_dir_permissions) catch return error.PrivateStatePermissionsUnsupported;
     try verifyPrivateDirectory(dir);
     if (created) try syncVerifiedDir(parent);

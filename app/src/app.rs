@@ -201,6 +201,7 @@ pub struct VouyApp {
     pub plan_open: bool,
     pub link_seq: u64,
     pub model_search: Entity<TextInput>,
+    pub model_harness: Option<&'static str>,
     pub catalog_at: Option<Instant>,
     pub archived: std::collections::HashSet<String>,
     pub pinned_threads: std::collections::HashSet<String>,
@@ -212,7 +213,8 @@ pub struct VouyApp {
     pub onboarding_at: Instant,
     /// Next redraw of the moving sky.
     pub sky_tick: Option<gpui::Task<()>>,
-    pub(crate) sky_ahead: Option<(bool, usize)>,
+    pub(crate) sky_cache_key: Option<(bool, usize, bool)>,
+    pub(crate) resting: Option<gpui::Task<()>>,
     pub(crate) restoring: bool,
     composer_chrome: ComposerChrome,
     pub(crate) drafts: HashMap<String, String>,
@@ -249,7 +251,7 @@ fn normalize_attachment_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn local_file_uri(path: &std::path::Path) -> String {
-    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
+    let absolute = if path.has_root() { path.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(path) };
     let mut text = absolute.to_string_lossy().to_string();
     if cfg!(windows) { text = text.replace('\\', "/"); }
     // Windows: `\\?\C:\x` and `C:\x` both become `/C:/x`, so the URI reads file:///C:/x.
@@ -340,6 +342,7 @@ impl VouyApp {
             }
         })
         .detach();
+        crate::ram::watch(window, cx);
         cx.set_global(crate::markdown::LinkRequest(None, 0));
         cx.defer_in(window, |app, window, cx| {
             app.start_tray(cx);
@@ -632,6 +635,7 @@ impl VouyApp {
             plan_open: false,
             link_seq: 0,
             model_search,
+            model_harness: None,
             catalog_at: None,
             archived: crate::threads::archived(),
             pinned_threads: crate::db::pref("pinned_threads")
@@ -643,7 +647,8 @@ impl VouyApp {
             mention_files: None,
             onboarding_at: Instant::now(),
             sky_tick: None,
-            sky_ahead: None,
+            sky_cache_key: None,
+            resting: None,
             restoring: false,
             composer_chrome: ComposerChrome::default(),
             drafts: HashMap::new(),

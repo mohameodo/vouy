@@ -197,6 +197,23 @@ impl Reader {
             NEW => {
                 self.session = v["result"]["sessionId"].as_str().unwrap_or("").into();
                 let s = &self.session;
+                if s.is_empty() {
+                    out.push(Event::Failed(explain(self.cli, &self.model, "", "ACP did not return a session ID")));
+                    return;
+                }
+                if self.cli != Cli::Agy {
+                    // New ACP agents own their permission modes. Never force an
+                    // unrelated mode name or send a prompt before model selection.
+                    super::remember_models(self.cli, &v["result"]);
+                    if self.model == "default" || v["result"]["models"]["currentModelId"] == self.model {
+                        self.reply(&json!({"id": MODE, "result": {}}), out);
+                    } else if let Some(config) = super::model_config(&v["result"]) {
+                        out.push(Event::Send(request(MODEL, "session/set_config_option", json!({"sessionId": s, "configId": config["id"], "value": self.model}))));
+                    } else {
+                        out.push(Event::Send(request(MODEL, "session/set_model", json!({"sessionId": s, "modelId": self.model}))));
+                    }
+                    return;
+                }
                 out.push(Event::Send(request(MODEL, "session/set_model", json!({"sessionId": s, "modelId": self.model}))));
                 if let Some(e) = &self.effort {
                     out.push(Event::Send(request(EFFORT, "session/set_config_option", json!({"sessionId": s, "configId": "thought_level", "value": e}))));
@@ -204,6 +221,7 @@ impl Reader {
                 let mode = if matches!(self.access, Some(Access::Auto | Access::Full)) { "auto" } else { "default" };
                 out.push(Event::Send(request(MODE, "session/set_mode", json!({"sessionId": s, "modeId": mode}))));
             }
+            MODEL if self.cli != Cli::Agy => self.reply(&json!({"id": MODE, "result": {}}), out),
             MODE => {
                 if let Some(content) = self.first.take() {
                     out.push(Event::Step(json!({"sessionUpdate": "cli_info", "name": self.cli.label(), "model": self.model})));
@@ -277,4 +295,29 @@ fn usage(u: &Value) -> Option<Usage> {
     let cached = n("cachedReadTokens");
     let usage = Usage { prompt: n("inputTokens") + cached, cached, output: n("outputTokens") };
     (usage.prompt > 0).then_some(usage)
+}
+
+#[cfg(test)]
+mod acp_tests {
+    use super::*;
+
+    #[test]
+    fn opencode_waits_for_model_selection_before_prompting() {
+        let mut reader = Reader::new(Cli::OpenCode, "local/one", None, None, "/tmp");
+        reader.start(vec![]);
+        let events = reader.read(&json!({"id": NEW, "result": {"sessionId": "a", "configOptions": [{"id":"model_key","category":"model"}]}}));
+        assert!(matches!(events.as_slice(), [Event::Send(v)] if v["method"] == "session/set_config_option" && v["params"]["configId"] == "model_key"));
+        let sent = reader.read(&json!({"id":MODEL,"result":{}}));
+        assert!(matches!(sent.last(), Some(Event::Send(v)) if v["method"] == "session/prompt"));
+    }
+
+    #[test]
+    fn acp_default_respects_agent_mode_and_permissions() {
+        for cli in [Cli::Gemini, Cli::Codex, Cli::Copilot, Cli::Custom, Cli::OpenCode] {
+            let mut reader = Reader::new(cli, "default", None, None, "/tmp");
+            reader.start(vec![]);
+            let sent = reader.read(&json!({"id": NEW, "result": {"sessionId": "a"}}));
+            assert!(matches!(sent.as_slice(), [Event::Step(_), Event::Send(v)] if v["method"] == "session/prompt"));
+        }
+    }
 }

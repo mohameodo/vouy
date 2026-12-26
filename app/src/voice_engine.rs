@@ -38,7 +38,7 @@ const KEEP: Duration = Duration::from_secs(180);
 fn ear(files: &super::sherpa::Files) -> Result<Arc<Ear>, String> {
     let mut kept = EAR.lock().unwrap();
     kept.used = Instant::now();
-    if let Some(ear) = &kept.model {
+    if let Some(ear) = &kept.model && ear.hearing == files.hearing {
         return Ok(ear.clone());
     }
     let ear = Arc::new(Ear::new(files)?);
@@ -81,7 +81,7 @@ pub fn listen(language: &str, echo: bool, sink: Sink) {
         let Some(files) = install_files::files() else {
             return fail("Install the voice models first.".into());
         };
-        let (send, sound) = mpsc::channel();
+        let (send, sound) = mpsc::sync_channel(250);
         let mic = {
             let sink = sink.clone();
             std::thread::spawn(move || capture(session, echo, sink, send))
@@ -97,7 +97,7 @@ pub fn listen(language: &str, echo: bool, sink: Sink) {
     });
 }
 
-fn capture(session: u64, echo: bool, sink: Sink, send: mpsc::Sender<Vec<f32>>) {
+fn capture(session: u64, echo: bool, sink: Sink, send: mpsc::SyncSender<[f32; CHUNK]>) {
     // One session's microphone is closed before the next one opens.
     let _one = OPEN.lock().unwrap_or_else(|e| e.into_inner());
     let here = || SESSION.load(SeqCst) == session;
@@ -110,7 +110,7 @@ fn capture(session: u64, echo: bool, sink: Sink, send: mpsc::Sender<Vec<f32>>) {
     };
     ECHO.store(cancelled, SeqCst);
     sink(Event::Ready { echo_free: cancelled });
-    let mut chunk = vec![0.; CHUNK];
+    let mut chunk = [0.; CHUNK];
     while here() {
         if !mic.read(&mut chunk) {
             if here() {
@@ -118,7 +118,7 @@ fn capture(session: u64, echo: bool, sink: Sink, send: mpsc::Sender<Vec<f32>>) {
             }
             break;
         }
-        if send.send(chunk.clone()).is_err() {
+        if send.send(chunk).is_err() {
             break;
         }
     }
@@ -129,8 +129,8 @@ fn capture(session: u64, echo: bool, sink: Sink, send: mpsc::Sender<Vec<f32>>) {
     }
 }
 
-fn recognise(session: u64, mut vad: Vad, ear: Arc<Ear>, language: &str, sound: &mpsc::Receiver<Vec<f32>>, sink: &Sink) {
-    let mut lead: VecDeque<Vec<f32>> = VecDeque::new();
+fn recognise(session: u64, mut vad: Vad, ear: Arc<Ear>, language: &str, sound: &mpsc::Receiver<[f32; CHUNK]>, sink: &Sink) {
+    let mut lead = VecDeque::<[f32; CHUNK]>::with_capacity(LEAD + 1);
     let mut take = None;
     while let Ok(chunk) = sound.recv() {
         if SESSION.load(SeqCst) != session {

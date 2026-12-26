@@ -93,6 +93,8 @@ pub struct Ext {
     tg_models: Entity<TextInput>,
     tg_status: Option<(bool, String)>,
     pub servers: Vec<Server>,
+    verified: std::collections::HashMap<String, usize>,
+    server_request: u64,
     pub skills: Vec<config::Skill>,
     pub busy: Option<String>,
     pub status: Option<(bool, String)>,
@@ -238,6 +240,8 @@ impl Ext {
                 tg_models,
                 tg_status,
                 servers: vec![],
+                verified: Default::default(),
+                server_request: 0,
                 skills: vec![],
                 busy: None,
                 status: None,
@@ -350,9 +354,9 @@ fn run_cli(args: Vec<String>) -> Result<String, String> {
     Err(line)
 }
 
-fn list_servers() -> Vec<Server> {
-    let Ok(text) = run_cli(vec!["mcp".into(), "list".into(), "--json".into()]) else { return vec![] };
-    let v: Value = serde_json::from_str(text.trim()).unwrap_or(Value::Null);
+fn list_servers() -> Result<Vec<Server>, String> {
+    let text = run_cli(vec!["mcp".into(), "list".into(), "--json".into()])?;
+    let v: Value = serde_json::from_str(text.trim()).map_err(|e| format!("MCP list: {e}"))?;
     v["servers"]
         .as_array()
         .map(|a| {
@@ -367,7 +371,37 @@ fn list_servers() -> Vec<Server> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .ok_or_else(|| tr("The engine returned no MCP server list"))
+}
+
+fn requires_login(report: &Value) -> bool {
+    report["status"] == "needs_login"
+}
+
+fn connector_report(name: &str, report: &Value) -> Result<usize, String> {
+    if report["name"] != name || report["status"] != "ready" || !report["tools_error"].is_null() {
+        let detail = ["tools_error", "error", "status"].iter().find_map(|k| report[*k].as_str()).unwrap_or("No server status");
+        return Err(format!("{name}: {detail}"));
+    }
+    report["tools"].as_array().map(Vec::len).ok_or_else(|| format!("{name}: missing tool list"))
+}
+
+// Listing servers is local only. Probe the selected server and request OAuth
+// only when it actually challenges us. Some MCP servers are public.
+fn connect_server(name: &str) -> Result<usize, String> {
+    let probe = || -> Result<Value, String> {
+        let out = engine::command().args(["mcp", "show", name, "--json"])
+            .stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        // show deliberately exits with 1 when a login is required.
+        serde_json::from_slice(&out.stdout).map_err(|_| String::from_utf8_lossy(&out.stderr)
+            .lines().rev().find(|s| !s.trim().is_empty()).unwrap_or("Could not query MCP server").to_owned())
+    };
+    let mut report = probe()?;
+    if requires_login(&report) {
+        run_cli(vec!["mcp".into(), "login".into(), name.into()])?;
+        report = probe()?;
+    }
+    connector_report(name, &report)
 }
 
 fn curl_json(url: &str, timeout_secs: u64) -> Option<Value> {
@@ -896,10 +930,19 @@ impl VouyApp {
         if self.ext.tab == Tab::Plugins {
             self.hooks_refresh(cx);
         }
+        self.ext.server_request += 1;
+        let request = self.ext.server_request;
         cx.spawn(async move |this, cx| {
             let list = cx.background_executor().spawn(async { list_servers() }).await;
             let _ = this.update(cx, |app, cx| {
-                app.ext.servers = list;
+                if request != app.ext.server_request { return; }
+                match list {
+                    Ok(servers) => {
+                        app.ext.verified.retain(|name, _| servers.iter().any(|s| &s.name == name && matches!(s.status.as_str(), "idle" | "ready")));
+                        app.ext.servers = servers;
+                    }
+                    Err(e) => app.ext.status = Some((false, e)),
+                }
                 cx.notify();
             });
         })
@@ -1001,42 +1044,20 @@ impl VouyApp {
             return;
         }
         self.ext.busy = Some(name.clone());
-        self.ext.status = Some((true, crate::tf!("Opening sign-in for {name} in your browser…", name = name)));
+        self.ext.verified.remove(&name);
+        self.ext.status = Some((true, format!("Checking {name}. Complete sign-in in your browser if prompted.")));
         cx.notify();
         let n2 = name.clone();
-        let task = cx.background_executor().spawn(async move {
-            let out = engine::command()
-                .args(["mcp", "login", &n2])
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| e.to_string())?;
-            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-            if out.status.success() {
-                let line = stdout
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .last()
-                    .map(|l| l.trim().to_string())
-                    .unwrap_or_else(|| crate::tf!("Signed in to {name}", name = n2));
-                Ok(line)
-            } else {
-                let line = stderr
-                    .lines()
-                    .chain(stdout.lines())
-                    .filter(|l| !l.trim().is_empty())
-                    .last()
-                    .map(|l| l.trim().to_string())
-                    .unwrap_or_else(|| tr("Could not complete sign-in"));
-                Err(line)
-            }
-        });
+        let task = cx.background_executor().spawn(async move { connect_server(&n2) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.ext.busy = None;
                 app.ext.status = Some(match res {
-                    Ok(msg) => (true, msg),
+                    Ok(count) => {
+                        app.ext.verified.insert(name.clone(), count);
+                        (true, format!("{name} connected · {count} tools"))
+                    }
                     Err(e) => (false, e),
                 });
                 app.last_config.clear();
@@ -1641,17 +1662,23 @@ impl VouyApp {
                 let action: AnyElement = if busy {
                     div().text_size(px(12.5)).text_color(t.muted).child(tr("Connecting")).into_any_element()
                 } else if let Some(srv) = server {
-                    if server_is_connected(srv) {
-                        div().text_size(px(12.5)).text_color(t.soft).child(tr("Connected")).into_any_element()
-                    } else {
-                        detail = Some(tr("Sign in required"));
-                        let s2 = sl.clone();
-                        self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr("Connect"), true, cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_mcp_login(s2.clone(), cx);
-                            }))
-                            .into_any_element()
-                    }
+                    let verified = self.ext.verified.get(&sl);
+                    let connected = verified.is_some() || srv.status == "ready";
+                    detail = Some(if let Some(n) = verified { format!("Connected · {n} tools") }
+                        else if connected { tr("Connected") }
+                        else if server_is_connected(srv) { tr("Saved · verify connection") }
+                        else { srv.status.clone() });
+                    let check = sl.clone();
+                    let remove = sl.clone();
+                    div().flex().items_center()
+                        .child(self.ext_text_button(SharedString::from(format!("conn-login-{sl}")), tr(if connected { "Check" } else { "Connect" }), !connected, cx)
+                            .on_click(cx.listener(move |this, _, _, cx| this.start_mcp_login(check.clone(), cx))))
+                        .when(srv.source == "profile", |d| d.child(
+                            self.ext_text_button(SharedString::from(format!("conn-remove-{sl}")), tr("Disconnect"), false, cx)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ext_run(remove.clone(), vec!["mcp".into(), "remove".into(), "--global".into(), remove.clone()], "Disconnected", cx);
+                                }))))
+                        .into_any_element()
                 } else {
                     let (name, url) = (c.name, c.url);
                     let sl_btn = sl.clone();
@@ -2638,4 +2665,16 @@ fn a_downloaded_skill_brings_no_links() {
     copy_dir_recursive(&dir.join("from"), &dir.join("to")).unwrap();
     assert!(dir.join("to/SKILL.md").is_file() && !dir.join("to/notes.md").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connector_verification_requires_live_tools() {
+    use serde_json::json;
+    assert!(requires_login(&json!({"status":"needs_login"})));
+    assert!(!requires_login(&json!({"status":"failed"})));
+    assert_eq!(connector_report("test", &json!({"name":"test","status":"ready","tools":[{}]})), Ok(1));
+    for status in ["idle", "needs_login", "failed"] {
+        assert!(connector_report("test", &json!({"name":"test","status":status,"login":"saved","tools":[]})).is_err());
+    }
+    assert!(connector_report("test", &json!({"name":"test","status":"ready","tools":[],"tools_error":"bad response"})).is_err());
 }

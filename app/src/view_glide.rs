@@ -575,13 +575,14 @@ impl VouyApp {
             let now = voice::state();
             self.glide.speaking = false;
             self.glide.voice_level = now.level;
-            if now.needs_model {
+            if now.needs_model && !(cfg!(windows) && now.error.is_some()) {
                 self.glide.block = Some(Block::Voice);
                 if !cfg!(windows) {
                     self.glide.voice_live = false;
                     voice::stop();
                 }
             } else if let Some(error) = now.error {
+                if self.glide.block == Some(Block::Voice) { self.glide.block = None; }
                 self.glide.voice_live = false;
                 self.glide.voice_error = Some(error);
             }
@@ -1031,6 +1032,18 @@ impl VouyApp {
             .flex()
             .flex_col()
             .gap(px(16.));
+
+        #[cfg(windows)]
+        if !voice::install_files::live_installed() {
+            let status = voice::install_status();
+            let note = if status.running { status.step } else {
+                status.error.unwrap_or_else(|| tr("Optional local Nemotron 160 ms dictation. About 615 MB for all voice files, or 475 MB to upgrade."))
+            };
+            feed_col = feed_col.child(div().flex().items_center().gap(px(12.)).p(px(12.)).rounded(px(12.)).bg(t.field)
+                .child(div().flex_1().text_size(px(12.5)).text_color(t.soft).child(note))
+                .when(!status.running, |d| d.child(button("glide-live-voice", tr("Install"), false, cx)
+                    .on_click(cx.listener(|_, _, _, cx| { voice::install(); cx.notify(); })))));
+        }
 
         #[cfg(target_os = "linux")]
         {

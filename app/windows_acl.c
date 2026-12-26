@@ -33,13 +33,19 @@ int vouy_private_handle(HANDLE handle) {
         if ((ace->Header.AceFlags & INHERIT_ONLY_ACE) || ace->Header.AceType == ACCESS_DENIED_ACE_TYPE) continue;
         if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) { ok = FALSE; break; }
         PSID sid = &ace->SidStart;
-        ok = EqualSid(sid, user) || IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
+        // OWNER RIGHTS grants access to the object's verified owner only.
+        ok = EqualSid(sid, user) || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) ||
+             IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid);
     }
     LocalFree(sd);
     return ok;
 }
 
-int vouy_set_private_acl(HANDLE handle) {
+static int set_private_acl(HANDLE handle, DWORD inheritance) {
+    BY_HANDLE_FILE_INFORMATION file;
+    if (!GetFileInformationByHandle(handle, &file) ||
+        (file.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (inheritance && !(file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))) return 0;
     HANDLE token = NULL;
     DWORD size = 0;
     union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } identity;
@@ -62,7 +68,7 @@ int vouy_set_private_acl(HANDLE handle) {
     for (int i = 0; i < 3; ++i) {
         ea[i].grfAccessPermissions = FILE_ALL_ACCESS;
         ea[i].grfAccessMode = SET_ACCESS;
-        ea[i].grfInheritance = NO_INHERITANCE;
+        ea[i].grfInheritance = inheritance;
         ea[i].Trustee.TrusteeForm = TRUSTEE_IS_SID;
         ea[i].Trustee.TrusteeType = TRUSTEE_IS_UNKNOWN;
         ea[i].Trustee.ptstrName = (LPWSTR)sids[i];
@@ -83,4 +89,15 @@ int vouy_set_private_acl(HANDLE handle) {
     }
     LocalFree(dacl);
     return status == ERROR_SUCCESS ? 1 : 0;
+}
+
+int vouy_set_private_acl(HANDLE handle) {
+    return set_private_acl(handle, NO_INHERITANCE);
+}
+
+// Called only on a newly created profile directory, before secrets are written.
+int vouy_secure_new_directory(HANDLE handle) {
+    if (vouy_private_handle(handle)) return 1;
+    return set_private_acl(handle, CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE) &&
+           vouy_private_handle(handle);
 }

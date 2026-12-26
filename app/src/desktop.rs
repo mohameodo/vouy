@@ -41,7 +41,8 @@ pub fn place(x: f64, y: f64) -> (f64, f64) {
     let mut last = SCREEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     *last = seen.or(*last);
     let [left, top, w, h] = last.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-    (left + x * w, top + y * h)
+    // A normalized endpoint of 1.0 must stay inside the last pixel.
+    (left + (x * w).round().min((w - 1.).max(0.)), top + (y * h).round().min((h - 1.).max(0.)))
 }
 
 #[cfg(test)]
