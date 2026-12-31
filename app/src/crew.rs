@@ -406,6 +406,18 @@ pub fn append_message(bot_id: &str, msg: CrewMessage) -> Result<(), String> {
     append_lines_in(&crew_dir(), &crew_file(), bot_id, vec![message_to_value(&msg)])
 }
 
+/// Clears the shared Crew conversation log by truncating `conversation.jsonl`
+/// (keeping the file present so `load_talk_in` never falls back to legacy `.json` logs).
+pub fn clear_talk() -> Result<(), String> {
+    let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
+    clear_talk_in(&crew_dir())
+}
+
+fn clear_talk_in(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("conversation.jsonl"), b"").map_err(|e| e.to_string())
+}
+
 /// Sets who feels what about a message, or takes it back with None.
 pub fn append_reaction(id: &str, by: &str, with: Option<talk::Feel>) -> Result<(), String> {
     let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());

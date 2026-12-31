@@ -278,6 +278,37 @@ impl VouyApp {
         cx.notify();
     }
 
+    pub(crate) fn clear_crew_chat(&mut self, cx: &mut Context<Self>) {
+        self.hush();
+        let chat = &mut self.crew.chat;
+        chat.queue.clear();
+        chat.later.clear();
+        chat.news.clear();
+        chat.failed = None;
+        chat.reply_to = None;
+        chat.picking = None;
+        chat.marked = None;
+        chat.fresh = None;
+        chat.talk = Talk::default();
+        chat.shown = SHOWN;
+        chat.stick(true);
+        let now = crew::now_ms();
+        chat.seen_ms = now;
+        let _ = Settings::edit(|s| s.set_seen(now));
+
+        self.crew.problem = None;
+        self.crew.attachments.clear();
+        self.crew.input.update(cx, |i, cx| i.clear(cx));
+
+        if let Err(e) = crew::clear_talk() {
+            self.crew.problem = Some(e);
+        }
+
+        self.crew.page = Page::Chat;
+        self.crew.chat.focus = true;
+        cx.notify();
+    }
+
     fn next_answer(&mut self, cx: &mut Context<Self>) {
         self.aim(cx);
         if self.crew.chat.run.is_some() || !self.crew.chat.later.is_empty() {

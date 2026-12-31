@@ -144,6 +144,18 @@ impl VouyApp {
                     toggle("crew-first-own", own, cx).on_click(cx.listener(move |this, _, _, cx| this.set_talk_flag("own_words", !own, cx))),
                 ))
             })
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(12.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        button("crew-clear-chat", tr("Clear chat"), false, cx)
+                            .text_color(t.danger)
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_crew_chat(cx))),
+                    ),
+            )
             .into_any_element()
     }
 

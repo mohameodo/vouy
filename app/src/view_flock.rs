@@ -1,25 +1,28 @@
 //! Flock: Vouy's in-chat, side-panel multi-agent swarm interface.
 //!
 //! Styled after Antigravity's `/swarm` panel, using the active chat's model
-//! selector as the Team Lead (Coordinator) and living directly inside the chat
-//! + dedicated right side panel (`RightTab::Flock`).
+//! selector as the Team Lead (`coordinator`) and running every member through
+//! the real Vouy engine (`vouy ask --no-save --stream-events`) so every
+//! connected provider works with real workspace tools.
 //!
 //! Strictly follows Vouy Section 7 design rules:
-//! - Pure neutral luminance surfaces (zero borders on cards/inputs, zero shadows)
+//! - Cardless, borderless neutral luminance layout (zero stacked boxes, zero shadows)
 //! - Zero boxes behind icons
 //! - Consistent `rounded_full()` pill buttons & inputs
 //! - Crisp `Geist` typography (no monospace for metadata, tokens, or `#seq`)
-//! - 4x4 kinetic dot-matrix loader (`ui::working_indicator`) with NO seconds counter
-//! - Cute animated Vouy characters (`crew::faces::face`) across all views
+//! - 4x4 kinetic dot-matrix loader (`ui::working_indicator`) ONLY when actively working
+//! - Cute animated Vouy characters (`crew::faces::face`)
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     AnyElement, AppContext, Bounds, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement,
     PathBuilder, Pixels, SharedString, Styled, Subscription, canvas, div, point, prelude::*, px,
 };
 
-use crate::app::{RightTab, VouyApp};
+use crate::app::{RightTab, VouyApp, provider_of};
 use crate::crew::faces::{self, face};
 use crate::flock::{
     self, FlockMember, FlockPost, FlockProviderInfo, FlockRole, FlockSession, FlockState,
@@ -87,6 +90,7 @@ pub struct FlockUiState {
     pub member_brief_input: Entity<TextInput>,
     pub notice: Option<String>,
     pub running_members: HashSet<String>,
+    pub cancel_flags: HashMap<String, Arc<AtomicBool>>,
     loaded: bool,
 }
 
@@ -147,6 +151,7 @@ impl FlockUiState {
             member_brief_input,
             notice: None,
             running_members: HashSet::new(),
+            cancel_flags: HashMap::new(),
             loaded: false,
         };
         (state, subs)
@@ -162,7 +167,7 @@ impl FlockUiState {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
-    /// Number of currently running Flocks (for subtle active count badges).
+    /// Number of currently running Flocks (for subtle topbar/tab badges).
     pub fn active_running_count(&self) -> usize {
         self.sessions
             .iter()
@@ -181,8 +186,8 @@ fn format_tokens(n: u64) -> String {
 
 fn short_model(model: &str) -> String {
     let tail = model.rsplit('/').next().unwrap_or(model);
-    if tail.chars().count() > 22 {
-        let clipped: String = tail.chars().take(20).collect();
+    if tail.chars().count() > 24 {
+        let clipped: String = tail.chars().take(22).collect();
         format!("{clipped}..")
     } else {
         tail.to_string()
@@ -194,7 +199,7 @@ fn status_color(status: FlockStatus, t: &Theme) -> Hsla {
         FlockStatus::Running => t.accent,
         FlockStatus::Done => t.good,
         FlockStatus::Paused => t.info,
-        FlockStatus::Stopped => t.danger,
+        FlockStatus::Error | FlockStatus::Stopped => t.danger,
         FlockStatus::Idle => t.muted,
     }
 }
@@ -203,28 +208,32 @@ fn state_color(state: FlockState, t: &Theme) -> Hsla {
     match state {
         FlockState::Working => t.accent,
         FlockState::Done => t.good,
-        FlockState::Error => t.danger,
-        FlockState::Stopped => t.danger,
+        FlockState::Error | FlockState::Stopped => t.danger,
         FlockState::Waiting => t.muted,
     }
 }
 
-fn session_counts(session: &FlockSession) -> (usize, usize) {
-    let working = session
-        .members
-        .iter()
-        .filter(|m| m.state == FlockState::Working)
-        .count();
-    let done = session
-        .members
-        .iter()
-        .filter(|m| m.state == FlockState::Done)
-        .count();
-    (working, done)
+fn session_counts(session: &FlockSession) -> (usize, usize, usize) {
+    let mut working = 0usize;
+    let mut done = 0usize;
+    let mut errors = 0usize;
+    for m in &session.members {
+        match m.state {
+            FlockState::Working => working += 1,
+            FlockState::Done => done += 1,
+            FlockState::Error => errors += 1,
+            _ => {}
+        }
+    }
+    (working, done, errors)
 }
 
 fn member_for_post<'a>(session: &'a FlockSession, from_id: &str) -> Option<&'a FlockMember> {
     session.members.iter().find(|m| m.id == from_id)
+}
+
+fn cancel_key(session_id: &str, member_id: &str) -> String {
+    format!("{session_id}:{member_id}")
 }
 
 fn post_text_elements(text: &str, t: &Theme) -> gpui::Div {
@@ -287,6 +296,67 @@ impl VouyApp {
             return (p.id.clone(), p.default_model.clone());
         }
         ("claude-code".to_string(), "claude-sonnet-4-5".to_string())
+    }
+
+    /// Reads the real connected model choices grouped by provider from the active
+    /// chat's `ConfigOption` (including `codex`, `antigravity`, `grok`, `claude-code`,
+    /// `xai`, `openai`, `anthropic`, `gemini`, `openrouter`, and custom providers).
+    /// Falls back to `self.flock.providers` only if `self.config("model")` is empty.
+    fn available_flock_model_groups(&self) -> Vec<(String, String, Vec<(String, String)>)> {
+        if let Some(opt) = self.config("model")
+            && !opt.options.is_empty()
+        {
+            let mut order: Vec<String> = Vec::new();
+            let mut map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+            for choice in &opt.options {
+                let raw_prov = provider_of(&choice.value);
+                let (prov, model) = if !raw_prov.is_empty() {
+                    let tail = choice
+                        .value
+                        .split_once('/')
+                        .map(|(_, m)| m)
+                        .unwrap_or(&choice.value);
+                    (raw_prov.to_string(), tail.to_string())
+                } else {
+                    ("".to_string(), choice.value.clone())
+                };
+                if !map.contains_key(&prov) {
+                    order.push(prov.clone());
+                }
+                let display = if choice.name.trim().is_empty() {
+                    short_model(&model)
+                } else {
+                    choice.name.clone()
+                };
+                map.entry(prov).or_default().push((model, display));
+            }
+            return order
+                .into_iter()
+                .filter_map(|p| {
+                    let models = map.remove(&p)?;
+                    let label = if p.is_empty() {
+                        tr("Connected models")
+                    } else {
+                        flock::provider_label(&p)
+                    };
+                    Some((p, label, models))
+                })
+                .collect();
+        }
+
+        self.flock
+            .providers
+            .iter()
+            .filter(|p| !p.models.is_empty())
+            .map(|p| {
+                let models = p
+                    .models
+                    .iter()
+                    .map(|m| (m.clone(), short_model(m)))
+                    .collect();
+                (p.id.clone(), p.label.clone(), models)
+            })
+            .collect()
     }
 
     /// Reads the active chat's model selector as `(provider, model)` so the user's
@@ -405,7 +475,10 @@ impl VouyApp {
         };
         if let Some(session) = self.flock.active_session_mut() {
             flock::post_message(session, "user", "You", &text);
-            if matches!(session.status, FlockStatus::Idle | FlockStatus::Done) {
+            if matches!(
+                session.status,
+                FlockStatus::Idle | FlockStatus::Done | FlockStatus::Error
+            ) {
                 session.status = FlockStatus::Running;
             }
         }
@@ -416,32 +489,79 @@ impl VouyApp {
         cx.notify();
     }
 
+    fn cancel_session_turns(&mut self, session_id: &str) {
+        let prefix = format!("{session_id}:");
+        let keys: Vec<String> = self
+            .flock
+            .cancel_flags
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(flag) = self.flock.cancel_flags.remove(&key) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(mid) = key.strip_prefix(&prefix) {
+                self.flock.running_members.remove(mid);
+            }
+        }
+    }
+
     fn flock_toggle_pause(&mut self, cx: &mut Context<Self>) {
         let Some(session_id) = self.flock.active_id.clone() else {
             return;
         };
-        let mut should_pump = false;
+        let was_running = self
+            .flock
+            .active_session()
+            .is_some_and(|s| s.status == FlockStatus::Running);
+        if was_running {
+            self.cancel_session_turns(&session_id);
+        }
         if let Some(session) = self.flock.active_session_mut() {
-            if session.status == FlockStatus::Running {
+            if was_running {
                 flock::pause(session);
             } else {
                 flock::resume(session);
-                should_pump = true;
             }
         }
         self.save_flocks();
-        if should_pump {
+        if !was_running {
             self.pump_flock_turns(session_id, cx);
         }
         cx.notify();
     }
 
     fn flock_stop(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.flock.active_id.clone() else {
+            return;
+        };
+        self.cancel_session_turns(&session_id);
         if let Some(session) = self.flock.active_session_mut() {
             flock::stop(session);
         }
-        self.flock.running_members.clear();
         self.save_flocks();
+        cx.notify();
+    }
+
+    fn flock_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.flock.active_id.clone() else {
+            return;
+        };
+        self.cancel_session_turns(&session_id);
+        if let Some(session) = self.flock.active_session_mut() {
+            for m in &mut session.members {
+                if matches!(m.state, FlockState::Error | FlockState::Stopped) {
+                    m.state = FlockState::Waiting;
+                    m.current_task.clear();
+                }
+            }
+            session.status = FlockStatus::Running;
+        }
+        self.flock.notice = None;
+        self.save_flocks();
+        self.pump_flock_turns(session_id, cx);
         cx.notify();
     }
 
@@ -454,17 +574,16 @@ impl VouyApp {
         }
         let brief = self.flock.member_brief_input.read(cx).text().trim().to_string();
         let role = self.flock.new_member_role;
+        let groups = self.available_flock_model_groups();
         let (provider, model) = if self.flock.new_member_custom_model {
-            self.flock
-                .providers
+            groups
                 .get(self.flock.new_member_provider_idx)
-                .map(|p| {
-                    let m = p
-                        .models
+                .map(|(pid, _, models)| {
+                    let m = models
                         .get(self.flock.new_member_model_idx)
-                        .cloned()
-                        .unwrap_or_else(|| p.default_model.clone());
-                    (p.id.clone(), m)
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default();
+                    (pid.clone(), m)
                 })
                 .unwrap_or_else(|| self.selected_flock_provider_model())
         } else {
@@ -484,6 +603,12 @@ impl VouyApp {
     }
 
     fn flock_remove_member(&mut self, member_id: String, cx: &mut Context<Self>) {
+        if let Some(sid) = self.flock.active_id.clone() {
+            let key = cancel_key(&sid, &member_id);
+            if let Some(flag) = self.flock.cancel_flags.remove(&key) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
         if let Some(session) = self.flock.active_session_mut() {
             flock::remove_member(session, &member_id);
         }
@@ -530,21 +655,38 @@ impl VouyApp {
             if self.flock.running_members.contains(&member_id) {
                 continue;
             }
-            let Some(session_clone) = self.flock.sessions.iter_mut().find(|s| s.id == session_id).map(|s| {
-                if let Some(m) = s.members.iter_mut().find(|m| m.id == member_id) {
-                    m.state = FlockState::Working;
-                }
-                s.clone()
-            }) else {
+            let Some(session_clone) = self
+                .flock
+                .sessions
+                .iter_mut()
+                .find(|s| s.id == session_id)
+                .map(|s| {
+                    if let Some(m) = s.members.iter_mut().find(|m| m.id == member_id) {
+                        m.state = FlockState::Working;
+                        m.current_task = format!("Working on {}", short_model(&m.model));
+                    }
+                    s.clone()
+                })
+            else {
                 continue;
             };
 
+            let cancel = Arc::new(AtomicBool::new(false));
+            let ckey = cancel_key(&session_id, &member_id);
+            self.flock.cancel_flags.insert(ckey.clone(), cancel.clone());
             self.flock.running_members.insert(member_id.clone());
+
             let (tx, rx) = futures::channel::oneshot::channel();
             let mid_for_dispatch = member_id.clone();
-            flock::dispatch_flock_turn(session_clone, mid_for_dispatch, cwd.clone(), move |res| {
-                let _ = tx.send(res);
-            });
+            flock::dispatch_flock_turn(
+                session_clone,
+                mid_for_dispatch,
+                cwd.clone(),
+                cancel,
+                move |res| {
+                    let _ = tx.send(res);
+                },
+            );
 
             let sid = session_id.clone();
             let mid = member_id.clone();
@@ -552,14 +694,16 @@ impl VouyApp {
                 let Ok(result) = rx.await else { return };
                 let _ = this.update(cx, |app, cx| {
                     app.flock.running_members.remove(&mid);
+                    app.flock.cancel_flags.remove(&ckey);
                     match result {
                         Ok((updated_session, outcome)) => {
-                            let is_final = (outcome.post.is_done && outcome.member_id == "coordinator")
-                                || updated_session.status == FlockStatus::Done;
+                            let is_lead_post = outcome.member_id == "coordinator";
+                            let is_done = updated_session.status == FlockStatus::Done;
                             let linked_chat = updated_session.chat_session_id.clone();
                             let reply_text = outcome.post.text.clone();
 
-                            if let Some(slot) = app.flock.sessions.iter_mut().find(|s| s.id == sid) {
+                            if let Some(slot) = app.flock.sessions.iter_mut().find(|s| s.id == sid)
+                            {
                                 let user_stopped = matches!(
                                     slot.status,
                                     FlockStatus::Paused | FlockStatus::Stopped
@@ -570,8 +714,8 @@ impl VouyApp {
                                 }
                             }
 
-                            // Post the Team Lead's final synthesis directly back into the chat.
-                            if is_final
+                            // Surface Team Lead replies and completion right inside the chat.
+                            if (is_lead_post || is_done)
                                 && let Some(chat_id) = linked_chat
                                 && let Some(chat) = app.sessions.get_mut(&chat_id)
                             {
@@ -588,10 +732,41 @@ impl VouyApp {
                             app.pump_flock_turns(sid.clone(), cx);
                         }
                         Err((updated_session, err)) => {
-                            if let Some(slot) = app.flock.sessions.iter_mut().find(|s| s.id == sid) {
+                            let linked_chat = updated_session.chat_session_id.clone();
+                            let failed_name = updated_session
+                                .members
+                                .iter()
+                                .find(|m| m.id == mid)
+                                .map(|m| m.name.clone())
+                                .unwrap_or_else(|| mid.clone());
+                            let ended_in_error = updated_session.status == FlockStatus::Error;
+
+                            if let Some(slot) = app.flock.sessions.iter_mut().find(|s| s.id == sid)
+                            {
+                                let user_stopped = matches!(
+                                    slot.status,
+                                    FlockStatus::Paused | FlockStatus::Stopped
+                                );
                                 *slot = updated_session;
+                                if user_stopped {
+                                    slot.status = FlockStatus::Stopped;
+                                }
                             }
-                            app.flock.notice = Some(err);
+
+                            if err != "Stopped by user." {
+                                app.flock.notice = Some(err.clone());
+                                if ended_in_error
+                                    && let Some(chat_id) = linked_chat
+                                    && let Some(chat) = app.sessions.get_mut(&chat_id)
+                                {
+                                    chat.items.push(Item::Error(format!(
+                                        "Flock ({failed_name}): {err}"
+                                    )));
+                                    if app.active.as_deref() == Some(chat_id.as_str()) {
+                                        app.scroll.scroll_to_bottom();
+                                    }
+                                }
+                            }
                             app.save_flocks();
                         }
                     }
@@ -603,125 +778,81 @@ impl VouyApp {
     }
 
     // -------------------------------------------------------------------------
-    // Inline Chat Strip (shown right above the composer when a Flock is linked)
+    // Compact Inline Chat Strip (hidden whenever the Flock side panel is open)
     // -------------------------------------------------------------------------
     pub fn render_flock_chat_strip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.right_panel && self.right_tab == RightTab::Flock {
+            return None;
+        }
         let session = self.active_chat_flock()?;
         let t = *Theme::get(cx);
-        let (working, done) = session_counts(session);
-        let is_running = session.status == FlockStatus::Running;
-        let panel_open = self.right_panel && self.right_tab == RightTab::Flock;
-        let lead = session
-            .members
-            .iter()
-            .find(|m| matches!(m.role, FlockRole::Coordinator | FlockRole::Orchestrator))
-            .or_else(|| session.members.first());
-        let lead_model = lead
-            .map(|m| short_model(&m.model))
-            .unwrap_or_else(|| short_model(&self.selected_flock_provider_model().1));
+        let (working, done, errors) = session_counts(session);
         let st_col = status_color(session.status, &t);
 
-        let avatars = div()
-            .flex()
-            .items_center()
-            .children(session.members.iter().take(4).enumerate().map(|(i, m)| {
-                let look = flock::character_look(m.character_idx);
-                div()
-                    .when(i > 0, |d| d.ml(px(-6.)))
-                    .child(
-                        face(look, 20.)
-                            .moving(SharedString::from(format!("fcs-{}-{i}", session.id)), m.state.face_motion()),
-                    )
-            }));
-
-        let counts = if is_running {
-            format!("{working} working · {done} done · {} tok", format_tokens(session.total_tokens))
+        let status_label = if working > 0 {
+            format!("{working} working")
+        } else if session.status == FlockStatus::Error || errors > 0 {
+            tr("Error")
+        } else if session.status == FlockStatus::Done {
+            format!("{done}/{} done", session.members.len())
         } else {
-            format!("{} · {done}/{} done · {} tok", session.status.label(), session.members.len(), format_tokens(session.total_tokens))
+            session.status.label().to_string()
         };
 
         let sid = session.id.clone();
         let strip = div()
             .id("flock-chat-strip")
             .w_full()
+            .h(px(34.))
             .px(px(12.))
-            .py(px(8.))
-            .rounded(px(16.))
+            .rounded_full()
             .bg(t.composer)
             .font_family("Geist")
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(avatars)
+            .child(if working > 0 {
+                working_indicator("flock-strip-work", tr("Working"), cx).into_any_element()
+            } else {
+                icon(
+                    match session.status {
+                        FlockStatus::Done => "check",
+                        FlockStatus::Error => "alert",
+                        _ => "crew",
+                    },
+                    13.5,
+                    st_col,
+                )
+                .into_any_element()
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text)
-                                    .child(session.title.clone()),
-                            )
-                            .child(
-                                if is_running {
-                                    working_indicator("flock-strip-work", tr("Working"), cx)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(st_col)
-                                        .child(session.status.label())
-                                        .into_any_element()
-                                },
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .text_size(px(11.5))
-                            .text_color(t.muted)
-                            .child(div().truncate().child(counts))
-                            .child(div().text_color(t.faint).child("·"))
-                            .child(div().truncate().child(format!("Lead: {lead_model}"))),
-                    ),
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .child(session.title.clone()),
             )
             .child(
-                button(
-                    "flock-strip-open",
-                    tr(if panel_open { "Flock open" } else { "Open Flock" }),
-                    !panel_open,
-                    cx,
-                )
-                .h(px(28.))
-                .px(px(12.))
-                .text_size(px(12.))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.flock.active_id = Some(sid.clone());
-                    this.flock.creating_new = false;
-                    if this.right_panel && this.right_tab == RightTab::Flock {
-                        this.toggle_right_panel(cx);
-                    } else {
+                div()
+                    .flex_none()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if working > 0 { t.muted } else { st_col })
+                    .child(status_label),
+            )
+            .child(
+                button("flock-strip-open", tr("Open Flock"), true, cx)
+                    .h(px(24.))
+                    .px(px(11.))
+                    .text_size(px(11.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.flock.active_id = Some(sid.clone());
+                        this.flock.creating_new = false;
                         this.open_right_tab(RightTab::Flock, cx);
-                    }
-                })),
+                    })),
             );
 
         Some(strip.into_any_element())
@@ -731,7 +862,6 @@ impl VouyApp {
     // Right Side Panel (`RightTab::Flock`)
     // -------------------------------------------------------------------------
     pub fn render_flock_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
         let session = if self.flock.creating_new {
             None
         } else {
@@ -758,40 +888,6 @@ impl VouyApp {
             .flex_col()
             .font_family("Geist")
             .child(self.render_flock_panel_header(session.as_ref(), cx))
-            .children(self.flock.notice.as_ref().map(|msg| {
-                div()
-                    .mx(px(12.))
-                    .mb(px(6.))
-                    .px(px(12.))
-                    .py(px(7.))
-                    .rounded(px(12.))
-                    .bg(t.danger.opacity(0.14))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.))
-                            .text_color(t.danger)
-                            .child(msg.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("flock-notice-close")
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(t.muted)
-                            .hover(|s| s.text_color(t.text))
-                            .child(tr("Dismiss"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.flock.notice = None;
-                                cx.notify();
-                            })),
-                    )
-            }))
             .child(div().flex_1().min_h_0().w_full().flex().flex_col().child(body))
             .into_any_element()
     }
@@ -802,29 +898,17 @@ impl VouyApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = *Theme::get(cx);
-        let (sel_provider, sel_model) = self.selected_flock_provider_model();
-        let lead = session.and_then(|s| {
-            s.members
-                .iter()
-                .find(|m| matches!(m.role, FlockRole::Coordinator | FlockRole::Orchestrator))
-                .or_else(|| s.members.first())
-        });
-        let lead_label = lead
-            .map(|m| short_model(&m.model))
-            .unwrap_or_else(|| short_model(&sel_model));
-        let lead_provider = lead
-            .map(|m| flock::provider_label(&m.provider))
-            .unwrap_or_else(|| flock::provider_label(&sel_provider));
-
         let title = session
             .map(|s| s.title.clone())
             .unwrap_or_else(|| tr("New Flock"));
         let tokens = session.map(|s| s.total_tokens).unwrap_or(0);
+        let working = session.map(|s| session_counts(s).0).unwrap_or(0);
         let is_running = session.is_some_and(|s| s.status == FlockStatus::Running);
         let is_paused = session.is_some_and(|s| s.status == FlockStatus::Paused);
+        let is_error = session.is_some_and(|s| s.status == FlockStatus::Error);
         let has_sessions = !self.flock.sessions.is_empty();
 
-        // Row 1: Session selector pill + compact action icons
+        // Row 1: Subtle borderless session title dropdown + right-aligned actions
         let row1 = div()
             .w_full()
             .flex()
@@ -839,23 +923,21 @@ impl VouyApp {
                     .child(
                         div()
                             .id("flock-selector")
-                            .h(px(30.))
-                            .px(px(10.))
+                            .h(px(28.))
+                            .px(px(6.))
                             .max_w_full()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .rounded_full()
-                            .bg(t.composer)
+                            .gap(px(5.))
+                            .rounded(px(8.))
                             .cursor_pointer()
                             .hover(|s| s.bg(t.hover))
-                            .child(icon("crew", 13.5, t.soft))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.text)
                                     .child(title),
@@ -874,12 +956,12 @@ impl VouyApp {
                                 gpui::anchored().snap_to_window_with_margin(px(8.)).child(
                                     div()
                                         .id("flock-session-menu")
-                                        .mt(px(34.))
+                                        .mt(px(32.))
                                         .w(px(268.))
                                         .max_h(px(320.))
                                         .overflow_y_scroll()
                                         .p(px(5.))
-                                        .rounded(px(14.))
+                                        .rounded(px(12.))
                                         .bg(t.menu)
                                         .occlude()
                                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -902,7 +984,7 @@ impl VouyApp {
                                                 .items_center()
                                                 .justify_between()
                                                 .gap(px(8.))
-                                                .rounded(px(9.))
+                                                .rounded(px(8.))
                                                 .cursor_pointer()
                                                 .when(selected, |x| x.bg(t.selected))
                                                 .hover(|x| x.bg(t.hover))
@@ -942,6 +1024,17 @@ impl VouyApp {
                     .flex()
                     .items_center()
                     .gap(px(4.))
+                    .when(is_error, |d| {
+                        d.child(
+                            button("flock-hdr-retry", tr("Retry"), true, cx)
+                                .h(px(26.))
+                                .px(px(10.))
+                                .text_size(px(11.5))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flock_retry(cx);
+                                })),
+                        )
+                    })
                     .when(is_running || is_paused, |d| {
                         d.child(
                             button(
@@ -950,18 +1043,20 @@ impl VouyApp {
                                 false,
                                 cx,
                             )
-                            .h(px(28.))
+                            .h(px(26.))
                             .px(px(10.))
-                            .text_size(px(12.))
+                            .text_size(px(11.5))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.flock_toggle_pause(cx);
                             })),
                         )
-                        .child(
+                    })
+                    .when(working > 0, |d| {
+                        d.child(
                             button("flock-stop-btn", tr("Stop"), false, cx)
-                                .h(px(28.))
+                                .h(px(26.))
                                 .px(px(10.))
-                                .text_size(px(12.))
+                                .text_size(px(11.5))
                                 .text_color(t.danger)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.flock_stop(cx);
@@ -971,9 +1066,8 @@ impl VouyApp {
                     .child(
                         div()
                             .id("flock-new-btn")
-                            .size(px(28.))
+                            .size(px(26.))
                             .rounded_full()
-                            .bg(t.composer)
                             .hover(|s| s.bg(t.hover))
                             .cursor_pointer()
                             .flex()
@@ -996,97 +1090,72 @@ impl VouyApp {
                     ),
             );
 
-        // Row 2: Active chat model pill (Team Lead) + working indicator + tokens
-        let row2 = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.))
-            .child(
-                div()
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded_full()
-                    .bg(t.composer)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.soft)
-                    .child(div().text_color(t.muted).child(tr("Team Lead")))
-                    .child(div().text_color(t.faint).child("·"))
-                    .child(div().truncate().max_w(px(140.)).child(lead_label))
-                    .child(div().text_color(t.muted).child(format!("({lead_provider})"))),
-            )
-            .child(div().flex_1())
-            .when(is_running, |d| {
-                d.child(working_indicator("flock-hdr-working", tr("Working"), cx))
-            })
-            .when(session.is_some(), |d| {
-                d.child(
-                    div()
-                        .h(px(24.))
-                        .px(px(9.))
-                        .rounded_full()
-                        .bg(t.composer)
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.muted)
-                        .child(format!("{} tok", format_tokens(tokens))),
-                )
-            });
-
-        // Row 3: 4-tab segmented pill control (shown when a session is active)
-        let tabs = session.map(|_| {
+        // Row 2: Clean 4-tab bar + subtle token count + working_indicator ONLY when working > 0
+        let row2 = session.map(|_| {
             div()
                 .w_full()
-                .p(px(3.))
-                .rounded_full()
-                .bg(t.composer)
                 .flex()
                 .items_center()
-                .gap(px(2.))
-                .children(FlockTab::ALL.into_iter().map(|tab| {
-                    let active = self.flock.tab == tab;
+                .justify_between()
+                .gap(px(8.))
+                .child(
                     div()
-                        .id(tab.id())
-                        .flex_1()
-                        .h(px(26.))
-                        .px(px(6.))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                        .text_color(if active { t.text } else { t.muted })
-                        .when(active, |d| d.bg(t.selected))
-                        .when(!active, |d| d.hover(|s| s.bg(t.hover).text_color(t.text)))
-                        .child(tr(tab.label()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.flock.tab = tab;
-                            this.flock.session_menu_open = false;
-                            cx.notify();
-                        }))
-                }))
+                        .gap(px(2.))
+                        .children(FlockTab::ALL.into_iter().map(|tab| {
+                            let active = self.flock.tab == tab;
+                            div()
+                                .id(tab.id())
+                                .h(px(26.))
+                                .px(px(9.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                .text_color(if active { t.text } else { t.muted })
+                                .when(active, |d| d.bg(t.selected))
+                                .when(!active, |d| d.hover(|s| s.bg(t.hover).text_color(t.text)))
+                                .child(tr(tab.label()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flock.tab = tab;
+                                    this.flock.session_menu_open = false;
+                                    cx.notify();
+                                }))
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(working > 0, |d| {
+                            d.child(working_indicator("flock-hdr-working", "", cx))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.muted)
+                                .child(format!("{} tok", format_tokens(tokens))),
+                        ),
+                )
         });
 
         div()
             .w_full()
             .px(px(12.))
-            .pt(px(4.))
+            .pt(px(2.))
             .pb(px(10.))
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(row1)
-            .child(row2)
-            .children(tabs)
+            .children(row2)
     }
 
     // -------------------------------------------------------------------------
@@ -1103,20 +1172,20 @@ impl VouyApp {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(16.))
-            .pt(px(32.))
+            .pt(px(36.))
             .pb(px(24.))
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(14.))
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(face(flock::character_look(0), 38.).moving("flock-e-0", "idle"))
-                    .child(face(flock::character_look(1), 38.).moving("flock-e-1", "happy"))
-                    .child(face(flock::character_look(2), 38.).moving("flock-e-2", "work")),
+                    .gap(px(8.))
+                    .child(face(flock::character_look(0), 36.).moving("flock-e-0", "idle"))
+                    .child(face(flock::character_look(1), 36.).moving("flock-e-1", "happy"))
+                    .child(face(flock::character_look(2), 36.).moving("flock-e-2", "work")),
             )
             .child(
                 div()
@@ -1127,7 +1196,7 @@ impl VouyApp {
             )
             .child(
                 div()
-                    .max_w(px(280.))
+                    .max_w(px(260.))
                     .text_center()
                     .text_size(px(12.5))
                     .line_height(px(18.))
@@ -1136,17 +1205,9 @@ impl VouyApp {
             )
             .child(
                 div()
-                    .h(px(24.))
-                    .px(px(10.))
-                    .rounded_full()
-                    .bg(t.composer)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
                     .text_size(px(11.5))
-                    .text_color(t.soft)
-                    .child(div().text_color(t.muted).child(tr("Model:")))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(short_model(&sel_model))),
+                    .text_color(t.muted)
+                    .child(format!("{} {}", tr("Team Lead:"), short_model(&sel_model))),
             )
             .child(
                 div()
@@ -1195,19 +1256,11 @@ impl VouyApp {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .pt(px(6.))
-                    .text_center()
-                    .text_size(px(11.5))
-                    .text_color(t.faint)
-                    .child(tr("Or type /flock or /swarm anywhere in chat.")),
-            )
             .into_any_element()
     }
 
     // -------------------------------------------------------------------------
-    // Tab 1: Overview (Antigravity Swarm Overview style)
+    // Tab 1: Overview (clean, cardless typography directly on panel canvas)
     // -------------------------------------------------------------------------
     fn render_flock_overview(
         &self,
@@ -1216,142 +1269,130 @@ impl VouyApp {
     ) -> AnyElement {
         let t = *Theme::get(cx);
         let dark = t.is_dark();
-        let (working, done) = session_counts(session);
+        let (working, done, errors) = session_counts(session);
         let st_col = status_color(session.status, &t);
 
-        // Goal block (luminance-stepped, zero border, zero shadow)
-        let goal_block = div()
-            .w_full()
-            .p(px(14.))
-            .rounded(px(14.))
-            .bg(t.composer)
+        let lead = session
+            .members
+            .iter()
+            .find(|m| matches!(m.role, FlockRole::Coordinator | FlockRole::Orchestrator))
+            .or_else(|| session.members.first());
+        let lead_summary = lead
+            .map(|m| format!("Team Lead · {} ({})", short_model(&m.model), flock::provider_label(&m.provider)))
+            .unwrap_or_default();
+
+        // Cardless goal section directly on panel canvas
+        let goal_section = div()
+            .px(px(6.))
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(session.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .h(px(22.))
-                            .px(px(9.))
-                            .rounded_full()
-                            .bg(st_col.opacity(0.14))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(st_col)
-                            .child(session.status.label()),
-                    ),
-            )
-            .when(!session.goal.is_empty() && session.goal != session.title, |d| {
+            .gap(px(6.))
+            .when(!session.goal.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(12.5))
-                        .line_height(px(18.))
-                        .text_color(t.soft)
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .text_color(t.text)
                         .child(session.goal.clone()),
                 )
             })
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.))
                     .text_size(px(11.5))
-                    .text_color(t.muted)
-                    .child(format!(
-                        "{working} working · {done} done · {} tok",
-                        format_tokens(session.total_tokens)
-                    )),
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(st_col)
+                            .child(session.status.label()),
+                    )
+                    .child(div().text_color(t.faint).child("·"))
+                    .child(
+                        div()
+                            .text_color(t.muted)
+                            .child(lead_summary),
+                    )
+                    .when(working > 0 || done > 0 || errors > 0, |d| {
+                        let summary = if working > 0 {
+                            format!("{working} working · {done} done")
+                        } else if errors > 0 {
+                            format!("{errors} error · {done} done")
+                        } else {
+                            format!("{done}/{} done", session.members.len())
+                        };
+                        d.child(div().text_color(t.faint).child("·"))
+                            .child(div().text_color(t.muted).child(summary))
+                    }),
             );
 
-        // Workstreams / Threads
-        let threads_section = (!session.threads.is_empty()).then(|| {
+        // Inline error row (with Retry + Dismiss) only when an error exists
+        let err_row = self.flock.notice.as_ref().map(|msg| {
             div()
+                .mx(px(4.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .bg(t.danger.opacity(0.10))
                 .flex()
-                .flex_col()
-                .gap(px(6.))
+                .items_start()
+                .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
-                        .px(px(2.))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.muted)
-                        .child(tr("Workstreams")),
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(t.danger)
+                        .child(msg.clone()),
                 )
-                .children(session.threads.iter().enumerate().map(|(idx, th)| {
-                    let avatars = div().flex().items_center().children(
-                        th.member_ids.iter().enumerate().filter_map(|(ai, mid)| {
-                            let m = session.members.iter().find(|m| m.id == *mid)?;
-                            let look = flock::character_look(m.character_idx);
-                            Some(
-                                div()
-                                    .when(ai > 0, |d| d.ml(px(-5.)))
-                                    .child(face(look, 18.)),
-                            )
-                        }),
-                    );
+                .child(
                     div()
-                        .id(("flock-thread", idx))
-                        .w_full()
-                        .p(px(11.))
-                        .rounded(px(12.))
-                        .bg(t.composer)
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .child(icon(
-                            if th.done { "check" } else { "crew" },
-                            13.,
-                            if th.done { t.good } else { t.muted },
-                        ))
+                        .gap(px(8.))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text)
-                                        .child(th.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.5))
-                                        .text_color(t.muted)
-                                        .child(th.goal.clone()),
-                                ),
+                                .id("flock-err-retry")
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.danger)
+                                .hover(|s| s.opacity(0.75))
+                                .child(tr("Retry"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flock_retry(cx);
+                                })),
                         )
-                        .child(avatars)
-                }))
+                        .child(
+                            div()
+                                .id("flock-notice-close")
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .text_color(t.muted)
+                                .hover(|s| s.text_color(t.text))
+                                .child(tr("Dismiss"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.flock.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
         });
 
-        // Team Roster (compact rows)
+        // Cardless Team rows (no white box per row!)
         let roster_section = div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(2.))
             .child(
                 div()
-                    .px(px(2.))
+                    .px(px(6.))
+                    .pb(px(4.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1367,8 +1408,8 @@ impl VouyApp {
                             .id("flock-ov-manage-team")
                             .cursor_pointer()
                             .text_size(px(11.5))
-                            .text_color(t.accent)
-                            .hover(|s| s.opacity(0.8))
+                            .text_color(t.muted)
+                            .hover(|s| s.text_color(t.text))
                             .child(tr("Manage"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.flock.tab = FlockTab::Team;
@@ -1389,17 +1430,16 @@ impl VouyApp {
                 div()
                     .id(("flock-ov-m", idx))
                     .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(12.))
-                    .bg(t.composer)
+                    .px(px(8.))
+                    .py(px(7.))
+                    .rounded(px(10.))
                     .hover(|s| s.bg(t.hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(9.))
+                    .gap(px(10.))
                     .child(
-                        face(look, 26.).moving(
+                        face(look, 24.).moving(
                             SharedString::from(format!("fov-m-{}-{idx}", session.id)),
                             m.state.face_motion(),
                         ),
@@ -1427,6 +1467,7 @@ impl VouyApp {
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_size(px(11.))
                                             .text_color(t.muted)
                                             .child(short_model(&m.model)),
@@ -1436,7 +1477,7 @@ impl VouyApp {
                                 div()
                                     .truncate()
                                     .text_size(px(11.5))
-                                    .text_color(t.muted)
+                                    .text_color(if m.state == FlockState::Error { t.danger } else { t.muted })
                                     .child(sub),
                             ),
                     )
@@ -1463,15 +1504,16 @@ impl VouyApp {
                     }))
             }));
 
-        // Latest 3 Board Updates
-        let recent: Vec<&FlockPost> = session.board.iter().rev().take(3).collect();
+        // Cardless Latest 4 Board Updates
+        let recent: Vec<&FlockPost> = session.board.iter().rev().take(4).collect();
         let updates_section = div()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(2.))
             .child(
                 div()
-                    .px(px(2.))
+                    .px(px(6.))
+                    .pb(px(4.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1487,8 +1529,8 @@ impl VouyApp {
                             .id("flock-ov-open-board")
                             .cursor_pointer()
                             .text_size(px(11.5))
-                            .text_color(t.accent)
-                            .hover(|s| s.opacity(0.8))
+                            .text_color(t.muted)
+                            .hover(|s| s.text_color(t.text))
                             .child(tr("Open Board"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.flock.board_filter = None;
@@ -1500,7 +1542,7 @@ impl VouyApp {
             .when(recent.is_empty(), |d| {
                 d.child(
                     div()
-                        .px(px(2.))
+                        .px(px(8.))
                         .text_size(px(12.))
                         .text_color(t.faint)
                         .child(tr("No board posts yet.")),
@@ -1511,10 +1553,10 @@ impl VouyApp {
                     .map(|m| flock::character_look(m.character_idx));
                 div()
                     .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(12.))
-                    .bg(t.composer)
+                    .px(px(8.))
+                    .py(px(7.))
+                    .rounded(px(10.))
+                    .hover(|s| s.bg(t.hover))
                     .flex()
                     .items_start()
                     .gap(px(8.))
@@ -1540,15 +1582,8 @@ impl VouyApp {
                                     )
                                     .child(
                                         div()
-                                            .h(px(18.))
-                                            .px(px(6.))
-                                            .rounded_full()
-                                            .bg(t.field)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.muted)
+                                            .text_size(px(11.))
+                                            .text_color(t.faint)
                                             .child(format!("#{}", post.seq)),
                                     )
                                     .when(post.is_done, |d| {
@@ -1576,13 +1611,13 @@ impl VouyApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(12.))
+            .px(px(10.))
             .pb(px(16.))
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .child(goal_block)
-            .children(threads_section)
+            .gap(px(16.))
+            .child(goal_section)
+            .children(err_row)
             .child(roster_section)
             .child(updates_section)
             .into_any_element()
@@ -1612,7 +1647,7 @@ impl VouyApp {
                     .items_center()
                     .rounded_full()
                     .cursor_pointer()
-                    .bg(if active { t.selected } else { t.composer })
+                    .bg(if active { t.selected } else { t.field })
                     .hover(|s| s.bg(t.hover))
                     .text_size(px(11.5))
                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
@@ -1637,7 +1672,7 @@ impl VouyApp {
                     .gap(px(5.))
                     .rounded_full()
                     .cursor_pointer()
-                    .bg(if active { t.selected } else { t.composer })
+                    .bg(if active { t.selected } else { t.field })
                     .hover(|s| s.bg(t.hover))
                     .text_size(px(11.5))
                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
@@ -1661,8 +1696,7 @@ impl VouyApp {
             .filter(|p| match self.flock.board_filter.as_deref() {
                 None => true,
                 Some(mid) => {
-                    p.from_id == mid
-                        || p.mentions.iter().any(|x| x == "all" || x == mid)
+                    p.from_id == mid || p.mentions.iter().any(|x| x == "all" || x == mid)
                 }
             })
             .collect();
@@ -1672,11 +1706,11 @@ impl VouyApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(12.))
+            .px(px(10.))
             .pb(px(12.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(4.))
             .when(filtered.is_empty(), |d| {
                 d.child(
                     div()
@@ -1690,30 +1724,29 @@ impl VouyApp {
             .children(filtered.into_iter().map(|post| {
                 let member = member_for_post(session, &post.from_id);
                 let look = member.map(|m| flock::character_look(m.character_idx));
-                let name_tint = look
-                    .map(|l| faces::ink(l, dark))
-                    .unwrap_or(t.text);
+                let name_tint = look.map(|l| faces::ink(l, dark)).unwrap_or(t.text);
                 let is_user = post.from_id == "user";
 
                 div()
                     .w_full()
-                    .p(px(11.))
+                    .px(px(10.))
+                    .py(px(9.))
                     .rounded(px(12.))
-                    .bg(if is_user { t.selected } else { t.composer })
+                    .when(is_user, |d| d.bg(t.composer))
                     .flex()
                     .items_start()
                     .gap(px(9.))
                     .child(if let Some(l) = look {
-                        face(l, 24.).into_any_element()
+                        face(l, 22.).into_any_element()
                     } else {
                         div()
-                            .size(px(24.))
+                            .size(px(22.))
                             .rounded_full()
                             .bg(t.field)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.soft)
                             .child("Y")
@@ -1725,7 +1758,7 @@ impl VouyApp {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(3.))
                             .child(
                                 div()
                                     .flex()
@@ -1745,26 +1778,13 @@ impl VouyApp {
                                     )
                                     .child(
                                         div()
-                                            .h(px(18.))
-                                            .px(px(6.))
-                                            .rounded_full()
-                                            .bg(t.field)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.muted)
+                                            .text_size(px(11.))
+                                            .text_color(t.faint)
                                             .child(format!("#{}", post.seq)),
                                     )
                                     .when(post.is_done, |d| {
                                         d.child(
                                             div()
-                                                .h(px(18.))
-                                                .px(px(6.))
-                                                .rounded_full()
-                                                .bg(t.good.opacity(0.16))
-                                                .flex()
-                                                .items_center()
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.good)
@@ -1827,25 +1847,24 @@ impl VouyApp {
     }
 
     // -------------------------------------------------------------------------
-    // Tab 3: Team (Roster & Per-Member Model Overrides)
+    // Tab 3: Team (Cardless Roster & Real Connected Model Picker)
     // -------------------------------------------------------------------------
     fn render_flock_team(&self, session: &FlockSession, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let dark = t.is_dark();
         let (_, sel_model) = self.selected_flock_provider_model();
-        let active_provider = self
-            .flock
-            .providers
-            .get(self.flock.new_member_provider_idx);
-        let active_models = active_provider
-            .map(|p| p.models.clone())
+        let model_groups = self.available_flock_model_groups();
+        let active_models = model_groups
+            .get(self.flock.new_member_provider_idx)
+            .map(|(_, _, models)| models.clone())
             .unwrap_or_default();
 
         let add_header = div()
             .flex()
             .items_center()
             .justify_between()
-            .px(px(2.))
+            .px(px(6.))
+            .pb(px(4.))
             .child(
                 div()
                     .text_size(px(11.5))
@@ -1856,7 +1875,11 @@ impl VouyApp {
             .child(
                 button(
                     "flock-add-toggle",
-                    tr(if self.flock.adding_member { "Cancel" } else { "+ Add member" }),
+                    tr(if self.flock.adding_member {
+                        "Cancel"
+                    } else {
+                        "+ Add member"
+                    }),
                     !self.flock.adding_member,
                     cx,
                 )
@@ -1873,8 +1896,8 @@ impl VouyApp {
         let add_form = self.flock.adding_member.then(|| {
             div()
                 .w_full()
-                .p(px(12.))
-                .rounded(px(14.))
+                .p(px(10.))
+                .rounded(px(12.))
                 .bg(t.composer)
                 .flex()
                 .flex_col()
@@ -1943,7 +1966,7 @@ impl VouyApp {
                                 .child(if self.flock.new_member_custom_model {
                                     tr("Use selected chat model")
                                 } else {
-                                    format!("{} ({})", tr("Model:"), short_model(&sel_model))
+                                    format!("{} {}", tr("Model:"), short_model(&sel_model))
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.flock.new_member_custom_model =
@@ -1969,7 +1992,7 @@ impl VouyApp {
                 .when(self.flock.new_member_custom_model, |d| {
                     d.child(
                         div().flex().items_center().flex_wrap().gap(px(5.)).children(
-                            self.flock.providers.iter().enumerate().map(|(idx, p)| {
+                            model_groups.iter().enumerate().map(|(idx, (_, label, _))| {
                                 let active = self.flock.new_member_provider_idx == idx;
                                 div()
                                     .id(("flock-np", idx))
@@ -1983,7 +2006,7 @@ impl VouyApp {
                                     .hover(|s| s.bg(t.hover))
                                     .text_size(px(11.5))
                                     .text_color(if active { t.text } else { t.muted })
-                                    .child(p.label.clone())
+                                    .child(label.clone())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.flock.new_member_provider_idx = idx;
                                         this.flock.new_member_model_idx = 0;
@@ -1994,7 +2017,7 @@ impl VouyApp {
                     )
                     .child(
                         div().flex().items_center().flex_wrap().gap(px(5.)).children(
-                            active_models.iter().enumerate().map(|(idx, m)| {
+                            active_models.iter().enumerate().map(|(idx, (_, display))| {
                                 let active = self.flock.new_member_model_idx == idx;
                                 div()
                                     .id(("flock-nm", idx))
@@ -2007,7 +2030,7 @@ impl VouyApp {
                                     .bg(if active { t.selected } else { t.hover })
                                     .text_size(px(11.))
                                     .text_color(if active { t.text } else { t.muted })
-                                    .child(short_model(m))
+                                    .child(display.clone())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.flock.new_member_model_idx = idx;
                                         cx.notify();
@@ -2040,19 +2063,20 @@ impl VouyApp {
 
             div()
                 .w_full()
-                .p(px(11.))
-                .rounded(px(12.))
-                .bg(t.composer)
+                .px(px(8.))
+                .py(px(8.))
+                .rounded(px(10.))
+                .hover(|s| s.bg(t.hover))
                 .flex()
                 .flex_col()
-                .gap(px(8.))
+                .gap(px(6.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(9.))
+                        .gap(px(10.))
                         .child(
-                            face(look, 28.).moving(
+                            face(look, 26.).moving(
                                 SharedString::from(format!("fteam-{}-{idx}", session.id)),
                                 m.state.face_motion(),
                             ),
@@ -2091,84 +2115,74 @@ impl VouyApp {
                                         .items_center()
                                         .gap(px(6.))
                                         .text_size(px(11.))
-                                        .child(
-                                            if m.state == FlockState::Working {
-                                                working_indicator(
-                                                    SharedString::from(format!("ft-w-{idx}")),
-                                                    tr("Working"),
-                                                    cx,
-                                                )
-                                                .into_any_element()
-                                            } else {
-                                                div()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(st_col)
-                                                    .child(m.state.label())
-                                                    .into_any_element()
-                                            },
-                                        )
-                                        .child(div().text_color(t.faint).child("·"))
-                                        .child(
+                                        .child(if m.state == FlockState::Working {
+                                            working_indicator(
+                                                SharedString::from(format!("ft-w-{idx}")),
+                                                tr("Working"),
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        } else {
                                             div()
-                                                .text_color(t.muted)
-                                                .child(format!("{} tok", format_tokens(m.tokens_used))),
-                                        ),
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(st_col)
+                                                .child(m.state.label())
+                                                .into_any_element()
+                                        })
+                                        .child(div().text_color(t.faint).child("·"))
+                                        .child(div().text_color(t.muted).child(format!(
+                                            "{} tok",
+                                            format_tokens(m.tokens_used)
+                                        ))),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .id(("flock-model-pill", idx))
+                                .h(px(24.))
+                                .px(px(9.))
+                                .rounded_full()
+                                .bg(if picker_open { t.selected } else { t.field })
+                                .hover(|s| s.bg(t.selected))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.))
+                                .text_color(t.soft)
+                                .child(div().truncate().max_w(px(130.)).child(short_model(&m.model)))
+                                .child(icon("chevron-down", 9.5, t.muted))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.flock.picker_member = if this
+                                        .flock
+                                        .picker_member
+                                        .as_deref()
+                                        == Some(mid_picker.as_str())
+                                    {
+                                        None
+                                    } else {
+                                        Some(mid_picker.clone())
+                                    };
+                                    cx.notify();
+                                })),
                         )
                         .when(!is_lead, |d| {
                             d.child(
                                 div()
                                     .id(("flock-rm-m", idx))
-                                    .size(px(24.))
+                                    .size(px(22.))
                                     .rounded_full()
                                     .hover(|s| s.bg(t.danger.opacity(0.14)))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("close", 11., t.muted))
+                                    .child(icon("close", 10.5, t.muted))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.flock_remove_member(mid_rm.clone(), cx);
                                     })),
                             )
                         }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .id(("flock-model-pill", idx))
-                                .h(px(24.))
-                                .px(px(10.))
-                                .rounded_full()
-                                .bg(if picker_open { t.selected } else { t.field })
-                                .hover(|s| s.bg(t.hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_size(px(11.5))
-                                .text_color(t.soft)
-                                .child(div().truncate().max_w(px(180.)).child(format!(
-                                    "{} · {}",
-                                    flock::provider_label(&m.provider),
-                                    short_model(&m.model)
-                                )))
-                                .child(icon("chevron-down", 10., t.muted))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.flock.picker_member =
-                                        if this.flock.picker_member.as_deref() == Some(mid_picker.as_str()) {
-                                            None
-                                        } else {
-                                            Some(mid_picker.clone())
-                                        };
-                                    cx.notify();
-                                })),
-                        ),
                 )
                 .when(picker_open, |d| {
                     let mid_pick = m.id.clone();
@@ -2177,12 +2191,11 @@ impl VouyApp {
                             .w_full()
                             .p(px(8.))
                             .rounded(px(10.))
-                            .bg(t.field)
+                            .bg(t.composer)
                             .flex()
                             .flex_col()
-                            .gap(px(6.))
-                            .children(self.flock.providers.iter().enumerate().map(|(pi, p)| {
-                                let pid = p.id.clone();
+                            .gap(px(8.))
+                            .children(model_groups.iter().enumerate().map(|(pi, (pid, label, models))| {
                                 let mid_p = mid_pick.clone();
                                 div()
                                     .flex()
@@ -2190,48 +2203,40 @@ impl VouyApp {
                                     .gap(px(4.))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.muted)
-                                            .child(p.label.clone())
-                                            .when(!p.connected, |x| {
-                                                x.child(div().text_color(t.faint).child(tr("(not connected)")))
-                                            }),
+                                            .child(label.clone()),
                                     )
-                                    .child(
-                                        div().flex().flex_wrap().gap(px(4.)).children(
-                                            p.models.iter().enumerate().map(|(mi, mdl)| {
-                                                let cur = m.provider == p.id && m.model == *mdl;
-                                                let pid_c = pid.clone();
-                                                let mdl_c = mdl.clone();
-                                                let mid_c = mid_p.clone();
-                                                div()
-                                                    .id(SharedString::from(format!("fp-{idx}-{pi}-{mi}")))
-                                                    .h(px(22.))
-                                                    .px(px(8.))
-                                                    .rounded_full()
-                                                    .cursor_pointer()
-                                                    .bg(if cur { t.selected } else { t.composer })
-                                                    .hover(|s| s.bg(t.hover))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(11.))
-                                                    .text_color(if cur { t.text } else { t.soft })
-                                                    .child(short_model(mdl))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.flock_set_member_model(
-                                                            mid_c.clone(),
-                                                            pid_c.clone(),
-                                                            mdl_c.clone(),
-                                                            cx,
-                                                        );
-                                                    }))
-                                            }),
-                                        ),
-                                    )
+                                    .child(div().flex().flex_wrap().gap(px(4.)).children(
+                                        models.iter().enumerate().map(|(mi, (mdl, display))| {
+                                            let cur = m.provider == *pid && m.model == *mdl;
+                                            let pid_c = pid.clone();
+                                            let mdl_c = mdl.clone();
+                                            let mid_c = mid_p.clone();
+                                            div()
+                                                .id(SharedString::from(format!("fp-{idx}-{pi}-{mi}")))
+                                                .h(px(22.))
+                                                .px(px(8.))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if cur { t.selected } else { t.field })
+                                                .hover(|s| s.bg(t.hover))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.))
+                                                .text_color(if cur { t.text } else { t.soft })
+                                                .child(display.clone())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.flock_set_member_model(
+                                                        mid_c.clone(),
+                                                        pid_c.clone(),
+                                                        mdl_c.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        }),
+                                    ))
                             })),
                     )
                 })
@@ -2242,11 +2247,11 @@ impl VouyApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(12.))
+            .px(px(10.))
             .pb(px(16.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(add_header)
             .children(add_form)
             .children(rows)
@@ -2330,15 +2335,15 @@ impl VouyApp {
                 .id(SharedString::from(format!("fgn-{idx}-{}", m.id)))
                 .px(px(8.))
                 .py(px(6.))
-                .rounded(px(12.))
-                .bg(if sel { t.selected } else { t.composer })
+                .rounded(px(10.))
+                .when(sel, |d| d.bg(t.selected))
                 .hover(|s| s.bg(t.hover))
                 .cursor_pointer()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(3.))
-                .child(face(look, 28.).moving(
+                .child(face(look, 26.).moving(
                     SharedString::from(format!("fgn-f-{idx}")),
                     m.state.face_motion(),
                 ))
@@ -2364,8 +2369,8 @@ impl VouyApp {
         let graph_box = div()
             .relative()
             .w_full()
-            .h(px(230.))
-            .rounded(px(14.))
+            .h(px(220.))
+            .rounded(px(12.))
             .bg(t.composer)
             .overflow_hidden()
             .child(graph_lines)
@@ -2373,7 +2378,7 @@ impl VouyApp {
                 div()
                     .relative()
                     .size_full()
-                    .py(px(18.))
+                    .py(px(16.))
                     .px(px(8.))
                     .flex()
                     .flex_col()
@@ -2384,11 +2389,7 @@ impl VouyApp {
                             .flex()
                             .items_center()
                             .justify_around()
-                            .children(
-                                hubs.iter()
-                                    .enumerate()
-                                    .map(|(i, m)| render_node(m, i, cx)),
-                            ),
+                            .children(hubs.iter().enumerate().map(|(i, m)| render_node(m, i, cx))),
                     )
                     .child(
                         div()
@@ -2411,9 +2412,8 @@ impl VouyApp {
                 let mid = m.id.clone();
                 div()
                     .w_full()
-                    .p(px(12.))
-                    .rounded(px(14.))
-                    .bg(t.composer)
+                    .px(px(8.))
+                    .py(px(8.))
                     .flex()
                     .flex_col()
                     .gap(px(6.))

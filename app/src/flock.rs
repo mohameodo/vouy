@@ -7,10 +7,10 @@
 //! `openai`, `gemini`, `openrouter`, or any configured custom provider).
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -151,6 +151,7 @@ pub enum FlockStatus {
     Paused,
     Done,
     Stopped,
+    Error,
 }
 
 impl FlockStatus {
@@ -161,6 +162,7 @@ impl FlockStatus {
             FlockStatus::Paused => "paused",
             FlockStatus::Done => "done",
             FlockStatus::Stopped => "stopped",
+            FlockStatus::Error => "error",
         }
     }
 
@@ -170,6 +172,7 @@ impl FlockStatus {
             "paused" => FlockStatus::Paused,
             "done" => FlockStatus::Done,
             "stopped" => FlockStatus::Stopped,
+            "error" => FlockStatus::Error,
             _ => FlockStatus::Idle,
         }
     }
@@ -181,6 +184,7 @@ impl FlockStatus {
             FlockStatus::Paused => "Paused",
             FlockStatus::Done => "Done",
             FlockStatus::Stopped => "Stopped",
+            FlockStatus::Error => "Error",
         }
     }
 }
@@ -198,19 +202,6 @@ pub enum FlockProvider {
 }
 
 impl FlockProvider {
-    pub fn as_str(&self) -> &str {
-        match self {
-            FlockProvider::ClaudeCode => CLAUDE_PROVIDER,
-            FlockProvider::Antigravity => AGY_PROVIDER,
-            FlockProvider::OpenCode => OPENCODE_PROVIDER,
-            FlockProvider::Anthropic => "anthropic",
-            FlockProvider::OpenAi => "openai",
-            FlockProvider::Gemini => "gemini",
-            FlockProvider::OpenRouter => "openrouter",
-            FlockProvider::Custom(name) => name.as_str(),
-        }
-    }
-
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "claude-code" | "claude" => FlockProvider::ClaudeCode,
@@ -233,7 +224,12 @@ impl FlockProvider {
             FlockProvider::OpenAi => "OpenAI".to_string(),
             FlockProvider::Gemini => "Gemini".to_string(),
             FlockProvider::OpenRouter => "OpenRouter".to_string(),
-            FlockProvider::Custom(name) => name.clone(),
+            FlockProvider::Custom(name) => match name.trim().to_ascii_lowercase().as_str() {
+                "codex" => "ChatGPT".to_string(),
+                "grok" => "Grok Build".to_string(),
+                "xai" => "xAI".to_string(),
+                _ => name.clone(),
+            },
         }
     }
 
@@ -630,6 +626,24 @@ pub fn build_worker_prompt(session: &FlockSession, member: &FlockMember) -> Stri
         }
     }
 
+    let role_rules = match member.role {
+        FlockRole::Coordinator | FlockRole::Orchestrator => {
+            "You are the Team Lead coordinating real work in this project. \
+             Inspect the codebase if needed, break the goal into concrete slices, \
+             and delegate specific tasks using @scout, @builder, and @verifier (reference earlier posts by #seq). \
+             Once work is verified or complete, post a clear final summary starting with @all [done]."
+        }
+        FlockRole::Verifier => {
+            "Run targeted checks/tests on the actual project files, report concrete defects or verify success, \
+             and hand off to @coordinator with [done] when your verification is complete."
+        }
+        FlockRole::Worker => {
+            "Execute your slice directly on the project files using your tools. \
+             Keep your board update concise, reference earlier posts by #seq, tag only the next peer with @handle, \
+             and include [done] when your part is complete."
+        }
+    };
+
     format!(
         "You are @{id} ({name}, {role}) in a low-token Flock.\n\
          Goal: {goal}\n\
@@ -637,9 +651,7 @@ pub fn build_worker_prompt(session: &FlockSession, member: &FlockMember) -> Stri
          Peers: {peers}\n\
          Unread board posts:\n\
          {board}\
-         Rules: Keep replies concise. Reference earlier posts by #seq. \
-         Tag only the next peer with @handle (or @all for everyone). \
-         Include [done] when your part is complete.",
+         Instructions: {role_rules}",
         id = member.id,
         name = member.name,
         role = member.role.label(),
@@ -651,6 +663,7 @@ pub fn build_worker_prompt(session: &FlockSession, member: &FlockMember) -> Stri
             peers.join(", ")
         },
         board = board_slice,
+        role_rules = role_rules,
     )
 }
 
@@ -734,22 +747,7 @@ pub fn create_flock(goal: &str, default_provider: &str, default_model: &str) -> 
         },
     ];
 
-    let threads = vec![
-        FlockThread {
-            id: next_id("thread"),
-            title: "Plan & Research".to_string(),
-            goal: "Map files, interfaces, and task slices".to_string(),
-            member_ids: vec!["coordinator".to_string(), "scout".to_string()],
-            done: false,
-        },
-        FlockThread {
-            id: next_id("thread"),
-            title: "Build & Verify".to_string(),
-            goal: "Implement changes and validate with tests".to_string(),
-            member_ids: vec!["builder".to_string(), "verifier".to_string()],
-            done: false,
-        },
-    ];
+    let threads = Vec::new();
 
     let mut session = FlockSession {
         id: next_id("flock"),
@@ -1142,382 +1140,170 @@ pub fn load() -> Vec<FlockSession> {
 }
 
 // ---------------------------------------------------------------------------
-// Live Multi-Provider / Multi-CLI Turn Execution
+// Live Multi-Provider / Multi-CLI Turn Execution (via Vouy Engine)
 // ---------------------------------------------------------------------------
-
-enum Endpoint {
-    OpenAiCompat {
-        url: String,
-        api_key: Option<String>,
-        is_local: bool,
-    },
-    Anthropic {
-        url: String,
-        api_key: String,
-    },
-    Gemini {
-        url: String,
-        api_key: String,
-    },
-}
-
-fn resolve_endpoint(provider: &str, model: &str) -> Result<Endpoint, String> {
-    let kind = FlockProvider::from_str(provider);
-
-    // 1. CLI bridge providers (Claude Code, Antigravity, OpenCode)
-    if kind.is_cli() {
-        let cli_id = kind.as_str();
-        if crate::cli_bridge::base_url_for(cli_id).is_none() {
-            crate::cli_bridge::start();
-        }
-        let base = crate::cli_bridge::base_url_for(cli_id)
-            .ok_or_else(|| format!("CLI bridge for {} is not running.", kind.label()))?;
-        return Ok(Endpoint::OpenAiCompat {
-            url: format!("{}/chat/completions", base.trim_end_matches('/')),
-            api_key: None,
-            is_local: true,
-        });
-    }
-
-    // 2. Check user's saved provider settings & keys
-    let settings = std::fs::read_to_string(crate::config::dir().join("settings.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or(Value::Null);
-    let keys = crate::config::keys();
-    let saved_prov = &settings["providers"][provider];
-    let saved_key = keys
-        .get(provider)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            saved_prov["auth"]["env"]
-                .as_str()
-                .and_then(|e| std::env::var(e).ok())
-        })
-        .filter(|k| !k.trim().is_empty());
-
-    if let Some(base_url) = saved_prov["base_url"]
-        .as_str()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-    {
-        let protocol = saved_prov["protocol"].as_str().unwrap_or("");
-        let trimmed = base_url.trim_end_matches('/');
-        if protocol == "anthropic-messages" || trimmed.contains("api.anthropic.com") {
-            let api_key = saved_key
-                .ok_or_else(|| format!("No API key configured for {}.", kind.label()))?;
-            let url = if trimmed.ends_with("/messages") {
-                trimmed.to_string()
-            } else {
-                format!("{trimmed}/messages")
-            };
-            return Ok(Endpoint::Anthropic { url, api_key });
-        }
-        let is_local = trimmed.contains("://127.0.0.1")
-            || trimmed.contains("://localhost")
-            || trimmed.contains("://[::1]");
-        let url = if trimmed.ends_with("/chat/completions") {
-            trimmed.to_string()
-        } else {
-            format!("{trimmed}/chat/completions")
-        };
-        return Ok(Endpoint::OpenAiCompat {
-            url,
-            api_key: saved_key,
-            is_local,
-        });
-    }
-
-    // 3. Built-in defaults for direct API providers
-    match kind {
-        FlockProvider::Anthropic => {
-            let api_key = saved_key
-                .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| "No API key configured for Anthropic.".to_string())?;
-            Ok(Endpoint::Anthropic {
-                url: "https://api.anthropic.com/v1/messages".to_string(),
-                api_key,
-            })
-        }
-        FlockProvider::OpenAi => {
-            let api_key = saved_key
-                .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| "No API key configured for OpenAI.".to_string())?;
-            Ok(Endpoint::OpenAiCompat {
-                url: "https://api.openai.com/v1/chat/completions".to_string(),
-                api_key: Some(api_key),
-                is_local: false,
-            })
-        }
-        FlockProvider::OpenRouter => {
-            let api_key = saved_key
-                .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| "No API key configured for OpenRouter.".to_string())?;
-            Ok(Endpoint::OpenAiCompat {
-                url: "https://openrouter.ai/api/v1/chat/completions".to_string(),
-                api_key: Some(api_key),
-                is_local: false,
-            })
-        }
-        FlockProvider::Gemini => {
-            let api_key = saved_key
-                .or_else(|| std::env::var("GEMINI_API_KEY").ok())
-                .filter(|k| !k.trim().is_empty())
-                .ok_or_else(|| "No API key configured for Gemini.".to_string())?;
-            let clean_model = model.strip_prefix("models/").unwrap_or(model);
-            Ok(Endpoint::Gemini {
-                url: format!(
-                    "https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
-                ),
-                api_key,
-            })
-        }
-        _ => Err(format!(
-            "Provider '{provider}' is not configured. Connect it in Settings -> Providers."
-        )),
-    }
-}
-
-fn curl_post(url: &str, headers: &str, body: &[u8], is_local: bool) -> Result<Vec<u8>, String> {
-    let mut cmd = crate::engine::silent_cmd("curl");
-    if is_local {
-        cmd.args(["--noproxy", "*"]);
-    } else {
-        cmd.envs(crate::engine::proxy_env());
-    }
-    let body_file = crate::config::dir()
-        .join("cache")
-        .join(format!("flock-req-{}.json", next_id("body")));
-    if let Some(parent) = body_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&body_file, body).map_err(|e| format!("Could not stage request body: {e}"))?;
-
-    let body_arg = format!("@{}", body_file.display());
-    let mut child = cmd
-        .args([
-            "-sS",
-            "--max-time",
-            "180",
-            "-X",
-            "POST",
-            "-H",
-            "@-",
-            "--data-binary",
-            &body_arg,
-            url,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&body_file);
-            format!("Failed to launch curl: {e}")
-        })?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(headers.as_bytes());
-    }
-    let out = child.wait_with_output().map_err(|e| {
-        let _ = std::fs::remove_file(&body_file);
-        format!("HTTP request failed: {e}")
-    })?;
-    let _ = std::fs::remove_file(&body_file);
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Provider request failed.".to_string()
-        } else {
-            err
-        });
-    }
-    Ok(out.stdout)
-}
-
-/// Parses either a standard JSON completion response or an OpenAI-style SSE stream.
-fn parse_completion_response(raw: &[u8]) -> Result<(String, u64), String> {
-    let text = String::from_utf8_lossy(raw);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err("Empty response from provider.".to_string());
-    }
-
-    // 1. Try direct JSON response
-    if trimmed.starts_with('{') {
-        let v: Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("Invalid JSON from provider: {e}"))?;
-        if let Some(err) = v["error"]["message"]
-            .as_str()
-            .or_else(|| v["error"].as_str())
-        {
-            return Err(err.to_string());
-        }
-        // OpenAI / CLI bridge format
-        if let Some(content) = v["choices"][0]["message"]["content"].as_str() {
-            let tokens = v["usage"]["total_tokens"]
-                .as_u64()
-                .or_else(|| {
-                    Some(
-                        v["usage"]["prompt_tokens"].as_u64().unwrap_or(0)
-                            + v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-                    )
-                })
-                .filter(|&t| t > 0)
-                .unwrap_or_else(|| estimate_tokens(content));
-            return Ok((content.trim().to_string(), tokens));
-        }
-        // Anthropic Messages format
-        if let Some(blocks) = v["content"].as_array() {
-            let reply = blocks
-                .iter()
-                .filter_map(|b| b["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tokens = v["usage"]["input_tokens"].as_u64().unwrap_or(0)
-                + v["usage"]["output_tokens"].as_u64().unwrap_or(0);
-            let tokens = if tokens > 0 {
-                tokens
-            } else {
-                estimate_tokens(&reply)
-            };
-            return Ok((reply.trim().to_string(), tokens));
-        }
-        // Gemini generateContent format
-        if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
-            let reply = parts
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let tokens = v["usageMetadata"]["totalTokenCount"]
-                .as_u64()
-                .filter(|&t| t > 0)
-                .unwrap_or_else(|| estimate_tokens(&reply));
-            return Ok((reply.trim().to_string(), tokens));
-        }
-        return Err("Unrecognized provider response format.".to_string());
-    }
-
-    // 2. Parse SSE stream (`data: {...}`)
-    let mut assembled = String::new();
-    let mut tokens = 0u64;
-    for line in trimmed.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
-        if let Some(err) = v["error"]["message"].as_str() {
-            return Err(err.to_string());
-        }
-        if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
-            assembled.push_str(delta);
-        } else if let Some(full) = v["choices"][0]["message"]["content"].as_str() {
-            assembled.push_str(full);
-        }
-        if let Some(total) = v["usage"]["total_tokens"].as_u64().filter(|&t| t > 0) {
-            tokens = total;
-        } else {
-            let sum = v["usage"]["prompt_tokens"].as_u64().unwrap_or(0)
-                + v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
-            if sum > 0 {
-                tokens = sum;
-            }
-        }
-    }
-    if assembled.trim().is_empty() {
-        return Err("Provider stream returned no text.".to_string());
-    }
-    if tokens == 0 {
-        tokens = estimate_tokens(&assembled);
-    }
-    Ok((assembled.trim().to_string(), tokens))
-}
 
 fn estimate_tokens(text: &str) -> u64 {
     ((text.len() as u64) / 4).max(1)
 }
 
-fn invoke_provider(
-    provider: &str,
-    model: &str,
-    prompt: &str,
-    cwd: Option<&str>,
-) -> Result<(String, u64), String> {
-    let endpoint = resolve_endpoint(provider, model)?;
-    let system_ctx = match cwd.filter(|c| !c.trim().is_empty()) {
-        Some(dir) => format!("<vouy-turn-context>\ncurrent_directory: {dir}\n</vouy-turn-context>"),
-        None => String::new(),
-    };
-
-    let (url, headers, body, is_local) = match endpoint {
-        Endpoint::OpenAiCompat {
-            url,
-            api_key,
-            is_local,
-        } => {
-            let mut msgs = Vec::new();
-            if !system_ctx.is_empty() {
-                msgs.push(json!({"role": "system", "content": system_ctx}));
-            }
-            msgs.push(json!({"role": "user", "content": prompt}));
-            let payload = json!({
-                "model": model,
-                "messages": msgs,
-                "stream": false,
-            });
-            let mut hdr = String::from("Content-Type: application/json\nAccept: application/json\n");
-            if let Some(k) = api_key {
-                hdr.push_str(&format!("Authorization: Bearer {k}\n"));
-            }
-            let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            (url, hdr, bytes, is_local)
-        }
-        Endpoint::Anthropic { url, api_key } => {
-            let payload = json!({
-                "model": model,
-                "max_tokens": 1024,
-                "messages": [{"role": "user", "content": prompt}],
-            });
-            let hdr = format!(
-                "Content-Type: application/json\nAccept: application/json\nx-api-key: {api_key}\nanthropic-version: 2023-06-01\n"
-            );
-            let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            (url, hdr, bytes, false)
-        }
-        Endpoint::Gemini { url, api_key } => {
-            let payload = json!({
-                "contents": [{"parts": [{"text": prompt}]}],
-            });
-            let hdr = format!(
-                "Content-Type: application/json\nAccept: application/json\nx-goog-api-key: {api_key}\n"
-            );
-            let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            (url, hdr, bytes, false)
-        }
-    };
-
-    let raw = curl_post(&url, &headers, &body, is_local)?;
-    parse_completion_response(&raw)
+fn is_read_only_member(member: &FlockMember) -> bool {
+    matches!(member.role, FlockRole::Coordinator | FlockRole::Orchestrator)
+        || member.id == "scout"
 }
 
-/// Executes a single member's turn against its configured provider/CLI, posts the result
-/// back to the shared board with real token counts, and returns the next mentioned members.
+/// Builds a `vouy ask --no-save --stream-events` command for any connected Vouy
+/// provider (including `codex`, `antigravity`, `grok`, `claude-code`, `opencode`,
+/// `xai`, `anthropic`, `openai`, `gemini`, `openrouter`, and custom providers).
+fn build_engine_command(
+    member: &FlockMember,
+    prompt: &str,
+    cwd: Option<&str>,
+) -> std::process::Command {
+    let read_only = is_read_only_member(member);
+    let mut cmd = crate::engine::command();
+    cmd.args(["ask", "--no-save", "--stream-events"]);
+    if read_only {
+        cmd.arg("--ask")
+            .env("VOUY_READ_ONLY", "1")
+            .env("VOUY_MAX_AGENT_STEPS", "12");
+    } else {
+        cmd.env("VOUY_MAX_AGENT_STEPS", "25");
+    }
+
+    let prov = member.provider.trim();
+    let model = member.model.trim();
+    if !prov.is_empty() && !model.is_empty() {
+        cmd.args(["--provider", prov, "--model", model]);
+    } else if !model.is_empty() {
+        match model.split_once('/') {
+            Some((p, m)) if !p.is_empty() && !m.is_empty() => {
+                cmd.args(["--provider", p, "--model", m]);
+            }
+            _ => {
+                cmd.args(["--model", model]);
+            }
+        }
+    }
+
+    let workdir = cwd
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(crate::crew::empty_desk);
+
+    cmd.arg("--")
+        .arg(prompt)
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+
+    cmd
+}
+
+/// Parses NDJSON events emitted by `vouy ask --stream-events` (with a plain-text
+/// fallback for non-JSON stdout). Used in unit tests.
+#[cfg(test)]
+pub fn parse_engine_events(raw: &str) -> Result<(String, u64), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty response from engine.".to_string());
+    }
+
+    let mut saw_json = false;
+    let mut last_result: Option<(String, u64, Option<String>)> = None;
+
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(l) else {
+            continue;
+        };
+        saw_json = true;
+        if ev["type"].as_str() == Some("result") {
+            let text = ev["final_output"]
+                .as_str()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| ev["output"].as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let tokens = ev["usage"]["input_tokens"].as_u64().unwrap_or(0)
+                + ev["usage"]["output_tokens"].as_u64().unwrap_or(0);
+            let failed = ev["exit_code"].as_i64().unwrap_or(0) != 0 || ev["error"].is_string();
+            let err = failed.then(|| {
+                if !ev["auth_failure"].is_null() {
+                    "The model provider refused the sign-in. Check it in Settings -> Providers."
+                        .to_string()
+                } else {
+                    ev["error"]
+                        .as_str()
+                        .unwrap_or("The engine reported an error.")
+                        .to_string()
+                }
+            });
+            last_result = Some((text, tokens, err));
+        }
+    }
+
+    if let Some((text, tokens, err)) = last_result {
+        if let Some(msg) = err {
+            return Err(msg);
+        }
+        if text.is_empty() {
+            return Err("The model returned an empty reply.".to_string());
+        }
+        let tok = if tokens > 0 {
+            tokens
+        } else {
+            estimate_tokens(&text)
+        };
+        return Ok((text, tok));
+    }
+
+    if saw_json {
+        return Err("The engine exited before returning a result.".to_string());
+    }
+
+    Ok((trimmed.to_string(), estimate_tokens(trimmed)))
+}
+
+fn invoke_engine(
+    member: &FlockMember,
+    prompt: &str,
+    cwd: Option<&str>,
+    cancel: Arc<AtomicBool>,
+) -> Result<(String, u64), String> {
+    let read_only = is_read_only_member(member);
+    let cmd = build_engine_command(member, prompt, cwd);
+    let run = crate::crew::run_engine(cmd, read_only, cancel, |_| {});
+    if run.cancelled {
+        return Err("Stopped by user.".to_string());
+    }
+    if let Some(err) = run.error {
+        return Err(err);
+    }
+    let text = run.text.trim().to_string();
+    if text.is_empty() {
+        return Err("The model returned an empty reply.".to_string());
+    }
+    let tokens = (run.tokens_in + run.tokens_out).max(estimate_tokens(&text));
+    Ok((text, tokens))
+}
+
+/// Executes a single member's turn via the Vouy engine, posts the result back to
+/// the shared board with real token counts, and updates `session.status` so errors
+/// never leave the Flock stuck on `Running`.
 pub fn run_member_turn(
     session: &mut FlockSession,
     member_id: &str,
     cwd: Option<&str>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<TurnOutcome, String> {
     let member_snapshot = session
         .members
@@ -1536,12 +1322,7 @@ pub fn run_member_turn(
     }
     session.status = FlockStatus::Running;
 
-    let result = invoke_provider(
-        &member_snapshot.provider,
-        &member_snapshot.model,
-        &prompt,
-        cwd,
-    );
+    let result = invoke_engine(&member_snapshot, &prompt, cwd, cancel);
 
     match result {
         Ok((reply, reported_tokens)) => {
@@ -1592,9 +1373,38 @@ pub fn run_member_turn(
             })
         }
         Err(err) => {
+            let cancelled = err == "Stopped by user.";
             if let Some(m) = session.members.iter_mut().find(|m| m.id == member_id) {
-                m.state = FlockState::Error;
-                m.current_task = clip(&err, 80);
+                m.state = if cancelled {
+                    FlockState::Stopped
+                } else {
+                    FlockState::Error
+                };
+                m.current_task = if cancelled {
+                    String::new()
+                } else {
+                    clip(&err, 120)
+                };
+            }
+            let any_working = session
+                .members
+                .iter()
+                .any(|m| m.state == FlockState::Working);
+            let pending = next_pending_members(session)
+                .into_iter()
+                .any(|id| {
+                    session
+                        .members
+                        .iter()
+                        .find(|m| m.id == id)
+                        .is_some_and(|m| m.state != FlockState::Error)
+                });
+            if !any_working && !pending {
+                session.status = if cancelled {
+                    FlockStatus::Stopped
+                } else {
+                    FlockStatus::Error
+                };
             }
             Err(err)
         }
@@ -1606,10 +1416,11 @@ pub fn dispatch_flock_turn(
     mut session: FlockSession,
     member_id: String,
     cwd: Option<String>,
+    cancel: Arc<AtomicBool>,
     on_done: impl FnOnce(Result<(FlockSession, TurnOutcome), (FlockSession, String)>) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        match run_member_turn(&mut session, &member_id, cwd.as_deref()) {
+        match run_member_turn(&mut session, &member_id, cwd.as_deref(), cancel) {
             Ok(outcome) => on_done(Ok((session, outcome))),
             Err(err) => on_done(Err((session, err))),
         }
@@ -1758,29 +1569,38 @@ mod tests {
     }
 
     #[test]
-    fn parses_openai_anthropic_gemini_and_sse_responses() {
-        let openai = br#"{"choices":[{"message":{"content":"@verifier [done] ok"}}],"usage":{"total_tokens":42}}"#;
+    fn parses_engine_events_and_status_error_roundtrip() {
+        let ok_ndjson = concat!(
+            "{\"type\":\"tool_start\",\"call_id\":\"1\",\"name\":\"read\",\"target\":\"a.rs\"}\n",
+            "{\"type\":\"result\",\"final_output\":\"@scout check a.rs\",\"usage\":{\"input_tokens\":100,\"output_tokens\":25},\"exit_code\":0}\n"
+        );
         assert_eq!(
-            parse_completion_response(openai).unwrap(),
-            ("@verifier [done] ok".to_string(), 42)
+            parse_engine_events(ok_ndjson).unwrap(),
+            ("@scout check a.rs".to_string(), 125)
         );
 
-        let anthropic = br#"{"content":[{"type":"text","text":"@builder fix line 10"}],"usage":{"input_tokens":15,"output_tokens":10}}"#;
+        let err_ndjson = "{\"type\":\"result\",\"exit_code\":1,\"error\":\"model unavailable\"}\n";
         assert_eq!(
-            parse_completion_response(anthropic).unwrap(),
-            ("@builder fix line 10".to_string(), 25)
+            parse_engine_events(err_ndjson).unwrap_err(),
+            "model unavailable"
         );
 
-        let gemini = br#"{"candidates":[{"content":{"parts":[{"text":"@all ready"}]}}],"usageMetadata":{"totalTokenCount":33}}"#;
+        let auth_ndjson = "{\"type\":\"result\",\"exit_code\":1,\"auth_failure\":\"401\"}\n";
+        assert!(parse_engine_events(auth_ndjson).unwrap_err().contains("sign-in"));
+
         assert_eq!(
-            parse_completion_response(gemini).unwrap(),
-            ("@all ready".to_string(), 33)
+            parse_engine_events("plain reply from model").unwrap().0,
+            "plain reply from model"
         );
 
-        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"@scout \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"check\"}}],\"usage\":{\"total_tokens\":19}}\n\ndata: [DONE]\n";
-        assert_eq!(
-            parse_completion_response(sse).unwrap(),
-            ("@scout check".to_string(), 19)
-        );
+        assert_eq!(FlockStatus::from_str("error"), FlockStatus::Error);
+        assert_eq!(FlockStatus::Error.as_str(), "error");
+        assert_eq!(FlockStatus::Error.label(), "Error");
+
+        let s = create_flock("No fake threads", "codex", "gpt-6-luna");
+        assert!(s.threads.is_empty());
+        assert_eq!(provider_label("codex"), "ChatGPT");
+        assert_eq!(provider_label("grok"), "Grok Build");
+        assert_eq!(provider_label("xai"), "xAI");
     }
 }

@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.52] - 2026-12-30
+
+### Fixed
+- **Flock now runs on every connected provider:** Replaced the hardcoded HTTP runner with the real Vouy engine (`vouy ask --no-save --stream-events` via `crew::run_engine`), enabling `codex`, `antigravity`, `grok`, `claude-code`, `opencode`, `xai`, `anthropic`, `openai`, `gemini`, `openrouter`, and custom providers with real workspace tools, process-group cancellation, and honest `Error` status instead of staying stuck on `Running` / `Working`.
+- **Cleaner Flock chat & side-panel UI/UX:** Compact 2-row header, cardless Overview and Team lists directly on the neutral panel canvas, real connected model picker populated from the chat model selector, live Team Lead updates and errors posted in chat, inline `Retry`, and a single-line chat strip that hides when the Flock side panel is open.
+
+### Added
+- **Clear / New Crew chat:** Added a `New chat` button in the Crew top bar and a `Clear chat` button in Crew Chat details that stops in-flight replies, resets chat state, and truncates `conversation.jsonl` cleanly without resurrecting legacy logs.
+
 ## [0.1.51] - 2026-12-30
 
 ### Changed

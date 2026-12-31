@@ -738,3 +738,30 @@ fn reactions_stay_rare_and_typing_takes_its_time() {
     let (short, long) = (talk::typing_ms("ok", "a"), talk::typing_ms(&"word ".repeat(60), "a"));
     assert!(short < long && long < 3000 && talk::typing_ms("ok", "a") != talk::typing_ms("ok", "b"));
 }
+
+#[test]
+fn clear_talk_truncates_and_ignores_legacy_messages() {
+    let root = temp_root("clear-talk");
+    let crew = root.join("crew.json");
+    std::fs::write(&crew, r#"[{"id":"crew:maker","name":"Maker"}]"#).unwrap();
+    let legacy = said("old-1", Some("crew:maker"), "legacy message", 1);
+    std::fs::write(
+        root.join("crew_maker.json"),
+        serde_json::to_string(&vec![message_to_value(&legacy)]).unwrap(),
+    )
+    .unwrap();
+    append_lines_in(
+        &root,
+        &crew,
+        "crew:maker",
+        vec![message_to_value(&said("new-1", None, "hello", 2))],
+    )
+    .unwrap();
+    assert!(!load_talk_in(&root, &crew).messages.is_empty());
+
+    clear_talk_in(&root).unwrap();
+    assert!(root.join("conversation.jsonl").exists());
+    assert!(load_talk_in(&root, &crew).messages.is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

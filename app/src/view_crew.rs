@@ -647,6 +647,7 @@ impl VouyApp {
             .child(words(tr("Crew")))
             .child(div().flex_1().h_full().map(crate::ui::titlebar_space))
             .child(self.render_project_chip("crew-project", cx))
+            .child(crate::ui::title_button("crew-new-chat", "compose", 17., cx, cx.listener(|this, _, _, cx| this.clear_crew_chat(cx))).tooltip(crate::studio::ui::tip(tr("New chat"))))
             .child(crate::ui::title_button("crew-top-task", "todo", 17., cx, cx.listener(|this, _, _, cx| this.new_draft(String::new(), vec![], None, cx))).tooltip(crate::studio::ui::tip(tr("New team task"))))
             .child(
                 crate::ui::title_button("crew-info", "info", 17.5, cx, cx.listener(|this, _, _, cx| {
