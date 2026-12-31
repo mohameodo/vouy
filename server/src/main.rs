@@ -600,7 +600,10 @@ fn allowed_cors_origin(origin: &str, public_url: &str) -> bool {
     if norm_origin != o.to_ascii_lowercase() {
         return false;
     }
-    if norm_origin == "https://vo.uy" || is_loopback_origin(&norm_origin) {
+    if norm_origin == "https://vo.uy"
+        || norm_origin == "https://web.vo.uy"
+        || is_loopback_origin(&norm_origin)
+    {
         return true;
     }
     if org::extra_allowed_origins().iter().any(|o| o == &norm_origin) {
@@ -831,6 +834,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                     openai: pk["openai"].as_str().unwrap_or_default().to_string(),
                     gemini: pk["gemini"].as_str().unwrap_or_default().to_string(),
                     openrouter: pk["openrouter"].as_str().unwrap_or_default().to_string(),
+                    deepseek: pk["deepseek"].as_str().unwrap_or_default().to_string(),
                 },
             };
             match server.org.apply_setup(sub, false) {

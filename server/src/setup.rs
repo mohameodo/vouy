@@ -225,6 +225,7 @@ pub fn run_wizard_with_io<R: BufRead, W: Write>(
                     openai,
                     gemini,
                     openrouter,
+                    deepseek: String::new(),
                 },
             },
             true,

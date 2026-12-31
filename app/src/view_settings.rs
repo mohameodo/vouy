@@ -1404,6 +1404,8 @@ impl VouyApp {
                 .spawn(async move {
                     let (cfg, verified) = config::probe_instance(&url, &token)?;
                     config::save_instance(&cfg)?;
+                    let link = format!("{}/#token={}", cfg.url.trim_end_matches('/'), token);
+                    let _ = crate::remote_engine::pair(&link);
                     Ok::<bool, String>(verified)
                 })
                 .await;
@@ -1423,6 +1425,15 @@ impl VouyApp {
     }
 
     fn disconnect_instance(&mut self, cx: &mut Context<Self>) {
+        if let Some(inst) = config::instance() {
+            let host = Self::host(&inst.url);
+            for srv in crate::remote_engine::servers() {
+                if srv.url.contains(&host) {
+                    let _ = crate::remote_server::remove_instance(&srv.id);
+                    crate::remote_engine::clear_org_info(&srv.id);
+                }
+            }
+        }
         let res = config::clear_instance();
         if res.is_ok() {
             self.prefs.instance_token.update(cx, |i, cx| i.clear(cx));

@@ -114,6 +114,7 @@ pub struct ProviderToggles {
     pub openai: bool,
     pub gemini: bool,
     pub openrouter: bool,
+    pub deepseek: bool,
 }
 
 impl Default for ProviderToggles {
@@ -123,6 +124,7 @@ impl Default for ProviderToggles {
             openai: true,
             gemini: true,
             openrouter: true,
+            deepseek: true,
         }
     }
 }
@@ -134,6 +136,7 @@ impl ProviderToggles {
             "openai": self.openai,
             "gemini": self.gemini,
             "openrouter": self.openrouter,
+            "deepseek": self.deepseek,
         })
     }
 
@@ -144,6 +147,7 @@ impl ProviderToggles {
             openai: v["openai"].as_bool().unwrap_or(d.openai),
             gemini: v["gemini"].as_bool().unwrap_or(d.gemini),
             openrouter: v["openrouter"].as_bool().unwrap_or(d.openrouter),
+            deepseek: v["deepseek"].as_bool().unwrap_or(d.deepseek),
         }
     }
 }
@@ -154,6 +158,7 @@ pub struct ProviderKeys {
     pub openai: String,
     pub gemini: String,
     pub openrouter: String,
+    pub deepseek: String,
 }
 
 impl ProviderKeys {
@@ -163,6 +168,7 @@ impl ProviderKeys {
             "openai": self.openai,
             "gemini": self.gemini,
             "openrouter": self.openrouter,
+            "deepseek": self.deepseek,
         })
     }
 
@@ -172,6 +178,7 @@ impl ProviderKeys {
             openai: v["openai"].as_str().unwrap_or_default().trim().to_string(),
             gemini: v["gemini"].as_str().unwrap_or_default().trim().to_string(),
             openrouter: v["openrouter"].as_str().unwrap_or_default().trim().to_string(),
+            deepseek: v["deepseek"].as_str().unwrap_or_default().trim().to_string(),
         }
     }
 
@@ -181,6 +188,7 @@ impl ProviderKeys {
             "openai" => (&self.openai, "OPENAI_API_KEY"),
             "gemini" => (&self.gemini, "GEMINI_API_KEY"),
             "openrouter" => (&self.openrouter, "OPENROUTER_API_KEY"),
+            "deepseek" => (&self.deepseek, "DEEPSEEK_API_KEY"),
             _ => return None,
         };
         if !stored.trim().is_empty() {
@@ -198,6 +206,7 @@ impl ProviderKeys {
             "openai": self.effective_key("openai").is_some(),
             "gemini": self.effective_key("gemini").is_some(),
             "openrouter": self.effective_key("openrouter").is_some(),
+            "deepseek": self.effective_key("deepseek").is_some(),
         })
     }
 
@@ -207,6 +216,7 @@ impl ProviderKeys {
             "openai": mask_secret(self.effective_key("openai").as_deref()),
             "gemini": mask_secret(self.effective_key("gemini").as_deref()),
             "openrouter": mask_secret(self.effective_key("openrouter").as_deref()),
+            "deepseek": mask_secret(self.effective_key("deepseek").as_deref()),
         })
     }
 }
@@ -710,6 +720,8 @@ pub fn validate_next_url(raw: Option<&str>, public_url: &str) -> String {
         .any(|o| lower == *o || lower.starts_with(&format!("{o}/")));
     let allowed_beta = lower.starts_with("https://vo.uy/")
         || lower == "https://vo.uy"
+        || lower.starts_with("https://web.vo.uy/")
+        || lower == "https://web.vo.uy"
         || lower.starts_with("http://localhost:")
         || lower.starts_with("http://127.0.0.1:")
         || lower.starts_with("https://localhost:")
@@ -907,6 +919,7 @@ impl OrgStore {
             ("openai", cfg.providers.openai, "OPENAI_API_KEY"),
             ("gemini", cfg.providers.gemini, "GEMINI_API_KEY"),
             ("openrouter", cfg.providers.openrouter, "OPENROUTER_API_KEY"),
+            ("deepseek", cfg.providers.deepseek, "DEEPSEEK_API_KEY"),
         ];
         for (name, enabled, env_var) in pairs {
             if enabled && let Some(val) = cfg.provider_keys.effective_key(name) {
@@ -1468,6 +1481,9 @@ impl OrgStore {
             if let Some(v) = p.get("openrouter").and_then(Value::as_bool) {
                 guard.providers.openrouter = v;
             }
+            if let Some(v) = p.get("deepseek").and_then(Value::as_bool) {
+                guard.providers.deepseek = v;
+            }
         }
         if let Some(keys) = patch.get("provider_keys").and_then(Value::as_object) {
             if let Some(v) = keys.get("anthropic").and_then(Value::as_str) {
@@ -1481,6 +1497,9 @@ impl OrgStore {
             }
             if let Some(v) = keys.get("openrouter").and_then(Value::as_str) {
                 guard.provider_keys.openrouter = v.trim().to_string();
+            }
+            if let Some(v) = keys.get("deepseek").and_then(Value::as_str) {
+                guard.provider_keys.deepseek = v.trim().to_string();
             }
         }
         if let Some(g) = patch.get("google_oauth").and_then(Value::as_object) {
@@ -1560,6 +1579,9 @@ pub fn build_secrets_env(cfg: &OrgConfig) -> String {
     }
     if !cfg.provider_keys.openrouter.is_empty() {
         lines.push(format!("OPENROUTER_API_KEY={}", cfg.provider_keys.openrouter));
+    }
+    if !cfg.provider_keys.deepseek.is_empty() {
+        lines.push(format!("DEEPSEEK_API_KEY={}", cfg.provider_keys.deepseek));
     }
     if !cfg.git.github_token.is_empty() {
         lines.push(format!("GITHUB_TOKEN={}", cfg.git.github_token));
@@ -2030,6 +2052,18 @@ input:focus{background:#262626}
     </section>
 
     <section class="sec">
+      <h2>Web &amp; App General Settings</h2>
+      <div class="note" style="margin:0 0 12px">https://web.vo.uy and https://vo.uy are allowed automatically for CORS &amp; Google OAuth.</div>
+      <div class="grid2">
+        <input id="orgNameIn" placeholder="Organization name">
+        <input id="pubUrlIn" placeholder="Public URL (e.g. https://vouy.woozlit.com)">
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn pri" id="saveGen">Save General Settings</button>
+      </div>
+    </section>
+
+    <section class="sec">
       <h2>Model Providers</h2>
       <div class="toggles" id="providers" style="margin-bottom:14px"></div>
       <div class="grid2" id="providerKeys"></div>
@@ -2082,7 +2116,7 @@ const FEATS=[
   ['allow_glide','Glide'],
   ['open_join','Open Join (<10)']
 ];
-const PROVS=[['anthropic','Anthropic'],['openai','OpenAI'],['gemini','Gemini'],['openrouter','OpenRouter']];
+const PROVS=[['anthropic','Anthropic'],['openai','OpenAI'],['gemini','Gemini'],['openrouter','OpenRouter'],['deepseek','DeepSeek']];
 
 function hdrs(){const h={'Content-Type':'application/json'};if(memToken)h['Authorization']='Bearer '+memToken;return h;}
 async function api(path,opts={}){
@@ -2161,6 +2195,9 @@ function render(){
   document.getElementById('cbInfo').textContent=`Callback URL: ${o.google_oauth.callback_url} · Status: ${o.google_oauth.configured?'Configured':'Not configured'}`;
   const gCid=document.getElementById('gCid');
   if(document.activeElement!==gCid)gCid.value=o.google_oauth.client_id||'';
+  const onIn=document.getElementById('orgNameIn'),puIn=document.getElementById('pubUrlIn');
+  if(onIn&&document.activeElement!==onIn)onIn.value=o.name||'';
+  if(puIn&&document.activeElement!==puIn)puIn.value=o.public_url||'';
 
   if(o.git){
     document.getElementById('gitInfo').textContent=`GitHub: ${o.git.configured?('Connected ('+o.git.token_masked+')'):'Not connected'} · Commits as ${o.git.user_name} <${o.git.user_email}>`;
@@ -2244,6 +2281,14 @@ document.getElementById('addForm').onsubmit=async e=>{
     document.getElementById('mName').value='';
     await load();
   }catch(ex){showErr(ex.message);}
+};
+document.getElementById('saveGen').onclick=async()=>{
+  const body={};
+  const n=document.getElementById('orgNameIn').value.trim();
+  const u=document.getElementById('pubUrlIn').value.trim();
+  if(n)body.name=n;
+  if(u)body.public_url=u;
+  if(Object.keys(body).length)await saveSettings(body);
 };
 document.getElementById('saveKeys').onclick=async()=>{
   const keys={};
@@ -2546,6 +2591,7 @@ mod tests {
                         openai: String::new(),
                         gemini: String::new(),
                         openrouter: String::new(),
+                        deepseek: String::new(),
                     },
                 },
                 false,
