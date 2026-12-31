@@ -24,6 +24,10 @@ pub struct Member {
     pub name: String,
     pub role: String, // "admin" | "member"
     pub enabled: bool,
+    pub avatar_url: String,
+    pub daily_token_limit: Option<u64>,
+    pub daily_message_limit: Option<u64>,
+    pub allowed_models: Vec<String>,
     pub created_at: u64,
     pub last_seen: u64,
 }
@@ -36,6 +40,10 @@ impl Member {
             "name": self.name,
             "role": self.role,
             "enabled": self.enabled,
+            "avatar_url": self.avatar_url,
+            "daily_token_limit": self.daily_token_limit,
+            "daily_message_limit": self.daily_message_limit,
+            "allowed_models": self.allowed_models,
             "created_at": self.created_at,
             "last_seen": self.last_seen,
         })
@@ -52,12 +60,20 @@ impl Member {
             Some("admin") => "admin".to_string(),
             _ => "member".to_string(),
         };
+        let allowed_models = v["allowed_models"]
+            .as_array()
+            .map(|arr| sanitize_string_list(arr))
+            .unwrap_or_default();
         Some(Self {
             id,
             email,
             name: sanitize_label(v["name"].as_str().unwrap_or_default()),
             role,
             enabled: v["enabled"].as_bool().unwrap_or(true),
+            avatar_url: sanitize_url_field(v["avatar_url"].as_str().unwrap_or_default()),
+            daily_token_limit: v["daily_token_limit"].as_u64(),
+            daily_message_limit: v["daily_message_limit"].as_u64(),
+            allowed_models,
             created_at: v["created_at"].as_u64().unwrap_or_else(now),
             last_seen: v["last_seen"].as_u64().unwrap_or(0),
         })
@@ -115,6 +131,14 @@ pub struct ProviderToggles {
     pub gemini: bool,
     pub openrouter: bool,
     pub deepseek: bool,
+    pub xai: bool,
+    pub groq: bool,
+    pub mistral: bool,
+    pub together: bool,
+    pub fireworks: bool,
+    pub perplexity: bool,
+    pub ollama: bool,
+    pub custom: bool,
 }
 
 impl Default for ProviderToggles {
@@ -125,6 +149,14 @@ impl Default for ProviderToggles {
             gemini: true,
             openrouter: true,
             deepseek: true,
+            xai: true,
+            groq: true,
+            mistral: true,
+            together: true,
+            fireworks: true,
+            perplexity: true,
+            ollama: true,
+            custom: true,
         }
     }
 }
@@ -137,6 +169,14 @@ impl ProviderToggles {
             "gemini": self.gemini,
             "openrouter": self.openrouter,
             "deepseek": self.deepseek,
+            "xai": self.xai,
+            "groq": self.groq,
+            "mistral": self.mistral,
+            "together": self.together,
+            "fireworks": self.fireworks,
+            "perplexity": self.perplexity,
+            "ollama": self.ollama,
+            "custom": self.custom,
         })
     }
 
@@ -148,6 +188,14 @@ impl ProviderToggles {
             gemini: v["gemini"].as_bool().unwrap_or(d.gemini),
             openrouter: v["openrouter"].as_bool().unwrap_or(d.openrouter),
             deepseek: v["deepseek"].as_bool().unwrap_or(d.deepseek),
+            xai: v["xai"].as_bool().unwrap_or(d.xai),
+            groq: v["groq"].as_bool().unwrap_or(d.groq),
+            mistral: v["mistral"].as_bool().unwrap_or(d.mistral),
+            together: v["together"].as_bool().unwrap_or(d.together),
+            fireworks: v["fireworks"].as_bool().unwrap_or(d.fireworks),
+            perplexity: v["perplexity"].as_bool().unwrap_or(d.perplexity),
+            ollama: v["ollama"].as_bool().unwrap_or(d.ollama),
+            custom: v["custom"].as_bool().unwrap_or(d.custom),
         }
     }
 }
@@ -159,6 +207,13 @@ pub struct ProviderKeys {
     pub gemini: String,
     pub openrouter: String,
     pub deepseek: String,
+    pub xai: String,
+    pub groq: String,
+    pub mistral: String,
+    pub together: String,
+    pub fireworks: String,
+    pub perplexity: String,
+    pub ollama: String,
 }
 
 impl ProviderKeys {
@@ -169,6 +224,13 @@ impl ProviderKeys {
             "gemini": self.gemini,
             "openrouter": self.openrouter,
             "deepseek": self.deepseek,
+            "xai": self.xai,
+            "groq": self.groq,
+            "mistral": self.mistral,
+            "together": self.together,
+            "fireworks": self.fireworks,
+            "perplexity": self.perplexity,
+            "ollama": self.ollama,
         })
     }
 
@@ -179,6 +241,13 @@ impl ProviderKeys {
             gemini: v["gemini"].as_str().unwrap_or_default().trim().to_string(),
             openrouter: v["openrouter"].as_str().unwrap_or_default().trim().to_string(),
             deepseek: v["deepseek"].as_str().unwrap_or_default().trim().to_string(),
+            xai: v["xai"].as_str().unwrap_or_default().trim().to_string(),
+            groq: v["groq"].as_str().unwrap_or_default().trim().to_string(),
+            mistral: v["mistral"].as_str().unwrap_or_default().trim().to_string(),
+            together: v["together"].as_str().unwrap_or_default().trim().to_string(),
+            fireworks: v["fireworks"].as_str().unwrap_or_default().trim().to_string(),
+            perplexity: v["perplexity"].as_str().unwrap_or_default().trim().to_string(),
+            ollama: v["ollama"].as_str().unwrap_or_default().trim().to_string(),
         }
     }
 
@@ -189,6 +258,13 @@ impl ProviderKeys {
             "gemini" => (&self.gemini, "GEMINI_API_KEY"),
             "openrouter" => (&self.openrouter, "OPENROUTER_API_KEY"),
             "deepseek" => (&self.deepseek, "DEEPSEEK_API_KEY"),
+            "xai" => (&self.xai, "XAI_API_KEY"),
+            "groq" => (&self.groq, "GROQ_API_KEY"),
+            "mistral" => (&self.mistral, "MISTRAL_API_KEY"),
+            "together" => (&self.together, "TOGETHER_API_KEY"),
+            "fireworks" => (&self.fireworks, "FIREWORKS_API_KEY"),
+            "perplexity" => (&self.perplexity, "PERPLEXITY_API_KEY"),
+            "ollama" => (&self.ollama, "OLLAMA_HOST"),
             _ => return None,
         };
         if !stored.trim().is_empty() {
@@ -200,25 +276,198 @@ impl ProviderKeys {
             .filter(|v| !v.is_empty())
     }
 
-    pub fn configured_json(&self) -> Value {
+    pub fn configured_json(&self, custom: &CustomProviderConfig) -> Value {
         json!({
             "anthropic": self.effective_key("anthropic").is_some(),
             "openai": self.effective_key("openai").is_some(),
             "gemini": self.effective_key("gemini").is_some(),
             "openrouter": self.effective_key("openrouter").is_some(),
             "deepseek": self.effective_key("deepseek").is_some(),
+            "xai": self.effective_key("xai").is_some(),
+            "groq": self.effective_key("groq").is_some(),
+            "mistral": self.effective_key("mistral").is_some(),
+            "together": self.effective_key("together").is_some(),
+            "fireworks": self.effective_key("fireworks").is_some(),
+            "perplexity": self.effective_key("perplexity").is_some(),
+            "ollama": self.effective_key("ollama").is_some(),
+            "custom": custom.is_configured(),
         })
     }
 
-    pub fn masked_json(&self) -> Value {
+    pub fn masked_json(&self, custom: &CustomProviderConfig) -> Value {
         json!({
             "anthropic": mask_secret(self.effective_key("anthropic").as_deref()),
             "openai": mask_secret(self.effective_key("openai").as_deref()),
             "gemini": mask_secret(self.effective_key("gemini").as_deref()),
             "openrouter": mask_secret(self.effective_key("openrouter").as_deref()),
             "deepseek": mask_secret(self.effective_key("deepseek").as_deref()),
+            "xai": mask_secret(self.effective_key("xai").as_deref()),
+            "groq": mask_secret(self.effective_key("groq").as_deref()),
+            "mistral": mask_secret(self.effective_key("mistral").as_deref()),
+            "together": mask_secret(self.effective_key("together").as_deref()),
+            "fireworks": mask_secret(self.effective_key("fireworks").as_deref()),
+            "perplexity": mask_secret(self.effective_key("perplexity").as_deref()),
+            "ollama": self.effective_key("ollama").map(|h| json!(h)).unwrap_or(Value::Null),
+            "custom": mask_secret(custom.effective_api_key().as_deref()),
         })
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CustomProviderConfig {
+    pub url: String,
+    pub api_key: String,
+    pub model: String,
+}
+
+impl CustomProviderConfig {
+    pub fn effective_url(&self) -> String {
+        if !self.url.trim().is_empty() {
+            self.url.trim().to_string()
+        } else {
+            std::env::var("VOUY_PROVIDER_URL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn effective_api_key(&self) -> Option<String> {
+        if !self.api_key.trim().is_empty() {
+            return Some(self.api_key.trim().to_string());
+        }
+        std::env::var("VOUY_PROVIDER_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn effective_model(&self) -> String {
+        if !self.model.trim().is_empty() {
+            self.model.trim().to_string()
+        } else {
+            std::env::var("VOUY_MODEL")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.effective_url().is_empty()
+    }
+
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "url": self.effective_url(),
+            "model": self.effective_model(),
+            "configured": self.is_configured(),
+            "key_masked": mask_secret(self.effective_api_key().as_deref()),
+        })
+    }
+
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "url": self.url,
+            "api_key": self.api_key,
+            "model": self.model,
+        })
+    }
+
+    fn from_json(v: &Value) -> Self {
+        Self {
+            url: sanitize_url_field(v["url"].as_str().unwrap_or_default()),
+            api_key: v["api_key"].as_str().unwrap_or_default().trim().to_string(),
+            model: sanitize_label(v["model"].as_str().unwrap_or_default()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectorConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub url: String,
+    pub token: String,
+    pub command: String,
+}
+
+impl ConnectorConfig {
+    pub fn to_public_json(&self) -> Value {
+        let has_token = !self.token.trim().is_empty();
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "enabled": self.enabled,
+            "url": self.url,
+            "command": self.command,
+            "configured": has_token || !self.url.trim().is_empty() || !self.command.trim().is_empty(),
+            "token_masked": mask_secret(if has_token { Some(self.token.as_str()) } else { None }),
+        })
+    }
+
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "kind": self.kind,
+            "enabled": self.enabled,
+            "url": self.url,
+            "token": self.token,
+            "command": self.command,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        let id = sanitize_connector_id(v["id"].as_str()?)?;
+        let name = {
+            let n = sanitize_label(v["name"].as_str().unwrap_or_default());
+            if n.is_empty() { id.clone() } else { n }
+        };
+        let kind = match v["kind"].as_str().unwrap_or("mcp").trim() {
+            "mcp" | "http" | "oauth" | "database" | "stdio" => v["kind"].as_str().unwrap_or("mcp").trim().to_string(),
+            _ => "mcp".to_string(),
+        };
+        Some(Self {
+            id,
+            name,
+            kind,
+            enabled: v["enabled"].as_bool().unwrap_or(false),
+            url: sanitize_url_field(v["url"].as_str().unwrap_or_default()),
+            token: v["token"].as_str().unwrap_or_default().trim().to_string(),
+            command: sanitize_command_field(v["command"].as_str().unwrap_or_default()),
+        })
+    }
+}
+
+pub fn default_connectors() -> Vec<ConnectorConfig> {
+    let presets = [
+        ("github", "GitHub", "oauth", "https://api.github.com", ""),
+        ("linear", "Linear", "mcp", "https://mcp.linear.app/sse", ""),
+        ("slack", "Slack", "http", "https://slack.com/api", ""),
+        ("notion", "Notion", "mcp", "https://mcp.notion.com/mcp", ""),
+        ("figma", "Figma", "mcp", "https://mcp.figma.com/mcp", ""),
+        ("vercel", "Vercel", "mcp", "https://mcp.vercel.com", ""),
+        ("cloudflare", "Cloudflare", "mcp", "https://docs.mcp.cloudflare.com/sse", ""),
+        ("supabase", "Supabase", "mcp", "https://mcp.supabase.com/mcp", ""),
+        ("stripe", "Stripe", "mcp", "https://mcp.stripe.com", ""),
+        ("postgres", "Postgres", "database", "", "npx -y @modelcontextprotocol/server-postgres"),
+    ];
+    presets
+        .into_iter()
+        .map(|(id, name, kind, url, command)| ConnectorConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            enabled: false,
+            url: url.to_string(),
+            token: String::new(),
+            command: command.to_string(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -244,6 +493,40 @@ impl GoogleOAuthConfig {
             self.client_secret.trim().to_string()
         } else {
             std::env::var("GOOGLE_CLIENT_SECRET")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.effective_client_id().is_empty() && !self.effective_client_secret().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitHubOAuthConfig {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+impl GitHubOAuthConfig {
+    pub fn effective_client_id(&self) -> String {
+        if !self.client_id.trim().is_empty() {
+            self.client_id.trim().to_string()
+        } else {
+            std::env::var("GITHUB_CLIENT_ID")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn effective_client_secret(&self) -> String {
+        if !self.client_secret.trim().is_empty() {
+            self.client_secret.trim().to_string()
+        } else {
+            std::env::var("GITHUB_CLIENT_SECRET")
                 .ok()
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default()
@@ -312,7 +595,10 @@ pub struct OrgConfig {
     pub features: OrgFeatures,
     pub providers: ProviderToggles,
     pub provider_keys: ProviderKeys,
+    pub custom_provider: CustomProviderConfig,
+    pub connectors: Vec<ConnectorConfig>,
     pub google_oauth: GoogleOAuthConfig,
+    pub github_oauth: GitHubOAuthConfig,
     pub git: GitConfig,
 }
 
@@ -328,22 +614,34 @@ impl Default for OrgConfig {
             features: OrgFeatures::default(),
             providers: ProviderToggles::default(),
             provider_keys: ProviderKeys::default(),
+            custom_provider: CustomProviderConfig::default(),
+            connectors: default_connectors(),
             google_oauth: GoogleOAuthConfig::default(),
+            github_oauth: GitHubOAuthConfig::default(),
             git: GitConfig::default(),
         }
     }
 }
 
 impl OrgConfig {
-    pub fn callback_url(&self, fallback_origin: Option<&str>) -> String {
-        let base = if !self.public_url.trim().is_empty() {
+    fn base_origin<'a>(&'a self, fallback_origin: Option<&'a str>) -> &'a str {
+        if !self.public_url.trim().is_empty() {
             self.public_url.trim().trim_end_matches('/')
         } else if let Some(origin) = fallback_origin {
             origin.trim().trim_end_matches('/')
         } else {
             "https://localhost:7332"
-        };
+        }
+    }
+
+    pub fn callback_url(&self, fallback_origin: Option<&str>) -> String {
+        let base = self.base_origin(fallback_origin);
         format!("{base}/auth/google/callback")
+    }
+
+    pub fn github_callback_url(&self, fallback_origin: Option<&str>) -> String {
+        let base = self.base_origin(fallback_origin);
+        format!("{base}/auth/github/callback")
     }
 
     pub fn public_summary_json(&self) -> Value {
@@ -354,7 +652,13 @@ impl OrgConfig {
             "open_join": self.open_join,
             "features": self.features.to_json(),
             "providers": self.providers.to_json(),
-            "providers_configured": self.provider_keys.configured_json(),
+            "providers_configured": self.provider_keys.configured_json(&self.custom_provider),
+            "custom_provider": self.custom_provider.to_public_json(),
+            "connectors": self.connectors.iter().map(ConnectorConfig::to_public_json).collect::<Vec<_>>(),
+            "oauth": {
+                "google": self.google_oauth.is_configured(),
+                "github": self.github_oauth.is_configured(),
+            },
             "git_connected": self.git.is_configured(),
         })
     }
@@ -370,13 +674,21 @@ impl OrgConfig {
             "seat_count": self.members.len(),
             "features": self.features.to_json(),
             "providers": self.providers.to_json(),
-            "providers_configured": self.provider_keys.configured_json(),
-            "providers_masked": self.provider_keys.masked_json(),
+            "providers_configured": self.provider_keys.configured_json(&self.custom_provider),
+            "providers_masked": self.provider_keys.masked_json(&self.custom_provider),
+            "custom_provider": self.custom_provider.to_public_json(),
+            "connectors": self.connectors.iter().map(ConnectorConfig::to_public_json).collect::<Vec<_>>(),
             "google_oauth": {
                 "configured": self.google_oauth.is_configured(),
                 "client_id": self.google_oauth.effective_client_id(),
                 "has_client_secret": !self.google_oauth.effective_client_secret().is_empty(),
                 "callback_url": self.callback_url(fallback_origin),
+            },
+            "github_oauth": {
+                "configured": self.github_oauth.is_configured(),
+                "client_id": self.github_oauth.effective_client_id(),
+                "has_client_secret": !self.github_oauth.effective_client_secret().is_empty(),
+                "callback_url": self.github_callback_url(fallback_origin),
             },
             "git": {
                 "configured": self.git.is_configured(),
@@ -398,9 +710,15 @@ impl OrgConfig {
             "features": self.features.to_json(),
             "providers": self.providers.to_json(),
             "provider_keys": self.provider_keys.to_storage_json(),
+            "custom_provider": self.custom_provider.to_storage_json(),
+            "connectors": self.connectors.iter().map(ConnectorConfig::to_storage_json).collect::<Vec<_>>(),
             "google_oauth": {
                 "client_id": self.google_oauth.client_id,
                 "client_secret": self.google_oauth.client_secret,
+            },
+            "github_oauth": {
+                "client_id": self.github_oauth.client_id,
+                "client_secret": self.github_oauth.client_secret,
             },
             "git": {
                 "github_token": self.git.github_token,
@@ -445,10 +763,34 @@ impl OrgConfig {
         if v["provider_keys"].is_object() {
             cfg.provider_keys = ProviderKeys::from_json(&v["provider_keys"]);
         }
+        if v["custom_provider"].is_object() {
+            cfg.custom_provider = CustomProviderConfig::from_json(&v["custom_provider"]);
+        }
+        if let Some(arr) = v["connectors"].as_array() {
+            let mut seen_ids = HashSet::new();
+            let mut loaded = Vec::new();
+            for item in arr {
+                if loaded.len() >= 50 {
+                    break;
+                }
+                if let Some(c) = ConnectorConfig::from_json(item)
+                    && seen_ids.insert(c.id.clone())
+                {
+                    loaded.push(c);
+                }
+            }
+            cfg.connectors = loaded;
+        }
         if v["google_oauth"].is_object() {
             cfg.google_oauth = GoogleOAuthConfig {
                 client_id: v["google_oauth"]["client_id"].as_str().unwrap_or_default().trim().to_string(),
                 client_secret: v["google_oauth"]["client_secret"].as_str().unwrap_or_default().trim().to_string(),
+            };
+        }
+        if v["github_oauth"].is_object() {
+            cfg.github_oauth = GitHubOAuthConfig {
+                client_id: v["github_oauth"]["client_id"].as_str().unwrap_or_default().trim().to_string(),
+                client_secret: v["github_oauth"]["client_secret"].as_str().unwrap_or_default().trim().to_string(),
             };
         }
         if v["git"].is_object() {
@@ -469,6 +811,10 @@ pub struct AuthenticatedUser {
     pub name: String,
     pub role: String,
     pub enabled: bool,
+    pub avatar_url: String,
+    pub daily_token_limit: Option<u64>,
+    pub daily_message_limit: Option<u64>,
+    pub allowed_models: Vec<String>,
 }
 
 impl AuthenticatedUser {
@@ -479,6 +825,10 @@ impl AuthenticatedUser {
             "name": self.name,
             "role": self.role,
             "enabled": self.enabled,
+            "avatar_url": self.avatar_url,
+            "daily_token_limit": self.daily_token_limit,
+            "daily_message_limit": self.daily_message_limit,
+            "allowed_models": self.allowed_models,
         })
     }
 }
@@ -516,6 +866,8 @@ pub struct SetupSubmission {
     pub open_join: bool,
     pub google_client_id: String,
     pub google_client_secret: String,
+    pub github_client_id: String,
+    pub github_client_secret: String,
     pub provider_keys: ProviderKeys,
 }
 
@@ -599,6 +951,10 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 pub fn write_private_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_private_bytes_atomic(path, content.as_bytes())
+}
+
+pub fn write_private_bytes_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "invalid target path".to_string())?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     #[cfg(unix)]
@@ -612,7 +968,7 @@ pub fn write_private_atomic(path: &Path, content: &str) -> Result<(), String> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
     let write_res = open.open(&tmp).and_then(|mut f| {
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         f.sync_all()
     });
     if let Err(e) = write_res {
@@ -623,6 +979,53 @@ pub fn write_private_atomic(path: &Path, content: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {e}", path.display())
     })
+}
+
+pub fn sanitize_url_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect::<String>()
+        .chars()
+        .take(512)
+        .collect()
+}
+
+pub fn sanitize_command_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(256)
+        .collect()
+}
+
+pub fn sanitize_connector_id(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_'))
+        .take(48)
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+pub fn sanitize_string_list(arr: &[Value]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        if out.len() >= 50 {
+            break;
+        }
+        if let Some(s) = item.as_str() {
+            let clean = sanitize_label(s);
+            if !clean.is_empty() && seen.insert(clean.clone()) {
+                out.push(clean);
+            }
+        }
+    }
+    out
 }
 
 pub fn normalize_email(raw: &str) -> Option<String> {
@@ -857,6 +1260,12 @@ impl OrgStore {
         if let Ok(sec) = std::env::var("GOOGLE_CLIENT_SECRET") {
             config.google_oauth.client_secret = sec.trim().to_string();
         }
+        if let Ok(cid) = std::env::var("GITHUB_CLIENT_ID") {
+            config.github_oauth.client_id = cid.trim().to_string();
+        }
+        if let Ok(sec) = std::env::var("GITHUB_CLIENT_SECRET") {
+            config.github_oauth.client_secret = sec.trim().to_string();
+        }
         if !config.members.iter().any(|m| m.email == admin_email) && config.members.len() < MAX_ORG_MEMBERS {
             let id = format!("mem_{}", random_token(9).unwrap_or_else(|_| "admin".into()));
             config.members.push(Member {
@@ -865,6 +1274,10 @@ impl OrgStore {
                 name: admin_email.split('@').next().unwrap_or("Admin").to_string(),
                 role: "admin".to_string(),
                 enabled: true,
+                avatar_url: String::new(),
+                daily_token_limit: None,
+                daily_message_limit: None,
+                allowed_models: Vec::new(),
                 created_at: now(),
                 last_seen: 0,
             });
@@ -920,11 +1333,31 @@ impl OrgStore {
             ("gemini", cfg.providers.gemini, "GEMINI_API_KEY"),
             ("openrouter", cfg.providers.openrouter, "OPENROUTER_API_KEY"),
             ("deepseek", cfg.providers.deepseek, "DEEPSEEK_API_KEY"),
+            ("xai", cfg.providers.xai, "XAI_API_KEY"),
+            ("groq", cfg.providers.groq, "GROQ_API_KEY"),
+            ("mistral", cfg.providers.mistral, "MISTRAL_API_KEY"),
+            ("together", cfg.providers.together, "TOGETHER_API_KEY"),
+            ("fireworks", cfg.providers.fireworks, "FIREWORKS_API_KEY"),
+            ("perplexity", cfg.providers.perplexity, "PERPLEXITY_API_KEY"),
+            ("ollama", cfg.providers.ollama, "OLLAMA_HOST"),
         ];
         for (name, enabled, env_var) in pairs {
             if enabled && let Some(val) = cfg.provider_keys.effective_key(name) {
                 out.push((env_var.to_string(), val));
             }
+        }
+        if cfg.providers.custom {
+            let custom_url = cfg.custom_provider.effective_url();
+            if !custom_url.is_empty() {
+                out.push(("VOUY_PROVIDER_URL".to_string(), custom_url));
+            }
+            if let Some(custom_key) = cfg.custom_provider.effective_api_key() {
+                out.push(("VOUY_PROVIDER_KEY".to_string(), custom_key));
+            }
+        }
+        let custom_model = cfg.custom_provider.effective_model();
+        if !custom_model.is_empty() {
+            out.push(("VOUY_MODEL".to_string(), custom_model));
         }
         let git_name = cfg.git.effective_user_name();
         let git_email = cfg.git.effective_user_email();
@@ -976,6 +1409,12 @@ impl OrgStore {
         if !sub.google_client_secret.trim().is_empty() {
             guard.google_oauth.client_secret = sub.google_client_secret.trim().to_string();
         }
+        if !sub.github_client_id.trim().is_empty() {
+            guard.github_oauth.client_id = sub.github_client_id.trim().to_string();
+        }
+        if !sub.github_client_secret.trim().is_empty() {
+            guard.github_oauth.client_secret = sub.github_client_secret.trim().to_string();
+        }
         if !sub.provider_keys.anthropic.trim().is_empty() {
             guard.provider_keys.anthropic = sub.provider_keys.anthropic.trim().to_string();
         }
@@ -987,6 +1426,30 @@ impl OrgStore {
         }
         if !sub.provider_keys.openrouter.trim().is_empty() {
             guard.provider_keys.openrouter = sub.provider_keys.openrouter.trim().to_string();
+        }
+        if !sub.provider_keys.deepseek.trim().is_empty() {
+            guard.provider_keys.deepseek = sub.provider_keys.deepseek.trim().to_string();
+        }
+        if !sub.provider_keys.xai.trim().is_empty() {
+            guard.provider_keys.xai = sub.provider_keys.xai.trim().to_string();
+        }
+        if !sub.provider_keys.groq.trim().is_empty() {
+            guard.provider_keys.groq = sub.provider_keys.groq.trim().to_string();
+        }
+        if !sub.provider_keys.mistral.trim().is_empty() {
+            guard.provider_keys.mistral = sub.provider_keys.mistral.trim().to_string();
+        }
+        if !sub.provider_keys.together.trim().is_empty() {
+            guard.provider_keys.together = sub.provider_keys.together.trim().to_string();
+        }
+        if !sub.provider_keys.fireworks.trim().is_empty() {
+            guard.provider_keys.fireworks = sub.provider_keys.fireworks.trim().to_string();
+        }
+        if !sub.provider_keys.perplexity.trim().is_empty() {
+            guard.provider_keys.perplexity = sub.provider_keys.perplexity.trim().to_string();
+        }
+        if !sub.provider_keys.ollama.trim().is_empty() {
+            guard.provider_keys.ollama = sub.provider_keys.ollama.trim().to_string();
         }
 
         let admin_member = if let Some(existing) = guard.members.iter_mut().find(|m| m.email == email) {
@@ -1010,6 +1473,10 @@ impl OrgStore {
                 name: admin_name,
                 role: "admin".to_string(),
                 enabled: true,
+                avatar_url: String::new(),
+                daily_token_limit: None,
+                daily_message_limit: None,
+                allowed_models: Vec::new(),
                 created_at: now(),
                 last_seen: now(),
             };
@@ -1104,6 +1571,10 @@ impl OrgStore {
             name: member.name.clone(),
             role: member.role.clone(),
             enabled: member.enabled,
+            avatar_url: member.avatar_url.clone(),
+            daily_token_limit: member.daily_token_limit,
+            daily_message_limit: member.daily_message_limit,
+            allowed_models: member.allowed_models.clone(),
         })
     }
 
@@ -1210,15 +1681,15 @@ impl OrgStore {
         Ok(OAuthStateClaims { next, client })
     }
 
-    /// Resolves a verified Google login against org membership, enabled flag,
-    /// and the hard 10-seat cap, returning `(user, signed_session_token, optional_broadcast)`.
-    pub fn resolve_google_login(
+    /// Resolves a verified OAuth login (Google or GitHub) against org membership,
+    /// enabled flag, and the hard 10-seat cap, returning `(user, signed_session_token, optional_broadcast)`.
+    pub fn resolve_oauth_login(
         &self,
         raw_email: &str,
         raw_name: &str,
     ) -> Result<(AuthenticatedUser, String, Option<OrgBroadcast>), ApiError> {
         let email = normalize_email(raw_email)
-            .ok_or_else(|| ApiError::new(400, "Google account did not return a valid email address."))?;
+            .ok_or_else(|| ApiError::new(400, "OAuth provider did not return a valid email address."))?;
         let clean_name = sanitize_label(raw_name);
         let ts = now();
 
@@ -1265,6 +1736,10 @@ impl OrgStore {
                 name,
                 role: "member".to_string(),
                 enabled: true,
+                avatar_url: String::new(),
+                daily_token_limit: None,
+                daily_message_limit: None,
+                allowed_models: Vec::new(),
                 created_at: ts,
                 last_seen: ts,
             };
@@ -1287,8 +1762,20 @@ impl OrgStore {
             name: member.name,
             role: member.role,
             enabled: member.enabled,
+            avatar_url: member.avatar_url,
+            daily_token_limit: member.daily_token_limit,
+            daily_message_limit: member.daily_message_limit,
+            allowed_models: member.allowed_models,
         };
         Ok((user, token, broadcast))
+    }
+
+    pub fn resolve_google_login(
+        &self,
+        raw_email: &str,
+        raw_name: &str,
+    ) -> Result<(AuthenticatedUser, String, Option<OrgBroadcast>), ApiError> {
+        self.resolve_oauth_login(raw_email, raw_name)
     }
 
     pub fn add_member(
@@ -1329,6 +1816,10 @@ impl OrgStore {
             name,
             role,
             enabled: true,
+            avatar_url: String::new(),
+            daily_token_limit: None,
+            daily_message_limit: None,
+            allowed_models: Vec::new(),
             created_at: now(),
             last_seen: 0,
         };
@@ -1349,6 +1840,24 @@ impl OrgStore {
         role: Option<&str>,
         name: Option<&str>,
     ) -> Result<(Member, OrgBroadcast), ApiError> {
+        let mut obj = serde_json::Map::new();
+        if let Some(en) = enabled {
+            obj.insert("enabled".into(), json!(en));
+        }
+        if let Some(r) = role {
+            obj.insert("role".into(), json!(r));
+        }
+        if let Some(n) = name {
+            obj.insert("name".into(), json!(n));
+        }
+        self.patch_member(id, &Value::Object(obj))
+    }
+
+    pub fn patch_member(&self, id: &str, patch: &Value) -> Result<(Member, OrgBroadcast), ApiError> {
+        let enabled = patch.get("enabled").and_then(Value::as_bool);
+        let role = patch.get("role").and_then(Value::as_str);
+        let name = patch.get("name").and_then(Value::as_str);
+
         let mut guard = self.state.lock().map_err(|_| ApiError::new(500, "State lock error"))?;
         let idx = guard
             .members
@@ -1389,6 +1898,41 @@ impl OrgStore {
                 guard.members[idx].name = clean;
             }
         }
+        if let Some(av) = patch.get("avatar_url") {
+            if av.is_null() {
+                guard.members[idx].avatar_url.clear();
+            } else if let Some(s) = av.as_str() {
+                guard.members[idx].avatar_url = sanitize_url_field(s);
+            }
+        }
+        if let Some(tok_lim) = patch.get("daily_token_limit") {
+            if tok_lim.is_null() {
+                guard.members[idx].daily_token_limit = None;
+            } else if let Some(v) = tok_lim.as_u64() {
+                guard.members[idx].daily_token_limit = Some(v);
+            } else {
+                return Err(ApiError::new(400, "daily_token_limit must be a non-negative integer or null."));
+            }
+        }
+        if let Some(msg_lim) = patch.get("daily_message_limit") {
+            if msg_lim.is_null() {
+                guard.members[idx].daily_message_limit = None;
+            } else if let Some(v) = msg_lim.as_u64() {
+                guard.members[idx].daily_message_limit = Some(v);
+            } else {
+                return Err(ApiError::new(400, "daily_message_limit must be a non-negative integer or null."));
+            }
+        }
+        if let Some(models) = patch.get("allowed_models") {
+            if models.is_null() {
+                guard.members[idx].allowed_models.clear();
+            } else if let Some(arr) = models.as_array() {
+                guard.members[idx].allowed_models = sanitize_string_list(arr);
+            } else {
+                return Err(ApiError::new(400, "allowed_models must be an array of model names."));
+            }
+        }
+
         let updated = guard.members[idx].clone();
         let revoked_emails = if was_enabled && !updated.enabled {
             vec![updated.email.clone()]
@@ -1402,6 +1946,98 @@ impl OrgStore {
             revoked_emails,
         };
         Ok((updated, broadcast))
+    }
+
+    /// Validates and saves a profile picture from a base64 data URL (PNG/JPEG/WebP, max 512KB).
+    pub fn save_member_avatar(
+        &self,
+        member_id: &str,
+        data_url: &str,
+    ) -> Result<(String, OrgBroadcast), ApiError> {
+        use base64::engine::general_purpose::STANDARD as B64_STD;
+
+        if !is_safe_member_id(member_id) {
+            return Err(ApiError::new(400, "Invalid member ID."));
+        }
+        let raw = data_url.trim();
+        let Some((header, b64_part)) = raw.split_once(',') else {
+            return Err(ApiError::new(400, "Expected data:image/<type>;base64,... URL."));
+        };
+        let header_lower = header.to_ascii_lowercase();
+        if !header_lower.starts_with("data:image/") || !header_lower.ends_with(";base64") {
+            return Err(ApiError::new(400, "Only base64 PNG, JPEG, or WebP images are supported."));
+        }
+        let clean_b64: String = b64_part.chars().filter(|c| !c.is_whitespace()).collect();
+        if clean_b64.len() > 750_000 {
+            return Err(ApiError::new(413, "Avatar image exceeds 512KB limit."));
+        }
+        let bytes = B64_STD
+            .decode(&clean_b64)
+            .map_err(|_| ApiError::new(400, "Invalid base64 image payload."))?;
+        if bytes.is_empty() || bytes.len() > 512 * 1024 {
+            return Err(ApiError::new(413, "Avatar image must be between 1 byte and 512KB."));
+        }
+        let ext = detect_image_ext(&bytes)
+            .ok_or_else(|| ApiError::new(400, "Unsupported image format. Upload a valid PNG, JPEG, or WebP image."))?;
+
+        let avatars_dir = self.dir.join("avatars");
+        std::fs::create_dir_all(&avatars_dir)
+            .map_err(|e| ApiError::new(500, format!("Could not create avatars directory: {e}")))?;
+
+        let file_name = format!("{member_id}.{ext}");
+        let target_path = avatars_dir.join(&file_name);
+        write_private_bytes_atomic(&target_path, &bytes).map_err(|e| ApiError::new(500, e))?;
+
+        // Clean up any stale avatar files for this member with other extensions.
+        for other_ext in ["png", "jpg", "webp"] {
+            if other_ext != ext {
+                let _ = std::fs::remove_file(avatars_dir.join(format!("{member_id}.{other_ext}")));
+            }
+        }
+
+        let avatar_url = format!("/api/avatars/{file_name}?v={}", now());
+        let mut guard = self.state.lock().map_err(|_| ApiError::new(500, "State lock error"))?;
+        let member = guard
+            .members
+            .iter_mut()
+            .find(|m| m.id == member_id)
+            .ok_or_else(|| ApiError::new(404, "Member not found."))?;
+        member.avatar_url = avatar_url.clone();
+        self.persist_locked(&guard).map_err(|e| ApiError::new(500, e))?;
+        let broadcast = OrgBroadcast {
+            org: guard.public_summary_json(),
+            revoked_emails: Vec::new(),
+        };
+        Ok((avatar_url, broadcast))
+    }
+
+    /// Reads an avatar file from `<org_dir>/avatars/<file>` with strict path-traversal validation.
+    pub fn read_avatar_file(&self, file_name: &str) -> Result<(Vec<u8>, &'static str), ApiError> {
+        let name = file_name.trim();
+        if name.is_empty()
+            || name.len() > 96
+            || name.contains(['/', '\\', '\0'])
+            || name.contains("..")
+            || name.starts_with('.')
+            || name.chars().any(char::is_control)
+        {
+            return Err(ApiError::new(400, "Invalid avatar filename."));
+        }
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            return Err(ApiError::new(400, "Invalid avatar filename."));
+        };
+        if !is_safe_member_id(stem) {
+            return Err(ApiError::new(400, "Invalid avatar filename."));
+        }
+        let content_type = match ext {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            _ => return Err(ApiError::new(400, "Unsupported avatar file extension.")),
+        };
+        let path = self.dir.join("avatars").join(name);
+        let bytes = std::fs::read(&path).map_err(|_| ApiError::new(404, "Avatar not found."))?;
+        Ok((bytes, content_type))
     }
 
     pub fn delete_member(&self, id: &str) -> Result<(String, OrgBroadcast), ApiError> {
@@ -1484,6 +2120,30 @@ impl OrgStore {
             if let Some(v) = p.get("deepseek").and_then(Value::as_bool) {
                 guard.providers.deepseek = v;
             }
+            if let Some(v) = p.get("xai").and_then(Value::as_bool) {
+                guard.providers.xai = v;
+            }
+            if let Some(v) = p.get("groq").and_then(Value::as_bool) {
+                guard.providers.groq = v;
+            }
+            if let Some(v) = p.get("mistral").and_then(Value::as_bool) {
+                guard.providers.mistral = v;
+            }
+            if let Some(v) = p.get("together").and_then(Value::as_bool) {
+                guard.providers.together = v;
+            }
+            if let Some(v) = p.get("fireworks").and_then(Value::as_bool) {
+                guard.providers.fireworks = v;
+            }
+            if let Some(v) = p.get("perplexity").and_then(Value::as_bool) {
+                guard.providers.perplexity = v;
+            }
+            if let Some(v) = p.get("ollama").and_then(Value::as_bool) {
+                guard.providers.ollama = v;
+            }
+            if let Some(v) = p.get("custom").and_then(Value::as_bool) {
+                guard.providers.custom = v;
+            }
         }
         if let Some(keys) = patch.get("provider_keys").and_then(Value::as_object) {
             if let Some(v) = keys.get("anthropic").and_then(Value::as_str) {
@@ -1501,6 +2161,85 @@ impl OrgStore {
             if let Some(v) = keys.get("deepseek").and_then(Value::as_str) {
                 guard.provider_keys.deepseek = v.trim().to_string();
             }
+            if let Some(v) = keys.get("xai").and_then(Value::as_str) {
+                guard.provider_keys.xai = v.trim().to_string();
+            }
+            if let Some(v) = keys.get("groq").and_then(Value::as_str) {
+                guard.provider_keys.groq = v.trim().to_string();
+            }
+            if let Some(v) = keys.get("mistral").and_then(Value::as_str) {
+                guard.provider_keys.mistral = v.trim().to_string();
+            }
+            if let Some(v) = keys.get("together").and_then(Value::as_str) {
+                guard.provider_keys.together = v.trim().to_string();
+            }
+            if let Some(v) = keys.get("fireworks").and_then(Value::as_str) {
+                guard.provider_keys.fireworks = v.trim().to_string();
+            }
+            if let Some(v) = keys.get("perplexity").and_then(Value::as_str) {
+                guard.provider_keys.perplexity = v.trim().to_string();
+            }
+            if let Some(v) = keys.get("ollama").and_then(Value::as_str) {
+                guard.provider_keys.ollama = v.trim().to_string();
+            }
+        }
+        if let Some(cp) = patch.get("custom_provider").and_then(Value::as_object) {
+            if let Some(v) = cp.get("url").and_then(Value::as_str) {
+                guard.custom_provider.url = sanitize_url_field(v);
+            }
+            if let Some(v) = cp.get("api_key").and_then(Value::as_str) {
+                guard.custom_provider.api_key = v.trim().to_string();
+            }
+            if let Some(v) = cp.get("model").and_then(Value::as_str) {
+                guard.custom_provider.model = sanitize_label(v);
+            }
+        }
+        if let Some(arr) = patch.get("connectors").and_then(Value::as_array) {
+            let existing: HashMap<String, ConnectorConfig> = guard
+                .connectors
+                .iter()
+                .map(|c| (c.id.clone(), c.clone()))
+                .collect();
+            let mut seen = HashSet::new();
+            let mut updated = Vec::new();
+            for item in arr {
+                if updated.len() >= 50 {
+                    break;
+                }
+                if let Some(mut c) = ConnectorConfig::from_json(item)
+                    && seen.insert(c.id.clone())
+                {
+                    let clear_tok = item.get("clear_token").and_then(Value::as_bool).unwrap_or(false);
+                    if c.token.is_empty() && !clear_tok
+                        && let Some(prev) = existing.get(&c.id)
+                    {
+                        c.token = prev.token.clone();
+                    }
+                    updated.push(c);
+                }
+            }
+            guard.connectors = updated;
+        }
+        if let Some(item) = patch.get("connector_upsert").filter(|v| v.is_object()) {
+            let mut c = ConnectorConfig::from_json(item)
+                .ok_or_else(|| ApiError::new(400, "Connector requires a valid alphanumeric id."))?;
+            let clear_tok = item.get("clear_token").and_then(Value::as_bool).unwrap_or(false);
+            if let Some(existing) = guard.connectors.iter_mut().find(|x| x.id == c.id) {
+                if c.token.is_empty() && !clear_tok {
+                    c.token = existing.token.clone();
+                }
+                *existing = c;
+            } else {
+                if guard.connectors.len() >= 50 {
+                    return Err(ApiError::new(400, "Connector limit reached (50 max)."));
+                }
+                guard.connectors.push(c);
+            }
+        }
+        if let Some(del_id) = patch.get("connector_delete").and_then(Value::as_str) {
+            if let Some(clean_id) = sanitize_connector_id(del_id) {
+                guard.connectors.retain(|c| c.id != clean_id);
+            }
         }
         if let Some(g) = patch.get("google_oauth").and_then(Value::as_object) {
             if let Some(v) = g.get("client_id").and_then(Value::as_str) {
@@ -1508,6 +2247,14 @@ impl OrgStore {
             }
             if let Some(v) = g.get("client_secret").and_then(Value::as_str) {
                 guard.google_oauth.client_secret = v.trim().to_string();
+            }
+        }
+        if let Some(gh) = patch.get("github_oauth").and_then(Value::as_object) {
+            if let Some(v) = gh.get("client_id").and_then(Value::as_str) {
+                guard.github_oauth.client_id = v.trim().to_string();
+            }
+            if let Some(v) = gh.get("client_secret").and_then(Value::as_str) {
+                guard.github_oauth.client_secret = v.trim().to_string();
             }
         }
         if let Some(git) = patch.get("git").and_then(Value::as_object) {
@@ -1568,6 +2315,12 @@ pub fn build_secrets_env(cfg: &OrgConfig) -> String {
     if !cfg.google_oauth.client_secret.is_empty() {
         lines.push(format!("GOOGLE_CLIENT_SECRET={}", cfg.google_oauth.client_secret));
     }
+    if !cfg.github_oauth.client_id.is_empty() {
+        lines.push(format!("GITHUB_CLIENT_ID={}", cfg.github_oauth.client_id));
+    }
+    if !cfg.github_oauth.client_secret.is_empty() {
+        lines.push(format!("GITHUB_CLIENT_SECRET={}", cfg.github_oauth.client_secret));
+    }
     if !cfg.provider_keys.anthropic.is_empty() {
         lines.push(format!("ANTHROPIC_API_KEY={}", cfg.provider_keys.anthropic));
     }
@@ -1583,6 +2336,36 @@ pub fn build_secrets_env(cfg: &OrgConfig) -> String {
     if !cfg.provider_keys.deepseek.is_empty() {
         lines.push(format!("DEEPSEEK_API_KEY={}", cfg.provider_keys.deepseek));
     }
+    if !cfg.provider_keys.xai.is_empty() {
+        lines.push(format!("XAI_API_KEY={}", cfg.provider_keys.xai));
+    }
+    if !cfg.provider_keys.groq.is_empty() {
+        lines.push(format!("GROQ_API_KEY={}", cfg.provider_keys.groq));
+    }
+    if !cfg.provider_keys.mistral.is_empty() {
+        lines.push(format!("MISTRAL_API_KEY={}", cfg.provider_keys.mistral));
+    }
+    if !cfg.provider_keys.together.is_empty() {
+        lines.push(format!("TOGETHER_API_KEY={}", cfg.provider_keys.together));
+    }
+    if !cfg.provider_keys.fireworks.is_empty() {
+        lines.push(format!("FIREWORKS_API_KEY={}", cfg.provider_keys.fireworks));
+    }
+    if !cfg.provider_keys.perplexity.is_empty() {
+        lines.push(format!("PERPLEXITY_API_KEY={}", cfg.provider_keys.perplexity));
+    }
+    if !cfg.provider_keys.ollama.is_empty() {
+        lines.push(format!("OLLAMA_HOST={}", cfg.provider_keys.ollama));
+    }
+    if !cfg.custom_provider.url.is_empty() {
+        lines.push(format!("VOUY_PROVIDER_URL={}", cfg.custom_provider.url));
+    }
+    if !cfg.custom_provider.api_key.is_empty() {
+        lines.push(format!("VOUY_PROVIDER_KEY={}", cfg.custom_provider.api_key));
+    }
+    if !cfg.custom_provider.model.is_empty() {
+        lines.push(format!("VOUY_MODEL={}", cfg.custom_provider.model));
+    }
     if !cfg.git.github_token.is_empty() {
         lines.push(format!("GITHUB_TOKEN={}", cfg.git.github_token));
     }
@@ -1594,6 +2377,183 @@ pub fn build_secrets_env(cfg: &OrgConfig) -> String {
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+fn is_safe_member_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("jpg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+/// Builds the GitHub OAuth 2.0 authorization redirect URL.
+pub fn github_auth_url(client_id: &str, callback_url: &str, state: &str) -> String {
+    format!(
+        "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope={}&state={}",
+        url_encode(client_id),
+        url_encode(callback_url),
+        url_encode("read:user user:email"),
+        url_encode(state),
+    )
+}
+
+/// Exchanges a GitHub OAuth authorization code over strict HTTPS (`curl --proto =https`),
+/// passing credentials via stdin so they never appear in process arguments.
+pub async fn exchange_github_code(
+    code: &str,
+    client_id: &str,
+    client_secret: &str,
+    callback_url: &str,
+) -> Result<(String, String), ApiError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+
+    let body = format!(
+        "client_id={}&client_secret={}&code={}&redirect_uri={}",
+        url_encode(client_id),
+        url_encode(client_secret),
+        url_encode(code),
+        url_encode(callback_url),
+    );
+
+    let mut token_cmd = Command::new("curl");
+    token_cmd
+        .args([
+            "-sS",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "-X",
+            "POST",
+            "-H",
+            "Accept: application/json",
+            "-H",
+            "Content-Type: application/x-www-form-urlencoded",
+            "--data-binary",
+            "@-",
+            "https://github.com/login/oauth/access_token",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = token_cmd
+        .spawn()
+        .map_err(|e| ApiError::new(502, format!("Could not invoke HTTPS client: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body.as_bytes()).await;
+    }
+    let output = child
+        .wait_with_output()
+        .await
+        .map_err(|e| ApiError::new(502, format!("GitHub token exchange failed: {e}")))?;
+    if !output.status.success() {
+        return Err(ApiError::new(502, "GitHub token exchange request failed."));
+    }
+    let token_json: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|_| ApiError::new(502, "Invalid JSON returned by GitHub token endpoint."))?;
+    let access_token = token_json["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control() || c == '"'))
+        .ok_or_else(|| {
+            let desc = token_json["error_description"]
+                .as_str()
+                .unwrap_or("GitHub did not issue an access token.");
+            ApiError::new(401, desc)
+        })?;
+
+    let gh_get = |url: &'static str, tok: String| async move {
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "-K",
+            "-",
+            url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut c = cmd
+            .spawn()
+            .map_err(|e| ApiError::new(502, format!("Could not invoke HTTPS client: {e}")))?;
+        if let Some(mut stdin) = c.stdin.take() {
+            let cfg = format!(
+                "header = \"Authorization: Bearer {tok}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"User-Agent: vouy-server\"\n"
+            );
+            let _ = stdin.write_all(cfg.as_bytes()).await;
+        }
+        let out = c
+            .wait_with_output()
+            .await
+            .map_err(|e| ApiError::new(502, format!("GitHub API request failed: {e}")))?;
+        if !out.status.success() {
+            return Err(ApiError::new(502, "GitHub API request failed."));
+        }
+        serde_json::from_slice::<Value>(&out.stdout)
+            .map_err(|_| ApiError::new(502, "Invalid JSON returned by GitHub API."))
+    };
+
+    let user_json = gh_get("https://api.github.com/user", access_token.to_string()).await?;
+    let emails_json = gh_get("https://api.github.com/user/emails", access_token.to_string()).await?;
+
+    let mut chosen_email: Option<String> = None;
+    if let Some(arr) = emails_json.as_array() {
+        // Prefer primary + verified email.
+        chosen_email = arr
+            .iter()
+            .find(|e| e["primary"].as_bool() == Some(true) && e["verified"].as_bool() == Some(true))
+            .and_then(|e| e["email"].as_str())
+            .and_then(normalize_email);
+        // Fallback to any verified email.
+        if chosen_email.is_none() {
+            chosen_email = arr
+                .iter()
+                .find(|e| e["verified"].as_bool() == Some(true))
+                .and_then(|e| e["email"].as_str())
+                .and_then(normalize_email);
+        }
+    }
+    let email = chosen_email.ok_or_else(|| {
+        ApiError::new(403, "GitHub account does not have a verified email address.")
+    })?;
+    let raw_name = user_json["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| user_json["login"].as_str())
+        .unwrap_or_default();
+    let name = sanitize_label(raw_name);
+    Ok((email, name))
 }
 
 /// Builds the Google OAuth 2.0 authorization redirect URL.
@@ -1814,40 +2774,48 @@ pub fn render_setup_html(default_origin: &str) -> String {
     let origin_e = html_escape(default_origin);
     format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Vouy Server Setup</title>
 <style>
+:root,[data-theme="dark"]{{--bg:#0A0A0A;--surf:#141414;--field:#1C1C1C;--field-f:#242424;--pill:#262626;--text:#F2F2F2;--muted:#8E8E8E;--pri:#FFFFFF;--on-pri:#0A0A0A;--danger:#E5534B}}
+[data-theme="light"]{{--bg:#FFFFFF;--surf:#F5F5F5;--field:#ECECEC;--field-f:#E2E2E2;--pill:#EAEAEA;--text:#111111;--muted:#666666;--pri:#111111;--on-pri:#FFFFFF;--danger:#C93B34}}
 *{{box-sizing:border-box}}
-body{{margin:0;background:#0A0A0A;color:#FFFFFF;font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;min-height:100vh;padding:32px 20px}}
-.wrap{{max-width:640px;margin:0 auto}}
-h1{{margin:0 0 8px;font-size:28px;font-weight:700;letter-spacing:-0.03em}}
-.sub{{margin:0 0 28px;color:#A1A1AA;font-size:14px}}
-.sec{{background:#141414;border-radius:16px;padding:22px;margin-bottom:14px}}
-.sec h2{{margin:0 0 14px;font-size:15px;font-weight:600}}
-.grid{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+body{{margin:0;background:var(--bg);color:var(--text);font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;min-height:100vh;padding:32px 20px}}
+.wrap{{max-width:660px;margin:0 auto}}
+.head{{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:24px}}
+h1{{margin:0 0 6px;font-size:26px;font-weight:700;letter-spacing:-0.03em}}
+.sub{{margin:0;color:var(--muted);font-size:14px;line-height:1.5}}
+.sec{{background:var(--surf);border-radius:16px;padding:22px;margin-bottom:14px}}
+.sec h2{{margin:0 0 14px;font-size:14px;font-weight:600;letter-spacing:-0.01em}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}
 @media(max-width:600px){{.grid{{grid-template-columns:1fr}}}}
-label{{display:block;font-size:12px;font-weight:500;color:#A1A1AA;margin:0 0 6px}}
-input{{width:100%;background:#1E1E1E;color:#FFFFFF;border:none;border-radius:9999px;padding:11px 16px;font-family:inherit;font-size:14px;outline:none;margin-bottom:12px}}
-input:focus{{background:#262626}}
+label{{display:block;font-size:12px;font-weight:500;color:var(--muted);margin:0 0 6px}}
+input{{width:100%;background:var(--field);color:var(--text);border:none;border-radius:9999px;padding:10px 16px;font-family:inherit;font-size:13px;outline:none;margin-bottom:12px}}
+input:focus{{background:var(--field-f)}}
 .modes{{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}}
-.mode{{border:none;border-radius:9999px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer;background:#1E1E1E;color:#A1A1AA}}
-.mode.on{{background:#FFFFFF;color:#0A0A0A}}
-.hint{{font-size:12px;color:#A1A1AA;background:#0A0A0A;border-radius:12px;padding:10px 14px;margin:-4px 0 14px;word-break:break-all}}
-.btn{{border:none;border-radius:9999px;padding:12px 24px;font-size:14px;font-weight:600;cursor:pointer;background:#FFFFFF;color:#0A0A0A}}
+.mode{{border:none;border-radius:9999px;padding:8px 16px;font-size:13px;font-weight:500;cursor:pointer;background:var(--field);color:var(--muted)}}
+.mode.on{{background:var(--pri);color:var(--on-pri);font-weight:600}}
+.hint{{font-size:12px;color:var(--muted);background:var(--bg);border-radius:12px;padding:10px 14px;margin:-4px 0 14px;word-break:break-all}}
+.btn{{border:none;border-radius:9999px;padding:10px 20px;font-size:13px;font-weight:600;cursor:pointer;background:var(--pri);color:var(--on-pri);text-decoration:none;display:inline-flex;align-items:center;justify-content:center}}
+.btn.sec-b{{background:var(--field);color:var(--text)}}
 .btn:disabled{{opacity:.45;cursor:not-allowed}}
-.err{{color:#F87171;font-size:13px;margin:10px 0 0}}
-.ok{{background:#141414;border-radius:16px;padding:24px;display:none}}
-.code{{background:#0A0A0A;border-radius:12px;padding:12px 14px;font-size:13px;word-break:break-all;margin:8px 0 16px}}
-a.btn{{display:inline-block;text-decoration:none}}
+.err{{color:var(--danger);font-size:13px;margin:10px 0 0}}
+.ok{{background:var(--surf);border-radius:16px;padding:24px;display:none}}
+.code{{background:var(--bg);border-radius:12px;padding:12px 14px;font-size:13px;word-break:break-all;margin:6px 0 16px}}
 </style>
 </head>
 <body>
 <main class="wrap">
-<h1>Vouy Server Setup</h1>
-<p class="sub">Configure hosting, organization admin, Google OAuth, and optional provider keys. Max 10 seats per org.</p>
+<div class="head">
+  <div>
+    <h1>Vouy Server Setup</h1>
+    <p class="sub">Configure hosting, organization admin, OAuth login, and optional model provider keys. Max 10 seats per org.</p>
+  </div>
+  <button type="button" class="btn sec-b" id="themeBtn">Light</button>
+</div>
 <form id="f">
   <section class="sec">
     <h2>1. Hosting</h2>
@@ -1869,11 +2837,13 @@ a.btn{{display:inline-block;text-decoration:none}}
     <input id="admin_email" type="email" placeholder="you@company.com" required>
   </section>
   <section class="sec">
-    <h2>3. Google OAuth (optional)</h2>
-    <div class="hint">Authorized redirect URI: <strong id="cb">{origin_e}/auth/google/callback</strong></div>
+    <h2>3. OAuth Login (optional)</h2>
+    <div class="hint">Google callback: <strong id="cb">{origin_e}/auth/google/callback</strong><br>GitHub callback: <strong id="ghcb">{origin_e}/auth/github/callback</strong></div>
     <div class="grid">
       <div><label for="gid">GOOGLE_CLIENT_ID</label><input id="gid" placeholder="Optional"></div>
       <div><label for="gsec">GOOGLE_CLIENT_SECRET</label><input id="gsec" type="password" placeholder="Optional"></div>
+      <div><label for="ghid">GITHUB_CLIENT_ID</label><input id="ghid" placeholder="Optional"></div>
+      <div><label for="ghsec">GITHUB_CLIENT_SECRET</label><input id="ghsec" type="password" placeholder="Optional"></div>
     </div>
   </section>
   <section class="sec">
@@ -1889,11 +2859,11 @@ a.btn{{display:inline-block;text-decoration:none}}
   <div class="err" id="err"></div>
 </form>
 <section class="ok" id="done">
-  <h2>Server Ready</h2>
-  <p class="sub">Saved privately with 0600 permissions.</p>
+  <h2 style="margin:0 0 6px;font-size:18px;font-weight:700">Server Ready</h2>
+  <p class="sub" style="margin-bottom:16px">Saved privately with 0600 permissions.</p>
   <label>Desktop Connect Link</label>
   <div class="code" id="dlink"></div>
-  <label>Admin Session Token (save if Google OAuth is not configured yet)</label>
+  <label>Admin Session Token (save if OAuth is not configured yet)</label>
   <div class="code" id="dtok"></div>
   <a class="btn" href="/admin">Open Admin Panel</a>
 </section>
@@ -1902,7 +2872,11 @@ a.btn{{display:inline-block;text-decoration:none}}
 let mode='docker';
 const pub=document.getElementById('public_url');
 const cb=document.getElementById('cb');
-function syncCb(){{const v=(pub.value||location.origin).replace(/\/+$/,'');cb.textContent=v+'/auth/google/callback';}}
+const ghcb=document.getElementById('ghcb');
+function applyTheme(t){{document.documentElement.setAttribute('data-theme',t);localStorage.setItem('vouy_theme',t);document.getElementById('themeBtn').textContent=t==='dark'?'Light':'Dark';}}
+applyTheme(localStorage.getItem('vouy_theme')||'dark');
+document.getElementById('themeBtn').onclick=()=>applyTheme(document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark');
+function syncCb(){{const v=(pub.value||location.origin).replace(/\/+$/,'');cb.textContent=v+'/auth/google/callback';ghcb.textContent=v+'/auth/github/callback';}}
 pub.addEventListener('input',syncCb);
 syncCb();
 document.querySelectorAll('.mode').forEach(b=>b.onclick=()=>{{
@@ -1927,6 +2901,8 @@ document.getElementById('f').onsubmit=async e=>{{
         admin_email:document.getElementById('admin_email').value.trim(),
         google_client_id:document.getElementById('gid').value.trim(),
         google_client_secret:document.getElementById('gsec').value.trim(),
+        github_client_id:document.getElementById('ghid').value.trim(),
+        github_client_secret:document.getElementById('ghsec').value.trim(),
         provider_keys:{{
           anthropic:document.getElementById('ka').value.trim(),
           openai:document.getElementById('ko').value.trim(),
@@ -1954,160 +2930,323 @@ document.getElementById('f').onsubmit=async e=>{{
 
 pub fn render_admin_html() -> &'static str {
     r#"<!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vouy Admin Panel</title>
+<title>Vouy Server Admin</title>
 <style>
+:root,[data-theme="dark"]{--bg:#0A0A0A;--surf:#141414;--row:#101010;--field:#1C1C1C;--field-f:#262626;--pill:#262626;--pill-dim:#1A1A1A;--text:#F2F2F2;--muted:#8E8E8E;--pri:#FFFFFF;--on-pri:#0A0A0A;--danger:#E5534B;--danger-bg:#241414}
+[data-theme="light"]{--bg:#FFFFFF;--surf:#F5F5F5;--row:#EFEFEF;--field:#EAEAEA;--field-f:#DFDFDF;--pill:#E2E2E2;--pill-dim:#EFEFEF;--text:#111111;--muted:#666666;--pri:#111111;--on-pri:#FFFFFF;--danger:#C93B34;--danger-bg:#F8E7E6}
 *{box-sizing:border-box}
-body{margin:0;background:#0A0A0A;color:#FFFFFF;font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;min-height:100vh;padding:28px 20px}
-.wrap{max-width:960px;margin:0 auto}
-.top{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:24px}
-h1{margin:0;font-size:26px;font-weight:700;letter-spacing:-0.03em}
-.meta{color:#A1A1AA;font-size:13px;display:flex;gap:14px;align-items:center;flex-wrap:wrap}
-.pill{display:inline-flex;align-items:center;background:#1C1C1C;color:#FFFFFF;border-radius:9999px;padding:5px 12px;font-size:12px;font-weight:500}
-.pill.ok{background:#18261C;color:#86EFAC}
-.pill.off{background:#2A1616;color:#FCA5A5}
-.sec{background:#141414;border-radius:16px;padding:22px;margin-bottom:14px}
-.sec h2{margin:0 0 14px;font-size:15px;font-weight:600;display:flex;justify-content:space-between;align-items:center}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-input,button{font-family:inherit;outline:none;border:none}
-input{background:#1E1E1E;color:#FFFFFF;border-radius:9999px;padding:10px 15px;font-size:13px}
-input:focus{background:#262626}
-.btn{border-radius:9999px;padding:9px 16px;font-size:13px;font-weight:600;cursor:pointer;background:#1E1E1E;color:#FFFFFF;text-decoration:none;display:inline-flex;align-items:center}
-.btn.pri{background:#FFFFFF;color:#0A0A0A}
-.btn.dan{background:#2A1616;color:#FCA5A5}
+body{margin:0;background:var(--bg);color:var(--text);font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;min-height:100vh}
+input,button,select{font-family:inherit;outline:none;border:none}
+input{background:var(--field);color:var(--text);border-radius:9999px;padding:10px 15px;font-size:13px;width:100%}
+input:focus{background:var(--field-f)}
+input::placeholder{color:var(--muted)}
+.btn{border-radius:9999px;padding:9px 16px;font-size:13px;font-weight:500;cursor:pointer;background:var(--field);color:var(--text);text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.btn:hover{background:var(--field-f)}
+.btn.pri{background:var(--pri);color:var(--on-pri);font-weight:600}
+.btn.pri:hover{opacity:.9}
+.btn.dan{background:var(--danger-bg);color:var(--danger)}
 .btn:disabled{opacity:.4;cursor:not-allowed}
-.list{display:flex;flex-direction:column;gap:8px;margin-top:14px}
-.item{background:#0F0F0F;border-radius:12px;padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-.item-info{display:flex;flex-direction:column;gap:2px}
-.item-name{font-size:14px;font-weight:600}
-.item-sub{font-size:12px;color:#A1A1AA}
-.toggles{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px}
-.tog{background:#0F0F0F;border-radius:12px;padding:12px 14px;display:flex;justify-content:space-between;align-items:center;cursor:pointer}
-.tog span{font-size:13px;font-weight:500}
-.auth{max-width:420px;margin:72px auto;background:#141414;border-radius:16px;padding:28px}
-.auth h1{font-size:22px;margin-bottom:8px}
-.auth p{color:#A1A1AA;font-size:14px;margin:0 0 18px}
-.err{color:#FCA5A5;font-size:13px;margin-top:10px}
-.note{color:#A1A1AA;font-size:12px;margin-top:8px}
-.hidden{display:none}
+.pill{display:inline-flex;align-items:center;border-radius:9999px;padding:4px 11px;font-size:12px;font-weight:500;background:var(--pill-dim);color:var(--muted)}
+.pill.on{background:var(--pill);color:var(--text)}
+.pill.dan{background:var(--danger-bg);color:var(--danger)}
+.hidden{display:none!important}
+.shell{display:grid;grid-template-columns:240px 1fr;min-height:100vh}
+.side{background:var(--surf);padding:20px 14px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh;overflow-y:auto}
+.brand{padding:6px 12px 16px}
+.brand-title{font-size:16px;font-weight:700;letter-spacing:-0.02em;margin:0}
+.brand-sub{font-size:12px;color:var(--muted);margin-top:3px}
+.nav-item{width:100%;text-align:left;background:transparent;color:var(--muted);border-radius:9999px;padding:9px 14px;font-size:13px;font-weight:500;cursor:pointer;display:flex;align-items:center;justify-content:space-between}
+.nav-item:hover{background:var(--field);color:var(--text)}
+.nav-item.active{background:var(--pill);color:var(--text);font-weight:600}
+.side-foot{margin-top:auto;padding-top:14px;display:flex;flex-direction:column;gap:8px}
+.main{padding:32px 36px;max-width:920px;width:100%}
+.page-head{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+.page-head h1{margin:0;font-size:24px;font-weight:700;letter-spacing:-0.03em}
+.page-head p{margin:4px 0 0;font-size:13px;color:var(--muted)}
+.sec{background:var(--surf);border-radius:16px;padding:20px;margin-bottom:14px}
+.sec h2{margin:0 0 12px;font-size:14px;font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-@media(max-width:640px){.grid2{grid-template-columns:1fr}}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.stats{display:flex;gap:24px;flex-wrap:wrap;padding:6px 0 2px}
+.stat-v{font-size:22px;font-weight:700;letter-spacing:-0.02em}
+.stat-k{font-size:12px;color:var(--muted);margin-top:2px}
+.list{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.item{background:var(--row);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.item-top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.item-info{display:flex;align-items:center;gap:10px;min-width:0}
+.item-name{font-size:13px;font-weight:600}
+.item-sub{font-size:12px;color:var(--muted);word-break:break-all}
+.avatar{width:34px;height:34px;border-radius:9999px;background:var(--pill);color:var(--text);font-size:13px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0}
+.avatar img{width:100%;height:100%;object-fit:cover;display:block}
+.avatar.lg{width:64px;height:64px;font-size:20px}
+.toggles{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:8px}
+.tog{background:var(--row);border-radius:12px;padding:11px 14px;display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer}
+.tog:hover{background:var(--field)}
+.tog span{font-size:13px;font-weight:500}
+.lbl{display:block;font-size:12px;font-weight:500;color:var(--muted);margin:0 0 6px}
+.note{color:var(--muted);font-size:12px;line-height:1.5}
+.toast{background:var(--pill);color:var(--text);border-radius:9999px;padding:7px 14px;font-size:12px;font-weight:500;display:inline-flex;align-items:center;margin-bottom:14px}
+.err{color:var(--danger);font-size:13px;margin:0 0 12px}
+.auth-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.auth{width:100%;max-width:420px;background:var(--surf);border-radius:16px;padding:28px}
+.auth h1{font-size:22px;font-weight:700;letter-spacing:-0.02em;margin:0 0 6px}
+.auth p{color:var(--muted);font-size:13px;margin:0 0 20px;line-height:1.5}
+.stack{display:flex;flex-direction:column;gap:8px}
+.code-box{background:var(--bg);border-radius:12px;padding:10px 14px;font-size:12px;color:var(--text);word-break:break-all;margin:8px 0}
+@media(max-width:820px){
+  .shell{grid-template-columns:1fr}
+  .side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;padding:14px}
+  .brand{padding:0 8px 0 0;width:100%}
+  .nav-item{width:auto;padding:7px 12px}
+  .side-foot{margin-top:0;flex-direction:row;width:100%;padding-top:8px}
+  .main{padding:20px 16px}
+  .grid2,.grid3{grid-template-columns:1fr}
+}
 </style>
 </head>
 <body>
-<main class="wrap">
-  <section id="login" class="auth hidden">
-    <h1>Vouy Server Admin</h1>
-    <p>Sign in with your organization admin Google account or paste an admin session token.</p>
-    <div class="row" style="margin-bottom:16px">
-      <a class="btn pri" href="/auth/google?next=/admin">Connect with Google</a>
+<div id="login" class="auth-wrap hidden">
+  <section class="auth">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <h1>Vouy Server Admin</h1>
+      <button type="button" class="btn" id="loginThemeBtn">Light</button>
+    </div>
+    <p>Sign in with an organization admin account or paste an admin session token.</p>
+    <div class="stack" style="margin-bottom:16px">
+      <a class="btn pri" href="/auth/google?next=/admin">Continue with Google</a>
+      <a class="btn" href="/auth/github?next=/admin">Continue with GitHub</a>
     </div>
     <div class="row">
       <input id="tokIn" type="password" placeholder="Paste admin session token" style="flex:1">
-      <button class="btn" id="tokBtn">Sign in</button>
+      <button class="btn" id="tokBtn">Connect</button>
     </div>
-    <div class="err" id="loginErr"></div>
+    <div class="err" id="loginErr" style="margin-top:10px"></div>
   </section>
+</div>
 
-  <div id="app" class="hidden">
-    <header class="top">
-      <div>
-        <h1 id="orgTitle">Organization</h1>
-        <div class="meta">
-          <span class="pill" id="seatCount">0 / 10 seats</span>
-          <span class="pill" id="wsBadge">Connecting</span>
-          <span id="wsClients">0 active sessions</span>
+<div id="app" class="shell hidden">
+  <aside class="side">
+    <div class="brand">
+      <div class="brand-title" id="orgTitle">Vouy Organization</div>
+      <div class="brand-sub" id="orgMeta">0 / 10 seats · Connecting</div>
+    </div>
+    <button class="nav-item active" data-tab="overview">Overview &amp; General</button>
+    <button class="nav-item" data-tab="members">Members &amp; Limits</button>
+    <button class="nav-item" data-tab="providers">Providers &amp; Models</button>
+    <button class="nav-item" data-tab="connectors">Connectors</button>
+    <button class="nav-item" data-tab="git">Git &amp; GitHub</button>
+    <button class="nav-item" data-tab="oauth">Auth &amp; OAuth</button>
+    <button class="nav-item" data-tab="profile">Profile</button>
+    <div class="side-foot">
+      <button class="btn" id="themeBtn" style="width:100%">Light mode</button>
+      <button class="btn" id="logout" style="width:100%">Disconnect</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div id="appStatus" class="toast hidden"></div>
+    <div id="appErr" class="err hidden"></div>
+
+    <!-- 1. Overview & General -->
+    <div class="panel" id="tab-overview">
+      <div class="page-head">
+        <div><h1>Overview &amp; General</h1><p>Organization workspace, access controls, and desktop pairing.</p></div>
+        <button class="btn pri" id="mkLink">New desktop link</button>
+      </div>
+      <div id="linkBox" class="sec hidden">
+        <h2>One-time desktop connect link</h2>
+        <div class="code-box" id="linkVal"></div>
+      </div>
+      <section class="sec">
+        <div class="stats">
+          <div><div class="stat-v" id="statSeats">0 / 10</div><div class="stat-k">Organization seats</div></div>
+          <div><div class="stat-v" id="statWs">0</div><div class="stat-k">Active sessions</div></div>
+          <div><div class="stat-v" id="statConn">Connecting</div><div class="stat-k">Realtime sync</div></div>
+          <div><div class="stat-v" id="statDevs">0</div><div class="stat-k">Paired devices</div></div>
         </div>
-      </div>
-      <div class="row">
-        <button class="btn" id="mkLink">New desktop link</button>
-        <button class="btn" id="logout">Disconnect</button>
-      </div>
-    </header>
-
-    <div id="linkBox" class="sec hidden">
-      <h2>One-time desktop connect link</h2>
-      <div class="item-sub" id="linkVal" style="word-break:break-all;color:#FFFFFF"></div>
+      </section>
+      <section class="sec">
+        <h2>General Settings</h2>
+        <div class="grid2" style="margin-bottom:10px">
+          <div><label class="lbl" for="orgNameIn">Organization name</label><input id="orgNameIn" placeholder="Organization name"></div>
+          <div><label class="lbl" for="pubUrlIn">Public URL</label><input id="pubUrlIn" placeholder="https://vouy.example.com"></div>
+        </div>
+        <div class="row" style="justify-content:space-between;margin-top:8px">
+          <div class="row" id="hostingModes">
+            <button type="button" class="btn" data-hm="docker">Docker</button>
+            <button type="button" class="btn" data-hm="reverse-proxy">Reverse Proxy</button>
+            <button type="button" class="btn" data-hm="bare">Bare</button>
+          </div>
+          <button class="btn pri" id="saveGen">Save general</button>
+        </div>
+      </section>
+      <section class="sec">
+        <h2>Features &amp; Access</h2>
+        <div class="toggles" id="features"></div>
+      </section>
     </div>
 
-    <div class="err" id="appErr" style="margin-bottom:12px"></div>
+    <!-- 2. Members & Limits -->
+    <div class="panel hidden" id="tab-members">
+      <div class="page-head">
+        <div><h1>Members &amp; Limits</h1><p id="seatNote">Up to 10 seats per organization. Set per-member daily limits and allowed models.</p></div>
+      </div>
+      <section class="sec">
+        <h2>Invite Member</h2>
+        <form id="addForm" class="row">
+          <input id="mEmail" type="email" placeholder="member@company.com" required style="flex:2;min-width:180px">
+          <input id="mName" placeholder="Display name" style="flex:1;min-width:120px">
+          <button class="btn" type="button" id="mRoleBtn" data-role="member">Role: member</button>
+          <button class="btn pri" id="addBtn" type="submit">Add member</button>
+        </form>
+      </section>
+      <section class="sec">
+        <h2>Organization Members</h2>
+        <div class="list" id="members"></div>
+      </section>
+    </div>
 
-    <section class="sec">
-      <h2><span>Members</span><span class="note" id="seatNote">Max 10 seats</span></h2>
-      <form id="addForm" class="row">
-        <input id="mEmail" type="email" placeholder="member@company.com" required style="flex:2;min-width:180px">
-        <input id="mName" placeholder="Name" style="flex:1;min-width:120px">
-        <button class="btn" type="button" id="mRoleBtn" data-role="member">Role: member</button>
-        <button class="btn pri" id="addBtn" type="submit">Add member</button>
-      </form>
-      <div class="list" id="members"></div>
-    </section>
+    <!-- 3. Providers & Models -->
+    <div class="panel hidden" id="tab-providers">
+      <div class="page-head">
+        <div><h1>Providers &amp; Models</h1><p>Toggle model providers and configure encrypted API keys or custom OpenAI-compatible endpoints.</p></div>
+        <button class="btn pri" id="saveKeys">Save keys</button>
+      </div>
+      <section class="sec">
+        <h2>Enabled Providers</h2>
+        <div class="toggles" id="providers"></div>
+      </section>
+      <section class="sec">
+        <h2>Provider API Keys &amp; Hosts</h2>
+        <div class="grid2" id="providerKeys"></div>
+      </section>
+      <section class="sec">
+        <h2>Custom Endpoint &amp; Default Model</h2>
+        <div class="grid3">
+          <div><label class="lbl" for="cpUrl">VOUY_PROVIDER_URL</label><input id="cpUrl" placeholder="https://api.example.com/v1"></div>
+          <div><label class="lbl" for="cpKey">VOUY_PROVIDER_KEY</label><input id="cpKey" type="password" placeholder="Optional API key"></div>
+          <div><label class="lbl" for="cpModel">VOUY_MODEL</label><input id="cpModel" placeholder="Default model ID"></div>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn pri" id="saveCustomProv">Save custom endpoint</button>
+        </div>
+      </section>
+    </div>
 
-    <section class="sec">
-      <h2>Features &amp; Access</h2>
-      <div class="toggles" id="features"></div>
-    </section>
+    <!-- 4. Connectors -->
+    <div class="panel hidden" id="tab-connectors">
+      <div class="page-head">
+        <div><h1>Connectors</h1><p>Sync MCP servers and integrations across all connected web and desktop clients.</p></div>
+      </div>
+      <section class="sec">
+        <h2>Add Custom Connector</h2>
+        <form id="addConnForm" class="grid2">
+          <input id="cId" placeholder="ID (e.g. jira)" required>
+          <input id="cName" placeholder="Display name (e.g. Jira)" required>
+          <input id="cUrl" placeholder="Endpoint URL (optional)">
+          <input id="cCmd" placeholder="Command (optional, for stdio/mcp)">
+          <input id="cTok" type="password" placeholder="Token / Secret (optional)">
+          <div class="row">
+            <button type="button" class="btn" id="cKindBtn">Kind: mcp</button>
+            <button type="submit" class="btn pri">Add connector</button>
+          </div>
+        </form>
+      </section>
+      <section class="sec">
+        <h2>Configured Connectors</h2>
+        <div class="list" id="connectorsList"></div>
+      </section>
+    </div>
 
-    <section class="sec">
-      <h2>Web &amp; App General Settings</h2>
-      <div class="note" style="margin:0 0 12px">https://web.vo.uy and https://vo.uy are allowed automatically for CORS &amp; Google OAuth.</div>
-      <div class="grid2">
-        <input id="orgNameIn" placeholder="Organization name">
-        <input id="pubUrlIn" placeholder="Public URL (e.g. https://vouy.woozlit.com)">
+    <!-- 5. Git & GitHub -->
+    <div class="panel hidden" id="tab-git">
+      <div class="page-head">
+        <div><h1>Git &amp; GitHub</h1><p id="gitInfo">Connect a GitHub token to clone, pull, push, and manage repositories in /work.</p></div>
       </div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn pri" id="saveGen">Save General Settings</button>
-      </div>
-    </section>
+      <section class="sec">
+        <h2>Git Credentials &amp; Identity</h2>
+        <div class="grid2" style="margin-bottom:10px">
+          <div><label class="lbl" for="ghTok">GitHub Token</label><input id="ghTok" type="password" placeholder="ghp_... or github_pat_..."></div>
+          <div><label class="lbl" for="gitName">Author Name</label><input id="gitName" placeholder="Vouy Agent"></div>
+        </div>
+        <div class="row">
+          <input id="gitEmail" placeholder="Author Email (you@example.com)" style="flex:1;min-width:200px">
+          <button class="btn pri" id="saveGit">Save Git &amp; GitHub</button>
+          <button class="btn" id="loadGhBtn">Browse GitHub</button>
+        </div>
+      </section>
+      <section class="sec">
+        <h2>Clone to /work</h2>
+        <form class="row" id="cloneForm">
+          <input id="cloneUrl" placeholder="owner/repo or https://github.com/owner/repo.git" required style="flex:2;min-width:220px">
+          <input id="cloneBranch" placeholder="Branch (optional)" style="flex:1;max-width:180px">
+          <button class="btn pri" type="submit">Clone</button>
+        </form>
+        <div class="list" id="workRepos"></div>
+        <div class="list hidden" id="ghRepos"></div>
+      </section>
+    </div>
 
-    <section class="sec">
-      <h2>Model Providers</h2>
-      <div class="toggles" id="providers" style="margin-bottom:14px"></div>
-      <div class="grid2" id="providerKeys"></div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn pri" id="saveKeys">Save provider keys</button>
+    <!-- 6. Auth & OAuth -->
+    <div class="panel hidden" id="tab-oauth">
+      <div class="page-head">
+        <div><h1>Auth &amp; OAuth</h1><p>Configure Google and GitHub OAuth for web and desktop sign-in.</p></div>
       </div>
-    </section>
+      <section class="sec">
+        <h2><span>Google OAuth 2.0</span><span class="pill" id="gOAuthPill">Not configured</span></h2>
+        <div class="note" id="cbInfo" style="margin-bottom:12px"></div>
+        <div class="grid2">
+          <input id="gCid" placeholder="GOOGLE_CLIENT_ID">
+          <input id="gSec" type="password" placeholder="GOOGLE_CLIENT_SECRET (leave blank to keep)">
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn pri" id="saveOAuth">Save Google OAuth</button>
+        </div>
+      </section>
+      <section class="sec">
+        <h2><span>GitHub OAuth</span><span class="pill" id="ghOAuthPill">Not configured</span></h2>
+        <div class="note" id="ghCbInfo" style="margin-bottom:12px"></div>
+        <div class="grid2">
+          <input id="ghCid" placeholder="GITHUB_CLIENT_ID">
+          <input id="ghSec" type="password" placeholder="GITHUB_CLIENT_SECRET (leave blank to keep)">
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn pri" id="saveGhOAuth">Save GitHub OAuth</button>
+        </div>
+      </section>
+    </div>
 
-    <section class="sec">
-      <h2>Google OAuth</h2>
-      <div class="note" id="cbInfo" style="margin:0 0 12px"></div>
-      <div class="grid2">
-        <input id="gCid" placeholder="GOOGLE_CLIENT_ID">
-        <input id="gSec" type="password" placeholder="GOOGLE_CLIENT_SECRET (leave blank to keep)">
+    <!-- 7. Profile -->
+    <div class="panel hidden" id="tab-profile">
+      <div class="page-head">
+        <div><h1>Profile</h1><p>Manage your admin profile picture and session.</p></div>
       </div>
-      <div class="row" style="margin-top:12px">
-        <button class="btn pri" id="saveOAuth">Save Google OAuth</button>
-      </div>
-    </section>
+      <section class="sec">
+        <h2>Profile Picture</h2>
+        <div class="row" style="gap:16px">
+          <div class="avatar lg" id="meAvatar">A</div>
+          <div style="flex:1;min-width:200px">
+            <div class="item-name" id="meName">Admin</div>
+            <div class="item-sub" id="meEmail" style="margin-bottom:10px"></div>
+            <div class="row">
+              <input id="avatarFile" type="file" accept="image/png,image/jpeg,image/webp" class="hidden">
+              <button class="btn pri" id="uploadAvatarBtn">Upload photo</button>
+              <span class="note">PNG, JPEG, or WebP up to 512KB</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
 
-    <section class="sec">
-      <h2>Git &amp; GitHub Repositories</h2>
-      <div class="note" id="gitInfo" style="margin:0 0 12px">Connect a GitHub token so cloud agents and the web app can clone, commit, and push repos in /work.</div>
-      <div class="grid2">
-        <input id="ghTok" type="password" placeholder="GitHub token (ghp_... or github_pat_...)">
-        <input id="gitName" placeholder="Git author name (e.g. Vouy Agent)">
-      </div>
-      <div class="row" style="margin-top:10px">
-        <input id="gitEmail" placeholder="Git author email (e.g. you@example.com)">
-        <button class="btn pri" id="saveGit">Save Git &amp; GitHub</button>
-        <button class="btn" id="loadGhBtn">Browse GitHub</button>
-      </div>
-      <form class="row" id="cloneForm" style="margin-top:14px">
-        <input id="cloneUrl" placeholder="owner/repo or https://github.com/owner/repo.git" required>
-        <input id="cloneBranch" placeholder="Branch (optional)" style="max-width:160px">
-        <button class="btn pri" type="submit">Clone to /work</button>
-      </form>
-      <div class="list" id="workRepos" style="margin-top:12px"></div>
-      <div class="list hidden" id="ghRepos" style="margin-top:12px"></div>
-    </section>
-  </div>
-</main>
 <script>
-let memToken=null,state=null,ws=null,addRole='member';
+let memToken=null,state=null,meUser=null,ws=null,addRole='member',connKind='mcp',curTab='overview';
 const FEATS=[
   ['allow_web_beta','Web Beta'],
   ['allow_desktop_app','Desktop App'],
@@ -2116,7 +3255,39 @@ const FEATS=[
   ['allow_glide','Glide'],
   ['open_join','Open Join (<10)']
 ];
-const PROVS=[['anthropic','Anthropic'],['openai','OpenAI'],['gemini','Gemini'],['openrouter','OpenRouter'],['deepseek','DeepSeek']];
+const PROVS=[
+  ['anthropic','Anthropic'],
+  ['openai','OpenAI'],
+  ['gemini','Gemini'],
+  ['openrouter','OpenRouter'],
+  ['deepseek','DeepSeek'],
+  ['xai','xAI (Grok)'],
+  ['groq','Groq'],
+  ['mistral','Mistral'],
+  ['together','Together'],
+  ['fireworks','Fireworks'],
+  ['perplexity','Perplexity'],
+  ['ollama','Ollama Host'],
+  ['custom','Custom Endpoint']
+];
+const KINDS=['mcp','http','oauth','database','stdio'];
+
+function applyTheme(t){
+  document.documentElement.setAttribute('data-theme',t);
+  localStorage.setItem('vouy_theme',t);
+  document.getElementById('themeBtn').textContent=t==='dark'?'Light mode':'Dark mode';
+  document.getElementById('loginThemeBtn').textContent=t==='dark'?'Light':'Dark';
+}
+applyTheme(localStorage.getItem('vouy_theme')||'dark');
+document.getElementById('themeBtn').onclick=()=>applyTheme(document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark');
+document.getElementById('loginThemeBtn').onclick=()=>applyTheme(document.documentElement.getAttribute('data-theme')==='dark'?'light':'dark');
+
+function setTab(tab){
+  curTab=tab;
+  document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
+  document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('hidden',p.id!=='tab-'+tab));
+}
+document.querySelectorAll('.nav-item').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
 
 function hdrs(){const h={'Content-Type':'application/json'};if(memToken)h['Authorization']='Bearer '+memToken;return h;}
 async function api(path,opts={}){
@@ -2125,46 +3296,99 @@ async function api(path,opts={}){
   if(!r.ok||d.ok===false)throw Object.assign(new Error(d.error||('HTTP '+r.status)),{status:r.status});
   return d;
 }
-function showErr(msg){document.getElementById('appErr').textContent=msg||'';}
+function showErr(msg){
+  const el=document.getElementById('appErr');
+  el.textContent=msg||'';
+  el.classList.toggle('hidden',!msg);
+}
+let toastTimer=null;
+function showToast(msg){
+  const el=document.getElementById('appStatus');
+  el.textContent=msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>el.classList.add('hidden'),2400);
+}
+function avatarEl(name,url,lg){
+  const d=document.createElement('div');
+  d.className='avatar'+(lg?' lg':'');
+  if(url){const img=document.createElement('img');img.src=url;img.alt=name||'';d.append(img);}
+  else{d.textContent=((name||'?').trim()[0]||'?').toUpperCase();}
+  return d;
+}
 
 function render(){
   if(!state)return;
   const o=state.org;
-  document.getElementById('orgTitle').textContent=o.name||'Organization';
-  document.getElementById('seatCount').textContent=`${o.seat_count} / ${o.max_seats} seats`;
-  document.getElementById('wsClients').textContent=`${state.active_ws_clients} active sessions`;
+  document.getElementById('orgTitle').textContent=o.name||'Vouy Organization';
+  document.getElementById('statSeats').textContent=`${o.seat_count} / ${o.max_seats}`;
+  document.getElementById('statWs').textContent=String(state.active_ws_clients||0);
+  document.getElementById('statDevs').textContent=String((state.devices||[]).length);
+  const wsStatus=document.getElementById('statConn').textContent;
+  document.getElementById('orgMeta').textContent=`${o.seat_count} / ${o.max_seats} seats · ${wsStatus}`;
   const full=o.seat_count>=o.max_seats;
   document.getElementById('addBtn').disabled=full;
-  document.getElementById('seatNote').textContent=full?'Org seat limit reached (10/10)':'Up to 10 seats';
+  document.getElementById('seatNote').textContent=full?'Org seat limit reached (10/10)':'Up to 10 seats per organization. Set per-member daily limits and allowed models.';
 
-  const ml=document.getElementById('members');
-  ml.innerHTML='';
-  for(const m of state.members){
-    const row=document.createElement('div');row.className='item';
-    const info=document.createElement('div');info.className='item-info';
-    const n=document.createElement('div');n.className='item-name';n.textContent=m.name||m.email;
-    const s=document.createElement('div');s.className='item-sub';s.textContent=`${m.email} · ${m.role}`;
-    info.append(n,s);
-    const act=document.createElement('div');act.className='row';
-    const st=document.createElement('span');st.className='pill '+(m.enabled?'ok':'off');st.textContent=m.enabled?'Active':'Disabled';
-    const rb=document.createElement('button');rb.className='btn';rb.textContent=m.role==='admin'?'Make member':'Make admin';
-    rb.onclick=()=>patchMember(m.id,{role:m.role==='admin'?'member':'admin'});
-    const eb=document.createElement('button');eb.className='btn';eb.textContent=m.enabled?'Disable':'Enable';
-    eb.onclick=()=>patchMember(m.id,{enabled:!m.enabled});
-    const db=document.createElement('button');db.className='btn dan';db.textContent='Remove';
-    db.onclick=()=>delMember(m.id);
-    act.append(st,rb,eb,db);
-    row.append(info,act);
-    ml.append(row);
-  }
+  const onIn=document.getElementById('orgNameIn'),puIn=document.getElementById('pubUrlIn');
+  if(document.activeElement!==onIn)onIn.value=o.name||'';
+  if(document.activeElement!==puIn)puIn.value=o.public_url||'';
+  document.querySelectorAll('#hostingModes button').forEach(b=>b.classList.toggle('pri',b.dataset.hm===o.hosting_mode));
 
   const fg=document.getElementById('features');fg.innerHTML='';
   for(const [k,label] of FEATS){
     const on=k==='open_join'?!!o.open_join:!!o.features[k];
     const el=document.createElement('div');el.className='tog';
-    el.innerHTML=`<span>${label}</span><span class="pill ${on?'ok':'off'}">${on?'On':'Off'}</span>`;
+    el.innerHTML=`<span>${label}</span><span class="pill ${on?'on':''}">${on?'On':'Off'}</span>`;
     el.onclick=()=>saveSettings(k==='open_join'?{open_join:!on}:{features:{[k]:!on}});
     fg.append(el);
+  }
+
+  const ml=document.getElementById('members');ml.innerHTML='';
+  for(const m of state.members){
+    const row=document.createElement('div');row.className='item';
+    const top=document.createElement('div');top.className='item-top';
+    const info=document.createElement('div');info.className='item-info';
+    const meta=document.createElement('div');
+    const n=document.createElement('div');n.className='item-name';n.textContent=m.name||m.email;
+    const limTxt=[
+      m.daily_token_limit!=null?`${m.daily_token_limit} tok/d`:'Unlimited tok',
+      m.daily_message_limit!=null?`${m.daily_message_limit} msg/d`:'Unlimited msg',
+      (m.allowed_models&&m.allowed_models.length)?`${m.allowed_models.length} models`:'All models'
+    ].join(' · ');
+    const s=document.createElement('div');s.className='item-sub';s.textContent=`${m.email} · ${m.role} · ${limTxt}`;
+    meta.append(n,s);
+    info.append(avatarEl(m.name||m.email,m.avatar_url,false),meta);
+
+    const act=document.createElement('div');act.className='row';
+    const st=document.createElement('span');st.className='pill '+(m.enabled?'on':'dan');st.textContent=m.enabled?'Active':'Disabled';
+    const rb=document.createElement('button');rb.className='btn';rb.textContent=m.role==='admin'?'Make member':'Make admin';
+    rb.onclick=()=>patchMember(m.id,{role:m.role==='admin'?'member':'admin'});
+    const eb=document.createElement('button');eb.className='btn';eb.textContent=m.enabled?'Disable':'Enable';
+    eb.onclick=()=>patchMember(m.id,{enabled:!m.enabled});
+    const lb=document.createElement('button');lb.className='btn';lb.textContent='Limits';
+    const db=document.createElement('button');db.className='btn dan';db.textContent='Remove';
+    db.onclick=()=>delMember(m.id);
+    act.append(st,lb,rb,eb,db);
+    top.append(info,act);
+
+    const limBox=document.createElement('div');limBox.className='grid3 hidden';
+    const tIn=document.createElement('input');tIn.type='number';tIn.min='0';tIn.placeholder='Daily token limit (blank=unlimited)';tIn.value=m.daily_token_limit!=null?String(m.daily_token_limit):'';
+    const mIn=document.createElement('input');mIn.type='number';mIn.min='0';mIn.placeholder='Daily msg limit (blank=unlimited)';mIn.value=m.daily_message_limit!=null?String(m.daily_message_limit):'';
+    const modIn=document.createElement('input');modIn.placeholder='Allowed models (comma-sep)';modIn.value=(m.allowed_models||[]).join(', ');
+    const saveL=document.createElement('button');saveL.className='btn pri';saveL.textContent='Save limits';
+    saveL.onclick=()=>{
+      const tl=tIn.value.trim()===''?null:parseInt(tIn.value,10);
+      const mlv=mIn.value.trim()===''?null:parseInt(mIn.value,10);
+      const mods=modIn.value.split(',').map(x=>x.trim()).filter(Boolean);
+      patchMember(m.id,{daily_token_limit:tl,daily_message_limit:mlv,allowed_models:mods});
+    };
+    const lWrap=document.createElement('div');lWrap.className='row';lWrap.append(saveL);
+    limBox.append(tIn,mIn,modIn,lWrap);
+    lb.onclick=()=>limBox.classList.toggle('hidden');
+
+    row.append(top,limBox);
+    ml.append(row);
   }
 
   const pg=document.getElementById('providers');pg.innerHTML='';
@@ -2172,38 +3396,99 @@ function render(){
     const on=!!o.providers[k];
     const cfg=!!o.providers_configured[k];
     const el=document.createElement('div');el.className='tog';
-    el.innerHTML=`<span>${label}${cfg?' · Key set':''}</span><span class="pill ${on?'ok':'off'}">${on?'On':'Off'}</span>`;
+    el.innerHTML=`<span>${label}${cfg?' · Set':''}</span><span class="pill ${on?'on':''}">${on?'On':'Off'}</span>`;
     el.onclick=()=>saveSettings({providers:{[k]:!on}});
     pg.append(el);
   }
 
   const pk=document.getElementById('providerKeys');
+  const keyProvs=PROVS.filter(([k])=>k!=='custom');
   if(!pk.children.length){
-    for(const [k,label] of PROVS){
+    for(const [k,label] of keyProvs){
       const inp=document.createElement('input');
-      inp.type='password';inp.id='pk_'+k;
-      inp.placeholder=`${label} API key (${o.providers_masked[k]||'not set'})`;
+      inp.type=k==='ollama'?'text':'password';
+      inp.id='pk_'+k;
+      inp.placeholder=`${label} (${o.providers_masked[k]||'not set'})`;
       pk.append(inp);
     }
   } else {
-    for(const [k,label] of PROVS){
+    for(const [k,label] of keyProvs){
       const inp=document.getElementById('pk_'+k);
-      if(inp)inp.placeholder=`${label} API key (${o.providers_masked[k]||'not set'})`;
+      if(inp)inp.placeholder=`${label} (${o.providers_masked[k]||'not set'})`;
     }
   }
+  if(o.custom_provider){
+    const cpUrl=document.getElementById('cpUrl'),cpModel=document.getElementById('cpModel'),cpKey=document.getElementById('cpKey');
+    if(document.activeElement!==cpUrl)cpUrl.value=o.custom_provider.url||'';
+    if(document.activeElement!==cpModel)cpModel.value=o.custom_provider.model||'';
+    cpKey.placeholder=`Custom API key (${o.custom_provider.key_masked||'not set'})`;
+  }
 
-  document.getElementById('cbInfo').textContent=`Callback URL: ${o.google_oauth.callback_url} · Status: ${o.google_oauth.configured?'Configured':'Not configured'}`;
+  const cl=document.getElementById('connectorsList');cl.innerHTML='';
+  for(const c of (o.connectors||[])){
+    const row=document.createElement('div');row.className='item';
+    const top=document.createElement('div');top.className='item-top';
+    const info=document.createElement('div');
+    const n=document.createElement('div');n.className='item-name';n.textContent=`${c.name} (${c.kind})`;
+    const s=document.createElement('div');s.className='item-sub';s.textContent=[c.url||c.command||'No endpoint',c.token_masked?('Token '+c.token_masked):null].filter(Boolean).join(' · ');
+    info.append(n,s);
+    const act=document.createElement('div');act.className='row';
+    const tog=document.createElement('button');tog.className='btn '+(c.enabled?'pri':'');tog.textContent=c.enabled?'Enabled':'Disabled';
+    tog.onclick=()=>saveSettings({connector_upsert:{id:c.id,name:c.name,kind:c.kind,enabled:!c.enabled,url:c.url,command:c.command}});
+    const cfgB=document.createElement('button');cfgB.className='btn';cfgB.textContent='Configure';
+    const rmB=document.createElement('button');rmB.className='btn dan';rmB.textContent='Delete';
+    rmB.onclick=()=>saveSettings({connector_delete:c.id});
+    act.append(tog,cfgB,rmB);
+    top.append(info,act);
+
+    const ed=document.createElement('div');ed.className='grid3 hidden';
+    const uIn=document.createElement('input');uIn.placeholder='URL';uIn.value=c.url||'';
+    const cmdIn=document.createElement('input');cmdIn.placeholder='Command';cmdIn.value=c.command||'';
+    const tkIn=document.createElement('input');tkIn.type='password';tkIn.placeholder=`Token (${c.token_masked||'leave blank to keep'})`;
+    const sv=document.createElement('button');sv.className='btn pri';sv.textContent='Save connector';
+    sv.onclick=()=>{
+      const payload={id:c.id,name:c.name,kind:c.kind,enabled:c.enabled,url:uIn.value.trim(),command:cmdIn.value.trim()};
+      if(tkIn.value.trim())payload.token=tkIn.value.trim();
+      saveSettings({connector_upsert:payload});
+    };
+    const w=document.createElement('div');w.className='row';w.append(sv);
+    ed.append(uIn,cmdIn,tkIn,w);
+    cfgB.onclick=()=>ed.classList.toggle('hidden');
+
+    row.append(top,ed);
+    cl.append(row);
+  }
+
+  document.getElementById('cbInfo').textContent=`Callback URL: ${o.google_oauth.callback_url}`;
+  const gp=document.getElementById('gOAuthPill');
+  gp.textContent=o.google_oauth.configured?'Configured':'Not configured';
+  gp.className='pill '+(o.google_oauth.configured?'on':'');
   const gCid=document.getElementById('gCid');
   if(document.activeElement!==gCid)gCid.value=o.google_oauth.client_id||'';
-  const onIn=document.getElementById('orgNameIn'),puIn=document.getElementById('pubUrlIn');
-  if(onIn&&document.activeElement!==onIn)onIn.value=o.name||'';
-  if(puIn&&document.activeElement!==puIn)puIn.value=o.public_url||'';
+
+  if(o.github_oauth){
+    document.getElementById('ghCbInfo').textContent=`Callback URL: ${o.github_oauth.callback_url}`;
+    const ghp=document.getElementById('ghOAuthPill');
+    ghp.textContent=o.github_oauth.configured?'Configured':'Not configured';
+    ghp.className='pill '+(o.github_oauth.configured?'on':'');
+    const ghCid=document.getElementById('ghCid');
+    if(document.activeElement!==ghCid)ghCid.value=o.github_oauth.client_id||'';
+  }
 
   if(o.git){
     document.getElementById('gitInfo').textContent=`GitHub: ${o.git.configured?('Connected ('+o.git.token_masked+')'):'Not connected'} · Commits as ${o.git.user_name} <${o.git.user_email}>`;
     const gn=document.getElementById('gitName'),ge=document.getElementById('gitEmail');
     if(document.activeElement!==gn)gn.value=o.git.user_name||'';
     if(document.activeElement!==ge)ge.value=o.git.user_email||'';
+  }
+
+  if(meUser){
+    document.getElementById('meName').textContent=meUser.name||meUser.email;
+    document.getElementById('meEmail').textContent=`${meUser.email} · ${meUser.role}`;
+    const av=document.getElementById('meAvatar');
+    av.innerHTML='';
+    if(meUser.avatar_url){const img=document.createElement('img');img.src=meUser.avatar_url;img.alt='';av.append(img);}
+    else{av.textContent=((meUser.name||meUser.email||'A').trim()[0]||'A').toUpperCase();}
   }
 }
 
@@ -2217,19 +3502,21 @@ async function loadWorkRepos(){
     }
     for(const r of d.repos){
       const row=document.createElement('div');row.className='item';
-      const info=document.createElement('div');info.className='item-info';
+      const top=document.createElement('div');top.className='item-top';
+      const info=document.createElement('div');
       const n=document.createElement('div');n.className='item-name';n.textContent=`${r.name} (${r.branch})`;
       const s=document.createElement('div');s.className='item-sub';s.textContent=`${r.path}${r.dirty?(' · '+r.dirty+' changed'):''}${r.last_commit?(' · '+r.last_commit):''}`;
       info.append(n,s);
       const act=document.createElement('div');act.className='row';
       const pl=document.createElement('button');pl.className='btn';pl.textContent='Pull';
-      pl.onclick=async()=>{try{await api('/api/git/pull',{method:'POST',body:JSON.stringify({name:r.name})});await loadWorkRepos();}catch(e){showErr(e.message);}};
+      pl.onclick=async()=>{try{await api('/api/git/pull',{method:'POST',body:JSON.stringify({name:r.name})});showToast('Pulled '+r.name);await loadWorkRepos();}catch(e){showErr(e.message);}};
       const ps=document.createElement('button');ps.className='btn';ps.textContent='Push';
-      ps.onclick=async()=>{try{await api('/api/git/push',{method:'POST',body:JSON.stringify({name:r.name})});await loadWorkRepos();}catch(e){showErr(e.message);}};
+      ps.onclick=async()=>{try{await api('/api/git/push',{method:'POST',body:JSON.stringify({name:r.name})});showToast('Pushed '+r.name);await loadWorkRepos();}catch(e){showErr(e.message);}};
       const rm=document.createElement('button');rm.className='btn dan';rm.textContent='Delete';
-      rm.onclick=async()=>{try{await api('/api/git/repos/'+encodeURIComponent(r.name),{method:'DELETE'});await loadWorkRepos();}catch(e){showErr(e.message);}};
+      rm.onclick=async()=>{try{await api('/api/git/repos/'+encodeURIComponent(r.name),{method:'DELETE'});showToast('Deleted '+r.name);await loadWorkRepos();}catch(e){showErr(e.message);}};
       act.append(pl,ps,rm);
-      row.append(info,act);
+      top.append(info,act);
+      row.append(top);
       el.append(row);
     }
   }catch(e){showErr(e.message);}
@@ -2237,7 +3524,9 @@ async function loadWorkRepos(){
 
 async function load(){
   try{
-    state=await api('/api/admin/state');
+    const [st,me]=await Promise.all([api('/api/admin/state'),api('/api/me').catch(()=>null)]);
+    state=st;
+    if(me&&me.user)meUser=me.user;
     document.getElementById('login').classList.add('hidden');
     document.getElementById('app').classList.remove('hidden');
     showErr('');
@@ -2255,23 +3544,26 @@ function connectWs(){
   const proto=location.protocol==='https:'?'wss:':'ws:';
   const q=memToken?('?token='+encodeURIComponent(memToken)):'';
   ws=new WebSocket(`${proto}//${location.host}/ws${q}`);
-  const badge=document.getElementById('wsBadge');
-  ws.onopen=()=>{badge.textContent='WS Connected';badge.className='pill ok';};
+  const st=document.getElementById('statConn');
+  ws.onopen=()=>{st.textContent='Connected';if(state)document.getElementById('orgMeta').textContent=`${state.org.seat_count} / ${state.org.max_seats} seats · Connected`;};
   ws.onmessage=ev=>{
     const m=JSON.parse(ev.data);
     if(m.type==='org_update'){load();}
     if(m.type==='disabled'){memToken=null;location.reload();}
   };
-  ws.onclose=()=>{badge.textContent='Reconnecting';badge.className='pill off';setTimeout(connectWs,2500);};
+  ws.onclose=()=>{st.textContent='Reconnecting';setTimeout(connectWs,2500);};
 }
-async function patchMember(id,body){try{await api('/api/admin/members/'+encodeURIComponent(id),{method:'PATCH',body:JSON.stringify(body)});await load();}catch(e){showErr(e.message);}}
-async function delMember(id){try{await api('/api/admin/members/'+encodeURIComponent(id),{method:'DELETE'});await load();}catch(e){showErr(e.message);}}
-async function saveSettings(body){try{await api('/api/admin/settings',{method:'PATCH',body:JSON.stringify(body)});await load();}catch(e){showErr(e.message);}}
+async function patchMember(id,body){try{showErr('');await api('/api/admin/members/'+encodeURIComponent(id),{method:'PATCH',body:JSON.stringify(body)});showToast('Member updated');await load();}catch(e){showErr(e.message);}}
+async function delMember(id){try{showErr('');await api('/api/admin/members/'+encodeURIComponent(id),{method:'DELETE'});showToast('Member removed');await load();}catch(e){showErr(e.message);}}
+async function saveSettings(body){try{showErr('');await api('/api/admin/settings',{method:'PATCH',body:JSON.stringify(body)});showToast('Saved');await load();}catch(e){showErr(e.message);}}
 
+document.querySelectorAll('#hostingModes button').forEach(b=>b.onclick=()=>saveSettings({hosting_mode:b.dataset.hm}));
 document.getElementById('mRoleBtn').onclick=function(){addRole=addRole==='member'?'admin':'member';this.textContent='Role: '+addRole;};
+document.getElementById('cKindBtn').onclick=function(){connKind=KINDS[(KINDS.indexOf(connKind)+1)%KINDS.length];this.textContent='Kind: '+connKind;};
 document.getElementById('addForm').onsubmit=async e=>{
   e.preventDefault();
   try{
+    showErr('');
     await api('/api/admin/members',{method:'POST',body:JSON.stringify({
       email:document.getElementById('mEmail').value.trim(),
       name:document.getElementById('mName').value.trim(),
@@ -2279,6 +3571,7 @@ document.getElementById('addForm').onsubmit=async e=>{
     })});
     document.getElementById('mEmail').value='';
     document.getElementById('mName').value='';
+    showToast('Member added');
     await load();
   }catch(ex){showErr(ex.message);}
 };
@@ -2293,16 +3586,46 @@ document.getElementById('saveGen').onclick=async()=>{
 document.getElementById('saveKeys').onclick=async()=>{
   const keys={};
   for(const [k] of PROVS){
-    const v=document.getElementById('pk_'+k).value.trim();
-    if(v){keys[k]=v;document.getElementById('pk_'+k).value='';}
+    if(k==='custom')continue;
+    const el=document.getElementById('pk_'+k);
+    if(el&&el.value.trim()){keys[k]=el.value.trim();el.value='';}
   }
   if(Object.keys(keys).length)await saveSettings({provider_keys:keys});
+};
+document.getElementById('saveCustomProv').onclick=async()=>{
+  const cp={
+    url:document.getElementById('cpUrl').value.trim(),
+    model:document.getElementById('cpModel').value.trim()
+  };
+  const k=document.getElementById('cpKey').value.trim();
+  if(k){cp.api_key=k;document.getElementById('cpKey').value='';}
+  await saveSettings({custom_provider:cp});
+};
+document.getElementById('addConnForm').onsubmit=async e=>{
+  e.preventDefault();
+  const payload={
+    id:document.getElementById('cId').value.trim(),
+    name:document.getElementById('cName').value.trim(),
+    kind:connKind,
+    enabled:true,
+    url:document.getElementById('cUrl').value.trim(),
+    command:document.getElementById('cCmd').value.trim(),
+    token:document.getElementById('cTok').value.trim()
+  };
+  await saveSettings({connector_upsert:payload});
+  ['cId','cName','cUrl','cCmd','cTok'].forEach(id=>document.getElementById(id).value='');
 };
 document.getElementById('saveOAuth').onclick=async()=>{
   const g={client_id:document.getElementById('gCid').value.trim()};
   const s=document.getElementById('gSec').value.trim();
   if(s){g.client_secret=s;document.getElementById('gSec').value='';}
   await saveSettings({google_oauth:g});
+};
+document.getElementById('saveGhOAuth').onclick=async()=>{
+  const gh={client_id:document.getElementById('ghCid').value.trim()};
+  const s=document.getElementById('ghSec').value.trim();
+  if(s){gh.client_secret=s;document.getElementById('ghSec').value='';}
+  await saveSettings({github_oauth:gh});
 };
 document.getElementById('saveGit').onclick=async()=>{
   const git={
@@ -2323,6 +3646,7 @@ document.getElementById('cloneForm').onsubmit=async e=>{
     })});
     document.getElementById('cloneUrl').value='';
     document.getElementById('cloneBranch').value='';
+    showToast('Repository cloned');
     await loadWorkRepos();
   }catch(ex){showErr(ex.message);}
 };
@@ -2334,13 +3658,14 @@ document.getElementById('loadGhBtn').onclick=async()=>{
     el.classList.remove('hidden');el.innerHTML='';
     for(const r of (d.repos||[])){
       const row=document.createElement('div');row.className='item';
-      const info=document.createElement('div');info.className='item-info';
+      const top=document.createElement('div');top.className='item-top';
+      const info=document.createElement('div');
       const n=document.createElement('div');n.className='item-name';n.textContent=`${r.full_name}${r.private?' · private':''}`;
       const s=document.createElement('div');s.className='item-sub';s.textContent=r.description||r.default_branch;
       info.append(n,s);
       const cb=document.createElement('button');cb.className='btn pri';cb.textContent='Clone';
       cb.onclick=async()=>{try{cb.disabled=true;cb.textContent='Cloning...';await api('/api/git/clone',{method:'POST',body:JSON.stringify({repo:r.full_name})});await loadWorkRepos();cb.textContent='Cloned';}catch(ex){showErr(ex.message);cb.disabled=false;cb.textContent='Clone';}};
-      row.append(info,cb);el.append(row);
+      top.append(info,cb);row.append(top);el.append(row);
     }
   }catch(e){showErr(e.message);}
 };
@@ -2350,6 +3675,23 @@ document.getElementById('mkLink').onclick=async()=>{
     document.getElementById('linkBox').classList.remove('hidden');
     document.getElementById('linkVal').textContent=r.link;
   }catch(e){showErr(e.message);}
+};
+document.getElementById('uploadAvatarBtn').onclick=()=>document.getElementById('avatarFile').click();
+document.getElementById('avatarFile').onchange=async e=>{
+  const file=e.target.files&&e.target.files[0];
+  if(!file)return;
+  if(file.size>512*1024){showErr('Image must be 512KB or smaller.');return;}
+  const reader=new FileReader();
+  reader.onload=async()=>{
+    try{
+      showErr('');
+      await api('/api/me/avatar',{method:'POST',body:JSON.stringify({data_url:reader.result})});
+      showToast('Profile photo updated');
+      await load();
+    }catch(ex){showErr(ex.message);}
+  };
+  reader.readAsDataURL(file);
+  e.target.value='';
 };
 document.getElementById('logout').onclick=async()=>{memToken=null;await fetch('/auth/logout',{method:'POST',credentials:'same-origin'});location.reload();};
 document.getElementById('tokBtn').onclick=()=>{memToken=document.getElementById('tokIn').value.trim();load();};
@@ -2384,6 +3726,8 @@ mod tests {
                     open_join: true,
                     google_client_id: String::new(),
                     google_client_secret: String::new(),
+                    github_client_id: String::new(),
+                    github_client_secret: String::new(),
                     provider_keys: ProviderKeys::default(),
                 },
                 false,
@@ -2434,6 +3778,8 @@ mod tests {
                     open_join: false,
                     google_client_id: String::new(),
                     google_client_secret: String::new(),
+                    github_client_id: String::new(),
+                    github_client_secret: String::new(),
                     provider_keys: ProviderKeys::default(),
                 },
                 false,
@@ -2490,6 +3836,8 @@ mod tests {
                     open_join: false,
                     google_client_id: "cid".into(),
                     google_client_secret: "csec".into(),
+                    github_client_id: String::new(),
+                    github_client_secret: String::new(),
                     provider_keys: ProviderKeys::default(),
                 },
                 false,
@@ -2551,6 +3899,8 @@ mod tests {
                     open_join: false,
                     google_client_id: String::new(),
                     google_client_secret: String::new(),
+                    github_client_id: String::new(),
+                    github_client_secret: String::new(),
                     provider_keys: ProviderKeys::default(),
                 },
                 false,
@@ -2586,12 +3936,11 @@ mod tests {
                     open_join: false,
                     google_client_id: "gid-123".into(),
                     google_client_secret: "super-secret-oauth".into(),
+                    github_client_id: "gh-cid-123".into(),
+                    github_client_secret: "gh-secret-oauth".into(),
                     provider_keys: ProviderKeys {
                         anthropic: "sk-ant-secret-9999".into(),
-                        openai: String::new(),
-                        gemini: String::new(),
-                        openrouter: String::new(),
-                        deepseek: String::new(),
+                        ..ProviderKeys::default()
                     },
                 },
                 false,
@@ -2670,5 +4019,110 @@ mod tests {
                 None => std::env::remove_var("VOUY_ALLOWED_ORIGINS"),
             }
         }
+    }
+
+    #[test]
+    fn member_limits_avatar_connectors_and_expanded_providers_work() {
+        let (store, dir) = temp_store("features-v2");
+        store
+            .apply_setup(
+                SetupSubmission {
+                    hosting_mode: "docker".into(),
+                    public_url: "https://vouy.example.com".into(),
+                    org_name: "Vouy Labs".into(),
+                    admin_email: "admin@labs.io".into(),
+                    admin_name: "Admin".into(),
+                    open_join: false,
+                    google_client_id: String::new(),
+                    google_client_secret: String::new(),
+                    github_client_id: "gh-id-1".into(),
+                    github_client_secret: "gh-sec-1".into(),
+                    provider_keys: ProviderKeys {
+                        xai: "xai-secret-1234".into(),
+                        groq: "gsk-secret-5678".into(),
+                        ollama: "http://127.0.0.1:11434".into(),
+                        ..ProviderKeys::default()
+                    },
+                },
+                false,
+            )
+            .unwrap();
+
+        let snap = store.snapshot();
+        assert_eq!(snap.github_callback_url(None), "https://vouy.example.com/auth/github/callback");
+        assert!(snap.github_oauth.is_configured());
+        assert_eq!(snap.connectors.len(), 10);
+
+        // Update member limits and allowed models.
+        let admin_id = snap.members[0].id.clone();
+        let (updated, _) = store
+            .patch_member(
+                &admin_id,
+                &json!({
+                    "daily_token_limit": 250000,
+                    "daily_message_limit": 100,
+                    "allowed_models": ["claude-sonnet-5-6", "gpt-5.4"]
+                }),
+            )
+            .unwrap();
+        assert_eq!(updated.daily_token_limit, Some(250000));
+        assert_eq!(updated.daily_message_limit, Some(100));
+        assert_eq!(updated.allowed_models, vec!["claude-sonnet-5-6", "gpt-5.4"]);
+
+        // Save valid PNG avatar (1x1 transparent PNG) and read it back.
+        let png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let (avatar_url, _) = store
+            .save_member_avatar(&admin_id, &format!("data:image/png;base64,{png_1x1_b64}"))
+            .unwrap();
+        assert!(avatar_url.starts_with(&format!("/api/avatars/{admin_id}.png?v=")));
+        let (bytes, ct) = store.read_avatar_file(&format!("{admin_id}.png")).unwrap();
+        assert_eq!(ct, "image/png");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Reject invalid magic bytes and path traversal.
+        assert_eq!(
+            store
+                .save_member_avatar(&admin_id, "data:image/png;base64,bm90LWEtcG5n")
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(store.read_avatar_file("../org.json").unwrap_err().status, 400);
+        assert_eq!(store.read_avatar_file("foo/bar.png").unwrap_err().status, 400);
+
+        // Connectors upsert & secret masking + custom provider env.
+        store
+            .update_settings(&json!({
+                "connector_upsert": {
+                    "id": "linear",
+                    "name": "Linear",
+                    "kind": "mcp",
+                    "enabled": true,
+                    "url": "https://mcp.linear.app/sse",
+                    "token": "lin_api_supersecret_9999"
+                },
+                "custom_provider": {
+                    "url": "https://llm.internal/v1",
+                    "api_key": "cust-secret-7777",
+                    "model": "llama-3.3-70b"
+                }
+            }))
+            .unwrap();
+
+        let pub_json = store.snapshot().public_summary_json().to_string();
+        assert!(!pub_json.contains("lin_api_supersecret_9999"));
+        assert!(!pub_json.contains("cust-secret-7777"));
+        assert!(pub_json.contains("••••9999"));
+        assert!(pub_json.contains("https://llm.internal/v1"));
+
+        let env_map: HashMap<String, String> = store.effective_provider_env().into_iter().collect();
+        assert_eq!(env_map.get("XAI_API_KEY").map(String::as_str), Some("xai-secret-1234"));
+        assert_eq!(env_map.get("GROQ_API_KEY").map(String::as_str), Some("gsk-secret-5678"));
+        assert_eq!(env_map.get("OLLAMA_HOST").map(String::as_str), Some("http://127.0.0.1:11434"));
+        assert_eq!(env_map.get("VOUY_PROVIDER_URL").map(String::as_str), Some("https://llm.internal/v1"));
+        assert_eq!(env_map.get("VOUY_PROVIDER_KEY").map(String::as_str), Some("cust-secret-7777"));
+        assert_eq!(env_map.get("VOUY_MODEL").map(String::as_str), Some("llama-3.3-70b"));
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

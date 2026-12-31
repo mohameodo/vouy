@@ -1651,6 +1651,175 @@ pub fn probe_instance(url: &str, token: &str) -> Result<(InstanceConfig, bool), 
     ))
 }
 
+const AVATAR_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+/// Returns the user's saved profile avatar path (`~/.vouy/avatar.<ext>`), if present on disk.
+pub fn avatar_path() -> Option<PathBuf> {
+    let d = read(&dir().join("desktop.json"));
+    if let Some(p) = d["avatar_path"].as_str().map(PathBuf::from).filter(|p| p.is_file()) {
+        return Some(p);
+    }
+    AVATAR_EXTS
+        .iter()
+        .map(|ext| dir().join(format!("avatar.{ext}")))
+        .find(|p| p.is_file())
+}
+
+/// Copies a chosen image (`png`/`jpg`/`jpeg`/`webp`) to `~/.vouy/avatar.<ext>` and records it in prefs/config.
+pub fn save_avatar(src: &Path) -> Result<PathBuf, String> {
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| AVATAR_EXTS.contains(&e.as_str()))
+        .ok_or_else(|| "Choose a PNG, JPG, or WebP image.".to_string())?;
+    let base = dir();
+    std::fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+    for old_ext in AVATAR_EXTS {
+        let old = base.join(format!("avatar.{old_ext}"));
+        if old.is_file() {
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+    let dest = base.join(format!("avatar.{ext}"));
+    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+
+    let desktop_path = base.join("desktop.json");
+    let mut d = read(&desktop_path);
+    if !d.is_object() {
+        d = json!({});
+    }
+    d["avatar_path"] = json!(dest.to_string_lossy());
+    write(&desktop_path, &d, true)?;
+
+    let mut profile = app_pref("profile");
+    if !profile.is_object() {
+        profile = json!({});
+    }
+    profile["picture"] = json!({"kind": "image", "value": dest.to_string_lossy()});
+    let _ = set_app_pref("profile", profile);
+
+    Ok(dest)
+}
+
+/// Removes the user's saved profile avatar from `~/.vouy/` and clears it from prefs/config.
+pub fn remove_avatar() -> Result<(), String> {
+    let base = dir();
+    let desktop_path = base.join("desktop.json");
+    let mut d = read(&desktop_path);
+    if let Some(old) = d["avatar_path"].as_str().map(PathBuf::from)
+        && old.starts_with(&base)
+        && old.is_file()
+    {
+        let _ = std::fs::remove_file(&old);
+    }
+    for ext in AVATAR_EXTS {
+        let p = base.join(format!("avatar.{ext}"));
+        if p.is_file() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    if let Some(obj) = d.as_object_mut() {
+        obj.remove("avatar_path");
+        write(&desktop_path, &d, true)?;
+    }
+
+    let mut profile = app_pref("profile");
+    if let Some(obj) = profile.as_object_mut() {
+        obj.remove("picture");
+        let _ = set_app_pref("profile", profile);
+    }
+    Ok(())
+}
+
+/// Uploads the user's avatar as a base64 `data_url` to `{instance_url}/api/me/avatar` when connected to an Instance.
+/// Passing `None` clears the avatar on the connected instance.
+pub fn upload_instance_avatar(path: Option<&Path>) -> Result<(), String> {
+    use base64::Engine as _;
+    use std::io::Write;
+
+    let Some(inst) = instance() else {
+        return Ok(());
+    };
+    let data_url = match path {
+        Some(p) => {
+            let raw = std::fs::read(p).map_err(|e| e.to_string())?;
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
+            let (mime, bytes) = if raw.len() > 256 * 1024 {
+                if let Ok(img) = image::load_from_memory(&raw) {
+                    let side = img.width().min(img.height());
+                    let cropped = img
+                        .crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side)
+                        .resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
+                    let mut buf = std::io::Cursor::new(Vec::new());
+                    if cropped.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
+                        ("image/png", buf.into_inner())
+                    } else {
+                        ("image/png", raw)
+                    }
+                } else {
+                    ("image/png", raw)
+                }
+            } else {
+                let mime = match ext.as_str() {
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "webp" => "image/webp",
+                    _ => "image/png",
+                };
+                (mime, raw)
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            format!("data:{mime};base64,{b64}")
+        }
+        None => String::new(),
+    };
+    let endpoint = format!("{}/api/me/avatar", inst.url.trim_end_matches('/'));
+    let proto = if endpoint.starts_with("https://") { "=https" } else { "=http,https" };
+    let auth_header = format!("Authorization: Bearer {}", inst.token);
+    let body = json!({"data_url": data_url}).to_string();
+    let mut child = crate::engine::silent_cmd("curl")
+        .args([
+            "-q",
+            "--proto",
+            proto,
+            "--proto-redir",
+            proto,
+            "-sS",
+            "--max-time",
+            "12",
+            "-X",
+            "POST",
+            "-H",
+            &auth_header,
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+            "-w",
+            "\n%{http_code}",
+            &endpoint,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(body.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("Could not sync profile photo to instance".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let code: u16 = text.rsplit_once('\n').map(|(_, c)| c.trim().parse().unwrap_or(0)).unwrap_or(0);
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err("Could not sync profile photo to instance".into())
+    }
+}
+
 fn app_pref(key: &str) -> Value {
     crate::db::pref(key).unwrap_or(Value::Null)
 }

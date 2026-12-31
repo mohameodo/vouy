@@ -24,8 +24,8 @@ use futures_util::{SinkExt, StreamExt};
 use gate::Gate;
 use org::{
     ApiError, AuthenticatedUser, OrgBroadcast, OrgStore, ProviderKeys, SetupSubmission,
-    exchange_google_code, google_auth_url, parse_query, render_admin_html,
-    render_desktop_token_html, render_error_html, render_setup_html, url_encode,
+    exchange_github_code, exchange_google_code, github_auth_url, google_auth_url, parse_query,
+    render_admin_html, render_desktop_token_html, render_error_html, render_setup_html, url_encode,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
@@ -811,6 +811,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                     "hosting_mode": snap.hosting_mode,
                     "public_url": snap.public_url,
                     "callback_url": snap.callback_url(Some(&origin)),
+                    "github_callback_url": snap.github_callback_url(Some(&origin)),
                 }),
             )
         }
@@ -829,12 +830,21 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 open_join: body["open_join"].as_bool().unwrap_or(false),
                 google_client_id: body["google_client_id"].as_str().unwrap_or_default().to_string(),
                 google_client_secret: body["google_client_secret"].as_str().unwrap_or_default().to_string(),
+                github_client_id: body["github_client_id"].as_str().unwrap_or_default().to_string(),
+                github_client_secret: body["github_client_secret"].as_str().unwrap_or_default().to_string(),
                 provider_keys: ProviderKeys {
                     anthropic: pk["anthropic"].as_str().unwrap_or_default().to_string(),
                     openai: pk["openai"].as_str().unwrap_or_default().to_string(),
                     gemini: pk["gemini"].as_str().unwrap_or_default().to_string(),
                     openrouter: pk["openrouter"].as_str().unwrap_or_default().to_string(),
                     deepseek: pk["deepseek"].as_str().unwrap_or_default().to_string(),
+                    xai: pk["xai"].as_str().unwrap_or_default().to_string(),
+                    groq: pk["groq"].as_str().unwrap_or_default().to_string(),
+                    mistral: pk["mistral"].as_str().unwrap_or_default().to_string(),
+                    together: pk["together"].as_str().unwrap_or_default().to_string(),
+                    fireworks: pk["fireworks"].as_str().unwrap_or_default().to_string(),
+                    perplexity: pk["perplexity"].as_str().unwrap_or_default().to_string(),
+                    ollama: pk["ollama"].as_str().unwrap_or_default().to_string(),
                 },
             };
             match server.org.apply_setup(sub, false) {
@@ -945,6 +955,92 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                     .with_header("Set-Cookie", set_session)
             }
         }
+        ("GET", "/auth/github") => {
+            let snap = server.org.snapshot();
+            if !snap.github_oauth.is_configured() {
+                let wants_json = req
+                    .headers
+                    .get("accept")
+                    .is_some_and(|a| a.contains("application/json"));
+                let msg = "GitHub OAuth is not configured on this server yet. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET in /admin or setup.";
+                return if wants_json {
+                    HttpResponse::json(503, json!({"ok": false, "error": msg}))
+                } else {
+                    HttpResponse::html(503, render_error_html("GitHub OAuth Not Configured", msg))
+                };
+            }
+            let q = parse_query(&req.query);
+            let next = q.get("next").map(String::as_str);
+            let client = q.get("client").map(String::as_str);
+            match server.org.create_oauth_state(next, client) {
+                Ok((state, nonce)) => {
+                    let cb = snap.github_callback_url(Some(&origin));
+                    let redirect = github_auth_url(&snap.github_oauth.effective_client_id(), &cb, &state);
+                    let cookie = oauth_nonce_cookie_header(&server.config, &req.headers, &nonce, org::OAUTH_STATE_TTL_SECS);
+                    HttpResponse::redirect(&redirect).with_header("Set-Cookie", cookie)
+                }
+                Err(e) => HttpResponse::html(e.status, render_error_html("Sign-In Error", &e.message)),
+            }
+        }
+        ("GET", "/auth/github/callback") => {
+            let q = parse_query(&req.query);
+            if let Some(err) = q.get("error") {
+                return HttpResponse::html(400, render_error_html("GitHub Sign-In Cancelled", err));
+            }
+            let Some(code) = q.get("code").filter(|c| !c.is_empty()) else {
+                return HttpResponse::html(400, render_error_html("Missing Code", "GitHub did not return an authorization code."));
+            };
+            let Some(state) = q.get("state").filter(|s| !s.is_empty()) else {
+                return HttpResponse::html(400, render_error_html("Missing State", "Missing OAuth CSRF state parameter."));
+            };
+            let cookie_nonce = cookie_value(&req.headers, "vouy_oauth_nonce");
+            let claims = match server.org.verify_oauth_state(state, cookie_nonce.as_deref()) {
+                Ok(c) => c,
+                Err(e) => return HttpResponse::html(e.status, render_error_html("Invalid OAuth State", &e.message)),
+            };
+            let snap = server.org.snapshot();
+            if !snap.github_oauth.is_configured() {
+                return HttpResponse::html(503, render_error_html("OAuth Not Configured", "GitHub OAuth credentials are missing."));
+            }
+            let cb = snap.github_callback_url(Some(&origin));
+            let (email, name) = match exchange_github_code(
+                code,
+                &snap.github_oauth.effective_client_id(),
+                &snap.github_oauth.effective_client_secret(),
+                &cb,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::html(e.status, render_error_html("GitHub Sign-In Failed", &e.message)),
+            };
+            let (user, token, opt_broadcast) = match server.org.resolve_oauth_login(&email, &name) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::html(e.status, render_error_html("Access Denied", &e.message)),
+            };
+            if let Some(b) = opt_broadcast {
+                let _ = server.org_tx.send(b);
+            }
+            let clear_nonce = oauth_nonce_cookie_header(&server.config, &req.headers, "", 0);
+            let set_session = session_cookie_header(&server.config, &req.headers, &token, org::SESSION_TTL_SECS);
+            if claims.client == "desktop" {
+                HttpResponse::html(200, render_desktop_token_html(&user.email, &snap.name, &token))
+                    .with_header("Set-Cookie", clear_nonce)
+                    .with_header("Set-Cookie", set_session)
+            } else {
+                let target = if claims.next.starts_with("http://")
+                    || claims.next.starts_with("https://")
+                    || claims.next.starts_with("/beta")
+                {
+                    format!("{}#token={}", claims.next, url_encode(&token))
+                } else {
+                    claims.next
+                };
+                HttpResponse::redirect(&target)
+                    .with_header("Set-Cookie", clear_nonce)
+                    .with_header("Set-Cookie", set_session)
+            }
+        }
         ("POST", "/auth/logout") => {
             let clear = session_cookie_header(&server.config, &req.headers, "", 0);
             HttpResponse::json(200, json!({"ok": true})).with_header("Set-Cookie", clear)
@@ -978,12 +1074,52 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                             "name": dev_name,
                             "role": "member",
                             "enabled": true,
+                            "avatar_url": "",
+                            "daily_token_limit": null,
+                            "daily_message_limit": null,
+                            "allowed_models": [],
                         },
                         "org": snap.public_summary_json(),
                     }),
                 )
             } else {
                 HttpResponse::json(401, json!({"ok": false, "error": "Invalid token."}))
+            }
+        }
+        ("POST", "/api/me/avatar") => {
+            let Some((token, via_cookie)) = extract_bearer_or_cookie(&req.headers, &req.query, false) else {
+                return HttpResponse::json(401, json!({"ok": false, "error": "Authentication required."}));
+            };
+            if let Err(e) = check_cookie_csrf(&server, &req, via_cookie) {
+                return HttpResponse::from_api_err(e);
+            }
+            let user = match server.org.verify_session_token(&token) {
+                Ok(u) => u,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            let data_url = body["data_url"].as_str().unwrap_or_default();
+            match server.org.save_member_avatar(&user.id, data_url) {
+                Ok((avatar_url, broadcast)) => {
+                    let _ = server.org_tx.send(broadcast);
+                    HttpResponse::json(200, json!({"ok": true, "avatar_url": avatar_url}))
+                }
+                Err(e) => HttpResponse::from_api_err(e),
+            }
+        }
+        ("GET", p) if p.starts_with("/api/avatars/") => {
+            let file = org::url_decode(&p["/api/avatars/".len()..]);
+            match server.org.read_avatar_file(&file) {
+                Ok((bytes, content_type)) => HttpResponse {
+                    status: 200,
+                    content_type,
+                    body: bytes,
+                    extra_headers: Vec::new(),
+                },
+                Err(e) => HttpResponse::from_api_err(e),
             }
         }
         ("GET", "/admin") => {
@@ -1031,10 +1167,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::from_api_err(e),
             };
-            let enabled = body.get("enabled").and_then(Value::as_bool);
-            let role = body.get("role").and_then(Value::as_str);
-            let name = body.get("name").and_then(Value::as_str);
-            match server.org.update_member(&id, enabled, role, name) {
+            match server.org.patch_member(&id, &body) {
                 Ok((member, broadcast)) => {
                     let _ = server.org_tx.send(broadcast.clone());
                     HttpResponse::json(
@@ -1930,18 +2063,55 @@ mod tests {
         assert!(admin_html.contains("#0A0A0A"));
         assert!(admin_html.contains("Vouy Server Admin"));
 
-        // 8. Google OAuth redirect generates signed CSRF state when configured.
+        // 8. Google & GitHub OAuth redirects generate signed CSRF state when configured.
         let (st, _) = http_req(
             addr,
             "PATCH",
             "/api/admin/settings",
             Some(&admin_token),
-            Some(json!({"google_oauth": {"client_id": "cid-abc", "client_secret": "csec-xyz"}})),
+            Some(json!({
+                "google_oauth": {"client_id": "cid-abc", "client_secret": "csec-xyz"},
+                "github_oauth": {"client_id": "gh-cid-abc", "client_secret": "gh-csec-xyz"}
+            })),
         )
         .await;
         assert_eq!(st, 200);
         let (st, _) = http_req(addr, "GET", "/auth/google?next=/beta", None, None).await;
         assert_eq!(st, 302);
+        let (st, _) = http_req(addr, "GET", "/auth/github?next=/admin", None, None).await;
+        assert_eq!(st, 302);
+
+        // 8b. Avatar upload + fetch + path traversal protection + per-member limits.
+        let png_1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let (st, av_body) = http_req(
+            addr,
+            "POST",
+            "/api/me/avatar",
+            Some(&admin_token),
+            Some(json!({"data_url": png_1x1})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let av_json: Value = serde_json::from_str(&av_body).unwrap();
+        let av_url = av_json["avatar_url"].as_str().unwrap();
+        let av_path = av_url.split('?').next().unwrap();
+        let (st, _) = http_req(addr, "GET", av_path, None, None).await;
+        assert_eq!(st, 200);
+        let (st, _) = http_req(addr, "GET", "/api/avatars/..%2Forg.json", None, None).await;
+        assert_eq!(st, 400);
+
+        let (st, lim_body) = http_req(
+            addr,
+            "PATCH",
+            &format!("/api/admin/members/{dev_id}"),
+            Some(&admin_token),
+            Some(json!({"daily_token_limit": 50000, "daily_message_limit": 25, "allowed_models": ["claude-sonnet-5-6"]})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let lim_json: Value = serde_json::from_str(&lim_body).unwrap();
+        assert_eq!(lim_json["member"]["daily_token_limit"], json!(50000));
+        assert_eq!(lim_json["member"]["daily_message_limit"], json!(25));
 
         // 9. Backward compatibility: legacy `gate.rs` pair + folders over WS `/`.
         let code = server.gate.new_code().unwrap();

@@ -157,6 +157,11 @@ pub fn google_auth_url(raw: &str) -> Result<String, String> {
     Ok(format!("{base}/auth/google?client=desktop"))
 }
 
+pub fn github_auth_url(raw: &str) -> Result<String, String> {
+    let base = web_base_url(raw).ok_or_else(|| tr("Enter a valid server address first (e.g. https://vouy.example.com)."))?;
+    Ok(format!("{base}/auth/github?client=desktop"))
+}
+
 pub fn admin_panel_url(raw: &str) -> Result<String, String> {
     let base = web_base_url(raw).ok_or_else(|| tr("This server does not have a valid web address."))?;
     Ok(format!("{base}/admin"))
@@ -418,12 +423,13 @@ fn ask(id: &str, mut what: Value) -> Result<Value, String> {
     Ok(reply)
 }
 
-/// Fetches `/api/me` from a connected server over TLS (respecting any certificate pin) and caches org summary.
-pub fn fetch_org_info(id: &str) -> Option<OrgSummary> {
+/// Performs a small authenticated HTTP GET over TLS (respecting any certificate pin) against a connected server.
+fn http_get_json(id: &str, api_path: &str) -> Option<Value> {
     let s = server(id)?;
     let to = read_link(&s.url).ok()?;
     let token = s.token.clone();
-    let reply = run(async move {
+    let path = api_path.to_string();
+    run(async move {
         let work = async {
             let tcp = TcpStream::connect((to.host.as_str(), to.port)).await.ok()?;
             let _ = tcp.set_nodelay(true);
@@ -431,7 +437,7 @@ pub fn fetch_org_info(id: &str) -> Option<OrgSummary> {
             let mut stream = tls(to.pin.as_deref()).ok()?.connect(name, tcp).await.ok()?;
             let host_hdr = if to.host.contains(':') { format!("[{}]:{}", to.host, to.port) } else { format!("{}:{}", to.host, to.port) };
             let req = format!(
-                "GET /api/me HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+                "GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAuthorization: Bearer {token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(req.as_bytes()).await.ok()?;
             let mut raw = Vec::new();
@@ -441,7 +447,7 @@ pub fn fetch_org_info(id: &str) -> Option<OrgSummary> {
                     Ok(0) => break,
                     Ok(n) => {
                         raw.extend_from_slice(&buf[..n]);
-                        if raw.len() > 256 * 1024 {
+                        if raw.len() > 512 * 1024 {
                             break;
                         }
                     }
@@ -458,7 +464,12 @@ pub fn fetch_org_info(id: &str) -> Option<OrgSummary> {
         timeout(ORG_WAIT, work).await.ok().flatten()
     })
     .ok()
-    .flatten()?;
+    .flatten()
+}
+
+/// Fetches `/api/me` from a connected server over TLS (respecting any certificate pin) and caches org summary.
+pub fn fetch_org_info(id: &str) -> Option<OrgSummary> {
+    let reply = http_get_json(id, "/api/me")?;
     let summary = parse_org_summary(&reply, None)?;
     set_org_info(id, summary.clone());
     Some(summary)
@@ -510,11 +521,74 @@ fn this_computer() -> String {
     if name.is_empty() { "Vouy app".into() } else { name }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRepo {
+    pub name: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub dirty: usize,
+}
+
 /// The projects on a server, as folders this app can open.
 pub fn folders(id: &str) -> Result<Vec<String>, String> {
     let v = ask(id, json!({"do": "folders"}))?;
     let work = v["work"].as_str().unwrap_or("/work").trim_end_matches('/');
     Ok(v["folders"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|n| folder(id, &format!("{work}/{n}"))).collect())
+}
+
+/// Lists cloned `/work` Git repositories (with branch name & dirty count via `/api/git/repos`)
+/// merged with any other `/work` folders from `folders(id)` as a seamless fallback.
+pub fn repos(id: &str) -> Result<Vec<RemoteRepo>, String> {
+    let git_meta: HashMap<String, (String, Option<String>, usize)> = http_get_json(id, "/api/git/repos")
+        .and_then(|v| v["repos"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| {
+            let name = r["name"].as_str()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let raw_path = r["path"].as_str().map(str::trim).filter(|p| p.starts_with('/')).map(str::to_string).unwrap_or_else(|| format!("/work/{name}"));
+            let branch = r["branch"].as_str().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
+            let dirty = r["dirty"].as_u64().unwrap_or(0) as usize;
+            Some((name, (folder(id, &raw_path), branch, dirty)))
+        })
+        .collect();
+
+    match folders(id) {
+        Ok(folder_paths) => {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for path in folder_paths {
+                let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                let (branch, dirty) = git_meta
+                    .get(&name)
+                    .map(|(_, b, d)| (b.clone(), *d))
+                    .unwrap_or((None, 0));
+                seen.insert(name.clone());
+                out.push(RemoteRepo { name, path, branch, dirty });
+            }
+            for (name, (path, branch, dirty)) in git_meta {
+                if seen.insert(name.clone()) {
+                    out.push(RemoteRepo { name, path, branch, dirty });
+                }
+            }
+            out.sort_by(|a, b| b.branch.is_some().cmp(&a.branch.is_some()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+            Ok(out)
+        }
+        Err(err) => {
+            if !git_meta.is_empty() {
+                let mut out: Vec<RemoteRepo> = git_meta
+                    .into_iter()
+                    .map(|(name, (path, branch, dirty))| RemoteRepo { name, path, branch, dirty })
+                    .collect();
+                out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                Ok(out)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 pub fn new_folder(id: &str, name: &str) -> Result<String, String> {
@@ -633,8 +707,11 @@ mod tests {
         assert_eq!(google_auth_url("https://vouy.example.com/").unwrap(), "https://vouy.example.com/auth/google?client=desktop");
         assert_eq!(google_auth_url("vouy://box.example:7332/?pin=abc").unwrap(), "https://box.example:7332/auth/google?client=desktop");
         assert_eq!(google_auth_url("localhost:7332").unwrap(), "http://localhost:7332/auth/google?client=desktop");
+        assert_eq!(github_auth_url("https://vouy.example.com/").unwrap(), "https://vouy.example.com/auth/github?client=desktop");
+        assert_eq!(github_auth_url("vouy://box.example:7332/?pin=abc").unwrap(), "https://box.example:7332/auth/github?client=desktop");
         assert_eq!(admin_panel_url("vouy://box.example:443/?pin=abc").unwrap(), "https://box.example/admin");
         assert!(google_auth_url("").is_err());
+        assert!(github_auth_url("").is_err());
         assert!(google_auth_url("vouy://YOUR-SERVER:7332/").is_err());
     }
 

@@ -1377,6 +1377,96 @@ impl VouyApp {
         }
     }
 
+    fn open_instance_github_auth(&mut self, cx: &mut Context<Self>) {
+        let raw = self.prefs.instance_url.read(cx).text().to_string();
+        match config::clean_instance_url(&raw) {
+            Ok(url) => {
+                let auth_url = format!("{url}/auth/github?client=desktop");
+                cx.open_url(&auth_url);
+                self.prefs.status = Some((true, tr("Finish connecting in your browser, then paste your instance token below.")));
+                cx.notify();
+            }
+            Err(e) => self.done(Err(e), "", false, cx),
+        }
+    }
+
+    fn upload_profile_avatar(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr("Upload photo").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(from) = paths.first().cloned() else { return };
+            let saved = cx.background_executor().spawn(async move { config::save_avatar(&from) }).await;
+            let sync_path = saved.as_ref().ok().cloned();
+            let _ = this.update(cx, |app, cx| match saved {
+                Ok(dest) => {
+                    app.side.profile.picture = crate::view_profile::Picture::Image(dest);
+                    app.done(Ok(()), "Profile photo updated", false, cx);
+                }
+                Err(e) => app.done(Err(e), "", false, cx),
+            });
+            if let Some(dest) = sync_path {
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { config::upload_instance_avatar(Some(&dest)) })
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn remove_profile_avatar(&mut self, cx: &mut Context<Self>) {
+        let res = config::remove_avatar();
+        if res.is_ok() {
+            let usage = self.side.profile.usage.take();
+            self.side.profile = crate::view_profile::Profile { usage, ..crate::view_profile::current() };
+            cx.background_executor()
+                .spawn(async {
+                    let _ = config::upload_instance_avatar(None);
+                })
+                .detach();
+        }
+        self.done(res, "Profile photo removed", false, cx);
+    }
+
+    fn profile_group(&self, cx: &mut Context<Self>) -> AnyElement {
+        let has_avatar = config::avatar_path().is_some();
+        let display_name = if !self.side.profile.name.trim().is_empty() {
+            self.side.profile.name.clone()
+        } else {
+            tr("Profile")
+        };
+        let sub = config::instance()
+            .and_then(|inst| (!inst.email.trim().is_empty()).then_some(inst.email))
+            .unwrap_or_else(|| tr("Shown in the sidebar and synced to your connected instance."));
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(button("profile-upload-photo", tr("Upload photo"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                this.upload_profile_avatar(cx);
+            })));
+        if has_avatar {
+            actions = actions.child(button("profile-remove-photo", tr("Remove"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                this.remove_profile_avatar(cx);
+            })));
+        }
+        let row = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(self.user_avatar(38., cx))
+            .child(self.row(display_name, Some(sub), actions.into_any_element(), cx).flex_1().min_w_0())
+            .into_any_element();
+        self.group("Profile", vec![row], cx)
+    }
+
     fn connect_instance(&mut self, cx: &mut Context<Self>) {
         if self.prefs.instance_connecting {
             return;
@@ -1505,9 +1595,18 @@ impl VouyApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(8.))
-                                    .child(div().flex_1().min_w_0().child(field(&self.prefs.instance_url, cx)))
+                                    .child(div().flex_1().min_w_0().child(field(&self.prefs.instance_url, cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
                                     .child(button("instance-google", tr("Connect with Google"), false, cx).on_click(cx.listener(|this, _, _, cx| {
                                         this.open_instance_google_auth(cx);
+                                    })))
+                                    .child(button("instance-github", tr("Connect with GitHub"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_instance_github_auth(cx);
                                     }))),
                             ),
                     )
@@ -1535,6 +1634,7 @@ impl VouyApp {
     fn page_general(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = *Theme::get(cx);
         let mut out = vec![self.heading("General", "Choose how you write, work and get notified.", cx)];
+        out.push(self.profile_group(cx));
         out.push(self.instance_group(cx));
         let picker = self.language_picker(cx);
         let compact=crate::config::compact_composer();

@@ -17,12 +17,18 @@ use crate::org::{
 const CHAT: &str = "openai-chat-completions";
 
 /// Name, address, protocol, variable, first model.
-const KNOWN: [(&str, &str, &str, &str, &str); 5] = [
+const KNOWN: [(&str, &str, &str, &str, &str); 11] = [
     ("anthropic", "https://api.anthropic.com/v1", "anthropic-messages", "ANTHROPIC_API_KEY", "claude-sonnet-5-6"),
     ("openrouter", "https://openrouter.ai/api/v1", CHAT, "OPENROUTER_API_KEY", "openrouter/auto"),
     ("openai", "https://api.openai.com/v1", "openai-responses", "OPENAI_API_KEY", ""),
     ("deepseek", "https://api.deepseek.com/v1", CHAT, "DEEPSEEK_API_KEY", "deepseek-flash"),
     ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", CHAT, "GEMINI_API_KEY", "gemini-3.8-flash"),
+    ("xai", "https://api.x.ai/v1", CHAT, "XAI_API_KEY", "grok-3"),
+    ("groq", "https://api.groq.com/openai/v1", CHAT, "GROQ_API_KEY", "llama-3.3-70b-versatile"),
+    ("mistral", "https://api.mistral.ai/v1", CHAT, "MISTRAL_API_KEY", "mistral-large-latest"),
+    ("together", "https://api.together.xyz/v1", CHAT, "TOGETHER_API_KEY", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+    ("fireworks", "https://api.fireworks.ai/inference/v1", CHAT, "FIREWORKS_API_KEY", "accounts/fireworks/models/llama-v3p3-70b-instruct"),
+    ("perplexity", "https://api.perplexity.ai", CHAT, "PERPLEXITY_API_KEY", "sonar-pro"),
 ];
 
 /// Adds what is missing and leaves what the owner set.
@@ -220,12 +226,14 @@ pub fn run_wizard_with_io<R: BufRead, W: Write>(
                 open_join: false,
                 google_client_id,
                 google_client_secret,
+                github_client_id: String::new(),
+                github_client_secret: String::new(),
                 provider_keys: ProviderKeys {
                     anthropic,
                     openai,
                     gemini,
                     openrouter,
-                    deepseek: String::new(),
+                    ..ProviderKeys::default()
                 },
             },
             true,

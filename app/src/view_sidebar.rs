@@ -138,6 +138,43 @@ impl gpui::Render for DragEdge {
 }
 
 impl VouyApp {
+    /// Renders the user's circular profile avatar (`~/.vouy/avatar.<ext>` when set, or clean neutral initials fallback).
+    pub(crate) fn user_avatar(&self, size: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = *Theme::get(cx);
+        let base = div().relative().size(px(size)).flex_none().rounded_full().overflow_hidden();
+        if let Some(path) = crate::config::avatar_path() {
+            return base
+                .child(gpui::img(path).size_full().rounded_full().object_fit(gpui::ObjectFit::Cover))
+                .into_any_element();
+        }
+        if let crate::view_profile::Picture::Image(ref path) = self.side.profile.picture
+            && path.is_file()
+        {
+            return base
+                .child(gpui::img(path.clone()).size_full().rounded_full().object_fit(gpui::ObjectFit::Cover))
+                .into_any_element();
+        }
+        let initial = self
+            .side
+            .profile
+            .name
+            .trim()
+            .chars()
+            .next()
+            .or_else(|| crate::config::instance().and_then(|i| i.email.trim().chars().next()))
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "V".into());
+        base.bg(t.field)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(size * 0.42))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(t.text)
+            .child(initial)
+            .into_any_element()
+    }
+
     pub(crate) fn nav_row(&self, id: &'static str, ic: &'static str, label: String, key: Option<&'static str>, active: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = crate::theme::sidebar_palette(cx);
         let group = SharedString::from(format!("nav-{id}"));

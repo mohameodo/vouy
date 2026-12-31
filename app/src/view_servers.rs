@@ -8,13 +8,13 @@ use crate::i18n::tr;
 use crate::remote_engine as re;
 use crate::theme::Theme;
 use crate::ui::text_input::TextInput;
-use crate::ui::{button, field, menu_item, menu_title, spinner};
+use crate::ui::{button, field, icon, menu_item, menu_row, menu_title, spinner};
 use crate::view_settings::Section;
 
 /// The server whose projects the menu shows. None while they load.
 #[derive(Default)]
 pub struct Servers {
-    open: Option<(String, Option<Result<Vec<String>, String>>)>,
+    open: Option<(String, Option<Result<Vec<re::RemoteRepo>, String>>)>,
     connecting: bool,
 }
 
@@ -30,13 +30,35 @@ impl VouyApp {
                 None => items.push(div().px(px(10.)).py(px(6.)).child(spinner("server-wait", 14., t.muted)).into_any_element()),
                 Some(Err(e)) => items.push(note(e.clone())),
                 Some(Ok(list)) => {
-                    for (i, path) in list.iter().enumerate() {
-                        let to = path.clone();
-                        let name = path.rsplit('/').next().unwrap_or_default().to_string();
-                        items.push(menu_item(("server-project", i), name, *path == self.cwd, cx).on_click(cx.listener(move |this, _, _, cx| this.go_to_project(to.clone(), cx))).into_any_element());
+                    for (i, repo) in list.iter().enumerate() {
+                        let to = repo.path.clone();
+                        let selected = repo.path == self.cwd;
+                        let lead_icon = if repo.branch.is_some() { "branch" } else { "folder" };
+                        let branch_meta = repo.branch.as_ref().map(|b| {
+                            if repo.dirty > 0 {
+                                format!("{b} · {}", repo.dirty)
+                            } else {
+                                b.clone()
+                            }
+                        });
+                        let mut item = menu_row(
+                            ("server-project", i),
+                            Some(icon(lead_icon, 13.5, if selected { t.text } else { t.muted }).into_any_element()),
+                            repo.name.clone(),
+                            selected,
+                            cx,
+                        );
+                        if let Some(meta) = branch_meta {
+                            item = item.child(div().flex_none().text_size(px(11.5)).text_color(t.muted).child(meta));
+                        }
+                        items.push(
+                            item.on_click(cx.listener(move |this, _, _, cx| this.go_to_project(to.clone(), cx)))
+                                .into_any_element(),
+                        );
                     }
-                    let (id, list) = (id.clone(), list.clone());
-                    items.push(menu_item("server-new", tr("New project"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.new_server_project(&id, &list, cx))).into_any_element());
+                    let id = id.clone();
+                    let taken: Vec<String> = list.iter().map(|r| r.path.clone()).collect();
+                    items.push(menu_item("server-new", tr("New project"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.new_server_project(&id, &taken, cx))).into_any_element());
                 }
             }
             return self.popover("instance", items, cx);
@@ -83,7 +105,7 @@ impl VouyApp {
         self.servers.open = Some((id.clone(), None));
         cx.notify();
         let ask = id.clone();
-        let found = cx.background_executor().spawn(async move { re::folders(&ask) });
+        let found = cx.background_executor().spawn(async move { re::repos(&ask) });
         cx.spawn(async move |this, cx| {
             let found = found.await;
             let _ = this.update(cx, |app, cx| {
@@ -198,6 +220,24 @@ impl VouyApp {
         }
     }
 
+    fn connect_server_github(&mut self, link: &Entity<TextInput>, cx: &mut Context<Self>) {
+        let typed = link.read(cx).text().trim().to_string();
+        let target = if !typed.is_empty() {
+            typed
+        } else if let Some(first) = re::servers().into_iter().next() {
+            first.url
+        } else {
+            String::new()
+        };
+        match re::github_auth_url(&target) {
+            Ok(url) => {
+                cx.open_url(&url);
+                self.done(Ok(()), "Opened GitHub sign-in in your browser. Paste the returned link to finish connecting.", false, cx);
+            }
+            Err(e) => self.done(Err(e), "", false, cx),
+        }
+    }
+
     fn open_server_admin(&mut self, server_url: &str, cx: &mut Context<Self>) {
         match re::admin_panel_url(server_url) {
             Ok(url) => cx.open_url(&url),
@@ -256,21 +296,29 @@ impl VouyApp {
             .collect();
         let link = self.prefs.server_link.clone();
         let google_link = self.prefs.server_link.clone();
+        let github_link = self.prefs.server_link.clone();
         rows.push(
             div()
                 .py(px(10.))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().text_size(px(12.)).text_color(t.muted).child(tr("Run Vouy on a computer that is always on. Paste a server link or connect with Google.")))
+                .child(div().text_size(px(12.)).text_color(t.muted).child(tr("Run Vouy on a computer that is always on. Paste a server link or connect with Google or GitHub.")))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.))
                         .child(div().flex_1().child(field(&self.prefs.server_link, cx)))
-                        .child(button("server-connect", tr(if self.servers.connecting { "Connecting…" } else { "Connect" }), true, cx).on_click(cx.listener(move |this, _, _, cx| this.connect_server(&link, cx))))
-                        .child(button("server-google", tr("Connect with Google"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.connect_server_google(&google_link, cx)))),
+                        .child(button("server-connect", tr(if self.servers.connecting { "Connecting…" } else { "Connect" }), true, cx).on_click(cx.listener(move |this, _, _, cx| this.connect_server(&link, cx)))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(button("server-google", tr("Connect with Google"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.connect_server_google(&google_link, cx))))
+                        .child(button("server-github", tr("Connect with GitHub"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.connect_server_github(&github_link, cx)))),
                 )
                 .into_any_element(),
         );
