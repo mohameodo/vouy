@@ -245,6 +245,52 @@ impl GoogleOAuthConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitConfig {
+    pub github_token: String,
+    pub user_name: String,
+    pub user_email: String,
+}
+
+impl GitConfig {
+    pub fn effective_github_token(&self) -> Option<String> {
+        if !self.github_token.trim().is_empty() {
+            return Some(self.github_token.trim().to_string());
+        }
+        std::env::var("GITHUB_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GH_TOKEN").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    }
+
+    pub fn effective_user_name(&self) -> String {
+        if !self.user_name.trim().is_empty() {
+            return self.user_name.trim().to_string();
+        }
+        std::env::var("GIT_AUTHOR_NAME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "Vouy Agent".to_string())
+    }
+
+    pub fn effective_user_email(&self) -> String {
+        if !self.user_email.trim().is_empty() {
+            return self.user_email.trim().to_string();
+        }
+        std::env::var("GIT_AUTHOR_EMAIL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "vouy@localhost".to_string())
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.effective_github_token().is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct OrgConfig {
     pub configured: bool,
@@ -257,6 +303,7 @@ pub struct OrgConfig {
     pub providers: ProviderToggles,
     pub provider_keys: ProviderKeys,
     pub google_oauth: GoogleOAuthConfig,
+    pub git: GitConfig,
 }
 
 impl Default for OrgConfig {
@@ -272,6 +319,7 @@ impl Default for OrgConfig {
             providers: ProviderToggles::default(),
             provider_keys: ProviderKeys::default(),
             google_oauth: GoogleOAuthConfig::default(),
+            git: GitConfig::default(),
         }
     }
 }
@@ -297,6 +345,7 @@ impl OrgConfig {
             "features": self.features.to_json(),
             "providers": self.providers.to_json(),
             "providers_configured": self.provider_keys.configured_json(),
+            "git_connected": self.git.is_configured(),
         })
     }
 
@@ -318,6 +367,12 @@ impl OrgConfig {
                 "client_id": self.google_oauth.effective_client_id(),
                 "has_client_secret": !self.google_oauth.effective_client_secret().is_empty(),
                 "callback_url": self.callback_url(fallback_origin),
+            },
+            "git": {
+                "configured": self.git.is_configured(),
+                "token_masked": mask_secret(self.git.effective_github_token().as_deref()),
+                "user_name": self.git.effective_user_name(),
+                "user_email": self.git.effective_user_email(),
             }
         })
     }
@@ -336,6 +391,11 @@ impl OrgConfig {
             "google_oauth": {
                 "client_id": self.google_oauth.client_id,
                 "client_secret": self.google_oauth.client_secret,
+            },
+            "git": {
+                "github_token": self.git.github_token,
+                "user_name": self.git.user_name,
+                "user_email": self.git.user_email,
             }
         })
     }
@@ -379,6 +439,13 @@ impl OrgConfig {
             cfg.google_oauth = GoogleOAuthConfig {
                 client_id: v["google_oauth"]["client_id"].as_str().unwrap_or_default().trim().to_string(),
                 client_secret: v["google_oauth"]["client_secret"].as_str().unwrap_or_default().trim().to_string(),
+            };
+        }
+        if v["git"].is_object() {
+            cfg.git = GitConfig {
+                github_token: v["git"]["github_token"].as_str().unwrap_or_default().trim().to_string(),
+                user_name: sanitize_label(v["git"]["user_name"].as_str().unwrap_or_default()),
+                user_email: v["git"]["user_email"].as_str().unwrap_or_default().trim().to_string(),
             };
         }
         cfg
@@ -845,6 +912,16 @@ impl OrgStore {
             if enabled && let Some(val) = cfg.provider_keys.effective_key(name) {
                 out.push((env_var.to_string(), val));
             }
+        }
+        let git_name = cfg.git.effective_user_name();
+        let git_email = cfg.git.effective_user_email();
+        out.push(("GIT_AUTHOR_NAME".to_string(), git_name.clone()));
+        out.push(("GIT_COMMITTER_NAME".to_string(), git_name));
+        out.push(("GIT_AUTHOR_EMAIL".to_string(), git_email.clone()));
+        out.push(("GIT_COMMITTER_EMAIL".to_string(), git_email));
+        if let Some(tok) = cfg.git.effective_github_token() {
+            out.push(("GITHUB_TOKEN".to_string(), tok.clone()));
+            out.push(("GH_TOKEN".to_string(), tok));
         }
         out
     }
@@ -1414,6 +1491,17 @@ impl OrgStore {
                 guard.google_oauth.client_secret = v.trim().to_string();
             }
         }
+        if let Some(git) = patch.get("git").and_then(Value::as_object) {
+            if let Some(v) = git.get("github_token").and_then(Value::as_str) {
+                guard.git.github_token = v.trim().to_string();
+            }
+            if let Some(v) = git.get("user_name").and_then(Value::as_str) {
+                guard.git.user_name = sanitize_label(v);
+            }
+            if let Some(v) = git.get("user_email").and_then(Value::as_str) {
+                guard.git.user_email = v.trim().to_string();
+            }
+        }
 
         self.persist_locked(&guard).map_err(|e| ApiError::new(500, e))?;
         let env_text = build_secrets_env(&guard);
@@ -1472,6 +1560,15 @@ pub fn build_secrets_env(cfg: &OrgConfig) -> String {
     }
     if !cfg.provider_keys.openrouter.is_empty() {
         lines.push(format!("OPENROUTER_API_KEY={}", cfg.provider_keys.openrouter));
+    }
+    if !cfg.git.github_token.is_empty() {
+        lines.push(format!("GITHUB_TOKEN={}", cfg.git.github_token));
+    }
+    if !cfg.git.user_name.is_empty() {
+        lines.push(format!("GIT_AUTHOR_NAME={}", cfg.git.user_name));
+    }
+    if !cfg.git.user_email.is_empty() {
+        lines.push(format!("GIT_AUTHOR_EMAIL={}", cfg.git.user_email));
     }
     lines.push(String::new());
     lines.join("\n")
@@ -1952,6 +2049,27 @@ input:focus{background:#262626}
         <button class="btn pri" id="saveOAuth">Save Google OAuth</button>
       </div>
     </section>
+
+    <section class="sec">
+      <h2>Git &amp; GitHub Repositories</h2>
+      <div class="note" id="gitInfo" style="margin:0 0 12px">Connect a GitHub token so cloud agents and the web app can clone, commit, and push repos in /work.</div>
+      <div class="grid2">
+        <input id="ghTok" type="password" placeholder="GitHub token (ghp_... or github_pat_...)">
+        <input id="gitName" placeholder="Git author name (e.g. Vouy Agent)">
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input id="gitEmail" placeholder="Git author email (e.g. you@example.com)">
+        <button class="btn pri" id="saveGit">Save Git &amp; GitHub</button>
+        <button class="btn" id="loadGhBtn">Browse GitHub</button>
+      </div>
+      <form class="row" id="cloneForm" style="margin-top:14px">
+        <input id="cloneUrl" placeholder="owner/repo or https://github.com/owner/repo.git" required>
+        <input id="cloneBranch" placeholder="Branch (optional)" style="max-width:160px">
+        <button class="btn pri" type="submit">Clone to /work</button>
+      </form>
+      <div class="list" id="workRepos" style="margin-top:12px"></div>
+      <div class="list hidden" id="ghRepos" style="margin-top:12px"></div>
+    </section>
   </div>
 </main>
 <script>
@@ -2043,6 +2161,41 @@ function render(){
   document.getElementById('cbInfo').textContent=`Callback URL: ${o.google_oauth.callback_url} · Status: ${o.google_oauth.configured?'Configured':'Not configured'}`;
   const gCid=document.getElementById('gCid');
   if(document.activeElement!==gCid)gCid.value=o.google_oauth.client_id||'';
+
+  if(o.git){
+    document.getElementById('gitInfo').textContent=`GitHub: ${o.git.configured?('Connected ('+o.git.token_masked+')'):'Not connected'} · Commits as ${o.git.user_name} <${o.git.user_email}>`;
+    const gn=document.getElementById('gitName'),ge=document.getElementById('gitEmail');
+    if(document.activeElement!==gn)gn.value=o.git.user_name||'';
+    if(document.activeElement!==ge)ge.value=o.git.user_email||'';
+  }
+}
+
+async function loadWorkRepos(){
+  try{
+    const d=await api('/api/git/repos');
+    const el=document.getElementById('workRepos');el.innerHTML='';
+    if(!d.repos||!d.repos.length){
+      const empty=document.createElement('div');empty.className='note';empty.textContent='No Git repositories cloned in /work yet.';
+      el.append(empty);return;
+    }
+    for(const r of d.repos){
+      const row=document.createElement('div');row.className='item';
+      const info=document.createElement('div');info.className='item-info';
+      const n=document.createElement('div');n.className='item-name';n.textContent=`${r.name} (${r.branch})`;
+      const s=document.createElement('div');s.className='item-sub';s.textContent=`${r.path}${r.dirty?(' · '+r.dirty+' changed'):''}${r.last_commit?(' · '+r.last_commit):''}`;
+      info.append(n,s);
+      const act=document.createElement('div');act.className='row';
+      const pl=document.createElement('button');pl.className='btn';pl.textContent='Pull';
+      pl.onclick=async()=>{try{await api('/api/git/pull',{method:'POST',body:JSON.stringify({name:r.name})});await loadWorkRepos();}catch(e){showErr(e.message);}};
+      const ps=document.createElement('button');ps.className='btn';ps.textContent='Push';
+      ps.onclick=async()=>{try{await api('/api/git/push',{method:'POST',body:JSON.stringify({name:r.name})});await loadWorkRepos();}catch(e){showErr(e.message);}};
+      const rm=document.createElement('button');rm.className='btn dan';rm.textContent='Delete';
+      rm.onclick=async()=>{try{await api('/api/git/repos/'+encodeURIComponent(r.name),{method:'DELETE'});await loadWorkRepos();}catch(e){showErr(e.message);}};
+      act.append(pl,ps,rm);
+      row.append(info,act);
+      el.append(row);
+    }
+  }catch(e){showErr(e.message);}
 }
 
 async function load(){
@@ -2052,6 +2205,7 @@ async function load(){
     document.getElementById('app').classList.remove('hidden');
     showErr('');
     render();
+    loadWorkRepos();
     connectWs();
   }catch(e){
     document.getElementById('app').classList.add('hidden');
@@ -2104,6 +2258,46 @@ document.getElementById('saveOAuth').onclick=async()=>{
   const s=document.getElementById('gSec').value.trim();
   if(s){g.client_secret=s;document.getElementById('gSec').value='';}
   await saveSettings({google_oauth:g});
+};
+document.getElementById('saveGit').onclick=async()=>{
+  const git={
+    user_name:document.getElementById('gitName').value.trim(),
+    user_email:document.getElementById('gitEmail').value.trim()
+  };
+  const tok=document.getElementById('ghTok').value.trim();
+  if(tok){git.github_token=tok;document.getElementById('ghTok').value='';}
+  await saveSettings({git});
+};
+document.getElementById('cloneForm').onsubmit=async e=>{
+  e.preventDefault();
+  try{
+    showErr('');
+    await api('/api/git/clone',{method:'POST',body:JSON.stringify({
+      repo:document.getElementById('cloneUrl').value.trim(),
+      branch:document.getElementById('cloneBranch').value.trim()
+    })});
+    document.getElementById('cloneUrl').value='';
+    document.getElementById('cloneBranch').value='';
+    await loadWorkRepos();
+  }catch(ex){showErr(ex.message);}
+};
+document.getElementById('loadGhBtn').onclick=async()=>{
+  try{
+    showErr('');
+    const d=await api('/api/git/github');
+    const el=document.getElementById('ghRepos');
+    el.classList.remove('hidden');el.innerHTML='';
+    for(const r of (d.repos||[])){
+      const row=document.createElement('div');row.className='item';
+      const info=document.createElement('div');info.className='item-info';
+      const n=document.createElement('div');n.className='item-name';n.textContent=`${r.full_name}${r.private?' · private':''}`;
+      const s=document.createElement('div');s.className='item-sub';s.textContent=r.description||r.default_branch;
+      info.append(n,s);
+      const cb=document.createElement('button');cb.className='btn pri';cb.textContent='Clone';
+      cb.onclick=async()=>{try{cb.disabled=true;cb.textContent='Cloning...';await api('/api/git/clone',{method:'POST',body:JSON.stringify({repo:r.full_name})});await loadWorkRepos();cb.textContent='Cloned';}catch(ex){showErr(ex.message);cb.disabled=false;cb.textContent='Clone';}};
+      row.append(info,cb);el.append(row);
+    }
+  }catch(e){showErr(e.message);}
 };
 document.getElementById('mkLink').onclick=async()=>{
   try{

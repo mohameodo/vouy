@@ -5,6 +5,7 @@
 //! another user, who can't read this program's keys.
 
 mod gate;
+mod git;
 mod org;
 mod setup;
 
@@ -739,6 +740,21 @@ fn require_admin(server: &Server, req: &HttpRequest) -> Result<AuthenticatedUser
     Ok(user)
 }
 
+fn require_auth(server: &Server, req: &HttpRequest) -> Result<(), ApiError> {
+    let Some((token, via_cookie)) = extract_bearer_or_cookie(&req.headers, &req.query, false) else {
+        return Err(ApiError::new(401, "Authentication required."));
+    };
+    check_cookie_csrf(server, req, via_cookie)?;
+    if token.starts_with("vs1.") {
+        server.org.verify_session_token(&token)?;
+        return Ok(());
+    }
+    if server.gate.knows(&token) {
+        return Ok(());
+    }
+    Err(ApiError::new(401, "Invalid authentication token."))
+}
+
 fn parse_json_body(body: &[u8]) -> Result<Value, ApiError> {
     serde_json::from_slice(body).map_err(|_| ApiError::new(400, "Invalid JSON request body."))
 }
@@ -1064,6 +1080,132 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
             match link(&server.config, &server.gate) {
                 Ok(url) => HttpResponse::json(200, json!({"ok": true, "link": url})),
                 Err(e) => HttpResponse::json(500, json!({"ok": false, "error": e})),
+            }
+        }
+        ("GET", "/api/git/repos") => {
+            if let Err(e) = require_auth(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let snap = server.org.snapshot();
+            let repos = git::list_work_repos(&server.config).await;
+            HttpResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "git_connected": snap.git.is_configured(),
+                    "repos": repos.iter().map(git::WorkRepo::to_json).collect::<Vec<_>>(),
+                }),
+            )
+        }
+        ("GET", "/api/git/github") => {
+            if let Err(e) = require_auth(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let snap = server.org.snapshot();
+            let Some(tok) = snap.git.effective_github_token() else {
+                return HttpResponse::from_api_err(ApiError::new(
+                    400,
+                    "GitHub token is not configured. Add one in Admin -> Git & GitHub or GITHUB_TOKEN in .env.",
+                ));
+            };
+            let q = parse_query(&req.query);
+            match git::fetch_github_repos(&tok, q.get("q").map(String::as_str)).await {
+                Ok(val) => HttpResponse::json(200, val),
+                Err(e) => HttpResponse::from_api_err(e),
+            }
+        }
+        ("POST", "/api/git/clone") => {
+            if let Err(e) = require_auth(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            let raw_repo = body["repo"]
+                .as_str()
+                .or_else(|| body["url"].as_str())
+                .unwrap_or_default();
+            let custom_name = body["name"].as_str();
+            let branch = body["branch"].as_str();
+            let snap = server.org.snapshot();
+            let tok = snap.git.effective_github_token();
+            let git_name = snap.git.effective_user_name();
+            let git_email = snap.git.effective_user_email();
+            match git::clone_repo(
+                &server.config,
+                raw_repo,
+                custom_name,
+                branch,
+                tok.as_deref(),
+                &git_name,
+                &git_email,
+            )
+            .await
+            {
+                Ok(repo) => HttpResponse::json(201, json!({"ok": true, "repo": repo.to_json()})),
+                Err(e) => HttpResponse::from_api_err(e),
+            }
+        }
+        ("POST", "/api/git/pull") => {
+            if let Err(e) = require_auth(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            let name = body["name"].as_str().unwrap_or_default();
+            let tok = server.org.snapshot().git.effective_github_token();
+            match git::pull_repo(&server.config, name, tok.as_deref()).await {
+                Ok((repo, output)) => {
+                    HttpResponse::json(200, json!({"ok": true, "repo": repo.to_json(), "output": output}))
+                }
+                Err(e) => HttpResponse::from_api_err(e),
+            }
+        }
+        ("POST", "/api/git/push") => {
+            if let Err(e) = require_auth(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            let name = body["name"].as_str().unwrap_or_default();
+            let branch = body["branch"].as_str();
+            let tok = server.org.snapshot().git.effective_github_token();
+            match git::push_repo(&server.config, name, branch, tok.as_deref()).await {
+                Ok((repo, output)) => {
+                    HttpResponse::json(200, json!({"ok": true, "repo": repo.to_json(), "output": output}))
+                }
+                Err(e) => HttpResponse::from_api_err(e),
+            }
+        }
+        ("POST", "/api/git/checkout") => {
+            if let Err(e) = require_auth(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            let name = body["name"].as_str().unwrap_or_default();
+            let branch = body["branch"].as_str().unwrap_or_default();
+            let create = body["create"].as_bool().unwrap_or(false);
+            match git::checkout_branch(&server.config, name, branch, create).await {
+                Ok(repo) => HttpResponse::json(200, json!({"ok": true, "repo": repo.to_json()})),
+                Err(e) => HttpResponse::from_api_err(e),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/git/repos/") => {
+            if let Err(e) = require_admin(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let name = org::url_decode(&p["/api/git/repos/".len()..]);
+            match git::delete_repo(&server.config, &name).await {
+                Ok(removed) => HttpResponse::json(200, json!({"ok": true, "removed": removed})),
+                Err(e) => HttpResponse::from_api_err(e),
             }
         }
         _ => HttpResponse::json(404, json!({"ok": false, "error": "Not found."})),
