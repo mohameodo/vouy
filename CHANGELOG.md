@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.53] - 2026-12-31
+
+### Added
+- **One-click Desktop OAuth & full profile sync:** `Connect with Google` and `Connect with GitHub` in Settings → General now open a local loopback callback (`127.0.0.1:<port>/callback`) so sign-in finishes automatically without copying tokens. Syncs your display name, org role (`Admin`/`Member`), avatar image (`~/.vouy/avatar.<ext>`), email, GitHub handle, and seat count across the sidebar footer and Settings on login and every app launch (with a manual `Sync now` button).
+- **OAuth avatar sync on `vouy-server`:** Google (`picture`) and GitHub (`avatar_url`) OAuth callbacks now automatically populate member display names and avatars in `org.json` and `/api/me`.
+- **Full Environment & GitHub config in `/admin`:** Added an `Environment & .env` tab (`VOUY_HOST`, `VOUY_ALLOWED_ORIGINS`, `VOUY_PROVIDER_URL`, `VOUY_PROVIDER_KEY`, `VOUY_MODEL`, custom `KEY=VALUE` variables injected safely into engine runs, and live copyable `.env` preview via `GET /api/admin/env`) plus mirrored GitHub OAuth controls right inside the `Git & GitHub` tab alongside GitHub App and PAT settings.
+- **Web & Admin pixel-parity overhaul:** Full Desktop Vouy visual parity across `web.vo.uy` and `/admin` (pure neutral dark/light palette, zero borders/shadows, mixed-font `greeting_type`, interactive dithered sky, animated Vouy mascot, 6-teammate Crew group chat, `/` command popover, and responsive mobile layout).
+
 ## [0.1.52] - 2026-12-30
 
 ### Fixed

@@ -2,7 +2,7 @@
 //! HMAC-SHA256 signed session tokens, feature/provider toggles, and built-in
 //! zero-dependency Admin Panel HTML.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -728,6 +728,8 @@ pub struct OrgConfig {
     pub name: String,
     pub hosting_mode: String,
     pub public_url: String,
+    pub allowed_origins: Vec<String>,
+    pub env_overrides: BTreeMap<String, String>,
     pub open_join: bool,
     pub members: Vec<Member>,
     pub features: OrgFeatures,
@@ -747,6 +749,8 @@ impl Default for OrgConfig {
             name: "Vouy Organization".to_string(),
             hosting_mode: "docker".to_string(),
             public_url: String::new(),
+            allowed_origins: Vec::new(),
+            env_overrides: BTreeMap::new(),
             open_join: false,
             members: Vec::new(),
             features: OrgFeatures::default(),
@@ -808,6 +812,8 @@ impl OrgConfig {
             "name": self.name,
             "hosting_mode": self.hosting_mode,
             "public_url": self.public_url,
+            "allowed_origins": self.allowed_origins,
+            "env_overrides": self.env_overrides,
             "open_join": self.open_join,
             "max_seats": MAX_ORG_MEMBERS,
             "seat_count": self.members.len(),
@@ -846,6 +852,8 @@ impl OrgConfig {
             "name": self.name,
             "hosting_mode": self.hosting_mode,
             "public_url": self.public_url,
+            "allowed_origins": self.allowed_origins,
+            "env_overrides": self.env_overrides,
             "open_join": self.open_join,
             "members": self.members.iter().map(Member::to_storage_json).collect::<Vec<_>>(),
             "features": self.features.to_json(),
@@ -881,6 +889,20 @@ impl OrgConfig {
         }
         if let Some(url) = v["public_url"].as_str() {
             cfg.public_url = sanitize_public_url(url);
+        }
+        if let Some(arr) = v["allowed_origins"].as_array() {
+            cfg.allowed_origins = sanitize_origins_list(arr);
+        }
+        if let Some(map) = v["env_overrides"].as_object() {
+            for (k, val) in map {
+                if let Some(s) = val.as_str()
+                    && is_safe_env_key(k)
+                    && !s.contains('\0')
+                    && s.len() <= 4096
+                {
+                    cfg.env_overrides.insert(k.clone(), s.to_string());
+                }
+            }
         }
         cfg.open_join = v["open_join"].as_bool().unwrap_or(false);
         if let Some(arr) = v["members"].as_array() {
@@ -1260,7 +1282,64 @@ pub fn extra_allowed_origins() -> Vec<String> {
         .collect()
 }
 
+pub fn is_safe_env_key(key: &str) -> bool {
+    let k = key.trim();
+    if k.is_empty() || k.len() > 64 {
+        return false;
+    }
+    let first = k.as_bytes()[0];
+    if !(first.is_ascii_uppercase() || first == b'_') {
+        return false;
+    }
+    if !k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+        return false;
+    }
+    if k.starts_with("DYLD_") || k.starts_with("LD_") {
+        return false;
+    }
+    !matches!(
+        k,
+        "PATH" | "HOME" | "USER" | "SHELL" | "PWD" | "TMPDIR" | "IFS" | "ENV" | "BASH_ENV"
+    )
+}
+
+fn sanitize_origins_list(arr: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else { continue };
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.len() > 256
+            || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(rest) = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+            continue;
+        }
+        if !out.contains(&lower) && out.len() < 32 {
+            out.push(lower);
+        }
+    }
+    out
+}
+
 pub fn validate_next_url(raw: Option<&str>, public_url: &str) -> String {
+    validate_next_url_with_origins(raw, public_url, &[])
+}
+
+pub fn validate_next_url_with_origins(
+    raw: Option<&str>,
+    public_url: &str,
+    extra_org_origins: &[String],
+) -> String {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return "/admin".to_string();
     };
@@ -1274,6 +1353,7 @@ pub fn validate_next_url(raw: Option<&str>, public_url: &str) -> String {
     let allowed_public = !public_url.is_empty() && lower.starts_with(&public_url.to_ascii_lowercase());
     let allowed_extra = extra_allowed_origins()
         .iter()
+        .chain(extra_org_origins.iter())
         .any(|o| lower == *o || lower.starts_with(&format!("{o}/")));
     let allowed_beta = lower.starts_with("https://vo.uy/")
         || lower == "https://vo.uy"
@@ -1524,6 +1604,11 @@ impl OrgStore {
         if let Some(tok) = cfg.git.effective_github_token() {
             out.push(("GITHUB_TOKEN".to_string(), tok.clone()));
             out.push(("GH_TOKEN".to_string(), tok));
+        }
+        for (k, v) in &cfg.env_overrides {
+            if is_safe_env_key(k) && !v.is_empty() {
+                out.push((k.clone(), v.clone()));
+            }
         }
         out
     }
@@ -1831,7 +1916,7 @@ impl OrgStore {
         drop(pending);
 
         let cfg = self.snapshot();
-        let next = validate_next_url(payload["next"].as_str(), &cfg.public_url);
+        let next = validate_next_url_with_origins(payload["next"].as_str(), &cfg.public_url, &cfg.allowed_origins);
         let client = if payload["client"].as_str() == Some("desktop") {
             "desktop".to_string()
         } else {
@@ -1847,10 +1932,17 @@ impl OrgStore {
         &self,
         raw_email: &str,
         raw_name: &str,
+        raw_avatar_url: Option<&str>,
     ) -> Result<(AuthenticatedUser, String, Option<OrgBroadcast>), ApiError> {
         let email = normalize_email(raw_email)
             .ok_or_else(|| ApiError::new(400, "OAuth provider did not return a valid email address."))?;
         let clean_name = sanitize_label(raw_name);
+        let clean_avatar = raw_avatar_url
+            .map(str::trim)
+            .filter(|u| u.starts_with("https://") && u.len() <= 512 && !u.chars().any(char::is_control))
+            .unwrap_or_default()
+            .to_string();
+        let email_prefix = email.split('@').next().unwrap_or("Member").to_string();
         let ts = now();
 
         let mut guard = self.state.lock().map_err(|_| ApiError::new(500, "State lock error"))?;
@@ -1867,8 +1959,13 @@ impl OrgStore {
                 return Err(ApiError::new(403, "Account disabled by organization admin."));
             }
             existing.last_seen = ts;
-            if !clean_name.is_empty() {
+            if !clean_name.is_empty()
+                && (existing.name.trim().is_empty() || existing.name.eq_ignore_ascii_case(&email_prefix))
+            {
                 existing.name = clean_name;
+            }
+            if existing.avatar_url.trim().is_empty() && !clean_avatar.is_empty() {
+                existing.avatar_url = clean_avatar;
             }
             existing.clone()
         } else {
@@ -1886,7 +1983,7 @@ impl OrgStore {
             }
             let id = format!("mem_{}", random_token(9).map_err(|e| ApiError::new(500, e))?);
             let name = if clean_name.is_empty() {
-                email.split('@').next().unwrap_or("Member").to_string()
+                email_prefix
             } else {
                 clean_name
             };
@@ -1896,7 +1993,7 @@ impl OrgStore {
                 name,
                 role: "member".to_string(),
                 enabled: true,
-                avatar_url: String::new(),
+                avatar_url: clean_avatar,
                 daily_token_limit: None,
                 daily_message_limit: None,
                 allowed_models: Vec::new(),
@@ -1938,8 +2035,9 @@ impl OrgStore {
         &self,
         raw_email: &str,
         raw_name: &str,
+        raw_avatar_url: Option<&str>,
     ) -> Result<(AuthenticatedUser, String, Option<OrgBroadcast>), ApiError> {
-        self.resolve_oauth_login(raw_email, raw_name)
+        self.resolve_oauth_login(raw_email, raw_name, raw_avatar_url)
     }
 
     pub fn add_member(
@@ -2298,6 +2396,50 @@ impl OrgStore {
         if let Some(url) = patch["public_url"].as_str() {
             guard.public_url = sanitize_public_url(url);
         }
+        if let Some(arr) = patch.get("allowed_origins").and_then(Value::as_array) {
+            guard.allowed_origins = sanitize_origins_list(arr);
+        }
+        if let Some(raw_origins) = patch.get("allowed_origins").and_then(Value::as_str) {
+            let items: Vec<Value> = raw_origins
+                .split(',')
+                .map(|s| Value::String(s.trim().to_string()))
+                .collect();
+            guard.allowed_origins = sanitize_origins_list(&items);
+        }
+        if let Some(map) = patch.get("env_overrides").and_then(Value::as_object) {
+            let mut next = BTreeMap::new();
+            for (k, val) in map {
+                let clean_k = k.trim().to_ascii_uppercase();
+                if let Some(s) = val.as_str() {
+                    let v = s.trim();
+                    if is_safe_env_key(&clean_k) && !v.is_empty() && !v.contains('\0') && v.len() <= 4096 {
+                        next.insert(clean_k, v.to_string());
+                    }
+                }
+            }
+            guard.env_overrides = next;
+        }
+        if let Some(set_map) = patch.get("env_upsert").and_then(Value::as_object) {
+            for (k, val) in set_map {
+                let clean_k = k.trim().to_ascii_uppercase();
+                if !is_safe_env_key(&clean_k) {
+                    return Err(ApiError::new(400, format!("Invalid or reserved env key: {clean_k}")));
+                }
+                if let Some(s) = val.as_str() {
+                    let v = s.trim();
+                    if v.is_empty() {
+                        guard.env_overrides.remove(&clean_k);
+                    } else if !v.contains('\0') && v.len() <= 4096 {
+                        guard.env_overrides.insert(clean_k, v.to_string());
+                    }
+                } else if val.is_null() {
+                    guard.env_overrides.remove(&clean_k);
+                }
+            }
+        }
+        if let Some(del_k) = patch.get("env_delete").and_then(Value::as_str) {
+            guard.env_overrides.remove(&del_k.trim().to_ascii_uppercase());
+        }
         if let Some(mode) = patch["hosting_mode"].as_str()
             && matches!(mode, "docker" | "reverse-proxy" | "bare")
         {
@@ -2610,8 +2752,15 @@ pub fn build_secrets_env(cfg: &OrgConfig) -> String {
     if !cfg.git.user_name.is_empty() {
         lines.push(format!("GIT_AUTHOR_NAME={}", cfg.git.user_name));
     }
+    if !cfg.allowed_origins.is_empty() {
+        lines.push(format!("VOUY_ALLOWED_ORIGINS={}", cfg.allowed_origins.join(",")));
+    }
     if !cfg.git.user_email.is_empty() {
         lines.push(format!("GIT_AUTHOR_EMAIL={}", cfg.git.user_email));
+    }
+    for (k, v) in &cfg.env_overrides {
+        let escaped = v.replace('\n', "\\n");
+        lines.push(format!("{k}={escaped}"));
     }
     lines.push(String::new());
     lines.join("\n")
@@ -2677,7 +2826,7 @@ pub async fn exchange_github_code(
     client_id: &str,
     client_secret: &str,
     callback_url: &str,
-) -> Result<(String, String, String, String), ApiError> {
+) -> Result<(String, String, String, String, String), ApiError> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
@@ -2814,7 +2963,13 @@ pub async fn exchange_github_code(
         .unwrap_or_default();
     let name = sanitize_label(raw_name);
     let login = sanitize_label(user_json["login"].as_str().unwrap_or_default());
-    Ok((email, name, login, access_token.to_string()))
+    let avatar_url = user_json["avatar_url"]
+        .as_str()
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") && u.len() <= 512)
+        .unwrap_or_default()
+        .to_string();
+    Ok((email, name, login, access_token.to_string(), avatar_url))
 }
 
 /// Builds the Google OAuth 2.0 authorization redirect URL.
@@ -2835,7 +2990,7 @@ pub async fn exchange_google_code(
     client_id: &str,
     client_secret: &str,
     callback_url: &str,
-) -> Result<(String, String), ApiError> {
+) -> Result<(String, String, String), ApiError> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
@@ -2942,7 +3097,13 @@ pub async fn exchange_google_code(
         .and_then(normalize_email)
         .ok_or_else(|| ApiError::new(400, "Google account did not return a valid email."))?;
     let name = sanitize_label(info_json["name"].as_str().unwrap_or_default());
-    Ok((email, name))
+    let picture = info_json["picture"]
+        .as_str()
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") && u.len() <= 512)
+        .unwrap_or_default()
+        .to_string();
+    Ok((email, name, picture))
 }
 
 fn html_escape(input: &str) -> String {
@@ -3303,6 +3464,7 @@ input::placeholder,textarea::placeholder{color:var(--muted)}
     <button class="nav-item" data-tab="connectors">Connectors</button>
     <button class="nav-item" data-tab="git">Git &amp; GitHub</button>
     <button class="nav-item" data-tab="oauth">Auth &amp; OAuth</button>
+    <button class="nav-item" data-tab="env">Environment &amp; .env</button>
     <button class="nav-item" data-tab="profile">Profile</button>
     <div class="side-foot">
       <button class="btn" id="themeBtn" style="width:100%">Light mode</button>
@@ -3445,6 +3607,17 @@ input::placeholder,textarea::placeholder{color:var(--muted)}
         </div>
       </section>
       <section class="sec">
+        <h2><span>GitHub OAuth (Sign in &amp; Repo Access)</span><span class="pill" id="ghOAuthMirrorPill">Not configured</span></h2>
+        <div class="note" id="ghCbMirrorInfo" style="margin-bottom:12px"></div>
+        <div class="grid2">
+          <div><label class="lbl" for="ghCid2">GITHUB_CLIENT_ID</label><input id="ghCid2" placeholder="GITHUB_CLIENT_ID"></div>
+          <div><label class="lbl" for="ghSec2">GITHUB_CLIENT_SECRET</label><input id="ghSec2" type="password" placeholder="GITHUB_CLIENT_SECRET (leave blank to keep)"></div>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="btn pri" id="saveGhOAuth2">Save GitHub OAuth</button>
+        </div>
+      </section>
+      <section class="sec">
         <h2>Org Git Credentials &amp; Identity</h2>
         <div class="grid2" style="margin-bottom:10px">
           <div><label class="lbl" for="ghTok">Org GitHub Token (PAT fallback)</label><input id="ghTok" type="password" placeholder="ghp_... or github_pat_..."></div>
@@ -3497,7 +3670,47 @@ input::placeholder,textarea::placeholder{color:var(--muted)}
       </section>
     </div>
 
-    <!-- 7. Profile -->
+    <!-- 7. Environment & .env -->
+    <div class="panel hidden" id="tab-env">
+      <div class="page-head">
+        <div><h1>Environment &amp; .env</h1><p>Edit server origins, GitHub/provider settings, custom environment variables, and export your .env file.</p></div>
+        <div class="row">
+          <button class="btn" id="refreshEnvBtn">Refresh .env</button>
+          <button class="btn pri" id="copyEnvBtn">Copy .env</button>
+        </div>
+      </div>
+      <section class="sec">
+        <h2>Server &amp; CORS</h2>
+        <div class="grid2" style="margin-bottom:10px">
+          <div><label class="lbl" for="envPubUrl">Public URL (VOUY_HOST)</label><input id="envPubUrl" placeholder="https://vouy.woozlit.com"></div>
+          <div><label class="lbl" for="envOrigins">VOUY_ALLOWED_ORIGINS (comma-separated)</label><input id="envOrigins" placeholder="https://web.vo.uy,https://app.example.com"></div>
+        </div>
+        <div class="grid3" style="margin-bottom:10px">
+          <div><label class="lbl" for="envProvUrl">VOUY_PROVIDER_URL</label><input id="envProvUrl" placeholder="https://api.example.com/v1"></div>
+          <div><label class="lbl" for="envProvKey">VOUY_PROVIDER_KEY</label><input id="envProvKey" type="password" placeholder="Leave blank to keep"></div>
+          <div><label class="lbl" for="envModel">VOUY_MODEL</label><input id="envModel" placeholder="Default model ID"></div>
+        </div>
+        <div class="row" style="margin-top:8px;justify-content:space-between">
+          <span class="note">https://vo.uy and https://web.vo.uy are allowed automatically.</span>
+          <button class="btn pri" id="saveEnvServer">Save server env</button>
+        </div>
+      </section>
+      <section class="sec">
+        <h2>Custom Environment Variables</h2>
+        <form id="addEnvForm" class="row" style="margin-bottom:12px">
+          <input id="envKeyIn" placeholder="KEY (e.g. EXA_API_KEY)" style="flex:1;min-width:160px" required>
+          <input id="envValIn" placeholder="Value" style="flex:2;min-width:200px" required>
+          <button type="submit" class="btn pri">Save variable</button>
+        </form>
+        <div class="list" id="envOverridesList"></div>
+      </section>
+      <section class="sec">
+        <h2>Generated .env Preview</h2>
+        <pre class="code-box" id="envPreview" style="white-space:pre-wrap;word-break:break-all;margin:0;min-height:120px">Click "Refresh .env" to load current server configuration.</pre>
+      </section>
+    </div>
+
+    <!-- 8. Profile -->
     <div class="panel hidden" id="tab-profile">
       <div class="page-head">
         <div><h1>Profile</h1><p>Manage your admin profile picture and session.</p></div>
@@ -3562,6 +3775,7 @@ function setTab(tab){
   curTab=tab;
   document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));
   document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('hidden',p.id!=='tab-'+tab));
+  if(tab==='env')loadEnvPreview();
 }
 document.querySelectorAll('.nav-item').forEach(b=>b.onclick=()=>setTab(b.dataset.tab));
 
@@ -3743,12 +3957,49 @@ function render(){
   if(document.activeElement!==gCid)gCid.value=o.google_oauth.client_id||'';
 
   if(o.github_oauth){
-    document.getElementById('ghCbInfo').textContent=`Callback URL: ${o.github_oauth.callback_url}`;
+    const cbTxt=`Callback URL: ${o.github_oauth.callback_url} · Wildcard: OFF · Device Flow: OFF · Expire tokens: OFF`;
+    document.getElementById('ghCbInfo').textContent=cbTxt;
+    document.getElementById('ghCbMirrorInfo').textContent=cbTxt;
     const ghp=document.getElementById('ghOAuthPill');
     ghp.textContent=o.github_oauth.configured?'Configured':'Not configured';
     ghp.className='pill '+(o.github_oauth.configured?'on':'');
+    const ghpm=document.getElementById('ghOAuthMirrorPill');
+    ghpm.textContent=ghp.textContent;
+    ghpm.className=ghp.className;
     const ghCid=document.getElementById('ghCid');
     if(document.activeElement!==ghCid)ghCid.value=o.github_oauth.client_id||'';
+    const ghCid2=document.getElementById('ghCid2');
+    if(document.activeElement!==ghCid2)ghCid2.value=o.github_oauth.client_id||'';
+  }
+  const epu=document.getElementById('envPubUrl');
+  if(epu&&document.activeElement!==epu)epu.value=o.public_url||'';
+  const eor=document.getElementById('envOrigins');
+  if(eor&&document.activeElement!==eor)eor.value=(o.allowed_origins||[]).join(',');
+  if(o.custom_provider){
+    const epvu=document.getElementById('envProvUrl'),epvm=document.getElementById('envModel');
+    if(epvu&&document.activeElement!==epvu)epvu.value=o.custom_provider.url||'';
+    if(epvm&&document.activeElement!==epvm)epvm.value=o.custom_provider.model||'';
+  }
+  const eol=document.getElementById('envOverridesList');
+  if(eol){
+    eol.innerHTML='';
+    const entries=Object.entries(o.env_overrides||{});
+    if(!entries.length){
+      const empty=document.createElement('div');empty.className='note';empty.textContent='No custom environment variables yet.';
+      eol.append(empty);
+    }else{
+      for(const [k,v] of entries){
+        const row=document.createElement('div');row.className='item';
+        const top=document.createElement('div');top.className='item-top';
+        const info=document.createElement('div');
+        const n=document.createElement('div');n.className='item-name';n.textContent=k;
+        const s=document.createElement('div');s.className='item-sub';s.textContent=String(v).length>6?(String(v).slice(0,3)+'•••'+String(v).slice(-2)):'••••';
+        info.append(n,s);
+        const del=document.createElement('button');del.className='btn dan';del.textContent='Remove';
+        del.onclick=()=>saveSettings({env_delete:k}).then(()=>loadEnvPreview());
+        top.append(info,del);row.append(top);eol.append(row);
+      }
+    }
   }
 
   if(o.git){
@@ -3921,6 +4172,50 @@ document.getElementById('saveGhOAuth').onclick=async()=>{
   if(s){gh.client_secret=s;document.getElementById('ghSec').value='';}
   await saveSettings({github_oauth:gh});
 };
+document.getElementById('saveGhOAuth2').onclick=async()=>{
+  const gh={client_id:document.getElementById('ghCid2').value.trim()};
+  const s=document.getElementById('ghSec2').value.trim();
+  if(s){gh.client_secret=s;document.getElementById('ghSec2').value='';}
+  await saveSettings({github_oauth:gh});
+};
+async function loadEnvPreview(){
+  try{
+    const d=await api('/api/admin/env');
+    document.getElementById('envPreview').textContent=d.env_text||'# Empty';
+  }catch(e){showErr(e.message);}
+}
+document.getElementById('refreshEnvBtn').onclick=loadEnvPreview;
+document.getElementById('copyEnvBtn').onclick=async()=>{
+  try{
+    const txt=document.getElementById('envPreview').textContent||'';
+    await navigator.clipboard.writeText(txt);
+    showToast('Copied .env');
+  }catch(e){showErr('Clipboard copy failed');}
+};
+document.getElementById('saveEnvServer').onclick=async()=>{
+  const body={
+    public_url:document.getElementById('envPubUrl').value.trim(),
+    allowed_origins:document.getElementById('envOrigins').value.trim(),
+    custom_provider:{
+      url:document.getElementById('envProvUrl').value.trim(),
+      model:document.getElementById('envModel').value.trim()
+    }
+  };
+  const k=document.getElementById('envProvKey').value.trim();
+  if(k){body.custom_provider.api_key=k;document.getElementById('envProvKey').value='';}
+  await saveSettings(body);
+  await loadEnvPreview();
+};
+document.getElementById('addEnvForm').onsubmit=async e=>{
+  e.preventDefault();
+  const k=document.getElementById('envKeyIn').value.trim().toUpperCase();
+  const v=document.getElementById('envValIn').value.trim();
+  if(!k||!v)return;
+  await saveSettings({env_upsert:{[k]:v}});
+  document.getElementById('envKeyIn').value='';
+  document.getElementById('envValIn').value='';
+  await loadEnvPreview();
+};
 document.getElementById('saveGhApp').onclick=async()=>{
   const app={
     app_id:document.getElementById('ghAppId').value.trim(),
@@ -4055,14 +4350,17 @@ mod tests {
 
         // 11th via Google OAuth open_join ALSO fails with 403.
         let err = store
-            .resolve_google_login("newcomer@acme.com", "Newcomer")
+            .resolve_google_login("newcomer@acme.com", "Newcomer", None)
             .unwrap_err();
         assert_eq!(err.status, 403);
         assert!(err.message.contains("10/10"));
 
-        // Existing enabled member can still log in.
-        let (user, tok, _) = store.resolve_google_login("user1@acme.com", "User One").unwrap();
+        // Existing enabled member can still log in and sync avatar.
+        let (user, tok, _) = store
+            .resolve_google_login("user1@acme.com", "User One", Some("https://lh3.googleusercontent.com/a/test"))
+            .unwrap();
         assert_eq!(user.email, "user1@acme.com");
+        assert_eq!(user.avatar_url, "https://lh3.googleusercontent.com/a/test");
         assert_eq!(store.verify_session_token(&tok).unwrap().email, "user1@acme.com");
 
         let _ = std::fs::remove_dir_all(dir);
@@ -4108,7 +4406,7 @@ mod tests {
         assert!(!updated.enabled);
         assert_eq!(broadcast.revoked_emails, vec!["dev@studio.io".to_string()]);
         assert_eq!(store.verify_session_token(&member_tok).unwrap_err().status, 403);
-        assert_eq!(store.resolve_google_login("dev@studio.io", "Dev").unwrap_err().status, 403);
+        assert_eq!(store.resolve_google_login("dev@studio.io", "Dev", None).unwrap_err().status, 403);
 
         // Admin token still valid.
         assert_eq!(store.verify_session_token(&admin_tok).unwrap().role, "admin");
@@ -4185,7 +4483,7 @@ mod tests {
     fn blocks_first_login_admin_takeover_and_revived_tokens() {
         // 1. Unconfigured / empty org rejects Google login (no first-login admin takeover).
         let (empty_store, empty_dir) = temp_store("no-takeover");
-        let err = empty_store.resolve_google_login("attacker@evil.io", "Attacker").unwrap_err();
+        let err = empty_store.resolve_google_login("attacker@evil.io", "Attacker", None).unwrap_err();
         assert_eq!(err.status, 403);
         assert!(empty_store.snapshot().members.is_empty());
         let _ = std::fs::remove_dir_all(empty_dir);

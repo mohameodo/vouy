@@ -392,13 +392,13 @@ async fn dispatch_connection<S: AsyncRead + AsyncWrite + Unpin>(server: Arc<Serv
         }
         Incoming::Http(req) => {
             let origin = req.headers.get("origin").cloned();
-            let public_url = server.org.snapshot().public_url;
+            let snap = server.org.snapshot();
             let resp = handle_http(server, req).await;
-            let _ = write_http_response(&mut stream, resp, origin.as_deref(), &public_url).await;
+            let _ = write_http_response(&mut stream, resp, origin.as_deref(), &snap.public_url, &snap.allowed_origins).await;
         }
         Incoming::BadRequest(status, msg) => {
             let resp = HttpResponse::json(status, json!({"ok": false, "error": msg}));
-            let _ = write_http_response(&mut stream, resp, None, "").await;
+            let _ = write_http_response(&mut stream, resp, None, "", &[]).await;
         }
     }
 }
@@ -589,7 +589,7 @@ fn is_loopback_origin(lower_origin: &str) -> bool {
 /// Strictly allowlists CORS origins to `public_url`, `https://vo.uy`, and
 /// `http(s)://localhost|127.0.0.1(:port)`. Never reflects arbitrary origins
 /// and never emits `Access-Control-Allow-Credentials: true`.
-fn allowed_cors_origin(origin: &str, public_url: &str) -> bool {
+fn allowed_cors_origin(origin: &str, public_url: &str, org_allowed_origins: &[String]) -> bool {
     let o = origin.trim();
     if o.len() > 256 || o.chars().any(|c| c.is_control() || c.is_whitespace()) || o.ends_with('/') {
         return false;
@@ -606,7 +606,11 @@ fn allowed_cors_origin(origin: &str, public_url: &str) -> bool {
     {
         return true;
     }
-    if org::extra_allowed_origins().iter().any(|o| o == &norm_origin) {
+    if org::extra_allowed_origins()
+        .iter()
+        .chain(org_allowed_origins.iter())
+        .any(|o| o == &norm_origin)
+    {
         return true;
     }
     origin_of(public_url).is_some_and(|pub_o| pub_o == norm_origin)
@@ -617,6 +621,7 @@ async fn write_http_response<S: AsyncWrite + Unpin>(
     resp: HttpResponse,
     origin: Option<&str>,
     public_url: &str,
+    org_allowed_origins: &[String],
 ) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n",
@@ -625,7 +630,7 @@ async fn write_http_response<S: AsyncWrite + Unpin>(
         resp.content_type,
         resp.body.len(),
     );
-    if let Some(o) = origin.filter(|o| allowed_cors_origin(o, public_url)) {
+    if let Some(o) = origin.filter(|o| allowed_cors_origin(o, public_url, org_allowed_origins)) {
         head.push_str(&format!(
             "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, PATCH, DELETE, OPTIONS\r\nVary: Origin\r\n"
         ));
@@ -947,7 +952,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 return HttpResponse::html(503, render_error_html("OAuth Not Configured", "Google OAuth credentials are missing."));
             }
             let cb = snap.callback_url(Some(&origin));
-            let (email, name) = match exchange_google_code(
+            let (email, name, picture) = match exchange_google_code(
                 code,
                 &snap.google_oauth.effective_client_id(),
                 &snap.google_oauth.effective_client_secret(),
@@ -958,7 +963,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::html(e.status, render_error_html("Google Sign-In Failed", &e.message)),
             };
-            let (user, token, opt_broadcast) = match server.org.resolve_google_login(&email, &name) {
+            let (user, token, opt_broadcast) = match server.org.resolve_google_login(&email, &name, (!picture.is_empty()).then_some(picture.as_str())) {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::html(e.status, render_error_html("Access Denied", &e.message)),
             };
@@ -968,9 +973,17 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
             let clear_nonce = oauth_nonce_cookie_header(&server.config, &req.headers, "", 0);
             let set_session = session_cookie_header(&server.config, &req.headers, &token, org::SESSION_TTL_SECS);
             if claims.client == "desktop" {
-                HttpResponse::html(200, render_desktop_token_html(&user.email, &snap.name, &token))
-                    .with_header("Set-Cookie", clear_nonce)
-                    .with_header("Set-Cookie", set_session)
+                if claims.next.starts_with("http://127.0.0.1:") || claims.next.starts_with("http://localhost:") {
+                    let sep = if claims.next.contains('?') { '&' } else { '?' };
+                    let target = format!("{}{}token={}", claims.next, sep, url_encode(&token));
+                    HttpResponse::redirect(&target)
+                        .with_header("Set-Cookie", clear_nonce)
+                        .with_header("Set-Cookie", set_session)
+                } else {
+                    HttpResponse::html(200, render_desktop_token_html(&user.email, &snap.name, &token))
+                        .with_header("Set-Cookie", clear_nonce)
+                        .with_header("Set-Cookie", set_session)
+                }
             } else {
                 let target = if claims.next.starts_with("http://")
                     || claims.next.starts_with("https://")
@@ -1033,7 +1046,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 return HttpResponse::html(503, render_error_html("OAuth Not Configured", "GitHub OAuth credentials are missing."));
             }
             let cb = snap.github_callback_url(Some(&origin));
-            let (email, name, gh_login, gh_access_token) = match exchange_github_code(
+            let (email, name, gh_login, gh_access_token, gh_avatar_url) = match exchange_github_code(
                 code,
                 &snap.github_oauth.effective_client_id(),
                 &snap.github_oauth.effective_client_secret(),
@@ -1044,7 +1057,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::html(e.status, render_error_html("GitHub Sign-In Failed", &e.message)),
             };
-            let (user, token, opt_broadcast) = match server.org.resolve_oauth_login(&email, &name) {
+            let (user, token, opt_broadcast) = match server.org.resolve_oauth_login(&email, &name, (!gh_avatar_url.is_empty()).then_some(gh_avatar_url.as_str())) {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::html(e.status, render_error_html("Access Denied", &e.message)),
             };
@@ -1058,9 +1071,17 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
             let clear_nonce = oauth_nonce_cookie_header(&server.config, &req.headers, "", 0);
             let set_session = session_cookie_header(&server.config, &req.headers, &token, org::SESSION_TTL_SECS);
             if claims.client == "desktop" {
-                HttpResponse::html(200, render_desktop_token_html(&user.email, &snap.name, &token))
-                    .with_header("Set-Cookie", clear_nonce)
-                    .with_header("Set-Cookie", set_session)
+                if claims.next.starts_with("http://127.0.0.1:") || claims.next.starts_with("http://localhost:") {
+                    let sep = if claims.next.contains('?') { '&' } else { '?' };
+                    let target = format!("{}{}token={}", claims.next, sep, url_encode(&token));
+                    HttpResponse::redirect(&target)
+                        .with_header("Set-Cookie", clear_nonce)
+                        .with_header("Set-Cookie", set_session)
+                } else {
+                    HttpResponse::html(200, render_desktop_token_html(&user.email, &snap.name, &token))
+                        .with_header("Set-Cookie", clear_nonce)
+                        .with_header("Set-Cookie", set_session)
+                }
             } else {
                 let target = if claims.next.starts_with("http://")
                     || claims.next.starts_with("https://")
@@ -1299,6 +1320,23 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 }
                 Err(e) => HttpResponse::from_api_err(e),
             }
+        }
+        ("GET", "/api/admin/env") => {
+            if let Err(e) = require_admin(&server, &req) {
+                return HttpResponse::from_api_err(e);
+            }
+            let snap = server.org.snapshot();
+            HttpResponse::json(
+                200,
+                json!({
+                    "ok": true,
+                    "env_text": org::build_secrets_env(&snap),
+                    "allowed_origins": snap.allowed_origins,
+                    "env_overrides": snap.env_overrides,
+                    "public_url": snap.public_url,
+                    "hosting_mode": snap.hosting_mode,
+                }),
+            )
         }
         ("POST", "/api/admin/link") => {
             if let Err(e) = require_admin(&server, &req) {
@@ -2173,6 +2211,26 @@ mod tests {
         let (st, _) = http_req(addr, "GET", "/auth/github?next=/admin", None, None).await;
         assert_eq!(st, 302);
 
+        // 8a. Admin env endpoint returns generated .env with allowed_origins & custom env_overrides.
+        let (st, _) = http_req(
+            addr,
+            "PATCH",
+            "/api/admin/settings",
+            Some(&admin_token),
+            Some(json!({
+                "allowed_origins": "https://portal.test.io,https://team.test.io",
+                "env_upsert": {"EXA_API_KEY": "exa-test-123"}
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, env_body) = http_req(addr, "GET", "/api/admin/env", Some(&admin_token), None).await;
+        assert_eq!(st, 200);
+        let env_json: Value = serde_json::from_str(&env_body).unwrap();
+        let env_text = env_json["env_text"].as_str().unwrap_or_default();
+        assert!(env_text.contains("VOUY_ALLOWED_ORIGINS=https://portal.test.io,https://team.test.io"));
+        assert!(env_text.contains("EXA_API_KEY=exa-test-123"));
+
         // 8b. Avatar upload + fetch + path traversal protection + per-member limits.
         let png_1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
         let (st, av_body) = http_req(
@@ -2252,21 +2310,22 @@ mod tests {
 
     #[tokio::test]
     async fn cors_strictly_allowlists_origins_and_never_sends_allow_credentials() {
-        assert!(allowed_cors_origin("https://vo.uy", ""));
-        assert!(allowed_cors_origin("http://localhost:3107", ""));
-        assert!(allowed_cors_origin("https://127.0.0.1:7332", ""));
-        assert!(allowed_cors_origin("https://vouy.acme.dev", "https://vouy.acme.dev/app"));
-        assert!(!allowed_cors_origin("https://evil.example", "https://vouy.acme.dev"));
-        assert!(!allowed_cors_origin("https://sub.vouy.acme.dev", "https://vouy.acme.dev"));
-        assert!(!allowed_cors_origin("http://localhost.evil.com", ""));
+        assert!(allowed_cors_origin("https://vo.uy", "", &[]));
+        assert!(allowed_cors_origin("http://localhost:3107", "", &[]));
+        assert!(allowed_cors_origin("https://127.0.0.1:7332", "", &[]));
+        assert!(allowed_cors_origin("https://vouy.acme.dev", "https://vouy.acme.dev/app", &[]));
+        assert!(allowed_cors_origin("https://custom.acme.dev", "", &["https://custom.acme.dev".into()]));
+        assert!(!allowed_cors_origin("https://evil.example", "https://vouy.acme.dev", &[]));
+        assert!(!allowed_cors_origin("https://sub.vouy.acme.dev", "https://vouy.acme.dev", &[]));
+        assert!(!allowed_cors_origin("http://localhost.evil.com", "", &[]));
 
         let prev_origins = std::env::var("VOUY_ALLOWED_ORIGINS").ok();
         // SAFETY: unit test restores previous env value after assertions.
         unsafe {
             std::env::set_var("VOUY_ALLOWED_ORIGINS", "https://app.example.com/");
         }
-        assert!(allowed_cors_origin("https://app.example.com", "https://vouy.acme.dev"));
-        assert!(!allowed_cors_origin("https://app.example.com.evil.com", "https://vouy.acme.dev"));
+        assert!(allowed_cors_origin("https://app.example.com", "https://vouy.acme.dev", &[]));
+        assert!(!allowed_cors_origin("https://app.example.com.evil.com", "https://vouy.acme.dev", &[]));
         unsafe {
             match prev_origins {
                 Some(v) => std::env::set_var("VOUY_ALLOWED_ORIGINS", v),

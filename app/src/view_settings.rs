@@ -1364,30 +1364,252 @@ impl VouyApp {
         self.group("Route", rows, cx)
     }
 
-    fn open_instance_google_auth(&mut self, cx: &mut Context<Self>) {
+}
+
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn url_decode_simple(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                    && let Ok(v) = u8::from_str_radix(hex, 16)
+                {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn format_role_label(role: &str, org_name: &str) -> String {
+    let lower = role.trim().to_ascii_lowercase();
+    let r = match lower.as_str() {
+        "admin" => "Admin",
+        "owner" => "Owner",
+        "member" => "Member",
+        other if !other.is_empty() => other,
+        _ => "Member",
+    };
+    let org = org_name.trim();
+    if org.is_empty() {
+        r.to_string()
+    } else {
+        format!("{r} · {org}")
+    }
+}
+
+impl VouyApp {
+    pub(crate) fn apply_instance_profile(
+        &mut self,
+        cfg: &config::InstanceConfig,
+        avatar: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let display_name = if !cfg.user_name.trim().is_empty() {
+            cfg.user_name.trim().to_string()
+        } else if !cfg.email.trim().is_empty() {
+            cfg.email.split('@').next().unwrap_or("Vouy").to_string()
+        } else {
+            self.side.profile.name.clone()
+        };
+        let role_label = format_role_label(&cfg.user_role, &cfg.org_name);
+        self.side.profile.name = display_name.clone();
+        self.side.profile.role = role_label.clone();
+        if let Some(ref path) = avatar
+            && path.is_file()
+        {
+            self.side.profile.picture = crate::view_profile::Picture::Image(path.clone());
+        }
+        let mut pref = config::app_pref("profile");
+        if !pref.is_object() {
+            pref = serde_json::json!({});
+        }
+        pref["name"] = serde_json::json!(display_name);
+        pref["role"] = serde_json::json!(role_label);
+        if let Some(ref path) = avatar
+            && path.is_file()
+        {
+            pref["picture"] = serde_json::json!({"kind": "image", "value": path.to_string_lossy()});
+        }
+        let _ = config::set_app_pref("profile", pref);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_instance_profile_now(&mut self, notify_user: bool, cx: &mut Context<Self>) {
+        let Some(existing) = config::instance() else {
+            return;
+        };
+        if notify_user {
+            self.prefs.status = Some((true, tr("Syncing profile from server…")));
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (cfg, verified) = config::probe_instance(&existing.url, &existing.token)?;
+                    if verified {
+                        config::save_instance(&cfg)?;
+                    }
+                    let avatar = config::sync_instance_avatar(&cfg);
+                    Ok::<(config::InstanceConfig, Option<std::path::PathBuf>, bool), String>((cfg, avatar, verified))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok((cfg, avatar, verified)) => {
+                    if verified {
+                        app.apply_instance_profile(&cfg, avatar, cx);
+                        if notify_user {
+                            app.done(Ok(()), "Profile synced", false, cx);
+                        }
+                    } else if notify_user {
+                        app.done(Err("Could not reach server to sync".into()), "", false, cx);
+                    }
+                }
+                Err(e) => {
+                    if notify_user {
+                        app.done(Err(e), "", false, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_instance_profile_on_startup(&mut self, cx: &mut Context<Self>) {
+        self.sync_instance_profile_now(false, cx);
+    }
+
+    fn start_instance_oauth(&mut self, provider: &'static str, cx: &mut Context<Self>) {
         let raw = self.prefs.instance_url.read(cx).text().to_string();
-        match config::clean_instance_url(&raw) {
-            Ok(url) => {
-                let auth_url = format!("{url}/auth/google?client=desktop");
+        let url = match config::clean_instance_url(&raw) {
+            Ok(u) => u,
+            Err(e) => {
+                self.done(Err(e), "", false, cx);
+                return;
+            }
+        };
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(_) => {
+                let auth_url = format!("{url}/auth/{provider}?client=desktop");
                 cx.open_url(&auth_url);
                 self.prefs.status = Some((true, tr("Finish connecting in your browser, then paste your instance token below.")));
                 cx.notify();
+                return;
             }
-            Err(e) => self.done(Err(e), "", false, cx),
-        }
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        let callback = format!("http://127.0.0.1:{port}/callback");
+        let auth_url = format!("{url}/auth/{provider}?client=desktop&next={}", url_encode_simple(&callback));
+        let _ = listener.set_nonblocking(true);
+        cx.open_url(&auth_url);
+        self.prefs.instance_connecting = true;
+        self.prefs.status = Some((true, tr("Waiting for browser sign-in…")));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    use std::io::{Read, Write};
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+                    let mut token_opt: Option<String> = None;
+                    while std::time::Instant::now() < deadline {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                                let mut buf = [0u8; 4096];
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let first_line = req.lines().next().unwrap_or_default();
+                                let path = first_line.split_whitespace().nth(1).unwrap_or_default();
+                                if let Some((_, query)) = path.split_once('?') {
+                                    for part in query.split('&') {
+                                        if let Some((k, v)) = part.split_once('=')
+                                            && k == "token"
+                                            && !v.trim().is_empty()
+                                        {
+                                            token_opt = Some(url_decode_simple(v));
+                                            break;
+                                        }
+                                    }
+                                }
+                                let ok = token_opt.is_some();
+                                let body = if ok {
+                                    "<!doctype html><html><body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0a;color:#f2f2f2;font-family:-apple-system,system-ui,sans-serif\"><div style=\"text-align:center\"><h2 style=\"margin:0 0 8px\">Connected to Vouy</h2><p style=\"margin:0;color:#acabab\">You can close this tab and return to the app.</p></div></body></html>"
+                                } else {
+                                    "<!doctype html><html><body style=\"margin:0;height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0a;color:#f2f2f2;font-family:-apple-system,system-ui,sans-serif\"><div style=\"text-align:center\"><h2 style=\"margin:0 0 8px\">Sign-in cancelled</h2><p style=\"margin:0;color:#acabab\">Return to Vouy to try again.</p></div></body></html>"
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                                let _ = stream.flush();
+                                break;
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(120));
+                            }
+                            Err(e) => return Err(format!("Local sign-in listener error: {e}")),
+                        }
+                    }
+                    let token = token_opt.ok_or_else(|| "Sign-in timed out. You can also paste an instance token below.".to_string())?;
+                    let (cfg, verified) = config::probe_instance(&url, &token)?;
+                    config::save_instance(&cfg)?;
+                    let link = format!("{}/#token={}", cfg.url.trim_end_matches('/'), token);
+                    let _ = crate::remote_engine::pair(&link);
+                    let avatar = config::sync_instance_avatar(&cfg);
+                    Ok::<(config::InstanceConfig, Option<std::path::PathBuf>, bool), String>((cfg, avatar, verified))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.prefs.instance_connecting = false;
+                match res {
+                    Ok((cfg, avatar, _verified)) => {
+                        app.apply_instance_profile(&cfg, avatar, cx);
+                        app.done(Ok(()), "Connected and synced profile", false, cx);
+                    }
+                    Err(e) => app.done(Err(e), "", false, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_instance_google_auth(&mut self, cx: &mut Context<Self>) {
+        self.start_instance_oauth("google", cx);
     }
 
     fn open_instance_github_auth(&mut self, cx: &mut Context<Self>) {
-        let raw = self.prefs.instance_url.read(cx).text().to_string();
-        match config::clean_instance_url(&raw) {
-            Ok(url) => {
-                let auth_url = format!("{url}/auth/github?client=desktop");
-                cx.open_url(&auth_url);
-                self.prefs.status = Some((true, tr("Finish connecting in your browser, then paste your instance token below.")));
-                cx.notify();
-            }
-            Err(e) => self.done(Err(e), "", false, cx),
-        }
+        self.start_instance_oauth("github", cx);
     }
 
     fn upload_profile_avatar(&mut self, cx: &mut Context<Self>) {
@@ -1441,7 +1663,23 @@ impl VouyApp {
             tr("Profile")
         };
         let sub = config::instance()
-            .and_then(|inst| (!inst.email.trim().is_empty()).then_some(inst.email))
+            .map(|inst| {
+                let mut parts = Vec::new();
+                if !inst.user_role.trim().is_empty() {
+                    parts.push(format_role_label(&inst.user_role, &inst.org_name));
+                }
+                if !inst.email.trim().is_empty() {
+                    parts.push(inst.email);
+                }
+                if inst.github_connected && !inst.github_login.trim().is_empty() {
+                    parts.push(format!("@{}", inst.github_login));
+                }
+                if parts.is_empty() {
+                    tr("Shown in the sidebar and synced to your connected instance.")
+                } else {
+                    parts.join("  ·  ")
+                }
+            })
             .unwrap_or_else(|| tr("Shown in the sidebar and synced to your connected instance."));
         let mut actions = div()
             .flex()
@@ -1496,15 +1734,17 @@ impl VouyApp {
                     config::save_instance(&cfg)?;
                     let link = format!("{}/#token={}", cfg.url.trim_end_matches('/'), token);
                     let _ = crate::remote_engine::pair(&link);
-                    Ok::<bool, String>(verified)
+                    let avatar = config::sync_instance_avatar(&cfg);
+                    Ok::<(config::InstanceConfig, Option<std::path::PathBuf>, bool), String>((cfg, avatar, verified))
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.prefs.instance_connecting = false;
                 match res {
-                    Ok(verified) => {
+                    Ok((cfg, avatar, verified)) => {
                         app.prefs.instance_token.update(cx, |i, cx| i.clear(cx));
-                        let msg = if verified { "Connected to instance" } else { "Connected to instance (token saved encrypted)" };
+                        app.apply_instance_profile(&cfg, avatar, cx);
+                        let msg = if verified { "Connected and synced profile" } else { "Connected to instance (token saved encrypted)" };
                         app.done(Ok(()), msg, false, cx);
                     }
                     Err(e) => app.done(Err(e), "", false, cx),
@@ -1539,17 +1779,29 @@ impl VouyApp {
             } else {
                 inst.org_name.clone()
             };
-            let seats_label = format!("{} / {} seats", inst.seats, inst.max_seats);
-            let sub = if inst.email.trim().is_empty() {
-                format!("{}  ·  {}", inst.url, seats_label)
-            } else {
-                format!("{}  ·  {}", inst.email, seats_label)
-            };
+            let mut parts = Vec::new();
+            if !inst.user_name.trim().is_empty() {
+                parts.push(inst.user_name.clone());
+            }
+            if !inst.user_role.trim().is_empty() {
+                parts.push(format_role_label(&inst.user_role, ""));
+            }
+            if !inst.email.trim().is_empty() {
+                parts.push(inst.email.clone());
+            }
+            parts.push(format!("{} / {} seats", inst.seats, inst.max_seats));
+            if inst.github_connected && !inst.github_login.trim().is_empty() {
+                parts.push(format!("GitHub @{}", inst.github_login));
+            }
+            let sub = parts.join("  ·  ");
             let admin_url = format!("{}/admin", inst.url.trim_end_matches('/'));
             let actions = div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .child(button("instance-sync", tr("Sync now"), false, cx).on_click(cx.listener(|this, _, _, cx| {
+                    this.sync_instance_profile_now(true, cx);
+                })))
                 .child(button("instance-admin", tr("Admin Panel"), false, cx).on_click(move |_, _, cx| {
                     if let Ok(clean) = config::clean_instance_url(&admin_url) {
                         cx.open_url(&clean);

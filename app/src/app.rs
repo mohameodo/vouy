@@ -368,6 +368,7 @@ impl VouyApp {
             app.start_tray(cx);
             app.start_notices(cx);
             crate::view_pet::attach(window.window_handle(), cx);
+            app.sync_instance_profile_on_startup(cx);
             if crate::update::auto() {
                 app.check_update(true, cx);
             }

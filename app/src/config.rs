@@ -1501,6 +1501,11 @@ pub struct InstanceConfig {
     pub url: String,
     pub token: String,
     pub email: String,
+    pub user_name: String,
+    pub user_role: String,
+    pub avatar_url: String,
+    pub github_connected: bool,
+    pub github_login: String,
     pub org_name: String,
     pub seats: u32,
     pub max_seats: u32,
@@ -1533,6 +1538,11 @@ fn instance_from_path(path: &Path) -> Option<InstanceConfig> {
         return None;
     }
     let email = d["email"].as_str().unwrap_or_default().to_string();
+    let user_name = d["user_name"].as_str().unwrap_or_default().to_string();
+    let user_role = d["user_role"].as_str().unwrap_or_default().to_string();
+    let avatar_url = d["avatar_url"].as_str().unwrap_or_default().to_string();
+    let github_connected = d["github_connected"].as_bool().unwrap_or(false);
+    let github_login = d["github_login"].as_str().unwrap_or_default().to_string();
     let org_name = d["org_name"].as_str().unwrap_or_default().to_string();
     let seats = d["seats"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
     let max_seats = d["max_seats"].as_u64().map(|n| n.min(u32::MAX as u64) as u32).filter(|&n| n > 0).unwrap_or(10);
@@ -1540,6 +1550,11 @@ fn instance_from_path(path: &Path) -> Option<InstanceConfig> {
         url,
         token,
         email,
+        user_name,
+        user_role,
+        avatar_url,
+        github_connected,
+        github_login,
         org_name,
         seats,
         max_seats,
@@ -1564,6 +1579,11 @@ fn save_instance_at(path: &Path, cfg: &InstanceConfig) -> Result<(), String> {
             "url": url,
             "token": sealed,
             "email": cfg.email.trim(),
+            "user_name": cfg.user_name.trim(),
+            "user_role": cfg.user_role.trim(),
+            "avatar_url": cfg.avatar_url.trim(),
+            "github_connected": cfg.github_connected,
+            "github_login": cfg.github_login.trim(),
             "org_name": cfg.org_name.trim(),
             "seats": cfg.seats,
             "max_seats": max_seats,
@@ -1620,6 +1640,11 @@ pub fn probe_instance(url: &str, token: &str) -> Result<(InstanceConfig, bool), 
                 && v["ok"].as_bool() == Some(true)
             {
                 let email = v["user"]["email"].as_str().unwrap_or_default().to_string();
+                let user_name = v["user"]["name"].as_str().unwrap_or_default().to_string();
+                let user_role = v["user"]["role"].as_str().unwrap_or("member").to_string();
+                let avatar_url = v["user"]["avatar_url"].as_str().unwrap_or_default().to_string();
+                let github_connected = v["user"]["github_connected"].as_bool().unwrap_or(false);
+                let github_login = v["user"]["github_login"].as_str().unwrap_or_default().to_string();
                 let org_name = v["org"]["name"].as_str().unwrap_or_default().to_string();
                 let seats = v["org"]["seat_count"].as_u64().or_else(|| v["org"]["seats"].as_u64()).unwrap_or(0).min(u32::MAX as u64) as u32;
                 let max_seats = v["org"]["max_seats"].as_u64().map(|n| n.min(u32::MAX as u64) as u32).filter(|&n| n > 0).unwrap_or(10);
@@ -1628,6 +1653,11 @@ pub fn probe_instance(url: &str, token: &str) -> Result<(InstanceConfig, bool), 
                         url,
                         token: token.to_string(),
                         email,
+                        user_name,
+                        user_role,
+                        avatar_url,
+                        github_connected,
+                        github_login,
                         org_name,
                         seats,
                         max_seats,
@@ -1643,12 +1673,96 @@ pub fn probe_instance(url: &str, token: &str) -> Result<(InstanceConfig, bool), 
             url,
             token: token.to_string(),
             email: String::new(),
+            user_name: String::new(),
+            user_role: String::new(),
+            avatar_url: String::new(),
+            github_connected: false,
+            github_login: String::new(),
             org_name: host,
             seats: 1,
             max_seats: 10,
         },
         false,
     ))
+}
+
+/// Downloads the synced user avatar from the connected `vouy-server` (or HTTPS OAuth avatar URL)
+/// and stores it locally at `~/.vouy/avatar.<ext>` so the sidebar and Settings show it immediately.
+pub fn sync_instance_avatar(cfg: &InstanceConfig) -> Option<PathBuf> {
+    let raw = cfg.avatar_url.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (target_url, needs_auth) = if raw.starts_with('/') && !raw.starts_with("//") {
+        (format!("{}{}", cfg.url.trim_end_matches('/'), raw), true)
+    } else if raw.starts_with("https://") {
+        (raw.to_string(), false)
+    } else {
+        return None;
+    };
+    let proto = if target_url.starts_with("https://") { "=https" } else { "=http,https" };
+    let mut cmd = crate::engine::silent_cmd("curl");
+    cmd.args([
+        "-q",
+        "--proto",
+        proto,
+        "--proto-redir",
+        "=https",
+        "-fsSL",
+        "--max-time",
+        "10",
+        "--max-filesize",
+        "1048576",
+    ]);
+    if needs_auth && !cfg.token.trim().is_empty() {
+        cmd.args(["-H", &format!("Authorization: Bearer {}", cfg.token.trim())]);
+    }
+    let out = cmd
+        .arg(&target_url)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() || out.stdout.len() < 12 || out.stdout.len() > 1_048_576 {
+        return None;
+    }
+    let bytes = out.stdout;
+    let ext = if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        "png"
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        "jpg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        return None;
+    };
+    let base = dir();
+    std::fs::create_dir_all(&base).ok()?;
+    for old_ext in AVATAR_EXTS {
+        let old = base.join(format!("avatar.{old_ext}"));
+        if old.is_file() {
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+    let dest = base.join(format!("avatar.{ext}"));
+    std::fs::write(&dest, &bytes).ok()?;
+
+    let desktop_path = base.join("desktop.json");
+    let mut d = read(&desktop_path);
+    if !d.is_object() {
+        d = json!({});
+    }
+    d["avatar_path"] = json!(dest.to_string_lossy());
+    let _ = write(&desktop_path, &d, true);
+
+    let mut profile = app_pref("profile");
+    if !profile.is_object() {
+        profile = json!({});
+    }
+    profile["picture"] = json!({"kind": "image", "value": dest.to_string_lossy()});
+    let _ = set_app_pref("profile", profile);
+
+    Some(dest)
 }
 
 const AVATAR_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
@@ -1820,11 +1934,11 @@ pub fn upload_instance_avatar(path: Option<&Path>) -> Result<(), String> {
     }
 }
 
-fn app_pref(key: &str) -> Value {
+pub(crate) fn app_pref(key: &str) -> Value {
     crate::db::pref(key).unwrap_or(Value::Null)
 }
 
-fn set_app_pref(key: &str, value: Value) -> Result<(), String> {
+pub(crate) fn set_app_pref(key: &str, value: Value) -> Result<(), String> {
     crate::db::set_pref(key, value)
 }
 
@@ -3003,6 +3117,11 @@ mod tests {
             url: "https://vouy.acme.test/".into(),
             token: "vs1.secret-session-token-9876".into(),
             email: "alice@acme.test".into(),
+            user_name: "Alice".into(),
+            user_role: "admin".into(),
+            avatar_url: String::new(),
+            github_connected: false,
+            github_login: String::new(),
             org_name: "Acme Corp".into(),
             seats: 3,
             max_seats: 10,
