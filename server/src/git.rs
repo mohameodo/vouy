@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::Config;
-use crate::org::ApiError;
+use crate::org::{ApiError, now, random_token, write_private_atomic};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkRepo {
@@ -187,6 +187,7 @@ fn redact_secrets(text: &str) -> String {
         if word.starts_with("ghp_")
             || word.starts_with("github_pat_")
             || word.starts_with("gho_")
+            || word.starts_with("ghs_")
             || word.contains("AUTHORIZATION:")
         {
             out.push_str("[redacted]");
@@ -421,38 +422,183 @@ async fn github_api_get(url: &str, token: &str) -> Result<Value, ApiError> {
         .map_err(|_| ApiError::new(502, "Invalid JSON returned by GitHub API."))
 }
 
-/// Fetches the authenticated GitHub user and their accessible repositories.
+/// Fetches the GitHub username (`login`) for a personal access or OAuth token.
+pub async fn fetch_github_login(token: &str) -> Option<String> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let val = github_api_get("https://api.github.com/user", tok).await.ok()?;
+    val["login"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Mints a short-lived GitHub App installation access token using an RS256 JWT
+/// signed via `openssl dgst -sha256 -sign` (zero extra crypto crates).
+pub async fn mint_github_app_installation_token(
+    app_id: &str,
+    installation_id: &str,
+    private_key_pem: &str,
+) -> Result<String, ApiError> {
+    let aid = app_id.trim();
+    let iid = installation_id.trim();
+    let pem = private_key_pem.trim();
+    if aid.is_empty()
+        || iid.is_empty()
+        || pem.is_empty()
+        || !aid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || !iid.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(ApiError::new(
+            400,
+            "Invalid GitHub App configuration (check App ID, Installation ID, and Private Key PEM).",
+        ));
+    }
+
+    let issued = now();
+    let header_b64 = B64_URL.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload_json = json!({
+        "iat": issued.saturating_sub(60),
+        "exp": issued.saturating_add(9 * 60),
+        "iss": aid,
+    })
+    .to_string();
+    let payload_b64 = B64_URL.encode(payload_json.as_bytes());
+    let signing_input = format!("{header_b64}.{payload_b64}");
+
+    let suffix = random_token(10).map_err(|e| ApiError::new(500, e))?;
+    let key_path = std::env::temp_dir().join(format!("vouy-ghapp-{suffix}.pem"));
+    write_private_atomic(&key_path, pem).map_err(|e| ApiError::new(500, e))?;
+
+    let sign_res = async {
+        let mut child = Command::new("openssl")
+            .args(["dgst", "-sha256", "-sign"])
+            .arg(&key_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| ApiError::new(500, format!("Could not invoke openssl to sign GitHub App JWT: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(signing_input.as_bytes()).await;
+        }
+        let out = child
+            .wait_with_output()
+            .await
+            .map_err(|e| ApiError::new(500, format!("openssl signing failed: {e}")))?;
+        if !out.status.success() || out.stdout.is_empty() {
+            return Err(ApiError::new(
+                400,
+                "Failed to sign GitHub App JWT. Verify that Private Key PEM is a valid RSA key.",
+            ));
+        }
+        Ok(out.stdout)
+    }
+    .await;
+    let _ = std::fs::remove_file(&key_path);
+    let sig_bytes = sign_res?;
+    let jwt = format!("{signing_input}.{}", B64_URL.encode(&sig_bytes));
+
+    let url = format!("https://api.github.com/app/installations/{iid}/access_tokens");
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-redirs",
+            "0",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "-X",
+            "POST",
+            "-K",
+            "-",
+            &url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| ApiError::new(502, format!("Could not invoke curl: {e}")))?;
+    let cfg = format!(
+        "header = \"Authorization: Bearer {jwt}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"User-Agent: vouy-server\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\n"
+    );
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes()).await;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| ApiError::new(502, format!("GitHub App token exchange failed: {e}")))?;
+    if !out.status.success() {
+        return Err(ApiError::new(502, "GitHub App installation token exchange failed."));
+    }
+    let json_val: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| ApiError::new(502, "Invalid JSON returned by GitHub App token endpoint."))?;
+    let tok = json_val["token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let msg = json_val["message"]
+                .as_str()
+                .unwrap_or("GitHub App did not return an installation access token.");
+            ApiError::new(401, format!("GitHub App auth failed: {msg}"))
+        })?;
+    Ok(tok.to_string())
+}
+
+/// Fetches the authenticated GitHub user (or GitHub App installation) and their accessible repositories.
 pub async fn fetch_github_repos(token: &str, query: Option<&str>) -> Result<Value, ApiError> {
     let tok = token.trim();
     if tok.is_empty() {
         return Err(ApiError::new(
             400,
-            "GitHub token is not configured. Add one in Admin -> Git & GitHub or GITHUB_TOKEN in .env.",
+            "GitHub is not connected. Connect your GitHub account, configure a GitHub App, or add a token in Admin -> Git & GitHub.",
         ));
     }
 
-    let user_val = github_api_get("https://api.github.com/user", tok).await?;
-    if let Some(msg) = user_val["message"].as_str()
-        && user_val["login"].is_null()
-    {
-        return Err(ApiError::new(401, format!("GitHub authentication failed: {msg}")));
-    }
-    let login = user_val["login"].as_str().unwrap_or_default().to_string();
+    let (login, arr_val) = if tok.starts_with("ghs_") {
+        let inst_val = github_api_get("https://api.github.com/installation/repositories?per_page=60", tok).await?;
+        let Some(arr) = inst_val["repositories"].as_array() else {
+            let msg = inst_val["message"]
+                .as_str()
+                .unwrap_or("Could not list GitHub App installation repositories.");
+            return Err(ApiError::new(502, msg));
+        };
+        ("github-app".to_string(), arr.clone())
+    } else {
+        let user_val = github_api_get("https://api.github.com/user", tok).await?;
+        if let Some(msg) = user_val["message"].as_str()
+            && user_val["login"].is_null()
+        {
+            return Err(ApiError::new(401, format!("GitHub authentication failed: {msg}")));
+        }
+        let login = user_val["login"].as_str().unwrap_or_default().to_string();
 
-    let repos_val = github_api_get(
-        "https://api.github.com/user/repos?sort=updated&per_page=60&affiliation=owner,collaborator,organization_member",
-        tok,
-    )
-    .await?;
-    let Some(arr) = repos_val.as_array() else {
-        let msg = repos_val["message"]
-            .as_str()
-            .unwrap_or("Could not list GitHub repositories.");
-        return Err(ApiError::new(502, msg));
+        let repos_val = github_api_get(
+            "https://api.github.com/user/repos?sort=updated&per_page=60&affiliation=owner,collaborator,organization_member",
+            tok,
+        )
+        .await?;
+        let Some(arr) = repos_val.as_array() else {
+            let msg = repos_val["message"]
+                .as_str()
+                .unwrap_or("Could not list GitHub repositories.");
+            return Err(ApiError::new(502, msg));
+        };
+        (login, arr.clone())
     };
 
     let needle = query.unwrap_or_default().trim().to_ascii_lowercase();
-    let repos: Vec<Value> = arr
+    let repos: Vec<Value> = arr_val
         .iter()
         .filter_map(|r| {
             let full_name = r["full_name"].as_str()?;

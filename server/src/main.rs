@@ -743,6 +743,36 @@ fn require_admin(server: &Server, req: &HttpRequest) -> Result<AuthenticatedUser
     Ok(user)
 }
 
+fn current_org_user(server: &Server, req: &HttpRequest) -> Option<AuthenticatedUser> {
+    let (token, _) = extract_bearer_or_cookie(&req.headers, &req.query, false)?;
+    if !token.starts_with("vs1.") {
+        return None;
+    }
+    server.org.verify_session_token(&token).ok()
+}
+
+/// Resolves the best GitHub token for `/api/git/*`:
+/// 1) Logged-in member's own GitHub token,
+/// 2) GitHub App installation token (if GitHub App is configured),
+/// 3) Org-level `github_token` / `GITHUB_TOKEN`.
+async fn resolve_git_token(server: &Server, req: &HttpRequest) -> Option<String> {
+    if let Some(user) = current_org_user(server, req)
+        && let Some(user_tok) = server.org.member_github_token(&user.id)
+    {
+        return Some(user_tok);
+    }
+    let snap = server.org.snapshot();
+    if snap.git.github_app.is_configured() {
+        let aid = snap.git.github_app.effective_app_id();
+        let iid = snap.git.github_app.effective_installation_id();
+        let pem = snap.git.github_app.effective_private_key_pem();
+        if let Ok(tok) = git::mint_github_app_installation_token(&aid, &iid, &pem).await {
+            return Some(tok);
+        }
+    }
+    snap.git.effective_github_token()
+}
+
 fn require_auth(server: &Server, req: &HttpRequest) -> Result<(), ApiError> {
     let Some((token, via_cookie)) = extract_bearer_or_cookie(&req.headers, &req.query, false) else {
         return Err(ApiError::new(401, "Authentication required."));
@@ -1003,7 +1033,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 return HttpResponse::html(503, render_error_html("OAuth Not Configured", "GitHub OAuth credentials are missing."));
             }
             let cb = snap.github_callback_url(Some(&origin));
-            let (email, name) = match exchange_github_code(
+            let (email, name, gh_login, gh_access_token) = match exchange_github_code(
                 code,
                 &snap.github_oauth.effective_client_id(),
                 &snap.github_oauth.effective_client_secret(),
@@ -1018,6 +1048,10 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 Ok(v) => v,
                 Err(e) => return HttpResponse::html(e.status, render_error_html("Access Denied", &e.message)),
             };
+            // Save the user's personal GitHub OAuth access token & login so their repos work immediately.
+            let _ = server
+                .org
+                .set_member_github(&user.id, Some(&gh_access_token), Some(&gh_login));
             if let Some(b) = opt_broadcast {
                 let _ = server.org_tx.send(b);
             }
@@ -1078,12 +1112,68 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                             "daily_token_limit": null,
                             "daily_message_limit": null,
                             "allowed_models": [],
+                            "github_connected": false,
+                            "github_login": "",
                         },
                         "org": snap.public_summary_json(),
                     }),
                 )
             } else {
                 HttpResponse::json(401, json!({"ok": false, "error": "Invalid token."}))
+            }
+        }
+        ("POST", "/api/me/github") => {
+            let Some((token, via_cookie)) = extract_bearer_or_cookie(&req.headers, &req.query, false) else {
+                return HttpResponse::json(401, json!({"ok": false, "error": "Authentication required."}));
+            };
+            if let Err(e) = check_cookie_csrf(&server, &req, via_cookie) {
+                return HttpResponse::from_api_err(e);
+            }
+            let user = match server.org.verify_session_token(&token) {
+                Ok(u) => u,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            let body = match parse_json_body(&req.body) {
+                Ok(v) => v,
+                Err(e) => return HttpResponse::from_api_err(e),
+            };
+            if body["disconnect"].as_bool() == Some(true) {
+                return match server.org.set_member_github(&user.id, None, None) {
+                    Ok((connected, login, broadcast)) => {
+                        let _ = server.org_tx.send(broadcast);
+                        HttpResponse::json(200, json!({"ok": true, "github_connected": connected, "github_login": login}))
+                    }
+                    Err(e) => HttpResponse::from_api_err(e),
+                };
+            }
+            let gh_tok = body["github_token"].as_str().unwrap_or_default().trim();
+            if gh_tok.is_empty() {
+                return HttpResponse::from_api_err(ApiError::new(
+                    400,
+                    "Provide a github_token or set disconnect: true.",
+                ));
+            }
+            let provided_login = body["github_login"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let resolved_login = match provided_login {
+                Some(l) => l,
+                None => git::fetch_github_login(gh_tok).await.unwrap_or_default(),
+            };
+            match server
+                .org
+                .set_member_github(&user.id, Some(gh_tok), Some(&resolved_login))
+            {
+                Ok((connected, login, broadcast)) => {
+                    let _ = server.org_tx.send(broadcast);
+                    HttpResponse::json(
+                        200,
+                        json!({"ok": true, "github_connected": connected, "github_login": login}),
+                    )
+                }
+                Err(e) => HttpResponse::from_api_err(e),
             }
         }
         ("POST", "/api/me/avatar") => {
@@ -1224,12 +1314,15 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 return HttpResponse::from_api_err(e);
             }
             let snap = server.org.snapshot();
+            let user_has_gh = current_org_user(&server, &req)
+                .and_then(|u| server.org.member_github_token(&u.id))
+                .is_some();
             let repos = git::list_work_repos(&server.config).await;
             HttpResponse::json(
                 200,
                 json!({
                     "ok": true,
-                    "git_connected": snap.git.is_configured(),
+                    "git_connected": user_has_gh || snap.git.is_configured(),
                     "repos": repos.iter().map(git::WorkRepo::to_json).collect::<Vec<_>>(),
                 }),
             )
@@ -1238,11 +1331,10 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
             if let Err(e) = require_auth(&server, &req) {
                 return HttpResponse::from_api_err(e);
             }
-            let snap = server.org.snapshot();
-            let Some(tok) = snap.git.effective_github_token() else {
+            let Some(tok) = resolve_git_token(&server, &req).await else {
                 return HttpResponse::from_api_err(ApiError::new(
                     400,
-                    "GitHub token is not configured. Add one in Admin -> Git & GitHub or GITHUB_TOKEN in .env.",
+                    "GitHub is not connected. Connect your GitHub account, configure a GitHub App, or add a token in Admin -> Git & GitHub.",
                 ));
             };
             let q = parse_query(&req.query);
@@ -1266,7 +1358,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
             let custom_name = body["name"].as_str();
             let branch = body["branch"].as_str();
             let snap = server.org.snapshot();
-            let tok = snap.git.effective_github_token();
+            let tok = resolve_git_token(&server, &req).await;
             let git_name = snap.git.effective_user_name();
             let git_email = snap.git.effective_user_email();
             match git::clone_repo(
@@ -1293,7 +1385,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
                 Err(e) => return HttpResponse::from_api_err(e),
             };
             let name = body["name"].as_str().unwrap_or_default();
-            let tok = server.org.snapshot().git.effective_github_token();
+            let tok = resolve_git_token(&server, &req).await;
             match git::pull_repo(&server.config, name, tok.as_deref()).await {
                 Ok((repo, output)) => {
                     HttpResponse::json(200, json!({"ok": true, "repo": repo.to_json(), "output": output}))
@@ -1311,7 +1403,7 @@ async fn handle_http(server: Arc<Server>, req: HttpRequest) -> HttpResponse {
             };
             let name = body["name"].as_str().unwrap_or_default();
             let branch = body["branch"].as_str();
-            let tok = server.org.snapshot().git.effective_github_token();
+            let tok = resolve_git_token(&server, &req).await;
             match git::push_repo(&server.config, name, branch, tok.as_deref()).await {
                 Ok((repo, output)) => {
                     HttpResponse::json(200, json!({"ok": true, "repo": repo.to_json(), "output": output}))
@@ -2112,6 +2204,33 @@ mod tests {
         let lim_json: Value = serde_json::from_str(&lim_body).unwrap();
         assert_eq!(lim_json["member"]["daily_token_limit"], json!(50000));
         assert_eq!(lim_json["member"]["daily_message_limit"], json!(25));
+
+        // 8c. Per-user GitHub token via POST /api/me/github + redaction check.
+        let (st, gh_body) = http_req(
+            addr,
+            "POST",
+            "/api/me/github",
+            Some(&admin_token),
+            Some(json!({"github_token": "ghp_user_secret_1234", "github_login": "boss-gh"})),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let gh_json: Value = serde_json::from_str(&gh_body).unwrap();
+        assert_eq!(gh_json["github_connected"], json!(true));
+        assert_eq!(gh_json["github_login"], json!("boss-gh"));
+        let (st, me_body2) = http_req(addr, "GET", "/api/me", Some(&admin_token), None).await;
+        assert_eq!(st, 200);
+        assert!(!me_body2.contains("ghp_user_secret_1234"));
+        assert!(me_body2.contains("boss-gh"));
+        let (st, _) = http_req(
+            addr,
+            "POST",
+            "/api/me/github",
+            Some(&admin_token),
+            Some(json!({"disconnect": true})),
+        )
+        .await;
+        assert_eq!(st, 200);
 
         // 9. Backward compatibility: legacy `gate.rs` pair + folders over WS `/`.
         let code = server.gate.new_code().unwrap();

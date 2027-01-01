@@ -28,11 +28,14 @@ pub struct Member {
     pub daily_token_limit: Option<u64>,
     pub daily_message_limit: Option<u64>,
     pub allowed_models: Vec<String>,
+    pub github_token: String,
+    pub github_login: String,
     pub created_at: u64,
     pub last_seen: u64,
 }
 
 impl Member {
+    /// Sanitized JSON for API responses — NEVER includes `github_token`.
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
@@ -44,6 +47,27 @@ impl Member {
             "daily_token_limit": self.daily_token_limit,
             "daily_message_limit": self.daily_message_limit,
             "allowed_models": self.allowed_models,
+            "github_connected": !self.github_token.trim().is_empty(),
+            "github_login": self.github_login,
+            "created_at": self.created_at,
+            "last_seen": self.last_seen,
+        })
+    }
+
+    /// Private storage JSON for `0600` `org.json` only.
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "email": self.email,
+            "name": self.name,
+            "role": self.role,
+            "enabled": self.enabled,
+            "avatar_url": self.avatar_url,
+            "daily_token_limit": self.daily_token_limit,
+            "daily_message_limit": self.daily_message_limit,
+            "allowed_models": self.allowed_models,
+            "github_token": self.github_token,
+            "github_login": self.github_login,
             "created_at": self.created_at,
             "last_seen": self.last_seen,
         })
@@ -74,6 +98,8 @@ impl Member {
             daily_token_limit: v["daily_token_limit"].as_u64(),
             daily_message_limit: v["daily_message_limit"].as_u64(),
             allowed_models,
+            github_token: v["github_token"].as_str().unwrap_or_default().trim().to_string(),
+            github_login: sanitize_label(v["github_login"].as_str().unwrap_or_default()),
             created_at: v["created_at"].as_u64().unwrap_or_else(now),
             last_seen: v["last_seen"].as_u64().unwrap_or(0),
         })
@@ -539,10 +565,122 @@ impl GitHubOAuthConfig {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitHubAppConfig {
+    pub app_id: String,
+    pub installation_id: String,
+    pub app_slug: String,
+    pub private_key_pem: String,
+}
+
+impl GitHubAppConfig {
+    pub fn effective_app_id(&self) -> String {
+        if !self.app_id.trim().is_empty() {
+            self.app_id.trim().to_string()
+        } else {
+            std::env::var("GITHUB_APP_ID")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn effective_installation_id(&self) -> String {
+        if !self.installation_id.trim().is_empty() {
+            self.installation_id.trim().to_string()
+        } else {
+            std::env::var("GITHUB_APP_INSTALLATION_ID")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn effective_app_slug(&self) -> String {
+        if !self.app_slug.trim().is_empty() {
+            self.app_slug.trim().to_string()
+        } else {
+            std::env::var("GITHUB_APP_SLUG")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn effective_private_key_pem(&self) -> String {
+        let raw = if !self.private_key_pem.trim().is_empty() {
+            self.private_key_pem.trim().to_string()
+        } else {
+            std::env::var("GITHUB_APP_PRIVATE_KEY")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default()
+        };
+        if !raw.contains('\n') && raw.contains("\\n") {
+            raw.replace("\\n", "\n")
+        } else {
+            raw
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.effective_app_id().is_empty()
+            && !self.effective_installation_id().is_empty()
+            && !self.effective_private_key_pem().is_empty()
+    }
+
+    pub fn install_url(&self) -> String {
+        let slug = self.effective_app_slug();
+        if slug.is_empty() {
+            String::new()
+        } else {
+            format!("https://github.com/apps/{}/installations/new", url_encode(&slug))
+        }
+    }
+
+    pub fn to_public_json(&self) -> Value {
+        json!({
+            "configured": self.is_configured(),
+            "app_slug": self.effective_app_slug(),
+            "install_url": self.install_url(),
+        })
+    }
+
+    pub fn to_admin_json(&self) -> Value {
+        json!({
+            "configured": self.is_configured(),
+            "app_id": self.effective_app_id(),
+            "installation_id": self.effective_installation_id(),
+            "app_slug": self.effective_app_slug(),
+            "has_private_key": !self.effective_private_key_pem().is_empty(),
+            "install_url": self.install_url(),
+        })
+    }
+
+    fn to_storage_json(&self) -> Value {
+        json!({
+            "app_id": self.app_id,
+            "installation_id": self.installation_id,
+            "app_slug": self.app_slug,
+            "private_key_pem": self.private_key_pem,
+        })
+    }
+
+    fn from_json(v: &Value) -> Self {
+        Self {
+            app_id: sanitize_label(v["app_id"].as_str().unwrap_or_default()),
+            installation_id: sanitize_label(v["installation_id"].as_str().unwrap_or_default()),
+            app_slug: sanitize_label(v["app_slug"].as_str().unwrap_or_default()),
+            private_key_pem: v["private_key_pem"].as_str().unwrap_or_default().trim().to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitConfig {
     pub github_token: String,
     pub user_name: String,
     pub user_email: String,
+    pub github_app: GitHubAppConfig,
 }
 
 impl GitConfig {
@@ -580,7 +718,7 @@ impl GitConfig {
     }
 
     pub fn is_configured(&self) -> bool {
-        self.effective_github_token().is_some()
+        self.effective_github_token().is_some() || self.github_app.is_configured()
     }
 }
 
@@ -659,6 +797,7 @@ impl OrgConfig {
                 "google": self.google_oauth.is_configured(),
                 "github": self.github_oauth.is_configured(),
             },
+            "github_app": self.git.github_app.to_public_json(),
             "git_connected": self.git.is_configured(),
         })
     }
@@ -690,11 +829,13 @@ impl OrgConfig {
                 "has_client_secret": !self.github_oauth.effective_client_secret().is_empty(),
                 "callback_url": self.github_callback_url(fallback_origin),
             },
+            "github_app": self.git.github_app.to_admin_json(),
             "git": {
                 "configured": self.git.is_configured(),
                 "token_masked": mask_secret(self.git.effective_github_token().as_deref()),
                 "user_name": self.git.effective_user_name(),
                 "user_email": self.git.effective_user_email(),
+                "github_app": self.git.github_app.to_admin_json(),
             }
         })
     }
@@ -706,7 +847,7 @@ impl OrgConfig {
             "hosting_mode": self.hosting_mode,
             "public_url": self.public_url,
             "open_join": self.open_join,
-            "members": self.members.iter().map(Member::to_json).collect::<Vec<_>>(),
+            "members": self.members.iter().map(Member::to_storage_json).collect::<Vec<_>>(),
             "features": self.features.to_json(),
             "providers": self.providers.to_json(),
             "provider_keys": self.provider_keys.to_storage_json(),
@@ -724,6 +865,7 @@ impl OrgConfig {
                 "github_token": self.git.github_token,
                 "user_name": self.git.user_name,
                 "user_email": self.git.user_email,
+                "github_app": self.git.github_app.to_storage_json(),
             }
         })
     }
@@ -794,10 +936,18 @@ impl OrgConfig {
             };
         }
         if v["git"].is_object() {
+            let github_app = if v["git"]["github_app"].is_object() {
+                GitHubAppConfig::from_json(&v["git"]["github_app"])
+            } else if v["github_app"].is_object() {
+                GitHubAppConfig::from_json(&v["github_app"])
+            } else {
+                GitHubAppConfig::default()
+            };
             cfg.git = GitConfig {
                 github_token: v["git"]["github_token"].as_str().unwrap_or_default().trim().to_string(),
                 user_name: sanitize_label(v["git"]["user_name"].as_str().unwrap_or_default()),
                 user_email: v["git"]["user_email"].as_str().unwrap_or_default().trim().to_string(),
+                github_app,
             };
         }
         cfg
@@ -815,6 +965,8 @@ pub struct AuthenticatedUser {
     pub daily_token_limit: Option<u64>,
     pub daily_message_limit: Option<u64>,
     pub allowed_models: Vec<String>,
+    pub github_connected: bool,
+    pub github_login: String,
 }
 
 impl AuthenticatedUser {
@@ -829,6 +981,8 @@ impl AuthenticatedUser {
             "daily_token_limit": self.daily_token_limit,
             "daily_message_limit": self.daily_message_limit,
             "allowed_models": self.allowed_models,
+            "github_connected": self.github_connected,
+            "github_login": self.github_login,
         })
     }
 }
@@ -1278,6 +1432,8 @@ impl OrgStore {
                 daily_token_limit: None,
                 daily_message_limit: None,
                 allowed_models: Vec::new(),
+                github_token: String::new(),
+                github_login: String::new(),
                 created_at: now(),
                 last_seen: 0,
             });
@@ -1477,6 +1633,8 @@ impl OrgStore {
                 daily_token_limit: None,
                 daily_message_limit: None,
                 allowed_models: Vec::new(),
+                github_token: String::new(),
+                github_login: String::new(),
                 created_at: now(),
                 last_seen: now(),
             };
@@ -1575,6 +1733,8 @@ impl OrgStore {
             daily_token_limit: member.daily_token_limit,
             daily_message_limit: member.daily_message_limit,
             allowed_models: member.allowed_models.clone(),
+            github_connected: !member.github_token.trim().is_empty(),
+            github_login: member.github_login.clone(),
         })
     }
 
@@ -1740,6 +1900,8 @@ impl OrgStore {
                 daily_token_limit: None,
                 daily_message_limit: None,
                 allowed_models: Vec::new(),
+                github_token: String::new(),
+                github_login: String::new(),
                 created_at: ts,
                 last_seen: ts,
             };
@@ -1766,6 +1928,8 @@ impl OrgStore {
             daily_token_limit: member.daily_token_limit,
             daily_message_limit: member.daily_message_limit,
             allowed_models: member.allowed_models,
+            github_connected: !member.github_token.trim().is_empty(),
+            github_login: member.github_login,
         };
         Ok((user, token, broadcast))
     }
@@ -1820,6 +1984,8 @@ impl OrgStore {
             daily_token_limit: None,
             daily_message_limit: None,
             allowed_models: Vec::new(),
+            github_token: String::new(),
+            github_login: String::new(),
             created_at: now(),
             last_seen: 0,
         };
@@ -2009,6 +2175,59 @@ impl OrgStore {
             revoked_emails: Vec::new(),
         };
         Ok((avatar_url, broadcast))
+    }
+
+    /// Returns a member's personal GitHub token (if set) for server-side Git/GitHub operations.
+    pub fn member_github_token(&self, member_id: &str) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        guard
+            .members
+            .iter()
+            .find(|m| m.id == member_id && m.enabled)
+            .map(|m| m.github_token.trim().to_string())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Saves or clears a member's personal GitHub token & login.
+    pub fn set_member_github(
+        &self,
+        member_id: &str,
+        token: Option<&str>,
+        login: Option<&str>,
+    ) -> Result<(bool, String, OrgBroadcast), ApiError> {
+        let mut guard = self.state.lock().map_err(|_| ApiError::new(500, "State lock error"))?;
+        let member = guard
+            .members
+            .iter_mut()
+            .find(|m| m.id == member_id)
+            .ok_or_else(|| ApiError::new(404, "Member not found."))?;
+
+        match token {
+            Some(tok) => {
+                let clean_tok = tok.trim();
+                if clean_tok.is_empty() {
+                    member.github_token.clear();
+                    member.github_login.clear();
+                } else {
+                    member.github_token = clean_tok.to_string();
+                    if let Some(l) = login {
+                        member.github_login = sanitize_label(l);
+                    }
+                }
+            }
+            None => {
+                member.github_token.clear();
+                member.github_login.clear();
+            }
+        }
+        let connected = !member.github_token.is_empty();
+        let gh_login = member.github_login.clone();
+        self.persist_locked(&guard).map_err(|e| ApiError::new(500, e))?;
+        let broadcast = OrgBroadcast {
+            org: guard.public_summary_json(),
+            revoked_emails: Vec::new(),
+        };
+        Ok((connected, gh_login, broadcast))
     }
 
     /// Reads an avatar file from `<org_dir>/avatars/<file>` with strict path-traversal validation.
@@ -2267,6 +2486,12 @@ impl OrgStore {
             if let Some(v) = git.get("user_email").and_then(Value::as_str) {
                 guard.git.user_email = v.trim().to_string();
             }
+            if let Some(app) = git.get("github_app").and_then(Value::as_object) {
+                apply_github_app_patch(&mut guard.git.github_app, app);
+            }
+        }
+        if let Some(app) = patch.get("github_app").and_then(Value::as_object) {
+            apply_github_app_patch(&mut guard.git.github_app, app);
         }
 
         self.persist_locked(&guard).map_err(|e| ApiError::new(500, e))?;
@@ -2369,6 +2594,19 @@ pub fn build_secrets_env(cfg: &OrgConfig) -> String {
     if !cfg.git.github_token.is_empty() {
         lines.push(format!("GITHUB_TOKEN={}", cfg.git.github_token));
     }
+    if !cfg.git.github_app.app_id.is_empty() {
+        lines.push(format!("GITHUB_APP_ID={}", cfg.git.github_app.app_id));
+    }
+    if !cfg.git.github_app.installation_id.is_empty() {
+        lines.push(format!("GITHUB_APP_INSTALLATION_ID={}", cfg.git.github_app.installation_id));
+    }
+    if !cfg.git.github_app.app_slug.is_empty() {
+        lines.push(format!("GITHUB_APP_SLUG={}", cfg.git.github_app.app_slug));
+    }
+    if !cfg.git.github_app.private_key_pem.is_empty() {
+        let escaped = cfg.git.github_app.private_key_pem.replace('\n', "\\n");
+        lines.push(format!("GITHUB_APP_PRIVATE_KEY={escaped}"));
+    }
     if !cfg.git.user_name.is_empty() {
         lines.push(format!("GIT_AUTHOR_NAME={}", cfg.git.user_name));
     }
@@ -2399,25 +2637,47 @@ fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+fn apply_github_app_patch(app: &mut GitHubAppConfig, patch: &serde_json::Map<String, Value>) {
+    if let Some(v) = patch.get("app_id").and_then(Value::as_str) {
+        app.app_id = sanitize_label(v);
+    }
+    if let Some(v) = patch.get("installation_id").and_then(Value::as_str) {
+        app.installation_id = sanitize_label(v);
+    }
+    if let Some(v) = patch.get("app_slug").and_then(Value::as_str) {
+        app.app_slug = sanitize_label(v);
+    }
+    if let Some(v) = patch.get("private_key_pem").and_then(Value::as_str) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            app.private_key_pem = trimmed.to_string();
+        }
+    }
+    if patch.get("clear_private_key").and_then(Value::as_bool) == Some(true) {
+        app.private_key_pem.clear();
+    }
+}
+
 /// Builds the GitHub OAuth 2.0 authorization redirect URL.
 pub fn github_auth_url(client_id: &str, callback_url: &str, state: &str) -> String {
     format!(
         "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope={}&state={}",
         url_encode(client_id),
         url_encode(callback_url),
-        url_encode("read:user user:email"),
+        url_encode("read:user user:email repo"),
         url_encode(state),
     )
 }
 
 /// Exchanges a GitHub OAuth authorization code over strict HTTPS (`curl --proto =https`),
 /// passing credentials via stdin so they never appear in process arguments.
+/// Returns `(email, display_name, github_login, access_token)`.
 pub async fn exchange_github_code(
     code: &str,
     client_id: &str,
     client_secret: &str,
     callback_url: &str,
-) -> Result<(String, String), ApiError> {
+) -> Result<(String, String, String, String), ApiError> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
@@ -2553,7 +2813,8 @@ pub async fn exchange_github_code(
         .or_else(|| user_json["login"].as_str())
         .unwrap_or_default();
     let name = sanitize_label(raw_name);
-    Ok((email, name))
+    let login = sanitize_label(user_json["login"].as_str().unwrap_or_default());
+    Ok((email, name, login, access_token.to_string()))
 }
 
 /// Builds the Google OAuth 2.0 authorization redirect URL.
@@ -2940,10 +3201,11 @@ pub fn render_admin_html() -> &'static str {
 [data-theme="light"]{--bg:#FFFFFF;--surf:#F5F5F5;--row:#EFEFEF;--field:#EAEAEA;--field-f:#DFDFDF;--pill:#E2E2E2;--pill-dim:#EFEFEF;--text:#111111;--muted:#666666;--pri:#111111;--on-pri:#FFFFFF;--danger:#C93B34;--danger-bg:#F8E7E6}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:Geist,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;font-variant-numeric:tabular-nums;min-height:100vh}
-input,button,select{font-family:inherit;outline:none;border:none}
+input,button,select,textarea{font-family:inherit;outline:none;border:none}
 input{background:var(--field);color:var(--text);border-radius:9999px;padding:10px 15px;font-size:13px;width:100%}
-input:focus{background:var(--field-f)}
-input::placeholder{color:var(--muted)}
+textarea{background:var(--field);color:var(--text);border-radius:12px;padding:10px 14px;font-size:12px;width:100%;resize:vertical}
+input:focus,textarea:focus{background:var(--field-f)}
+input::placeholder,textarea::placeholder{color:var(--muted)}
 .btn{border-radius:9999px;padding:9px 16px;font-size:13px;font-weight:500;cursor:pointer;background:var(--field);color:var(--text);text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
 .btn:hover{background:var(--field-f)}
 .btn.pri{background:var(--pri);color:var(--on-pri);font-weight:600}
@@ -3166,12 +3428,26 @@ input::placeholder{color:var(--muted)}
     <!-- 5. Git & GitHub -->
     <div class="panel hidden" id="tab-git">
       <div class="page-head">
-        <div><h1>Git &amp; GitHub</h1><p id="gitInfo">Connect a GitHub token to clone, pull, push, and manage repositories in /work.</p></div>
+        <div><h1>Git &amp; GitHub</h1><p id="gitInfo">Connect a GitHub App or token to clone, pull, push, and manage repositories in /work.</p></div>
       </div>
       <section class="sec">
-        <h2>Git Credentials &amp; Identity</h2>
+        <h2><span>GitHub App</span><span class="pill" id="ghAppPill">Not configured</span></h2>
+        <div class="grid3" style="margin-bottom:10px">
+          <div><label class="lbl" for="ghAppId">App ID</label><input id="ghAppId" placeholder="123456"></div>
+          <div><label class="lbl" for="ghInstId">Installation ID</label><input id="ghInstId" placeholder="98765432"></div>
+          <div><label class="lbl" for="ghAppSlug">App Slug</label><input id="ghAppSlug" placeholder="my-vouy-app"></div>
+        </div>
+        <label class="lbl" for="ghAppPem">Private Key PEM (leave blank to keep existing)</label>
+        <textarea id="ghAppPem" rows="4" placeholder="-----BEGIN RSA PRIVATE KEY-----"></textarea>
+        <div class="row" style="margin-top:12px">
+          <button class="btn pri" id="saveGhApp">Save GitHub App</button>
+          <a class="btn hidden" id="installGhAppLink" target="_blank" rel="noreferrer">Install GitHub App</a>
+        </div>
+      </section>
+      <section class="sec">
+        <h2>Org Git Credentials &amp; Identity</h2>
         <div class="grid2" style="margin-bottom:10px">
-          <div><label class="lbl" for="ghTok">GitHub Token</label><input id="ghTok" type="password" placeholder="ghp_... or github_pat_..."></div>
+          <div><label class="lbl" for="ghTok">Org GitHub Token (PAT fallback)</label><input id="ghTok" type="password" placeholder="ghp_... or github_pat_..."></div>
           <div><label class="lbl" for="gitName">Author Name</label><input id="gitName" placeholder="Vouy Agent"></div>
         </div>
         <div class="row">
@@ -3476,10 +3752,28 @@ function render(){
   }
 
   if(o.git){
-    document.getElementById('gitInfo').textContent=`GitHub: ${o.git.configured?('Connected ('+o.git.token_masked+')'):'Not connected'} · Commits as ${o.git.user_name} <${o.git.user_email}>`;
+    const ghApp=o.github_app||o.git.github_app;
+    const statusParts=[];
+    if(ghApp&&ghApp.configured)statusParts.push('GitHub App configured');
+    if(o.git.token_masked)statusParts.push('PAT '+o.git.token_masked);
+    document.getElementById('gitInfo').textContent=`GitHub: ${statusParts.length?statusParts.join(' · '):'Not connected'} · Commits as ${o.git.user_name} <${o.git.user_email}>`;
     const gn=document.getElementById('gitName'),ge=document.getElementById('gitEmail');
     if(document.activeElement!==gn)gn.value=o.git.user_name||'';
     if(document.activeElement!==ge)ge.value=o.git.user_email||'';
+    if(ghApp){
+      const ap=document.getElementById('ghAppPill');
+      ap.textContent=ghApp.configured?'Configured':'Not configured';
+      ap.className='pill '+(ghApp.configured?'on':'');
+      const aid=document.getElementById('ghAppId'),iid=document.getElementById('ghInstId'),sl=document.getElementById('ghAppSlug');
+      if(document.activeElement!==aid)aid.value=ghApp.app_id||'';
+      if(document.activeElement!==iid)iid.value=ghApp.installation_id||'';
+      if(document.activeElement!==sl)sl.value=ghApp.app_slug||'';
+      const pem=document.getElementById('ghAppPem');
+      pem.placeholder=ghApp.has_private_key?'Private key saved (paste new PEM to replace)':'-----BEGIN RSA PRIVATE KEY-----';
+      const il=document.getElementById('installGhAppLink');
+      if(ghApp.install_url){il.href=ghApp.install_url;il.classList.remove('hidden');}
+      else{il.classList.add('hidden');}
+    }
   }
 
   if(meUser){
@@ -3626,6 +3920,16 @@ document.getElementById('saveGhOAuth').onclick=async()=>{
   const s=document.getElementById('ghSec').value.trim();
   if(s){gh.client_secret=s;document.getElementById('ghSec').value='';}
   await saveSettings({github_oauth:gh});
+};
+document.getElementById('saveGhApp').onclick=async()=>{
+  const app={
+    app_id:document.getElementById('ghAppId').value.trim(),
+    installation_id:document.getElementById('ghInstId').value.trim(),
+    app_slug:document.getElementById('ghAppSlug').value.trim()
+  };
+  const pem=document.getElementById('ghAppPem').value.trim();
+  if(pem){app.private_key_pem=pem;document.getElementById('ghAppPem').value='';}
+  await saveSettings({github_app:app});
 };
 document.getElementById('saveGit').onclick=async()=>{
   const git={
@@ -4122,6 +4426,87 @@ mod tests {
         assert_eq!(env_map.get("VOUY_PROVIDER_URL").map(String::as_str), Some("https://llm.internal/v1"));
         assert_eq!(env_map.get("VOUY_PROVIDER_KEY").map(String::as_str), Some("cust-secret-7777"));
         assert_eq!(env_map.get("VOUY_MODEL").map(String::as_str), Some("llama-3.3-70b"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn github_app_config_persists_and_per_user_github_token_never_leaks() {
+        let (store, dir) = temp_store("gh-app-user");
+        let (admin_tok, _) = store
+            .apply_setup(
+                SetupSubmission {
+                    hosting_mode: "docker".into(),
+                    public_url: "https://vouy.example.com".into(),
+                    org_name: "Git Org".into(),
+                    admin_email: "admin@git.io".into(),
+                    admin_name: "Admin".into(),
+                    open_join: false,
+                    google_client_id: String::new(),
+                    google_client_secret: String::new(),
+                    github_client_id: String::new(),
+                    github_client_secret: String::new(),
+                    provider_keys: ProviderKeys::default(),
+                },
+                false,
+            )
+            .unwrap();
+
+        let admin_id = store.snapshot().members[0].id.clone();
+
+        // Save GitHub App config via update_settings.
+        store
+            .update_settings(&json!({
+                "github_app": {
+                    "app_id": "123456",
+                    "installation_id": "987654",
+                    "app_slug": "vouy-cloud-bot",
+                    "private_key_pem": "-----BEGIN RSA PRIVATE KEY-----\nSUPER_SECRET_PEM_BODY\n-----END RSA PRIVATE KEY-----"
+                }
+            }))
+            .unwrap();
+
+        // Save per-user GitHub token.
+        let (connected, login, _) = store
+            .set_member_github(&admin_id, Some("gho_personal_secret_token_999"), Some("octocat"))
+            .unwrap();
+        assert!(connected);
+        assert_eq!(login, "octocat");
+        assert_eq!(
+            store.member_github_token(&admin_id).as_deref(),
+            Some("gho_personal_secret_token_999")
+        );
+
+        // Verify neither private key PEM nor user's GitHub token leaks in public or admin JSON.
+        let pub_str = store.snapshot().public_summary_json().to_string();
+        let adm_str = store.admin_state_json(1, vec![], None).to_string();
+        let me_user = store.verify_session_token(&admin_tok).unwrap();
+        let me_str = me_user.to_json().to_string();
+        for s in [&pub_str, &adm_str, &me_str] {
+            assert!(!s.contains("SUPER_SECRET_PEM_BODY"));
+            assert!(!s.contains("gho_personal_secret_token_999"));
+        }
+        assert!(me_user.github_connected);
+        assert_eq!(me_user.github_login, "octocat");
+        assert!(pub_str.contains("https://github.com/apps/vouy-cloud-bot/installations/new"));
+
+        // Reload from disk and confirm persistence.
+        let reloaded = OrgStore::open(&dir).unwrap();
+        let snap = reloaded.snapshot();
+        assert!(snap.git.github_app.is_configured());
+        assert_eq!(snap.git.github_app.app_id, "123456");
+        assert_eq!(snap.git.github_app.installation_id, "987654");
+        assert_eq!(snap.git.github_app.app_slug, "vouy-cloud-bot");
+        assert_eq!(
+            reloaded.member_github_token(&admin_id).as_deref(),
+            Some("gho_personal_secret_token_999")
+        );
+
+        // Disconnect clears token and login.
+        let (connected2, login2, _) = reloaded.set_member_github(&admin_id, None, None).unwrap();
+        assert!(!connected2);
+        assert!(login2.is_empty());
+        assert!(reloaded.member_github_token(&admin_id).is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }
