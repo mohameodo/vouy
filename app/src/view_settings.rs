@@ -1476,6 +1476,8 @@ impl VouyApp {
                     let (cfg, verified) = config::probe_instance(&existing.url, &existing.token)?;
                     if verified {
                         config::save_instance(&cfg)?;
+                        let label = (!cfg.org_name.trim().is_empty()).then_some(cfg.org_name.as_str());
+                        let _ = crate::remote_engine::ensure_instance_server(&cfg.url, &cfg.token, label);
                     }
                     let avatar = config::sync_instance_avatar(&cfg);
                     Ok::<(config::InstanceConfig, Option<std::path::PathBuf>, bool), String>((cfg, avatar, verified))
@@ -1584,8 +1586,8 @@ impl VouyApp {
                     let token = token_opt.ok_or_else(|| "Sign-in timed out. You can also paste an instance token below.".to_string())?;
                     let (cfg, verified) = config::probe_instance(&url, &token)?;
                     config::save_instance(&cfg)?;
-                    let link = format!("{}/#token={}", cfg.url.trim_end_matches('/'), token);
-                    let _ = crate::remote_engine::pair(&link);
+                    let label = (!cfg.org_name.trim().is_empty()).then_some(cfg.org_name.as_str());
+                    let _ = crate::remote_engine::ensure_instance_server(&cfg.url, &cfg.token, label);
                     let avatar = config::sync_instance_avatar(&cfg);
                     Ok::<(config::InstanceConfig, Option<std::path::PathBuf>, bool), String>((cfg, avatar, verified))
                 })
@@ -1732,8 +1734,8 @@ impl VouyApp {
                 .spawn(async move {
                     let (cfg, verified) = config::probe_instance(&url, &token)?;
                     config::save_instance(&cfg)?;
-                    let link = format!("{}/#token={}", cfg.url.trim_end_matches('/'), token);
-                    let _ = crate::remote_engine::pair(&link);
+                    let label = (!cfg.org_name.trim().is_empty()).then_some(cfg.org_name.as_str());
+                    let _ = crate::remote_engine::ensure_instance_server(&cfg.url, &cfg.token, label);
                     let avatar = config::sync_instance_avatar(&cfg);
                     Ok::<(config::InstanceConfig, Option<std::path::PathBuf>, bool), String>((cfg, avatar, verified))
                 })

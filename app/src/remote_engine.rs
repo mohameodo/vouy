@@ -243,7 +243,64 @@ pub fn folder(server: &str, path: &str) -> String {
 }
 
 pub fn servers() -> Vec<RemoteInstance> {
-    crate::remote_server::instances().into_iter().filter(|i| i.url.starts_with("vouy://")).collect()
+    let mut list: Vec<RemoteInstance> = crate::remote_server::instances()
+        .into_iter()
+        .filter(|i| i.url.starts_with("vouy://"))
+        .collect();
+    if let Some(inst) = crate::config::instance()
+        && let Some((to, token)) = parse_instance_url_and_token(&inst.url, &inst.token)
+    {
+        let already = list
+            .iter()
+            .any(|s| read_link(&s.url).is_ok_and(|a| a.host.eq_ignore_ascii_case(&to.host) && a.port == to.port));
+        if !already {
+            let label = (!inst.org_name.trim().is_empty()).then_some(inst.org_name.as_str());
+            if let Ok(made) = save_connected_server_in(&list, &to, &token, label) {
+                list.push(made);
+            }
+        }
+    }
+    list
+}
+
+fn parse_instance_url_and_token(url: &str, token: &str) -> Option<(Address, String)> {
+    let tok = token.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let trimmed = url.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = trimmed.strip_prefix("vouy://") {
+        ("vouy", r)
+    } else {
+        ("https", trimmed)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default().trim();
+    let default_port = if scheme == "http" { 80 } else { 443 };
+    let (host, port) = match authority.rsplit_once(':').filter(|(h, _)| !h.contains(':') || h.ends_with(']')) {
+        Some((h, p)) => (h, p.parse().ok()?),
+        None => (authority, default_port),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.contains(['/', '@', ' ']) || host.eq_ignore_ascii_case("YOUR-SERVER") {
+        return None;
+    }
+    Some((Address { host: host.into(), port, pin: None, code: None, token: None }, tok.to_string()))
+}
+
+/// Ensures a connected `InstanceConfig` is saved in `~/.vouy/remote.json` so it
+/// always appears in the `Local ▾` menu regardless of whether a WS handshake succeeded yet.
+pub fn ensure_instance_server(url: &str, token: &str, display_name: Option<&str>) -> Result<RemoteInstance, String> {
+    let (to, tok) = parse_instance_url_and_token(url, token)
+        .ok_or_else(|| tr("Enter a valid server URL and token."))?;
+    let existing: Vec<RemoteInstance> = crate::remote_server::instances()
+        .into_iter()
+        .filter(|i| i.url.starts_with("vouy://"))
+        .collect();
+    save_connected_server_in(&existing, &to, &tok, display_name)
 }
 
 pub fn server(id: &str) -> Option<RemoteInstance> {
@@ -383,7 +440,8 @@ async fn open(to: &Address, ask: Value) -> Result<(Line, Value), String> {
         })?;
         let limits = WebSocketConfig::default().max_message_size(Some(MESSAGE)).max_frame_size(Some(MESSAGE));
         let host = if to.host.contains(':') { format!("[{}]", to.host) } else { to.host.clone() };
-        let mut req = format!("wss://{host}:{}/", to.port).into_client_request().map_err(|_| gone())?;
+        let ws_url = if to.port == 443 { format!("wss://{host}/") } else { format!("wss://{host}:{}/", to.port) };
+        let mut req = ws_url.into_client_request().map_err(|_| gone())?;
         if let Some(bearer) = ask["token"]
             .as_str()
             .or_else(|| ask["key"].as_str())
@@ -429,6 +487,38 @@ fn http_get_json(id: &str, api_path: &str) -> Option<Value> {
     let to = read_link(&s.url).ok()?;
     let token = s.token.clone();
     let path = api_path.to_string();
+    if to.pin.is_none() {
+        let host_part = if to.host.contains(':') { format!("[{}]", to.host) } else { to.host.clone() };
+        let url = if to.port == 443 {
+            format!("https://{host_part}{path}")
+        } else {
+            format!("https://{host_part}:{}{path}", to.port)
+        };
+        let out = crate::engine::silent_cmd("curl")
+            .args([
+                "-q",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "-sS",
+                "--max-time",
+                "8",
+                "-H",
+                &format!("Authorization: Bearer {token}"),
+                "-H",
+                "Accept: application/json",
+                &url,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        return serde_json::from_slice::<Value>(&out.stdout).ok();
+    }
     run(async move {
         let work = async {
             let tcp = TcpStream::connect((to.host.as_str(), to.port)).await.ok()?;
@@ -475,10 +565,18 @@ pub fn fetch_org_info(id: &str) -> Option<OrgSummary> {
     Some(summary)
 }
 
-fn save_connected_server(to: &Address, key: &str) -> Result<RemoteInstance, String> {
+fn save_connected_server_in(
+    existing: &[RemoteInstance],
+    to: &Address,
+    key: &str,
+    display_name: Option<&str>,
+) -> Result<RemoteInstance, String> {
     let url = to.url();
     // The same server again keeps its place, so its projects still open.
-    let id = servers().into_iter().find(|s| read_link(&s.url).is_ok_and(|a| a.host == to.host && a.port == to.port)).map(|s| s.id);
+    let id = existing
+        .iter()
+        .find(|s| read_link(&s.url).is_ok_and(|a| a.host.eq_ignore_ascii_case(&to.host) && a.port == to.port))
+        .map(|s| s.id.clone());
     let id = match id {
         Some(id) => id,
         None => {
@@ -487,9 +585,22 @@ fn save_connected_server(to: &Address, key: &str) -> Result<RemoteInstance, Stri
             b.iter().map(|b| format!("{b:02x}")).collect()
         }
     };
-    let made = RemoteInstance { id, name: to.host.clone(), url, token: key.into(), active: false };
+    let name = display_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| to.host.clone());
+    let made = RemoteInstance { id, name, url, token: key.into(), active: false };
     crate::remote_server::save_instance(made.clone())?;
     Ok(made)
+}
+
+fn save_connected_server(to: &Address, key: &str) -> Result<RemoteInstance, String> {
+    let existing: Vec<RemoteInstance> = crate::remote_server::instances()
+        .into_iter()
+        .filter(|i| i.url.starts_with("vouy://"))
+        .collect();
+    save_connected_server_in(&existing, to, key, None)
 }
 
 /// Trades the code in a link for a key of this app's own and keeps the server,
