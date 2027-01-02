@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const common = @import("common.zig");
+const io_mod = @import("../../core/shared/io.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -76,6 +77,12 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .failure => |body| return .{ .failure = body },
         .absolute => |value| value,
     };
+    const shown = try common.displayPath(arena, ctx.workspace_root, root);
+    if (io_mod.statFile(std.Io.Dir.cwd(), root, .{})) |stat| {
+        if (stat.kind != .directory) {
+            return .{ .failure = try common.fail(ctx, "folder_tree: {f} is a file, not a folder.", .{model_context_encoding.scalar(shown)}) };
+        }
+    } else |_| {}
     const listing = tool_files.list(ctx.scratch_allocator, arena, ctx.workspace_root, root, .{ .skipped_names = ctx.ignored_list_entries }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => return .{ .failure = try common.fail(ctx, "folder_tree: {f} is not a folder.", .{model_context_encoding.scalar(input.path)}) },
@@ -85,11 +92,11 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
 
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer out.deinit();
-    const shown = try common.displayPath(arena, ctx.workspace_root, root);
     out.writer.print("[tree] {f} ({d} files, depth {d})\n", .{ model_context_encoding.scalar(shown), top.total, input.depth }) catch return error.OutOfMemory;
     var rows: usize = 0;
-    render(&out.writer, &top, 1, input.depth, &rows) catch return error.OutOfMemory;
-    if (rows >= max_rows) out.writer.print("... cut at {d} rows; pass a folder in path or a smaller depth\n", .{max_rows}) catch return error.OutOfMemory;
+    var truncated = false;
+    render(&out.writer, &top, 1, input.depth, &rows, &truncated) catch return error.OutOfMemory;
+    if (truncated) out.writer.print("... cut at {d} rows; pass a folder in path or a smaller depth\n", .{max_rows}) catch return error.OutOfMemory;
     try tool_files.Completeness.of(listing).writeNotes(&out.writer);
     return .{ .success = try out.toOwnedSlice() };
 }
@@ -114,16 +121,22 @@ fn insert(arena: Allocator, top: *Folder, relative: []const u8) Allocator.Error!
     try folder.files.append(arena, rest);
 }
 
-fn render(writer: *std.Io.Writer, folder: *Folder, level: usize, depth: usize, rows: *usize) std.Io.Writer.Error!void {
+fn render(writer: *std.Io.Writer, folder: *Folder, level: usize, depth: usize, rows: *usize, truncated: *bool) std.Io.Writer.Error!void {
     for (folder.folders.keys(), folder.folders.values()) |name, child| {
-        if (rows.* >= max_rows) return;
+        if (rows.* >= max_rows) {
+            truncated.* = true;
+            return;
+        }
         rows.* += 1;
         try writer.splatByteAll(' ', (level - 1) * 2);
         try writer.print("{f}/ ({d})\n", .{ text_utils.terminalSafe(name), child.total });
-        if (level < depth) try render(writer, child, level + 1, depth, rows);
+        if (level < depth) try render(writer, child, level + 1, depth, rows, truncated);
     }
     for (folder.files.items, 0..) |name, index| {
-        if (rows.* >= max_rows) return;
+        if (rows.* >= max_rows) {
+            truncated.* = true;
+            return;
+        }
         rows.* += 1;
         try writer.splatByteAll(' ', (level - 1) * 2);
         if (index == max_files_per_folder) {
@@ -161,4 +174,8 @@ test "folder_tree counts what it does not list" {
     const bad = try common.testRun(workspace, decode, call, "{\"depth\":0}");
     defer bad.deinit(alloc);
     try std.testing.expectEqualStrings("folder_tree field \"depth\" must be at least 1", bad.failure);
+
+    const file_err = try common.testRun(workspace, decode, call, "{\"path\":\"readme.md\"}");
+    defer file_err.deinit(alloc);
+    try std.testing.expectEqualStrings("folder_tree: readme.md is a file, not a folder.", file_err.failure);
 }

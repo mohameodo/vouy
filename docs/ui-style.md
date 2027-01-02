@@ -1,5 +1,7 @@
 # Vouy UI rules
 
+The owner's taste, in their own words, is in `.claude/skills/vouy-taste/SKILL.md`. Load that skill before you design or change anything they will see.
+
 The main chat is the reference. Every page, panel, menu and pop-up looks and behaves like it. Read this before you add or change any UI in `app/src`, and open the main chat next to your page when you check it.
 
 `cargo test style_tests` checks the parts a machine can check.
@@ -28,15 +30,31 @@ If the shared piece is missing something, change the shared piece.
 
 - Message box: radius 24. Message bubble: 20, with 14 by 8 padding. Card: 14 to 16. Menu: 12 to 16 with 5 padding. Menu row: 10. Icon button: 9. Text button and chip: fully round.
 - A shape inside another uses the outer radius minus the padding.
+- On a grey panel in a light theme, the message box and the fields are white: `t.on_panel()`.
 - No outlines, no shadows, no glow. A surface stands out by its fill alone.
 - No boxes inside boxes, and no bar that only holds buttons.
 - The page floats inside the window with `theme::PANEL_GAP` around it. Its radius is the window's radius minus that gap. A maximized window has no gap. Use `theme::panel_gap()` where a size depends on it.
+
+## Controls
+
+- A slider is a thin, quiet bar. Its knob shows only while the pointer is over it or dragging.
+- A number is a field: drag it, click to type, Shift for tens, Option for tenths. A double click on its label puts the usual value back.
+- A color swatch is a soft square with its value beside it as text you can edit. Never a row of round dots.
+- A color opens from its swatch: one square for shade, one strip for hue. Never a stack of rainbow strips that is always there.
+- The floating bar on a canvas is a full pill, and so is everything in it.
+- A chosen tool has a soft `selected` fill. In a title bar it has the corners of an icon button. Never a solid black or white circle.
+- Icons in one bar have one size and one line weight. No dotted or decorative glyphs.
+- Vouy is called Vouy. Never "Agent", "AI" or "assistant" in a tab, a button or a tooltip.
+- A panel with many settings is split with `design_part`. What is used often starts open, the rest starts folded, and Vouy remembers the folds.
+- Everything a person can point at answers a right click: `on_right_click` with rows from `right_menu.rs`. A text field has its own menu.
+- A design handed on is a card with its picture and name, never a path in the message.
+- A name on the canvas is a handle: a click selects, a double click renames.
 
 ## Content
 
 - A row has an icon, a name, a quiet detail and something useful at the right: a time, a count, a model.
 - An empty page offers something to do. Never a lone sentence in a blank space.
-- An agent's steps sit on a 1 px line, each with a 16 px icon. The verb is `muted`, the thing it acts on is `text` or `info`. Details open into one soft card.
+- Vouy's steps have no line beside them, each has a 16 px icon. The verb is `muted`, the thing it acts on is `text` or `info`. Details open into one soft card.
 
 ## Color
 
@@ -58,7 +76,7 @@ If the shared piece is missing something, change the shared piece.
 
 - Title bar 52. Icon button 28, or 24 under a message. Text button 30. Menu row 28. Field 36.
 - The chat column is centered and keeps the main chat's width on every chat.
-- The chat fades out under the title bar and above the message box.
+- The chat fades out under the title bar and above the message box with `ui::fade`, softly and never as a solid bar.
 
 ## Icons
 
@@ -79,6 +97,9 @@ If the shared piece is missing something, change the shared piece.
 - Under 300 ms, smooth, no shaking and no bouncing. Only opacity and position move.
 - Nothing may jump when it loads, changes weight or gets a scrollbar.
 
+- Work that Vouy does is seen as it happens: layers arrive one after another, light runs over what is being made. Nothing blocks the person meanwhile.
+- A light or shimmer runs at one speed, has no edge, and never starts over.
+
 ## Words
 
 - Short and plain. Say what the button does. No em dashes, no slogans, no labels above headings.
@@ -91,3 +112,15 @@ If the shared piece is missing something, change the shared piece.
 2. Make the window narrow, then short. Nothing overlaps or gets cut.
 3. Move the pointer onto everything that shows on hover, and click it.
 4. Run `cargo test`.
+5. Say which build is open on the computer, and check it by its process before you say it is installed.
+
+## Design skills
+
+- They live once, in `app/src/design/guides`. The design chat and the main chat read them with `canvas_guide`, and `bundled_skills.rs` puts the same files in `~/.vouy/skills` for the crew and for terminal agents. Change them there, never in a copy.
+- `draw` is the short form for making and reading layers. A new field on a layer needs its place in `sketch.rs` too.
+- A design is handed on as the spec from `design/handoff.rs`, never as raw JSON.
+- Effects are written once in `effects/all.txt`. `pixels.rs` paints them in the app and on the web, so run `web/effects/build.sh` after you change it.
+
+## Code
+
+- Write no comments in new code. Good names say it. Never leave a note to the reader in the code.

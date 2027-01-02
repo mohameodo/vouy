@@ -204,6 +204,7 @@ fn read_reply(alloc: Allocator, reader: *std.Io.Reader, request: stream_provider
         .on_reasoning = stream_provider.EventSink.onReasoningChunk,
         .on_reasoning_start = stream_provider.EventSink.onReasoningStart,
         .on_tool_input = stream_provider.EventSink.onToolInputChunk,
+        .on_tool_arguments = stream_provider.EventSink.onToolArguments,
     };
     while (lines.next(alloc, reader, request.cancel_flag) catch |err| return named(err)) |json_text| {
         // Some servers end with the Chat Completions sentinel as well.

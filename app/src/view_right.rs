@@ -287,15 +287,19 @@ impl VouyApp {
         }
     }
 
-    pub fn render_right_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_right_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.design.open && self.design.editing {
+            return self.render_design_right_panel(window, cx);
+        }
         let t = *Theme::get(cx);
         let cwd = self.active_cwd();
-        if self.right_tab == RightTab::Review {
+        let has_tabs = !self.open_tabs.is_empty();
+        if has_tabs && self.right_tab == RightTab::Review {
             self.review_sync(cx);
         }
         let file_count = self.review_count();
 
-        if self.right_tab == RightTab::Files {
+        if has_tabs && self.right_tab == RightTab::Files {
             let need = match requested_dirs().lock() {
                 Ok(mut req) => {
                     if self.dir_cache.contains_key(&cwd) {
@@ -334,6 +338,7 @@ impl VouyApp {
                 RightTab::Files => ("Files", "tab-files", None),
                 RightTab::Browser => ("Browser", "tab-browser", (self.preview_errors > 0).then_some(self.preview_errors)),
                 RightTab::Design => ("Design", "st-design", None),
+                RightTab::Canvas => ("Canvas", "design-frame", None),
                 RightTab::Simulator => ("iOS", "tab-ios", None),
                 RightTab::Folios => ("Folios", "tab-folios", (!self.folios.is_empty()).then_some(self.folios.len())),
                 RightTab::Memory => ("Memory", "memory", None),
@@ -349,9 +354,9 @@ impl VouyApp {
             };
             (tr(label), ic, badge)
         };
-        let open_tabs = if self.open_tabs.is_empty() { vec![self.right_tab] } else { self.open_tabs.clone() };
+        let open_tabs = self.open_tabs.clone();
         let add_menu_open = self.menu.as_deref() == Some("rt-add");
-        let mut all_tabs = vec![RightTab::Review, RightTab::Files, RightTab::Browser];
+        let mut all_tabs = vec![RightTab::Review, RightTab::Files, RightTab::Browser, RightTab::Canvas];
         if crate::ios_sim::available() {
             all_tabs.push(RightTab::Simulator);
         }
@@ -481,57 +486,252 @@ impl VouyApp {
                     }),
             )
             .child(div().flex_1())
-            .child(crate::ui::title_button("rt-refresh", "retry", 14., cx, cx.listener(|this, _, _, cx| {
-                match this.right_tab {
-                    RightTab::Review => this.refresh_git(cx),
-                    RightTab::Files => {
-                        let cwd = this.active_cwd();
-                        let open: Vec<String> = this.expanded_dirs.iter().cloned().collect();
-                        this.load_dir(cwd, cx);
-                        for d in open {
-                            this.load_dir(d, cx);
+            .when(has_tabs, |d| {
+                d.child(crate::ui::title_button("rt-refresh", "retry", 14., cx, cx.listener(|this, _, _, cx| {
+                    match this.right_tab {
+                        RightTab::Review => this.refresh_git(cx),
+                        RightTab::Files => {
+                            let cwd = this.active_cwd();
+                            let open: Vec<String> = this.expanded_dirs.iter().cloned().collect();
+                            this.load_dir(cwd, cx);
+                            for d in open {
+                                this.load_dir(d, cx);
+                            }
                         }
-                    }
-                    RightTab::Browser => {
-                        if let Some(id) = this.preview_id {
-                            crate::preview::reload(id);
+                        RightTab::Browser => {
+                            if let Some(id) = this.preview_id {
+                                crate::preview::reload(id);
+                            }
                         }
+                        RightTab::Simulator => {
+                            this.refresh_simulators(cx);
+                        }
+                        RightTab::Folios => {
+                            this.folio_scope.clear();
+                            this.refresh_folios();
+                        }
+                        RightTab::Design => this.reload_gallery(),
+                        RightTab::Flock => {
+                            this.flock.providers = crate::flock::available_providers();
+                        }
+                        RightTab::Canvas => this.design_fit(cx),
+                        RightTab::Tasks | RightTab::Memory | RightTab::Studio(_) => {}
                     }
-                    RightTab::Simulator => {
-                        this.refresh_simulators(cx);
-                    }
-                    RightTab::Folios => {
-                        this.folio_scope.clear();
-                        this.refresh_folios();
-                    }
-                    RightTab::Design => this.reload_gallery(),
-                    RightTab::Flock => {
-                        this.flock.providers = crate::flock::available_providers();
-                    }
-                    RightTab::Tasks | RightTab::Memory | RightTab::Studio(_) => {}
-                }
-                cx.notify();
-            })))
+                    cx.notify();
+                })))
+            })
             .child(crate::ui::title_button("rt-close", "close", 14., cx, cx.listener(|this, _, _, cx| this.toggle_right_panel(cx))));
 
-        self.refresh_folios();
-        self.poll_preview_inspect(cx);
-        self.poll_gallery(cx);
+        if has_tabs {
+            self.refresh_folios();
+            self.poll_preview_inspect(cx);
+            self.poll_gallery(cx);
+        }
 
-        let body: AnyElement = match self.right_tab {
-            RightTab::Review => self.render_review(cx),
-            RightTab::Files => self.render_files_tab(&cwd, cx),
-            RightTab::Browser => self.render_browser_tab(window, urls, cx),
-            RightTab::Design => self.render_design_tab(window, cx),
-            RightTab::Simulator => self.render_simulator_tab(window, cx),
-            RightTab::Folios => self.render_folios_tab(&cwd, cx),
-            RightTab::Tasks => self.render_tasks_tab(subagents, plan, cx),
-            RightTab::Flock => self.render_flock_panel(cx),
-            RightTab::Memory => self.render_memory_tab(cx),
-            RightTab::Studio(id) => self.studio.render(id),
+        let body: AnyElement = if !has_tabs {
+            self.render_right_empty(&cwd, file_count, task_count, &urls, cx)
+        } else {
+            match self.right_tab {
+                RightTab::Review => self.render_review(cx),
+                RightTab::Files => self.render_files_tab(&cwd, cx),
+                RightTab::Browser => self.render_browser_tab(window, urls, cx),
+                RightTab::Design => self.render_design_tab(window, cx),
+                RightTab::Canvas => self.render_small_design(cx),
+                RightTab::Simulator => self.render_simulator_tab(window, cx),
+                RightTab::Folios => self.render_folios_tab(&cwd, cx),
+                RightTab::Tasks => self.render_tasks_tab(subagents, plan, cx),
+                RightTab::Flock => self.render_flock_panel(cx),
+                RightTab::Memory => self.render_memory_tab(cx),
+                RightTab::Studio(id) => self.studio.render(id),
+            }
         };
 
-        div().size_full().flex().flex_col().child(header).child(body)
+        div().size_full().flex().flex_col().child(header).child(body).into_any_element()
+    }
+
+    /// Calm, cardless empty state shown when no right-panel tab is open.
+    fn render_right_empty(&self, cwd: &str, file_count: usize, task_count: usize, urls: &[String], cx: &mut Context<Self>) -> AnyElement {
+        let t = *Theme::get(cx);
+        let project_name = if cwd.is_empty() { String::new() } else { crate::threads::display_name(cwd) };
+        let review_detail = if file_count > 0 {
+            crate::tf!("{n} changed", n = file_count)
+        } else {
+            tr("Git diff")
+        };
+        let browser_detail = urls.first().map(|u| u.trim_start_matches("http://").trim_start_matches("https://").to_string()).unwrap_or_else(|| tr("Live preview"));
+        let folio_detail = if !self.folios.is_empty() {
+            self.folios.len().to_string()
+        } else {
+            tr("Docs & tables")
+        };
+        let task_detail = if task_count > 0 {
+            crate::tf!("{n} active", n = task_count)
+        } else {
+            tr("Plans & agents")
+        };
+
+        let quick_actions: Vec<(RightTab, &'static str, String, String)> = vec![
+            (RightTab::Review, "brands/github", tr("Review changes"), review_detail),
+            (RightTab::Files, "tab-files", tr("Browse files"), project_name),
+            (RightTab::Browser, "tab-browser", tr("Open browser"), browser_detail),
+            (RightTab::Canvas, "design-frame", tr("Canvas"), tr("Design with Vouy")),
+            (RightTab::Folios, "tab-folios", tr("Folios"), folio_detail),
+            (RightTab::Tasks, "tab-tasks", tr("Tasks & subagents"), task_detail),
+        ];
+
+        // Collect up to 4 recently touched existing files from the active session.
+        let mut recent_files: Vec<String> = Vec::new();
+        if let Some(s) = self.session() {
+            for item in s.items.iter().rev() {
+                let Item::Tool(c) = item else { continue };
+                let subj = c.subject();
+                let candidates = c
+                    .diffs
+                    .iter()
+                    .map(|d| d.path.as_str())
+                    .chain(std::iter::once(subj.as_str()))
+                    .filter(|p| !p.is_empty());
+                for p in candidates {
+                    let path = std::path::Path::new(p);
+                    let full = if path.is_absolute() {
+                        path.to_path_buf()
+                    } else if !cwd.is_empty() {
+                        std::path::Path::new(cwd).join(path)
+                    } else {
+                        continue;
+                    };
+                    if full.is_file() {
+                        let s_full = full.to_string_lossy().to_string();
+                        if !recent_files.contains(&s_full) {
+                            recent_files.push(s_full);
+                            if recent_files.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if recent_files.len() >= 4 {
+                    break;
+                }
+            }
+        }
+
+        let cmd = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+        let shortcuts = [
+            (tr("New task"), format!("{cmd}N")),
+            (tr("Search tasks"), format!("{cmd}K")),
+            (tr("Toggle sidebar"), format!("{cmd}B")),
+            (tr("Toggle panel"), format!("{cmd}J")),
+        ];
+
+        let mut col = div()
+            .w_full()
+            .max_w(px(420.))
+            .mx_auto()
+            .pt(px(18.))
+            .pb(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .px(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(tr("Workspace")))
+                    .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(tr("Open a panel, jump to recent files, or use a shortcut."))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(crate::ui::menu_title(tr("Quick open"), cx))
+                    .children(quick_actions.into_iter().enumerate().map(|(i, (tab, ic, label, detail))| {
+                        div()
+                            .id(("rt-empty-act", i))
+                            .h(px(34.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.hover))
+                            .child(icon(ic, 15., t.soft))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(t.text).child(label))
+                            .when(!detail.is_empty(), |d| d.child(div().flex_none().max_w(px(140.)).truncate().text_size(px(12.)).text_color(t.muted).child(detail)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_right_tab(tab, cx)))
+                    })),
+            );
+
+        if !recent_files.is_empty() {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(crate::ui::menu_title(tr("Recent files"), cx))
+                    .children(recent_files.into_iter().enumerate().map(|(i, full)| {
+                        let (name, dir) = split_rel(&full, cwd);
+                        let open_path = full.clone();
+                        div()
+                            .id(("rt-empty-file", i))
+                            .h(px(32.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.hover))
+                            .child(crate::file_icons::mark(&name, 15., &t))
+                            .child(div().flex_none().max_w(px(160.)).truncate().text_size(px(13.)).text_color(t.text).child(name))
+                            .when(!dir.is_empty(), |d| d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.faint).child(dir)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.show_file(open_path.clone(), cx)))
+                    })),
+            );
+        }
+
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(crate::ui::menu_title(tr("Shortcuts"), cx))
+                .children(shortcuts.into_iter().map(|(label, keys)| {
+                    div()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(div().text_size(px(12.5)).text_color(t.muted).child(label))
+                        .child(
+                            div()
+                                .h(px(20.))
+                                .px(px(7.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(t.hover)
+                                .text_size(px(11.5))
+                                .text_color(t.soft)
+                                .child(keys),
+                        )
+                })),
+        );
+
+        div()
+            .id("rt-empty")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(12.))
+            .child(appear("rt-empty-body", col, 4.))
+            .into_any_element()
     }
 
     fn render_files_tab(&self, cwd: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -615,12 +815,15 @@ impl VouyApp {
         let query = self.file_search.read(cx).text().to_lowercase();
         let search_bar = div()
             .h(px(32.))
-            .mx(px(16.))
-            .mb(px(6.))
+            .mx(px(14.))
+            .mb(px(8.))
+            .px(px(12.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(icon("search", 12., t.faint))
+            .rounded_full()
+            .bg(t.field)
+            .child(icon("search", 13., t.faint))
             .child(div().flex_1().min_w_0().text_size(px(12.5)).child(self.file_search.clone()));
 
         let mut rows: Vec<AnyElement> = vec![];
@@ -769,6 +972,9 @@ impl VouyApp {
             page = page
                 .on_mouse_down(button, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     window.focus(&this.preview_focus, cx);
+                    if button == MouseButton::Right {
+                        cx.stop_propagation();
+                    }
                     mouse("down", name(button), at(this, e.position), e.click_count, true, e.modifiers);
                 }))
                 .on_mouse_up(button, cx.listener(move |this, e: &MouseUpEvent, _, _| mouse("up", name(button), at(this, e.position), e.click_count, false, e.modifiers)))
@@ -1288,14 +1494,14 @@ impl VouyApp {
                 .flex()
                 .items_center()
                 .gap(px(5.))
-                .rounded(px(8.))
+                .rounded_full()
                 .cursor_pointer()
                 .text_size(px(12.))
                 .text_color(if on { t.text } else { t.muted })
                 .when(on, |d| d.bg(t.selected).font_weight(FontWeight::MEDIUM))
                 .hover(|s| s.bg(t.hover).text_color(t.text))
                 .child(f.title.clone())
-                .child(div().text_size(px(10.)).text_color(t.faint).child(crate::folios::kind_badge(&f.kind)))
+                .child(div().text_size(px(11.)).text_color(t.faint).child(crate::folios::kind_badge(&f.kind)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_folio = Some(fid.clone());
                     this.folio_editing = false;
@@ -1708,7 +1914,72 @@ impl VouyApp {
     fn render_tasks_tab(&self, subagents: Vec<ToolCall>, plan: Vec<PlanEntry>, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         if subagents.is_empty() && plan.is_empty() {
-            return div().flex_1().flex().items_center().justify_center().px(px(24.)).child(appear("tk-empty", div().text_size(px(12.5)).text_color(t.muted).child(tr("No tasks or agents yet")), 4.)).into_any_element();
+            return div()
+                .id("tk-empty-wrap")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(16.))
+                .pt(px(22.))
+                .child(appear(
+                    "tk-empty",
+                    div()
+                        .w_full()
+                        .max_w(px(380.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(div().text_size(px(14.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(tr("No active tasks")))
+                                .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.muted).child(tr("Plans and subagents from this conversation appear here."))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .id("tk-open-flock")
+                                        .h(px(34.))
+                                        .px(px(10.))
+                                        .ml(px(-10.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .rounded(px(10.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.hover))
+                                        .child(icon("crew", 15., t.soft))
+                                        .child(div().flex_1().text_size(px(13.)).text_color(t.text).child(tr("Open Flock")))
+                                        .child(div().text_size(px(12.)).text_color(t.muted).child(tr("Multi-agent")))
+                                        .on_click(cx.listener(|this, _, _, cx| this.open_right_tab(RightTab::Flock, cx))),
+                                )
+                                .child(
+                                    div()
+                                        .id("tk-open-review")
+                                        .h(px(34.))
+                                        .px(px(10.))
+                                        .ml(px(-10.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .rounded(px(10.))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.hover))
+                                        .child(icon("brands/github", 15., t.soft))
+                                        .child(div().flex_1().text_size(px(13.)).text_color(t.text).child(tr("Review changes")))
+                                        .child(div().text_size(px(12.)).text_color(t.muted).child(tr("Git diff")))
+                                        .on_click(cx.listener(|this, _, _, cx| this.open_right_tab(RightTab::Review, cx))),
+                                ),
+                        ),
+                    4.,
+                ))
+                .into_any_element();
         }
 
         let mut list = div().flex().flex_col().px(px(16.)).pb(px(16.)).gap(px(18.));
@@ -1787,7 +2058,7 @@ impl VouyApp {
                                     div().min_w_0().truncate().text_size(px(12.5)).text_color(if failed { t.danger } else { t.text }).child(name).into_any_element()
                                 })
                                 .when(!model.is_empty(), |d| {
-                                    d.child(div().px(px(5.)).py(px(1.)).rounded(px(5.)).bg(t.field).text_size(px(10.)).text_color(t.muted).child(crate::brand::model_name(model)))
+                                    d.child(div().px(px(6.)).py(px(1.)).rounded_full().bg(t.field).text_size(px(11.)).text_color(t.muted).child(crate::brand::model_name(model)))
                                 })
                                 .child(div().flex_1())
                                 .child(div().flex_none().text_size(px(11.5)).text_color(if failed { t.danger } else if live { t.soft } else { t.faint }).child(status)),

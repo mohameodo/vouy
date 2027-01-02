@@ -71,27 +71,43 @@ pub fn preview(url: &str, _label: &str, explicitly_image: bool, cwd: &Path, inde
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hash);
     let key = SharedString::from(format!("reply-media-{index}-{:x}", hash.finish()));
-    Some(MediaCard { kind, source, key, theme }.into_any_element())
+    Some(MediaCard { kind, source, key, theme, max_w: 500., max_h: 360. }.into_any_element())
+}
+
+/// Renders a local video file as an inline player directly inside a chat message.
+pub fn inline_video(path: PathBuf, key: SharedString, max_w: f32, max_h: f32, theme: Theme) -> AnyElement {
+    MediaCard { kind: Kind::Video, source: Source::Local(path), key, theme, max_w, max_h }.into_any_element()
 }
 
 #[derive(IntoElement)]
-struct MediaCard { kind: Kind, source: Source, key: SharedString, theme: Theme }
+struct MediaCard { kind: Kind, source: Source, key: SharedString, theme: Theme, max_w: f32, max_h: f32 }
 
 #[derive(Default)]
 struct MediaState {
     task: Option<Task<()>>,
+    poster_task: Option<Task<()>>,
+    poster: Option<PathBuf>,
     frame: Option<Arc<RenderImage>>,
+    player: Option<crate::media_viewer::FramePlayer>,
     error: Option<&'static str>,
     #[cfg(all(target_os = "linux", not(vouy_preview)))]
     video_id: Option<i64>,
 }
 
+fn format_clock(frames: u64, fps: u64) -> String {
+    let secs = frames / fps.max(1);
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 impl RenderOnce for MediaCard {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { kind, source, key, theme } = self;
+        let Self { kind, source, key, theme, max_w, max_h } = self;
         let auto_source = source.clone();
         let state = window.use_keyed_state(key.clone(), cx, |_, cx| {
             cx.on_release(|state: &mut MediaState, cx| {
+                state.player = None;
+                state.task = None;
+                state.poster_task = None;
                 if let Some(frame) = state.frame.take() { cx.drop_image(frame, None); }
             }).detach();
             let mut st = MediaState::default();
@@ -118,6 +134,25 @@ impl RenderOnce for MediaCard {
                         });
                     }));
                 }
+            } else if kind == Kind::Video
+                && let Source::Local(ref path) = auto_source
+            {
+                let (poster, build) = crate::media_viewer::poster(path);
+                st.poster = poster;
+                if build {
+                    let p = path.clone();
+                    st.poster_task = Some(cx.spawn(async move |weak, cx| {
+                        let built = cx.background_executor().spawn(async move {
+                            crate::media_viewer::build_poster(p.clone());
+                            crate::media_viewer::poster(&p).0
+                        }).await;
+                        let _ = weak.update(cx, |s, cx| {
+                            s.poster = built;
+                            s.poster_task = None;
+                            cx.notify();
+                        });
+                    }));
+                }
             }
             st
         });
@@ -125,14 +160,19 @@ impl RenderOnce for MediaCard {
         let current = state.read(cx);
         let running = current.task.is_some();
         let frame = current.frame.clone();
+        let poster = current.poster.clone();
         let error = current.error;
+        let playing = current.player.as_ref().is_some_and(|p| p.playing);
+        let ended = current.player.as_ref().is_some_and(|p| p.ended);
+        let frames_shown = current.player.as_ref().map_or(0, |p| p.frames_shown);
         let local_image = match &source { Source::Local(p) if kind == Kind::Image => Some(p.clone()), _ => None };
-        let inline_video = cfg!(all(target_os = "linux", not(vouy_preview)));
+        let has_ffmpeg = crate::media_viewer::ffmpeg().is_some();
+        let qt_inline = cfg!(all(target_os = "linux", not(vouy_preview)));
+        let inline_video = has_ffmpeg || qt_inline;
         let current_key = key.clone();
 
         let fit = |ar: f32| -> (f32, f32) {
             let ar = ar.clamp(0.42, 2.6);
-            let (max_w, max_h) = (500.0_f32, 360.0_f32);
             if ar >= max_w / max_h {
                 (max_w, (max_w / ar).max(120.))
             } else {
@@ -151,87 +191,184 @@ impl RenderOnce for MediaCard {
                 .child(gpui::img(crate::pictures::file(path, w, h, crate::pictures::Fit::Cover)).size_full().object_fit(gpui::ObjectFit::Cover));
         }
 
+        if kind == Kind::Video {
+            let (w, h) = if let Some(ref f) = frame {
+                let sz = f.size(0);
+                let ar = if sz.height.0 > 0 { sz.width.0 as f32 / sz.height.0 as f32 } else { 16. / 9. };
+                fit(ar)
+            } else if let Some(ref p) = poster {
+                fit(crate::media_viewer::aspect(p))
+            } else {
+                fit(16. / 9.)
+            };
+            let group = SharedString::from(format!("vid-{}", current_key));
+            let loader = state.clone();
+            let toggle_loader = state.clone();
+            let play_source = source.clone();
+            let toggle_source = source.clone();
+            let ext_source = source.clone();
+            let has_started = frame.is_some() || playing || ended;
+            let elapsed = format_clock(frames_shown, crate::media_viewer::INLINE_FPS);
+
+            let surface: gpui::AnyElement = if let Some(frame) = frame {
+                let viewport = div()
+                    .id("media-viewport")
+                    .w(px(w))
+                    .h(px(h))
+                    .child(gpui::img(frame).size_full().object_fit(gpui::ObjectFit::Contain));
+                #[cfg(all(target_os = "linux", not(vouy_preview)))]
+                let viewport = if let Some(id) = current.video_id {
+                    let bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::<gpui::Pixels>::default()));
+                    let measured = bounds.clone();
+                    viewport.relative().cursor_pointer()
+                        .child(div().absolute().inset_0().child(gpui::canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).size_full()))
+                        .on_mouse_down(gpui::MouseButton::Left, move |ev, _, _| {
+                            let b = bounds.get();
+                            let x = f32::from(ev.position.x - b.origin.x) / f32::from(b.size.width);
+                            let y = f32::from(ev.position.y - b.origin.y) / f32::from(b.size.height);
+                            if x.is_finite() && y.is_finite() { for phase in ["move", "down", "up"] {
+                                crate::preview::input(id, serde_json::json!({"op": "mouse", "phase": phase, "button": "left", "x": x * 640., "y": y * 360.}));
+                            } }
+                        })
+                } else { viewport };
+                viewport.into_any_element()
+            } else if let Some(p) = poster {
+                gpui::img(crate::pictures::file(p, w, h, crate::pictures::Fit::Cover))
+                    .w(px(w))
+                    .h(px(h))
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                div().w(px(w)).h(px(h)).bg(gpui::hsla(0., 0., 0.08, 1.)).into_any_element()
+            };
+
+            return div()
+                .id(key)
+                .group(group.clone())
+                .relative()
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(16.))
+                .overflow_hidden()
+                .bg(gpui::hsla(0., 0., 0.06, 1.))
+                .cursor_pointer()
+                .on_click(move |_, win, cx| {
+                    if inline_video {
+                        loader.update(cx, |s, cx| {
+                            toggle_inline_video(s, &play_source, win, cx);
+                            cx.notify();
+                        });
+                    } else {
+                        open_source_external(&play_source, cx);
+                    }
+                })
+                .child(surface)
+                .when(!playing, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .size(px(44.))
+                                    .rounded_full()
+                                    .bg(gpui::hsla(0., 0., 0., 0.56))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(crate::ui::icon("play", 18., gpui::white())),
+                            )
+                            .when_some(error, |d, err| {
+                                d.child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded_full()
+                                        .bg(gpui::hsla(0., 0., 0., 0.65))
+                                        .text_size(px(11.5))
+                                        .text_color(gpui::white())
+                                        .child(err),
+                                )
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(10.))
+                        .right(px(10.))
+                        .bottom(px(10.))
+                        .h(px(30.))
+                        .px(px(8.))
+                        .rounded_full()
+                        .bg(gpui::hsla(0., 0., 0., 0.56))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .invisible()
+                        .group_hover(group, |s| s.visible())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{}-pp", current_key)))
+                                .size(px(22.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(gpui::hsla(0., 0., 1., 0.16)))
+                                .child(crate::ui::icon(if playing { "pause" } else { "play" }, 12., gpui::white()))
+                                .on_click(move |_, win, cx| {
+                                    cx.stop_propagation();
+                                    if inline_video {
+                                        toggle_loader.update(cx, |s, cx| {
+                                            toggle_inline_video(s, &toggle_source, win, cx);
+                                            cx.notify();
+                                        });
+                                    } else {
+                                        open_source_external(&toggle_source, cx);
+                                    }
+                                }),
+                        )
+                        .when(has_started, |d| {
+                            d.child(div().text_size(px(11.5)).text_color(gpui::white()).child(elapsed))
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{}-ext", current_key)))
+                                .size(px(22.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(gpui::hsla(0., 0., 1., 0.16)))
+                                .child(crate::ui::icon("external", 12., gpui::white()))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    open_source_external(&ext_source, cx);
+                                }),
+                        ),
+                );
+        }
+
         if let Some(frame) = frame {
             let sz = frame.size(0);
             let ar = if sz.height.0 > 0 { sz.width.0 as f32 / sz.height.0 as f32 } else { 16. / 9. };
             let (w, h) = fit(ar);
-            let viewport = div()
-                .id("media-viewport")
+            return div()
+                .id(key)
                 .w(px(w))
                 .h(px(h))
+                .rounded(px(16.))
+                .overflow_hidden()
                 .child(gpui::img(frame).size_full().object_fit(gpui::ObjectFit::Cover));
-            #[cfg(all(target_os = "linux", not(vouy_preview)))]
-            let viewport = if let Some(id) = current.video_id {
-                let bounds = std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::<gpui::Pixels>::default()));
-                let measured = bounds.clone();
-                viewport.relative().cursor_pointer()
-                    .child(div().absolute().inset_0().child(gpui::canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| {}).size_full()))
-                    .on_mouse_down(gpui::MouseButton::Left, move |ev, _, _| {
-                        let b = bounds.get();
-                        let x = f32::from(ev.position.x - b.origin.x) / f32::from(b.size.width);
-                        let y = f32::from(ev.position.y - b.origin.y) / f32::from(b.size.height);
-                        if x.is_finite() && y.is_finite() { for phase in ["move", "down", "up"] {
-                                crate::preview::input(id, serde_json::json!({"op": "mouse", "phase": phase, "button": "left", "x": x * 640., "y": y * 360.}));
-                            } }
-                    })
-            } else { viewport };
-            return div().id(key).w(px(w)).h(px(h)).rounded(px(16.)).overflow_hidden().child(viewport);
-        }
-
-        let container = div()
-            .id(key)
-            .w_full()
-            .max_w(px(500.))
-            .rounded(px(16.))
-            .overflow_hidden()
-            .bg(theme.code_bg);
-
-        if kind == Kind::Video {
-            let loader = state.clone();
-            let play_source = source.clone();
-            return container.child(
-                div()
-                    .id("video-play-overlay")
-                    .w_full()
-                    .h(px(210.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.hover))
-                    .on_click(move |_, win, cx| {
-                        if inline_video {
-                            loader.update(cx, |s, cx| {
-                                if s.task.is_some() { return; }
-                                s.error = None;
-                                start_video(s, &play_source, win, cx);
-                                cx.notify();
-                            });
-                        } else {
-                            match &play_source {
-                                Source::Local(path) => crate::config::reveal(path),
-                                Source::Remote(url) => cx.open_url(url),
-                            }
-                        }
-                    })
-                    .child(
-                        div()
-                            .size(px(44.))
-                            .rounded_full()
-                            .bg(theme.canvas.opacity(0.85))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(16.))
-                            .text_color(theme.text)
-                            .child("▶"),
-                    )
-                    .when_some(error, |d, err| {
-                        d.child(div().text_size(px(11.5)).text_color(theme.muted).child(err))
-                    }),
-            );
         }
 
         let status = error.or(running.then_some("Loading image…")).unwrap_or("Image unavailable");
@@ -242,6 +379,24 @@ impl RenderOnce for MediaCard {
             .text_color(theme.muted)
             .child(status)
     }
+}
+
+fn open_source_external(source: &Source, cx: &mut App) {
+    match source {
+        Source::Local(path) => crate::media_viewer::open_external(path),
+        Source::Remote(url) => cx.open_url(url),
+    }
+}
+
+fn toggle_inline_video(state: &mut MediaState, source: &Source, window: &Window, cx: &mut gpui::Context<MediaState>) {
+    if let Some(p) = state.player.as_mut() {
+        if !p.ended && !p.failed {
+            p.playing = !p.playing;
+            return;
+        }
+    }
+    state.error = None;
+    start_video(state, source, window, cx);
 }
 
 fn render_image(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
@@ -269,11 +424,69 @@ fn fetch_image(source: Source) -> Result<Arc<RenderImage>, &'static str> {
 }
 
 fn start_video(state: &mut MediaState, source: &Source, window: &Window, cx: &mut gpui::Context<MediaState>) {
+    let input = match source {
+        Source::Local(path) => path.to_string_lossy().to_string(),
+        Source::Remote(url) => url.clone(),
+    };
+    if let Some(mut player) = crate::media_viewer::FramePlayer::start_sized(
+        &input,
+        crate::media_viewer::INLINE_W,
+        crate::media_viewer::INLINE_H,
+        crate::media_viewer::INLINE_FPS,
+    ) {
+        if let Some(rx) = player.rx.take() {
+            let period = std::time::Duration::from_millis(1000 / crate::media_viewer::INLINE_FPS);
+            state.player = Some(player);
+            state.task = Some(cx.spawn_in(window, async move |weak, cx| {
+                loop {
+                    cx.background_executor().timer(period).await;
+                    let playing = cx.update(|_, cx| weak.update(cx, |s, _| s.player.as_ref().map(|p| p.playing)));
+                    match playing {
+                        Ok(Ok(Some(true))) => {}
+                        Ok(Ok(Some(false))) => continue,
+                        _ => return,
+                    }
+                    let next = match rx.try_recv() {
+                        Ok(buf) => Some(buf),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+                    };
+                    let ended = next.is_none();
+                    let image = next.and_then(|buf| {
+                        crate::media_viewer::frame_image_sized(buf, crate::media_viewer::INLINE_W, crate::media_viewer::INLINE_H)
+                    });
+                    let alive = cx.update(|window, cx| weak.update(cx, |s, cx| {
+                        let Some(p) = s.player.as_mut() else { return false };
+                        if ended {
+                            p.ended = true;
+                            p.playing = false;
+                            p.failed = p.frames_shown == 0;
+                            if p.failed {
+                                s.error = Some("Video unavailable. Open externally to play.");
+                            }
+                            s.task = None;
+                        } else if let Some(image) = image {
+                            if let Some(old) = s.frame.replace(image) {
+                                cx.drop_image(old, Some(window));
+                            }
+                            p.frames_shown += 1;
+                        }
+                        cx.notify();
+                        !ended
+                    }));
+                    if !matches!(alive, Ok(Ok(true))) {
+                        return;
+                    }
+                }
+            }));
+            return;
+        }
+    }
     #[cfg(all(target_os = "linux", not(vouy_preview)))]
     {
         use crate::preview;
         let Some(id) = preview::create_video() else {
-            state.error = Some("Inline video needs QtWebEngine. Open the video externally instead.");
+            state.error = Some("Install ffmpeg to play videos inline.");
             return;
         };
         struct Player(i64);
@@ -307,9 +520,13 @@ fn start_video(state: &mut MediaState, source: &Source, window: &Window, cx: &mu
                 cx.notify();
             }));
         }));
+        return;
     }
     #[cfg(not(all(target_os = "linux", not(vouy_preview))))]
-    { let _ = (source, window, cx); state.error = Some("Open the video externally to play it."); }
+    {
+        let _ = (window, cx);
+        state.error = Some("Install ffmpeg to play videos inline.");
+    }
 }
 
 #[cfg(test)]

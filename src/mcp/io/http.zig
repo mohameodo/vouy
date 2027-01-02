@@ -232,9 +232,28 @@ pub const Client = struct {
         errdefer slot.state = .free;
         const a = slot.arena.allocator();
         const all = try a.alloc(std.http.Header, headers.len + c.options.headers.len);
-        for (headers, 0..) |h, i| all[i] = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
-        @memcpy(all[headers.len..], c.options.headers);
-        slot.headers = all;
+        var count: usize = 0;
+        for (headers) |h| {
+            all[count] = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
+            count += 1;
+        }
+        // Skip configured headers that collide with std.http-managed headers
+        // (Content-Type / Accept-Encoding) or protocol/auth headers already
+        // set for this request, so strict servers never see duplicates.
+        for (c.options.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "content-type") or std.ascii.eqlIgnoreCase(h.name, "accept-encoding")) continue;
+            var dup = false;
+            for (all[0..count]) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing.name, h.name)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            all[count] = h;
+            count += 1;
+        }
+        slot.headers = all[0..count];
         slot.body = if (body) |b| try a.dupe(u8, b) else null;
         if (c.running < c.options.max_in_flight) try c.start(slot);
     }
@@ -2341,4 +2360,32 @@ test "a URL that std.Uri reads as [::1] but that names more, or that writes the 
     try testing.expectEqual(Ending.complete, try endingOf(&c));
     try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
     try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
+}
+
+test "configured headers do not duplicate protocol, auth, or std.http-managed headers" {
+    var c: Client = undefined;
+    try c.init(testing.io, testing.allocator, .{
+        .url = "http://127.0.0.1:1/mcp",
+        .max_in_flight = 0,
+        .headers = &.{
+            .{ .name = "Content-Type", .value = "text/plain" },
+            .{ .name = "Accept-Encoding", .value = "gzip" },
+            .{ .name = "Accept", .value = "application/json" },
+            .{ .name = "Authorization", .value = "Bearer static" },
+            .{ .name = "X-Figma-Token", .value = "figd_test" },
+        },
+    });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{
+        .{ .name = "Accept", .value = "application/json, text/event-stream" },
+        .{ .name = "authorization", .value = "Bearer oauth" },
+    });
+    const sent = c.slots[0].headers;
+    try testing.expectEqual(@as(usize, 3), sent.len);
+    try testing.expectEqualStrings("Accept", sent[0].name);
+    try testing.expectEqualStrings("application/json, text/event-stream", sent[0].value);
+    try testing.expectEqualStrings("authorization", sent[1].name);
+    try testing.expectEqualStrings("Bearer oauth", sent[1].value);
+    try testing.expectEqualStrings("X-Figma-Token", sent[2].name);
+    try testing.expectEqualStrings("figd_test", sent[2].value);
 }

@@ -39,6 +39,10 @@ pub const StepBatchState = struct {
     /// Turn-scoped identical-failure tracker owned by the orchestrator step
     /// loop. Null disables escalation (tests and non-turn callers).
     identical_failure_escalation: ?*runtime_tool_admission.IdenticalFailureEscalationState = null,
+    /// Optional tool registry and dynamic tool names used to suggest the
+    /// closest declared tool when a model hallucinates an unknown tool name.
+    tool_registry: ?tool_dispatch.Registry = null,
+    advertised_dynamic_tool_names: []const []const u8 = &.{},
     /// Set when a hook asked to end the turn; the turn ends after this step.
     stop_reason: ?[]const u8 = null,
     /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
@@ -112,8 +116,19 @@ pub fn appendToolResultContent(
     // execute and already have their own hard-stop path. Escalation adds to the
     // final output, so a hook's replacement keeps the escalation text.
     if (tool_call.argument_integrity == .valid) {
+        if (accounting.increment_error) {
+            if (batch.tool_registry) |registry| {
+                content = try runtime_tool_admission.enrichUnknownToolOutput(
+                    arena,
+                    content,
+                    tool_call.name,
+                    registry,
+                    batch.advertised_dynamic_tool_names,
+                );
+            }
+        }
         if (batch.identical_failure_escalation) |escalation| {
-            const failure_count = try escalation.observe(arena, tool_call, accounting.increment_error);
+            const failure_count = try escalation.observeOutcome(arena, tool_call, accounting.increment_error, content);
             if (failure_count >= 2) {
                 content = try runtime_tool_admission.appendIdenticalFailureEscalation(
                     arena,
@@ -908,4 +923,43 @@ test "malformed argument rejections never escalate through the identical failure
         try std.testing.expectEqualStrings(rejected_output, message.content.?);
     }
     try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
+}
+
+test "appendToolResultContent enriches unknown tool errors with closest valid tool name and escalates repeats" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed_tool_names: std.ArrayList([]u8) = .empty;
+    const call: ToolCall = .{
+        .id = "u-1",
+        .name = "readFile",
+        .arguments_json = "{\"path\":\"src/main.zig\"}",
+    };
+
+    var escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
+    for (0..2) |_| {
+        escalation.beginBatch();
+        var batch: StepBatchState = .{
+            .identical_failure_escalation = &escalation,
+            .tool_registry = builtin_tools.advertisement_set.registry,
+        };
+        try appendToolResultContent(
+            alloc,
+            &suffix,
+            &completed_tool_names,
+            &batch,
+            call,
+            "unknown tool: readFile",
+            null,
+            .{ .increment_error = true },
+        );
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), suffix.items.len);
+    try std.testing.expect(std.mem.find(u8, suffix.items[0].content.?, "Did you mean `read_file`?") != null);
+    try std.testing.expect(std.mem.find(u8, suffix.items[1].content.?, "Did you mean `read_file`?") != null);
+    try std.testing.expect(std.mem.find(u8, suffix.items[1].content.?, "already failed 2 times this turn") != null);
+    try std.testing.expect(std.mem.find(u8, suffix.items[1].content.?, "parameter schema") != null);
 }

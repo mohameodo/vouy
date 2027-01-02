@@ -110,7 +110,9 @@ pub const Tool = enum {
     update_plan,
     find_symbol,
     git_history,
+    git_status_summary,
     folder_tree,
+    batch_read,
     search_web,
 
     pub fn parse(name: []const u8) ?Tool {

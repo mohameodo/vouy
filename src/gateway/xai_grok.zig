@@ -385,6 +385,7 @@ pub fn completeFromStream(
         stream_provider.EventSink.onReasoningChunk,
         stream_provider.EventSink.onReasoningStart,
         stream_provider.EventSink.onToolInputChunk,
+        stream_provider.EventSink.onToolArguments,
         request.cancel_flag,
         request.content_capture_limit,
         progress,
@@ -415,6 +416,7 @@ fn consumeSse(
     on_reasoning_chunk: ?stream_provider.StreamCallback,
     on_reasoning_start: ?stream_provider.ReasoningStartCallback,
     on_tool_input_chunk: ?stream_provider.StreamCallback,
+    on_tool_arguments: ?stream_provider.ToolArgumentsCallback,
     cancel_flag: *std.atomic.Value(bool),
     content_capture_limit: ?usize,
     progress: ?sse_stream.Progress,
@@ -434,6 +436,7 @@ fn consumeSse(
         .on_reasoning = on_reasoning_chunk,
         .on_reasoning_start = on_reasoning_start,
         .on_tool_input = on_tool_input_chunk,
+        .on_tool_arguments = on_tool_arguments,
     };
     const stream_limits = responses_protocol.StreamLimits{
         .aggregate_bytes = max_sse_aggregate_bytes,
@@ -685,6 +688,7 @@ fn consumeTestSse(bytes: []const u8) !types.ModelCompletion {
         null,
         null,
         null,
+        null,
         &cancelled,
         null,
         null,
@@ -783,4 +787,3 @@ fn buildProviderStateSse(alloc: Allocator, provider_state_bytes: usize) ![]u8 {
     try out.writer.writeAll(terminal);
     return out.toOwnedSlice();
 }
-

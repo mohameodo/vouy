@@ -1731,7 +1731,11 @@ fn derivePostimage(
                 var current: []const u8 = before;
                 var owned: ?[]const u8 = null;
                 errdefer if (owned) |buf| alloc.free(buf);
-                for (edit.edits) |item| {
+                const changes_text = for (edit.edits) |item| {
+                    if (!std.mem.eql(u8, item.old_string, item.new_string)) break true;
+                } else false;
+                for (edit.edits, 0..) |item, index| {
+                    if (changes_text and std.mem.eql(u8, item.old_string, item.new_string)) continue;
                     const step = try applyOneEdit(alloc, current, item.old_string, item.new_string, item.replace_all, failure_detail);
                     switch (step) {
                         .content => |next| {
@@ -1741,7 +1745,12 @@ fn derivePostimage(
                         },
                         .semantic_failure => |msg| {
                             if (owned) |prev| alloc.free(prev);
-                            break :blk .{ .semantic_failure = msg };
+                            owned = null;
+                            break :blk .{ .semantic_failure = try fmt_rt.allocPrint(
+                                alloc,
+                                "{s}\nThis was edits[{d}] of {d}. No replacement in this call was applied.",
+                                .{ msg, index, edit.edits.len },
+                            ) };
                         },
                     }
                 }
@@ -2886,6 +2895,43 @@ test "a write over a CRLF file keeps its CRLF line ends, and an LF file keeps LF
         };
         const prepared = try expectPrepared(arena, call, try evaluatePolicy(arena, root, call));
         try std.testing.expectEqualStrings(case[1], prepared.after_content);
+    }
+}
+
+test "a batch edit skips an entry that changes nothing and names the entry that fails" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createFile(&tmp, "note.txt", "one two three\n");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try workspaceRoot(arena, tmp);
+
+    const with_no_op: types.ToolCall = .{
+        .id = "edit-no-op",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"note.txt\",\"edits\":[{\"old_string\":\"two\",\"new_string\":\"two\"},{\"old_string\":\"one\",\"new_string\":\"1\"}]}",
+    };
+    const prepared = try expectPrepared(arena, with_no_op, try evaluatePolicy(arena, root, with_no_op));
+    try std.testing.expectEqualStrings("1 two three\n", prepared.after_content);
+
+    const failures = [_]struct { arguments: []const u8, starts: []const u8, ends: []const u8 }{
+        .{
+            .arguments = "{\"path\":\"note.txt\",\"edits\":[{\"old_string\":\"one\",\"new_string\":\"1\"},{\"old_string\":\"missing\",\"new_string\":\"x\"}]}",
+            .starts = edit_failed_label ++ not_found_words,
+            .ends = "\nThis was edits[1] of 2. No replacement in this call was applied.",
+        },
+        .{
+            .arguments = "{\"path\":\"note.txt\",\"edits\":[{\"old_string\":\"one\",\"new_string\":\"one\"}]}",
+            .starts = edit_failed_label ++ identical_words,
+            .ends = "\nThis was edits[0] of 1. No replacement in this call was applied.",
+        },
+    };
+    for (failures) |case| {
+        const call: types.ToolCall = .{ .id = "edit-batch", .name = "edit_file", .arguments_json = case.arguments };
+        const message = try expectSemanticFailure(arena, call, try evaluatePolicy(arena, root, call));
+        try std.testing.expect(std.mem.startsWith(u8, message, case.starts));
+        try std.testing.expect(std.mem.endsWith(u8, message, case.ends));
     }
 }
 

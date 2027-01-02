@@ -72,6 +72,7 @@ const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
 const subagent_execution = @import("../core/subagent/execution.zig");
 const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+const profiles = @import("../core/profiles/profiles.zig");
 const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -93,6 +94,7 @@ const tool_admission = @import("../core/tooling/tool_admission.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
+const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
 const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_call_presentation = @import("tool_call_presentation.zig");
@@ -2816,12 +2818,16 @@ pub fn handlePromptWithInputId(
         try session.sink.openTurn();
     }
 
+    var profile_arena = std.heap.ArenaAllocator.init(alloc);
+    defer profile_arena.deinit();
+    const subagent_profiles = listAcpSubagentProfiles(profile_arena.allocator(), state);
     var tool_projection = try shell_projection.buildModelToolProjection(alloc, state.cfg.mode_registry, activeToolSet(state), captured_mode, .{
         .permission_mode = captured_permission_mode,
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
         .provider_tools = session.provider == .gateway,
-        .behind_toolbox = state.toolbox_behind.slice(),
+        .subagent_profiles = subagent_profiles,
+        .behind_toolbox = tool_call_presentation.behindToolbox(state),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
 
@@ -3219,6 +3225,16 @@ const ChildView = struct {
     }
 };
 
+/// Lists agent profiles for ACP tool projections, matching the CLI's
+/// `snapshotModelToolProjectionForRules` in `src/main.zig`.
+fn listAcpSubagentProfiles(arena: Allocator, state: *const server.ServerState) []const profiles.Entry {
+    if (comptime host_target.is_wasm) return &.{};
+    if (state.subagent_host == null) return &.{};
+    const workspace_root: ?[]const u8 = if (state.workspace_root.len > 0) state.workspace_root else null;
+    const roots = profiles.Roots.init(arena, io_mod.homeDir(), workspace_root) catch return &.{};
+    return profiles.list(arena, roots) catch &.{};
+}
+
 pub fn runSubagentChild(
     raw: ?*anyopaque,
     turn: *subagent_execution.TurnContext,
@@ -3283,17 +3299,21 @@ pub fn runSubagentChild(
         child_bridge.work_id = child_bridge.turn_id;
         if (child_bridge.enabled) ctx.observer = &child_bridge.observer;
     }
+    var child_profile_arena = std.heap.ArenaAllocator.init(alloc);
+    defer child_profile_arena.deinit();
+    const child_subagent_profiles = listAcpSubagentProfiles(child_profile_arena.allocator(), state);
     var child_projection = shell_projection.buildModelToolProjection(
         alloc,
         state.cfg.mode_registry,
-        builtin_tools.advertisement_set,
+        tool_call_presentation.nativeToolSet(state),
         captured_mode,
         .{
             .permission_mode = admission.permission_mode,
             .permission_rules = admission.rules,
             .subagent_available = true,
             .provider_tools = admission.provider == .gateway,
-            .behind_toolbox = state.toolbox_behind.slice(),
+            .subagent_profiles = child_subagent_profiles,
+            .behind_toolbox = tool_call_presentation.behindToolbox(state),
         },
         .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
     ) catch return error.OutOfMemory;
@@ -3314,7 +3334,7 @@ pub fn runSubagentChild(
         .host = subagent_host,
         .tool_context = ctx.toolContextWithSignIn(subagent_sign_in, &.{}),
         .provider_set = state.cfg.provider_set,
-        .system_prompt = state.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
+        .system_prompt = tool_call_presentation.systemPrompt(state),
         .model_prompt_overlay = state.cfg.prompt_policy.modelPromptOverlay(admission.model),
         .skill_catalog = .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
         .advertised_tool_names = child_projection.advertised_names,
@@ -3422,10 +3442,11 @@ fn buildAgentConfig(
     sections: AgentConfigSections,
 ) agent_runtime.Config {
     return .{
-        .system_prompt = if (std.mem.eql(u8, session.model, "apple-on-device")) "Answer directly. Use tools for requested changes. Stop when done." else state.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
+        .system_prompt = if (std.mem.eql(u8, session.model, "apple-on-device")) "Answer directly. Use tools for requested changes. Stop when done." else tool_call_presentation.systemPrompt(state),
         .host_instructions = sections.host_instructions,
         .model_prompt_overlay = state.cfg.prompt_policy.modelPromptOverlay(session.model),
         .skill_catalog = sections.skill_catalog,
+        .lists_skills = tool_call_presentation.listsSkills(state),
         .gateway_retry_count = state.cfg.gateway_retry_count,
         .gateway_chat_url = state.cfg.gateway_chat_url,
         .advertised_tool_names = sections.advertised_tool_names,
@@ -4018,6 +4039,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_event = pushEvent,
         .push_text = pushText,
         .push_reasoning_delta = pushReasoningDelta,
+        .push_tool_input = if (ctx.state.client_tool_input) pushToolInput else null,
         .push_route_recovery_status = pushRouteRecoveryStatus,
         .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
         .save_recovery_record = if (session.sink.keeps(.request_records)) SessionCallbacks.requestRecord else null,
@@ -5922,6 +5944,98 @@ fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
     defer update.deinit();
     try acp_types.writeAgentThoughtChunk(&update.writer, text);
     try ctx.sendUpdate(update.written());
+}
+
+fn pushToolInput(raw_ctx: *anyopaque, id: []const u8, name: []const u8, arguments: []const u8) !void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    var params: std.Io.Writer.Allocating = .init(ctx.alloc);
+    defer params.deinit();
+    try params.writer.writeAll("{\"sessionId\":");
+    try text_utils.writeJsonCompact(ctx.session_id, &params.writer);
+    try params.writer.writeAll(",\"toolCallId\":");
+    try text_utils.writeJsonCompact(id, &params.writer);
+    try params.writer.writeAll(",\"name\":");
+    try text_utils.writeJsonCompact(name, &params.writer);
+    try params.writer.writeAll(",\"arguments\":");
+    try text_utils.writeJsonCompact(arguments, &params.writer);
+    try params.writer.writeByte('}');
+    try ctx.state.writer.writeNotification(ctx.alloc, "libvouy/tool_input", params.written());
+}
+
+const KeepFrames = struct {
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn onFrame(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *KeepFrames = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(std.testing.allocator, bytes);
+    }
+};
+
+test "libvouy live tool input sends its notification only when the client asked for it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var frames: KeepFrames = .{};
+    defer frames.bytes.deinit(std.testing.allocator);
+    state.writer = jsonrpc.Writer.initCallback(&frames, KeepFrames.onFrame);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    try std.testing.expect(agentRuntimeDeps(&ctx).push_tool_input == null);
+    state.client_tool_input = true;
+    const push = agentRuntimeDeps(&ctx).push_tool_input.?;
+    try push(&ctx, "call_1", "draw", "{\"title\":\"Hel");
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, std.mem.trim(u8, frames.bytes.items, "\r\n"), .{});
+    try std.testing.expectEqualStrings("libvouy/tool_input", parsed.value.object.get("method").?.string);
+    try std.testing.expect(parsed.value.object.get("id") == null);
+    const params = parsed.value.object.get("params").?.object;
+    try std.testing.expectEqual(@as(usize, 4), params.keys().len);
+    try std.testing.expectEqualStrings("session_1", params.get("sessionId").?.string);
+    try std.testing.expectEqualStrings("call_1", params.get("toolCallId").?.string);
+    try std.testing.expectEqualStrings("draw", params.get("name").?.string);
+    try std.testing.expectEqualStrings("{\"title\":\"Hel", params.get("arguments").?.string);
+}
+
+test "libvouy nativeTools leaves only the named native tools advertised and admitted beside the host's" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    for ([_]struct { native: []const u8, kept: []const []const u8, hosted: bool, lists_skills: bool }{
+        .{ .native = "[]", .kept = &.{}, .hosted = true, .lists_skills = false },
+        .{ .native = "[\"read_file\",\"json_query\",\"not_a_tool\"]", .kept = &.{ "read_file", "json_query" }, .hosted = true, .lists_skills = true },
+        .{ .native = "[\"shell\",\"toolbox\"]", .kept = &.{ "shell", "toolbox" }, .hosted = false, .lists_skills = true },
+    }) |case| {
+        for ([_]bool{ true, false }) |with_host_tool| {
+            var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+            defer state.deinit();
+            state.cfg.prompt_policy = @import("../builtins/context.zig").prompt_policy;
+            const names = try std.json.parseFromSlice(std.json.Value, alloc, case.native, .{});
+            state.native_tools = try host_tool_runtime.NativeTools.init(alloc, names.value, builtin_tools.advertisement_set);
+            if (with_host_tool) {
+                const drawn = try std.json.parseFromSlice(std.json.Value, alloc, "[{\"name\":\"draw\",\"description\":\"Draw\",\"inputSchema\":{\"type\":\"object\"}}]", .{});
+                state.host_tools = try host_tool_runtime.Runtime.init(alloc, drawn.value);
+                try state.host_tools.addBase(tool_call_presentation.nativeToolSet(&state));
+            }
+            const registry = tool_call_presentation.activeToolRegistry(&state);
+            try std.testing.expectEqual(case.kept.len + @intFromBool(with_host_tool), registry.tools.len);
+            try std.testing.expectEqual(with_host_tool, registry.lookup("draw") != null);
+            for ([_][]const u8{ "edit_file", "subagent", "write_file" }) |left_out| try std.testing.expect(registry.lookup(left_out) == null);
+            var projection = try shell_projection.buildModelToolProjection(alloc, state.cfg.mode_registry, activeToolSet(&state), "normal", .{
+                .behind_toolbox = tool_call_presentation.behindToolbox(&state),
+            }, .{ .runner = false });
+            defer projection.deinit(alloc);
+            try std.testing.expectEqual(case.kept.len, projection.advertised_names.len);
+            for (case.kept) |name| try std.testing.expect(tool_projection_mod.containsName(projection.advertised_names, name));
+            const config = buildAgentConfig(&state, &state.active_session.?, .{ .custom_tool_guidance = "" });
+            try std.testing.expectEqual(case.lists_skills, config.lists_skills);
+            const usual = state.cfg.prompt_policy.systemPromptFor(state.terminal_ui);
+            try std.testing.expectEqual(case.hosted, !std.mem.eql(u8, usual, config.system_prompt));
+            if (case.hosted) for ([_][]const u8{ "shell", "edit_file", "subagent", "toolbox", "grep" }) |word| {
+                try std.testing.expect(std.mem.find(u8, config.system_prompt, word) == null);
+            };
+        }
+    }
 }
 
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {

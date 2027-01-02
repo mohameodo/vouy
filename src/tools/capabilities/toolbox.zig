@@ -96,7 +96,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         action = candidate;
         target = value.string;
     }
-    const chosen = action orelse return failure(ctx.allocator, "toolbox needs one of open, run, or search");
+    const chosen = action orelse return failure(ctx.allocator, "toolbox needs one of open, run, or search. To run a tool, send {\"run\":\"its name\",\"arguments\":{...}}.");
 
     const resource_value = args.get("resource");
     if (resource_value) |value| {
@@ -122,7 +122,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     }
     var kind: ?toolbox_core.Kind = null;
     if (args.get("kind")) |value| {
-        if (chosen != .open) return failure(ctx.allocator, "toolbox kind goes with open");
+        if (chosen == .run) return failure(ctx.allocator, "toolbox kind goes with open");
         if (value != .string) return failure(ctx.allocator, "toolbox kind must be skill, mcp_server, or tool");
         kind = std.meta.stringToEnum(toolbox_core.Kind, value.string) orelse
             return failure(ctx.allocator, "toolbox kind must be skill, mcp_server, or tool");
@@ -673,7 +673,7 @@ test "a toolbox open or search names what it does, live and done, and never the 
 
 test "toolbox takes exactly one of open, run, or search" {
     const cases = [_]struct { args: []const u8, reason: []const u8 }{
-        .{ .args = "{}", .reason = "toolbox needs one of open, run, or search" },
+        .{ .args = "{}", .reason = "toolbox needs one of open, run, or search. To run a tool, send {\"run\":\"its name\",\"arguments\":{...}}." },
         .{ .args = "{\"open\":\"a\",\"run\":\"b\"}", .reason = "toolbox takes exactly one of open, run, or search" },
         .{ .args = "{\"open\":\"  \"}", .reason = "toolbox open and run must not be empty" },
         .{ .args = "{\"run\":3}", .reason = "toolbox open, run, and search take a string" },
@@ -1026,7 +1026,8 @@ test "toolbox checks kind, limit, and cursor where each goes" {
     const Bad = struct { args: []const u8, says: []const u8 };
     const bad = [_]Bad{
         .{ .args = "{\"open\":\"x\",\"kind\":\"server\"}", .says = "kind must be skill, mcp_server, or tool" },
-        .{ .args = "{\"search\":\"x\",\"kind\":\"skill\"}", .says = "kind goes with open" },
+        .{ .args = "{\"run\":\"x\",\"kind\":\"tool\"}", .says = "kind goes with open" },
+        .{ .args = "{\"search\":\"x\",\"kind\":\"server\"}", .says = "kind must be skill, mcp_server, or tool" },
         .{ .args = "{\"search\":\"x\",\"limit\":0}", .says = "limit must be a whole number from 1 to 20" },
         .{ .args = "{\"search\":\"x\",\"limit\":21}", .says = "limit must be a whole number from 1 to 20" },
         .{ .args = "{\"search\":\"x\",\"limit\":\"5\"}", .says = "limit must be a whole number from 1 to 20" },
@@ -1056,6 +1057,9 @@ test "toolbox checks kind, limit, and cursor where each goes" {
     const plain = (try decodeForTest("{\"search\":\"issues\"}")).input;
     defer plain.deinit(std.testing.allocator);
     try std.testing.expectEqual(capability_retrieval.default_limit, plain.as(Input).limit);
+    const kinded_search = (try decodeForTest("{\"search\":\"issues\",\"kind\":\"skill\"}")).input;
+    defer kinded_search.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("issues", kinded_search.as(Input).target);
     const listing = (try decodeForTest("{\"search\":\"  \",\"server\":\"linear\",\"limit\":20}")).input;
     defer listing.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("", listing.as(Input).target);

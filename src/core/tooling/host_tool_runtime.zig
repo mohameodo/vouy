@@ -205,6 +205,47 @@ pub const Runtime = struct {
     }
 };
 
+pub const NativeTools = struct {
+    backing: Allocator,
+    arena: *std.heap.ArenaAllocator,
+    names: []const []const u8,
+    tools: tool_set.ToolSet,
+
+    pub fn init(backing: Allocator, value: std.json.Value, base: tool_set.ToolSet) (Allocator.Error || error{InvalidNativeTools})!NativeTools {
+        if (value != .array) return error.InvalidNativeTools;
+        const arena = try backing.create(std.heap.ArenaAllocator);
+        errdefer backing.destroy(arena);
+        arena.* = std.heap.ArenaAllocator.init(backing);
+        errdefer mem_utils.deinit_arena(arena.*);
+        const alloc = arena.allocator();
+        const names = try alloc.alloc([]const u8, value.array.items.len);
+        for (names, value.array.items) |*name, item| {
+            if (item != .string) return error.InvalidNativeTools;
+            name.* = try alloc.dupe(u8, item.string);
+        }
+        var self: NativeTools = .{ .backing = backing, .arena = arena, .names = names, .tools = base };
+        if (try tool_set.narrow(alloc, base, self)) |narrowed| self.tools = narrowed;
+        return self;
+    }
+
+    pub fn allows(self: NativeTools, name: []const u8) bool {
+        for (self.names) |allowed| if (std.mem.eql(u8, allowed, name)) return true;
+        return false;
+    }
+
+    pub fn has(self: *const NativeTools, name: []const u8) bool {
+        return self.tools.registry.lookup(name) != null;
+    }
+
+    pub fn deinit(self: *NativeTools) void {
+        const backing = self.backing;
+        const arena = self.arena;
+        mem_utils.deinit_arena(arena.*);
+        backing.destroy(arena);
+        self.* = undefined;
+    }
+};
+
 /// Retains a provider tool's model and Gateway contracts without linking its
 /// unreachable local executor into minimal libvouy builds.
 pub fn providerProjection(tool: tool_dispatch.Tool) tool_dispatch.Tool {

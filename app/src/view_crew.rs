@@ -109,6 +109,10 @@ pub struct CrewState {
 }
 
 impl CrewState {
+    pub fn input(&self) -> Entity<TextInput> {
+        self.input.clone()
+    }
+
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
         let input = cx.new(|cx| TextInput::new("Message your crew", cx).translated().multiline());
         let edit_name = cx.new(|cx| TextInput::new("Name", cx).translated());

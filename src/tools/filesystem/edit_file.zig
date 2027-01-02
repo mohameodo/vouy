@@ -69,8 +69,15 @@ pub fn decode(
             if (entry != .object) {
                 return .{ .failure = try ctx.allocator.dupe(u8, "edit_file each entry in \"edits\" must be an object") };
             }
-            const item_old = args.requiredString(entry.object, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
-            const item_new = args.requiredString(entry.object, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
+            for ([_][]const u8{ "old_string", "new_string" }) |name| {
+                if (entry.object.get(name)) |value| if (value == .string) continue;
+                return .{ .failure = try ctx.allocator.print(
+                    "edit_file edits[{d}] needs \"{s}\" as a string, and no replacement was applied. Send the whole call again: each entry holds only old_string, new_string, and optionally replace_all, with quotes and line breaks inside the text escaped.",
+                    .{ idx, name },
+                ) };
+            }
+            const item_old = entry.object.get("old_string").?.string;
+            const item_new = entry.object.get("new_string").?.string;
             const item_all = if (entry.object.get("replace_all")) |ra| switch (ra) {
                 .bool => |b| b,
                 else => return .{ .failure = try ctx.allocator.dupe(u8, "edit_file field \"replace_all\" must be a boolean") },
@@ -256,6 +263,26 @@ test "edit_file decodes invalid argument shapes as failures" {
             .failure => |reason| {
                 defer std.testing.allocator.free(reason);
                 try std.testing.expectEqualStrings(case.reason, reason);
+            },
+            .input => |input| {
+                input.deinit(std.testing.allocator);
+                return error.TestExpectedDecodeFailure;
+            },
+        }
+    }
+}
+
+test "edit_file names the entry of edits that lacks a field" {
+    const cases = [_]struct { json: []const u8, says: []const u8 }{
+        .{ .json = "{\"path\":\"a\",\"edits\":[{\"old_string\":\"a\",\"new_string\":\"b\"},{\"old_string\":\"c\"}]}", .says = "edit_file edits[1] needs \"new_string\" as a string, and no replacement was applied." },
+        .{ .json = "{\"path\":\"a\",\"edits\":[{\"new_string\":\"b\"}]}", .says = "edit_file edits[0] needs \"old_string\" as a string, and no replacement was applied." },
+        .{ .json = "{\"path\":\"a\",\"edits\":[{\"old_string\":\"a\",\"new_string\":1}]}", .says = "edit_file edits[0] needs \"new_string\" as a string, and no replacement was applied." },
+    };
+    for (cases) |case| {
+        switch (try decode(.{ .allocator = std.testing.allocator }, case.json)) {
+            .failure => |reason| {
+                defer std.testing.allocator.free(reason);
+                try std.testing.expect(std.mem.startsWith(u8, reason, case.says));
             },
             .input => |input| {
                 input.deinit(std.testing.allocator);

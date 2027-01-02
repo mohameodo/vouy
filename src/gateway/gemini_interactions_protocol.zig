@@ -463,6 +463,7 @@ const Deltas = struct {
     reasoning: ?[]const u8 = null,
     tool_started: ?struct { id: []const u8, name: []const u8 } = null,
     tool_input: ?[]const u8 = null,
+    tool_arguments: ?stream_provider.ToolArguments = null,
 };
 
 const Step = struct {
@@ -726,7 +727,10 @@ const Reducer = struct {
         self.steps.appendAssumeCapacity(.{ .kind = .function_call, .slot = self.tools.items.len });
         self.tools.appendAssumeCapacity(tool);
         const stored = &self.tools.items[self.tools.items.len - 1];
-        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.? } };
+        return .{
+            .tool_started = .{ .id = stored.id.?, .name = stored.name.? },
+            .tool_arguments = if (stored.start_input) |input| .{ .id = stored.id.?, .name = stored.name.?, .arguments = input } else null,
+        };
     }
 
     fn tool_source_id(self: *const Reducer, value: ?std.json.Value) Error!?[]const u8 {
@@ -769,7 +773,11 @@ const Reducer = struct {
                 const partial = try string(delta.get("arguments") orelse return error.InvalidEvent);
                 const start = tool.arguments.items.len;
                 try append_bounded(self.alloc, &tool.arguments, partial, self.limits.arguments_bytes, error.ArgumentsTooLarge);
-                return .{ .tool_input = if (partial.len == 0) null else tool.arguments.items[start..] };
+                if (partial.len == 0) return .{};
+                return .{
+                    .tool_input = tool.arguments.items[start..],
+                    .tool_arguments = .{ .id = tool.id.?, .name = tool.name.?, .arguments = tool.arguments.items },
+                };
             },
             .thought_signature => {
                 if (step.kind != .thought) return error.InvalidEvent;
@@ -1066,6 +1074,10 @@ fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         sink.emit(.{ .tool_input_delta = text });
     }
+    if (deltas.tool_arguments) |call| {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        sink.emit(.{ .tool_arguments = call });
+    }
 }
 
 /// Thin stream consumer, not a network transport. The source owns blocking-I/O
@@ -1185,6 +1197,7 @@ const Recorder = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_input: std.ArrayList(u8) = .empty,
     started: std.ArrayList(u8) = .empty,
+    arguments: std.ArrayList(u8) = .empty,
     /// The name of each event, in order, such as `reasoning_started;content_delta;`.
     kinds: std.ArrayList(u8) = .empty,
     failed: bool = false,
@@ -1209,6 +1222,7 @@ const Recorder = struct {
             .reasoning_delta => |text| try self.reasoning.appendSlice(self.alloc, text),
             .tool_input_delta => |text| try self.tool_input.appendSlice(self.alloc, text),
             .tool_started => |tool| try self.started.print(self.alloc, "{s}:{s};", .{ tool.id, tool.name }),
+            .tool_arguments => |call| try self.arguments.print(self.alloc, "{s}:{s}:{s};", .{ call.id, call.name, call.arguments }),
             .tool_input_progress, .provider_tool_result, .reasoning_started => {},
         }
     }
@@ -1218,6 +1232,7 @@ const Recorder = struct {
         self.reasoning.deinit(self.alloc);
         self.tool_input.deinit(self.alloc);
         self.started.deinit(self.alloc);
+        self.arguments.deinit(self.alloc);
         self.kinds.deinit(self.alloc);
     }
 };
@@ -1873,6 +1888,7 @@ test "gemini interactions consume_stream assembles function call from arguments_
     try std.testing.expectEqualStrings("{\"path\":\"src/a.zig\"}", completion.tool_calls[0].arguments_json);
     try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, completion.tool_calls[0].argument_integrity);
     try std.testing.expectEqualStrings("call_9:read_file;", recorder.started.items);
+    try std.testing.expectEqualStrings("call_9:read_file:{\"path\":;call_9:read_file:{\"path\":\"src/a.zig\"};", recorder.arguments.items);
     try std.testing.expectEqualStrings("{\"path\":\"src/a.zig\"}", recorder.tool_input.items);
 }
 

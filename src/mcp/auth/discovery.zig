@@ -369,8 +369,12 @@ pub fn parseServerMetadata(a: Allocator, raw: []const u8, issuer: []const u8, se
         .auth_methods = f[8],
         .scopes = f[9],
     };
-    if (f[3]) |v| m.registration_endpoint = try contacted(a, v, server_url);
-    if (f[4]) |v| m.revocation_endpoint = try contacted(a, v, server_url);
+    if (f[3]) |v| if (!std.mem.eql(u8, v, "null")) {
+        m.registration_endpoint = try contacted(a, v, server_url);
+    };
+    if (f[4]) |v| if (!std.mem.eql(u8, v, "null")) {
+        m.revocation_endpoint = try contacted(a, v, server_url);
+    };
     return m;
 }
 
@@ -621,4 +625,18 @@ test "the endpoints vouy contacts follow the fetch rule; the browser's needs onl
     const loopback = "http://127.0.0.1:8000/mcp";
     _ = try parseServerMetadata(a, try a.print(doc, .{ "http://127.0.0.1:9/a", "http://127.0.0.1:9/t", ",\"registration_endpoint\":\"http://localhost:9/r\"" }), "https://auth.x.com", loopback);
     try testing.expectError(error.InternalEndpoint, parseServerMetadata(a, try a.print(doc, .{ "http://127.0.0.1:9/a", "https://10.0.0.5/t", "" }), "https://auth.x.com", loopback));
+}
+
+test "optional server metadata endpoints set to explicit JSON null are treated as absent" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc =
+        \\{"issuer":"https://auth.x.com","authorization_endpoint":"https://auth.x.com/authorize",
+        \\"token_endpoint":"https://auth.x.com/token","registration_endpoint":null,"revocation_endpoint":null,
+        \\"code_challenge_methods_supported":["S256"]}
+    ;
+    const m = try parseServerMetadata(a, doc, "https://auth.x.com", "https://mcp.x.com/mcp");
+    try testing.expectEqual(@as(?[]const u8, null), m.registration_endpoint);
+    try testing.expectEqual(@as(?[]const u8, null), m.revocation_endpoint);
 }

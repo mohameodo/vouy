@@ -77,6 +77,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const owned_path = try ctx.allocator.dupe(u8, if (path) |value| (if (value.len == 0) "." else value) else ".");
     errdefer ctx.allocator.free(owned_path);
     const owned_include = if (include) |value| (if (value.len == 0) null else try ctx.allocator.dupe(u8, value)) else null;
+    if (owned_include) |inc| std.mem.replaceScalar(u8, inc, '\\', '/');
     input.* = .{
         .pattern = owned_pattern,
         .path = owned_path,
@@ -268,6 +269,10 @@ fn searchFile(
         else => return,
     };
     defer ctx.scratch_allocator.free(content);
+    if (content.len > max_file_bytes) {
+        scan.skipped_large += 1;
+        return;
+    }
     if (!text_utils.isModelSafeText(content)) {
         scan.skipped_binary += 1;
         return;
@@ -294,7 +299,7 @@ fn searchFile(
         }
         scan.total_matches += 1;
         if (input.mode == .matches and scan.hits.items.len < keep) {
-            const kept_line = line[0..text_utils.utf8BackwardBoundary(line, @max(ctx.max_read_file_line_len, 1) + 1)];
+            const kept_line = line[0..text_utils.utf8BackwardBoundary(line, @max(ctx.max_read_file_line_len, 1) +| 4)];
             try scan.hits.append(arena, .{ .path = shown, .line_number = line_number, .line = try arena.dupe(u8, kept_line) });
         }
     }
@@ -434,4 +439,33 @@ test "regex_search explains unsupported patterns and bad arguments" {
     const none = try common.testRun(workspace, decode, call, "{\"pattern\":\"zzz\"}");
     defer none.deinit(alloc);
     try std.testing.expectEqualStrings("[regex] no matches for zzz (0 files searched)\n", none.success);
+}
+
+test "regex_search normalizes backslash include globs and preserves UTF-8 truncation ellipsis" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try common.testWorkspace(alloc, &tmp);
+    defer alloc.free(workspace);
+    try common.testWriteFile(&tmp, "src/u.txt", "12345678€tail\n");
+
+    const ctx = tool_dispatch.DispatchContext{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .max_read_file_line_len = 8,
+    };
+    const decoded = try decode(ctx, "{\"pattern\":\"1234\",\"include\":\"src\\\\*.txt\"}");
+    const input = switch (decoded) {
+        .input => |val| val,
+        .failure => |body| {
+            alloc.free(body);
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer input.deinit(alloc);
+    const result = try call(ctx, input);
+    defer result.deinit(alloc);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result.success));
+    try std.testing.expectEqualStrings("[regex] 1 matches for 1234\n - src/u.txt:1: 12345678...\n", result.success);
 }

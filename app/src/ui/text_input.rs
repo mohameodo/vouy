@@ -58,6 +58,7 @@ pub struct TextInput {
     caret_since: std::time::Instant,
     caret_at: (usize, usize),
     caret_tick: Option<gpui::Task<()>>,
+    menu: Option<Point<Pixels>>,
 }
 
 /// The caret shows for this long, then hides for as long.
@@ -147,6 +148,7 @@ impl TextInput {
             caret_since: std::time::Instant::now(),
             caret_at: (0, 0),
             caret_tick: None,
+            menu: None,
         }
     }
 
@@ -205,6 +207,12 @@ impl TextInput {
         self.selected_range = end..end;
         self.marked_range = None;
         cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    /// Selects every letter, so typing replaces them.
+    pub fn select_whole(&mut self, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
         cx.notify();
     }
 
@@ -437,6 +445,49 @@ impl TextInput {
             let pasted = if self.multiline { text } else { text.replace('\n', " ") };
             self.replace_text_in_range(None, &pasted, window, cx);
         }
+    }
+
+    pub fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.menu = Some(at);
+        cx.notify();
+    }
+
+    fn render_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let at = self.menu?;
+        let t = *crate::theme::Theme::get(cx);
+        type Act = fn(&mut TextInput, &mut Window, &mut Context<TextInput>);
+        let some = !self.selected_range.is_empty() && !self.masked;
+        let rows: [(&'static str, &'static str, bool, Act); 4] = [
+            ("Cut", "X", some, |i, w, cx| i.cut(&Cut, w, cx)),
+            ("Copy", "C", some, |i, w, cx| i.copy(&Copy, w, cx)),
+            ("Paste", "V", true, |i, w, cx| i.paste(&Paste, w, cx)),
+            ("Select all", "A", !self.content.is_empty(), |i, w, cx| i.select_all(&SelectAll, w, cx)),
+        ];
+        let held = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+        let list = div()
+            .w(px(168.))
+            .p(px(5.))
+            .rounded(px(14.))
+            .bg(t.menu)
+            .occlude()
+            .cursor(CursorStyle::Arrow)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .children(rows.into_iter().filter(|r| r.2).map(|(label, key, _, act)| {
+                crate::ui::menu_row(label, None, crate::i18n::tr(label), false, cx)
+                    .child(div().text_size(px(12.)).text_color(t.faint).child(format!("{held}{key}")))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.menu = None;
+                        act(this, window, cx);
+                        cx.notify();
+                    }))
+            }));
+        Some(gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(px(8.)).child(crate::ui::appear("field-menu", list, -4.))).priority(3).into_any_element())
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -1028,6 +1079,18 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_menu(e.position, window, cx);
+            }))
+            .capture_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, _, cx| {
+                if this.menu.take().is_some() {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                    }
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1039,6 +1102,7 @@ impl Render for TextInput {
             .text_size(px(14.))
             .font_weight(gpui::FontWeight::NORMAL)
             .child(TextElement { input: cx.entity() })
+            .children(self.render_menu(cx))
     }
 }
 

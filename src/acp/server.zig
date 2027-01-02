@@ -72,6 +72,7 @@ const elicitation = @import("../core/mcp/elicitation.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
+const tool_call_presentation = @import("tool_call_presentation.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
 const host_attachments = @import("../core/hosts/host_attachments.zig");
@@ -552,6 +553,8 @@ pub const ServerState = struct {
     /// Set when the connection ends, so the sessions it closes report the reason exit.
     ending: bool = false,
     host_tools: host_tool_runtime.Runtime = .{},
+    native_tools: ?host_tool_runtime.NativeTools = null,
+    client_tool_input: bool = false,
     host_instructions: []u8 = &.{},
     outbound_mutex: std.Io.Mutex = .init,
     outbound_cond: std.Io.Condition = .init,
@@ -653,6 +656,7 @@ pub const ServerState = struct {
             if (self.user_hooks) |*rt| rt.deinit();
         }
         self.host_tools.deinit();
+        if (self.native_tools) |*native| native.deinit();
         if (self.host_instructions.len > 0) self.alloc.free(self.host_instructions);
         self.capability_resolver.deinit(self.alloc);
         // The resolver joined every load that writes to it.
@@ -1474,7 +1478,7 @@ fn resolveSubagentAuthority(
     return subagent_tool_host.captureHostAuthorityWithMcpView(
         alloc,
         .{
-            .tool_set = builtin_tools.advertisement_set,
+            .tool_set = tool_call_presentation.nativeToolSet(state),
             .mode = .{
                 .active = .{
                     .registry = state.cfg.mode_registry,
@@ -3674,10 +3678,13 @@ const InitializeRequest = struct {
     client_config_option_updates: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     host_tools: host_tool_runtime.Runtime = .{},
+    native_tools: ?host_tool_runtime.NativeTools = null,
+    client_tool_input: bool = false,
     host_instructions: []u8 = &.{},
 
     fn deinit(self: *InitializeRequest, alloc: Allocator) void {
         self.host_tools.deinit();
+        if (self.native_tools) |*native| native.deinit();
         if (self.host_instructions.len > 0) alloc.free(self.host_instructions);
         self.* = .{};
     }
@@ -3739,6 +3746,17 @@ fn parseInitializeRequest(
                 libvouy_provider_tool_registry,
             );
             errdefer request.host_tools.deinit();
+            if (libvouy.object.get("toolInput")) |tool_input| {
+                if (tool_input != .bool) return error.InvalidInitializeParams;
+                request.client_tool_input = tool_input.bool;
+            }
+            if (libvouy.object.get("nativeTools")) |native| {
+                request.native_tools = host_tool_runtime.NativeTools.init(alloc, native, builtin_tools.advertisement_set) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidNativeTools => return error.InvalidInitializeParams,
+                };
+            }
+            errdefer if (request.native_tools) |*native| native.deinit();
             if (libvouy.object.get("instructions")) |instructions| {
                 if (instructions != .string or instructions.string.len > 64 * 1024) {
                     return error.InvalidInitializeParams;
@@ -3777,6 +3795,33 @@ test "ACP initialize accepts registered provider-executed libvouy tools" {
     try std.testing.expectEqual(@as(usize, 0), request.host_tools.dynamic_tools.len);
     try std.testing.expect(request.host_tools.tools[0].provider_executed);
     try std.testing.expect(request.host_tools.tools[0].write_provider_advertisement_fn != null);
+}
+
+test "ACP initialize reads libvouy nativeTools and toolInput and refuses other types" {
+    const alloc = std.testing.allocator;
+    {
+        var request = try parseInitializeRequest(alloc, "{\"protocolVersion\":1,\"clientCapabilities\":{\"libvouy\":{}}}", true);
+        defer request.deinit(alloc);
+        try std.testing.expect(request.native_tools == null);
+        try std.testing.expect(!request.client_tool_input);
+    }
+    {
+        var request = try parseInitializeRequest(alloc, "{\"protocolVersion\":1,\"clientCapabilities\":{\"libvouy\":{\"nativeTools\":[\"read_file\"],\"toolInput\":true,\"instructions\":\"Hi\"}}}", true);
+        defer request.deinit(alloc);
+        try std.testing.expect(request.client_tool_input);
+        try std.testing.expectEqual(@as(usize, 1), request.native_tools.?.tools.registry.tools.len);
+    }
+    for ([_][]const u8{
+        "\"nativeTools\":\"read_file\"",
+        "\"nativeTools\":null",
+        "\"nativeTools\":[\"read_file\",1]",
+        "\"toolInput\":\"yes\"",
+        "\"nativeTools\":[\"read_file\"],\"instructions\":1",
+    }) |field| {
+        const params = try std.mem.concat(alloc, u8, &.{ "{\"protocolVersion\":1,\"clientCapabilities\":{\"libvouy\":{", field, "}}}" });
+        defer alloc.free(params);
+        try std.testing.expectError(error.InvalidInitializeParams, parseInitializeRequest(alloc, params, true));
+    }
 }
 
 test "ordinary ACP ignores private libvouy capabilities" {
@@ -4721,7 +4766,11 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.host_tools.deinit();
     state.host_tools = request.host_tools;
     request.host_tools = .{};
-    if (!state.cfg.minimalKernel() and state.host_tools.tools.len > 0) try state.host_tools.addBase(builtin_tools.advertisement_set);
+    if (state.native_tools) |*native| native.deinit();
+    state.native_tools = request.native_tools;
+    request.native_tools = null;
+    state.client_tool_input = request.client_tool_input;
+    if (!state.cfg.minimalKernel() and state.host_tools.tools.len > 0) try state.host_tools.addBase(tool_call_presentation.nativeToolSet(state));
     if (state.host_instructions.len > 0) alloc.free(state.host_instructions);
     state.host_instructions = request.host_instructions;
     request.host_instructions = &.{};

@@ -19,9 +19,9 @@ pub const State = enum { unknown, probing, initializing, modern, legacy, failed 
 pub const Config = struct {
     /// Modern versions, most preferred first.
     preferred: []const []const u8 = &.{"2026-07-28"},
-    /// The 2025-era versions `initialize` may agree on, newest first. The
-    /// first is the one offered.
-    legacy: []const []const u8 = &.{ "2025-11-25", "2025-06-18", "2025-03-26" },
+    /// The 2025-era (and 2024-11-05) versions `initialize` may agree on, newest
+    /// first. The first is the one offered.
+    legacy: []const []const u8 = &.{ "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05" },
     probe_timeout_ms: u32 = 10_000,
 };
 
@@ -885,7 +885,8 @@ test "classifies answers by their content" {
         .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-11-25\"}}", .{ .initialize_result = .{ .legacy = 0 } } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-06-18\"}}", .{ .initialize_result = .{ .legacy = 1 } } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-03-26\"}}", .{ .initialize_result = .{ .legacy = 2 } } },
-        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2024-11-05\"}}", .{ .initialize_result = .other } },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2024-11-05\"}}", .{ .initialize_result = .{ .legacy = 3 } } },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2023-01-01\"}}", .{ .initialize_result = .other } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}", .{ .initialize_error = false } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"use 2026-07-28\"}}", .{ .initialize_error = true } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32022,\"message\":\"x\"}}", .{ .initialize_error = true } },
@@ -940,4 +941,16 @@ test "writes the detection messages" {
             "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}",
         out.written(),
     );
+}
+
+test "initialize accepts 2024-11-05 legacy servers while still offering 2025-11-25 first" {
+    var d: Detector = .init(.{});
+    var out: Output = .{};
+    try d.step(.process_started, &out);
+    try d.step(.detect_requested, &out);
+    try d.step(.legacy_answer, &out);
+    const answer = classifyInitialize(d.config, (try wire.decode("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2024-11-05\"}}")).response.body);
+    try d.step(answer, &out);
+    try testing.expectEqual(State.legacy, d.state);
+    try testing.expectEqualStrings("2024-11-05", versionName(d.config, d.version).?);
 }

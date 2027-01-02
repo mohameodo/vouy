@@ -95,8 +95,14 @@ pub(crate) fn act_of(c: &ToolCall, detail: Option<&Detail>) -> Act {
         let reads = c.input["action"] == "read" || ["add", "change", "remove", "title", "action"].iter().all(|k| c.input[*k].is_null());
         return if c.input["action"] == "new" { Act::New } else if reads { Act::Read } else { Act::Edit };
     }
-    if name == "design_kit" || name == "motion" {
+    if name == "design_kit" || name == "motion" || name == "canvas_edit" {
         return Act::Design;
+    }
+    if name == "canvas_read" || name == "canvas_guide" {
+        return Act::Read;
+    }
+    if name == "canvas_view" || name == "picture_cutout" {
+        return Act::Image;
     }
     if name.contains("memory") {
         return Act::Memory;
@@ -441,6 +447,9 @@ fn picture_in(out: &str) -> Option<PathBuf> {
 /// A quiet pulse from 0 to 1. The chat redraws at a calm pace while it runs,
 /// so nothing here asks for frames of its own.
 pub(crate) fn pulse() -> f32 {
+    if crate::config::reduced_motion_enabled() {
+        return 1.0;
+    }
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let s = START.get_or_init(Instant::now).elapsed().as_secs_f32();
     (s / 1.6 * std::f32::consts::TAU).sin() * 0.5 + 0.5
@@ -565,8 +574,7 @@ impl Step {
             .gap(px(6.))
             .text_size(px(13.5))
             .line_height(px(22.))
-            .when(self.live, |d| d.opacity(0.55 + 0.45 * pulse()))
-            .when(!self.verb.is_empty(), |d| d.child(div().when(!self.object.is_empty(), |d| d.flex_none()).min_w_0().truncate().text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(self.verb)))
+                        .when(!self.verb.is_empty(), |d| d.child(div().when(!self.object.is_empty(), |d| d.flex_none()).min_w_0().truncate().text_color(t.muted).group_hover(group.clone(), |s| s.text_color(t.soft)).child(if self.live { crate::ui::shine(SharedString::from(format!("sv-{}", self.key)), self.verb, t.muted, t.text) } else { self.verb.into_any_element() })))
             .when(!self.object.is_empty(), |d| {
                 d.child(
                     div()
@@ -575,7 +583,11 @@ impl Step {
                         .text_color(if self.blue { t.info } else { t.text })
                         .when(!self.mono, |d| d.font_weight(FontWeight::MEDIUM))
                         .when(self.mono, |d| d.font_family("Geist Mono").text_size(px(12.5)))
-                        .child(self.object),
+                        .child(if self.live {
+                            crate::ui::shine(SharedString::from(format!("so-{}", self.key)), self.object, if self.blue { t.info } else { t.soft }, t.text)
+                        } else {
+                            self.object.into_any_element()
+                        }),
                 )
             });
         let opens = self.opens;
@@ -590,8 +602,7 @@ impl Step {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(div().h(px(26.)).flex().items_center().opacity(glow).child(mark))
-                    .when(rail, |d| d.child(div().flex_1().min_h(px(6.)).w(px(1.)).bg(t.line_strong))),
+                    .child(div().h(px(26.)).flex().items_center().opacity(glow).child(mark)),
             )
             .child(
                 div()
@@ -666,7 +677,7 @@ impl VouyApp {
         if WAITING.swap(true, Ordering::Relaxed) {
             return;
         }
-        let gap = if cx.active_window().is_some() { 60 } else { 500 };
+        let gap = if crate::config::reduced_motion_enabled() || cx.active_window().is_none() { 500 } else { 60 };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(gap)).await;
             WAITING.store(false, Ordering::Relaxed);
@@ -795,6 +806,11 @@ impl VouyApp {
         };
         let quiet = subject.trim().is_empty();
         match act {
+            _ if c.name == "canvas_read" => (say("Reading the canvas", "Read the canvas"), String::new(), false),
+            _ if c.name == "canvas_guide" => (say("Reading the design guide", "Read the design guide"), one_line(c.input["topic"].as_str().unwrap_or_default(), 30), false),
+            _ if c.name == "picture_cutout" => (say("Removing the background", "Removed the background"), String::new(), false),
+            _ if c.name == "canvas_view" => (say("Looking at the design", "Looked at the design"), String::new(), false),
+            _ if c.name == "canvas_edit" => (say("Designing", "Designed"), one_line(c.input["note"].as_str().unwrap_or_default(), 60), false),
             Act::Read => (say("Reading", "Read"), name(), false),
             Act::Edit => (say("Editing", "Edited"), name(), false),
             Act::New => (say("Writing", "Wrote"), name(), false),
@@ -1160,10 +1176,28 @@ impl VouyApp {
         let shown = if all { 400 } else { 12 };
         let skip = if failed { n.saturating_sub(shown) } else { 0 };
         let text = out.lines().skip(skip).take(shown).map(|l| if l.len() > 600 { one_line(l, 600) } else { l.replace('\t', "    ") }).collect::<Vec<_>>().join("\n");
+        let copy_out = out.to_string();
+        let group = SharedString::from(format!("out-{every}"));
         div()
+            .group(group.clone())
+            .relative()
             .flex()
             .flex_col()
-            .child(div().px(px(13.)).font_family("Geist Mono").text_size(px(12.)).line_height(px(19.)).text_color(t.muted).child(text))
+            .child(div().px(px(13.)).pr(px(34.)).font_family("Geist Mono").text_size(px(12.)).line_height(px(19.)).text_color(t.muted).child(text))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right(px(8.))
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .child(
+                        crate::ui::icon_button(SharedString::from(format!("co-{every}")), "copy", 13., cx, move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_out.clone()));
+                        })
+                        .size(px(22.)),
+                    ),
+            )
             .when(n > shown && !all, |d| d.child(self.more(every.to_string(), n - shown, cx)))
             .into_any_element()
     }
@@ -1289,9 +1323,6 @@ impl VouyApp {
                     div()
                         .w_full()
                         .min_w_0()
-                        .pl(px(12.))
-                        .border_l_2()
-                        .border_color(t.hover)
                         .flex()
                         .flex_col()
                         .child(crate::markdown::render_quiet(&shown, &t, 13.))

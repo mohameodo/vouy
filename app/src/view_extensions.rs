@@ -33,7 +33,7 @@ pub struct Server {
     pub tools: Option<usize>,
 }
 
-fn server_is_connected(s: &Server) -> bool {
+pub(crate) fn server_is_connected(s: &Server) -> bool {
     s.status == "ready"
         || (s.status == "idle" && (s.login.as_deref() == Some("saved") || s.tools.is_some()))
 }
@@ -894,7 +894,7 @@ impl VouyApp {
         .detach();
     }
 
-    fn ext_refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn ext_refresh(&mut self, cx: &mut Context<Self>) {
         self.ext.skills = config::skills();
         if self.ext.tab == Tab::Plugins {
             self.hooks_refresh(cx);
@@ -999,7 +999,82 @@ impl VouyApp {
         .detach();
     }
 
-    fn start_mcp_login(&mut self, name: String, cx: &mut Context<Self>) {
+    pub(crate) fn figma_mcp_connected(&self) -> bool {
+        self.ext
+            .servers
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(crate::design::figma::FIGMA_MCP_NAME) && server_is_connected(s))
+    }
+
+    pub(crate) fn connect_figma_mcp(&mut self, cx: &mut Context<Self>) {
+        let already_added = self
+            .ext
+            .servers
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(crate::design::figma::FIGMA_MCP_NAME));
+        if already_added {
+            self.start_mcp_login(crate::design::figma::FIGMA_MCP_NAME.to_string(), cx);
+            return;
+        }
+        if self.ext.busy.is_some() {
+            return;
+        }
+        let name = crate::design::figma::FIGMA_MCP_NAME.to_string();
+        let url = crate::design::figma::FIGMA_MCP_URL.to_string();
+        self.ext.busy = Some(name.clone());
+        self.ext.status = Some((true, tr("Connecting Figma MCP…")));
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let args = mcp_add_args(&name, McpInstallSpec::Http(url));
+            run_cli(args)?;
+            Ok::<_, String>(name)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.busy = None;
+                app.last_config.clear();
+                app.ext_refresh(cx);
+                match res {
+                    Ok(name) => app.start_mcp_login(name, cx),
+                    Err(e) => {
+                        app.ext.status = Some((false, e));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn disconnect_figma_mcp(&mut self, cx: &mut Context<Self>) {
+        if self.ext.busy.is_some() {
+            return;
+        }
+        let name = crate::design::figma::FIGMA_MCP_NAME.to_string();
+        self.ext.busy = Some(name.clone());
+        cx.notify();
+        let task = cx.background_executor().spawn(async move {
+            let _ = run_cli(vec!["mcp".into(), "logout".into(), name.clone()]);
+            run_cli(vec!["mcp".into(), "remove".into(), "--global".into(), name])
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.ext.busy = None;
+                app.ext.status = Some(match res {
+                    Ok(_) => (true, tr("Disconnected Figma MCP")),
+                    Err(e) => (false, e),
+                });
+                app.last_config.clear();
+                app.ext_refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_mcp_login(&mut self, name: String, cx: &mut Context<Self>) {
         if self.ext.busy.is_some() {
             return;
         }

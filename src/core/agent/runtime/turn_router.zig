@@ -116,13 +116,13 @@ pub const EffortTier = enum {
     /// sprawling into 20-minute over-engineered rewrites.
     pub fn runtimeGuidance(self: EffortTier) ?[]const u8 {
         return switch (self) {
-            .low => "[Effort: Low] Execute at top speed with minimal thinking and minimum turns: emit all independent file writes/edits/reads in one turn, skip slow interactive wizards, never re-read files you just wrote, and finish immediately once working.",
+            .low => "[Effort: Low] Execute at top speed with minimal thinking and minimum turns: emit all independent file writes/edits/reads in one turn, skip slow interactive wizards, never re-read files you just wrote, keep replies brief, and finish immediately once working.",
             // The system prompt already asks for this much.
             .medium, .auto => null,
-            .high => "[Effort: High] Execute decisively with minimal round trips: batch reads/writes/edits together, avoid circular thinking or redundant re-reads, and verify with one focused build or test run.",
-            .extra => "[Effort: Extra] Plan once into clean phases proportional to task size, parallelize independent reads/searches, write clean edits without churning the same files repeatedly, and verify with builds/tests before finishing.",
-            .max => "[Effort: Max] Plan cleanly once, execute end-to-end with high momentum, avoid redundant probe scripts or re-reading unchanged files, recover automatically from errors, and verify before finishing.",
-            .ultracode => "[Effort: Ultracode] Autonomous engineering mode: decompose large work once, parallelize independent exploration and implementation via subagents or crew_delegate without duplicating work, keep reasoning tight and action-focused, avoid unnecessary boilerplate, and verify builds and tests before completing.",
+            .high => "[Effort: High] Execute decisively with minimal round trips: batch reads/writes/edits together, avoid circular thinking or redundant re-reads, keep output concise, and verify with one focused build or test run.",
+            .extra => "[Effort: Extra] Plan once into clean phases proportional to task size, parallelize independent reads/searches, write clean edits without churning the same files repeatedly, keep responses concise, and verify with builds/tests before finishing.",
+            .max => "[Effort: Max] Plan cleanly once, execute end-to-end with high momentum, avoid redundant probe scripts or re-reading unchanged files, recover automatically from errors, keep responses concise, and verify before finishing.",
+            .ultracode => "[Effort: Ultracode] Autonomous engineering mode: decompose large work once, parallelize independent exploration and implementation via subagent (or crew_delegate when available) without duplicating work, keep reasoning tight and action-focused, avoid unnecessary boilerplate, and verify builds and tests before completing.",
         };
     }
 };
@@ -378,13 +378,17 @@ pub const FixedRequestTokenCache = struct {
     }
 };
 
-/// Lightweight per-turn deduplication cache for pure read-only workspace tools.
-/// Automatically cleared whenever any mutating tool runs so stale reads are
-/// never served after an edit, write, or shell command.
+/// Lightweight deduplication cache for pure read-only workspace tools called
+/// twice in one step. Cleared at each step, whenever any mutating tool runs, and
+/// when compaction fires, so a read never misses an edit, a shell command, or a
+/// change made outside the turn.
 pub const ReadOnlyToolCache = struct {
+    pub const max_entries: usize = 64;
+    pub const max_entry_bytes: usize = 64 * 1024;
+
     const Entry = struct {
         key: u64,
-        output: []const u8,
+        output: []u8,
     };
 
     entries: std.ArrayList(Entry) = .empty,
@@ -392,13 +396,21 @@ pub const ReadOnlyToolCache = struct {
     saved_bytes: usize = 0,
 
     pub fn deinit(self: *ReadOnlyToolCache, alloc: std.mem.Allocator) void {
+        for (self.entries.items) |entry| alloc.free(entry.output);
         self.entries.deinit(alloc);
+        self.* = .{};
     }
 
     pub fn isReadOnlyTool(name: []const u8) bool {
         return std.mem.eql(u8, name, "read_file") or
             std.mem.eql(u8, name, "glob_files") or
-            std.mem.eql(u8, name, "grep_files");
+            std.mem.eql(u8, name, "grep_files") or
+            std.mem.eql(u8, name, "regex_search") or
+            std.mem.eql(u8, name, "find_symbol") or
+            std.mem.eql(u8, name, "file_outline") or
+            std.mem.eql(u8, name, "json_query") or
+            std.mem.eql(u8, name, "diff_files") or
+            std.mem.eql(u8, name, "folder_tree");
     }
 
     pub fn isMutatingTool(name: []const u8) bool {
@@ -428,16 +440,28 @@ pub const ReadOnlyToolCache = struct {
 
     pub fn store(self: *ReadOnlyToolCache, alloc: std.mem.Allocator, name: []const u8, args: []const u8, output: []const u8) !void {
         if (!isReadOnlyTool(name)) return;
-        // Keep cache bounded so memory stays predictable on giant turns.
-        if (self.entries.items.len >= 64) {
-            _ = self.entries.orderedRemove(0);
-        }
+        if (output.len > max_entry_bytes) return;
         const key = hashKey(name, args);
+        for (self.entries.items) |*entry| {
+            if (entry.key == key) {
+                const owned = try alloc.dupe(u8, output);
+                alloc.free(entry.output);
+                entry.output = owned;
+                return;
+            }
+        }
+        // Keep cache bounded so memory stays predictable on giant turns.
+        if (self.entries.items.len >= max_entries) {
+            const evicted = self.entries.orderedRemove(0);
+            alloc.free(evicted.output);
+        }
         const owned = try alloc.dupe(u8, output);
+        errdefer alloc.free(owned);
         try self.entries.append(alloc, .{ .key = key, .output = owned });
     }
 
-    pub fn invalidateAll(self: *ReadOnlyToolCache) void {
+    pub fn invalidateAll(self: *ReadOnlyToolCache, alloc: std.mem.Allocator) void {
+        for (self.entries.items) |entry| alloc.free(entry.output);
         self.entries.clearRetainingCapacity();
     }
 };
@@ -598,23 +622,36 @@ test "FixedRequestTokenCache hits on identical prefix and invalidates on change"
     try std.testing.expectEqual(@as(?u64, null), cache.get("anthropic/claude", &msgs, 12));
 }
 
-test "ReadOnlyToolCache deduplicates identical reads and invalidates on mutation" {
+test "ReadOnlyToolCache deduplicates identical reads, evicts without leaking, and invalidates on mutation" {
     const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
     var cache: ReadOnlyToolCache = .{};
-    defer cache.deinit(arena);
+    defer cache.deinit(alloc);
 
     try std.testing.expectEqual(@as(?[]const u8, null), cache.lookup("read_file", "{\"path\":\"a.zig\"}"));
-    try cache.store(arena, "read_file", "{\"path\":\"a.zig\"}", "const x = 1;");
+    try cache.store(alloc, "read_file", "{\"path\":\"a.zig\"}", "const x = 1;");
+    try cache.store(alloc, "folder_tree", "{\"path\":\"src\"}", "src/ (4 files)");
     const hit = cache.lookup("read_file", "{\"path\":\"a.zig\"}");
     try std.testing.expect(hit != null);
     try std.testing.expectEqualStrings("const x = 1;", hit.?);
     try std.testing.expectEqual(@as(usize, 1), cache.hits);
+    try std.testing.expectEqualStrings("src/ (4 files)", cache.lookup("folder_tree", "{\"path\":\"src\"}").?);
+
+    // Updating the same key replaces without leaking or duplicating.
+    try cache.store(alloc, "read_file", "{\"path\":\"a.zig\"}", "const x = 2;");
+    try std.testing.expectEqualStrings("const x = 2;", cache.lookup("read_file", "{\"path\":\"a.zig\"}").?);
+    try std.testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+
+    // Overflowing max_entries evicts oldest entries without leaking.
+    var i: usize = 0;
+    while (i < ReadOnlyToolCache.max_entries + 8) : (i += 1) {
+        var arg_buf: [32]u8 = undefined;
+        const arg = try std.fmt.bufPrint(&arg_buf, "{{\"path\":\"f{d}.zig\"}}", .{i});
+        try cache.store(alloc, "read_file", arg, "body");
+    }
+    try std.testing.expectEqual(ReadOnlyToolCache.max_entries, cache.entries.items.len);
 
     try std.testing.expect(ReadOnlyToolCache.isMutatingTool("edit_file"));
-    cache.invalidateAll();
+    cache.invalidateAll(alloc);
     try std.testing.expectEqual(@as(?[]const u8, null), cache.lookup("read_file", "{\"path\":\"a.zig\"}"));
 }

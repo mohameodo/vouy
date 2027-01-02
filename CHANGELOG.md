@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.54] - 2027-01-01
+
+### Added
+- **Vector point & curve editing:** Figma-style vector edit bar (Move, Lasso, Paint, Bend, Cut, Erase) with bezier handles, midpoint insertion, open SVG paths, and compound holes.
+- **Motion mode & timeline:** Design / Motion switcher in the floating dock with a scrubbable bottom timeline, Play/Pause, layer motion tracks, and bezier node connection lines between linked screens.
+- **Color transparency, gradients & multi-layer styles:** Alpha/opacity slider and `%` readout in the color picker, live gradient preview bar with swap & presets, stacked fill overlays, stacked outer/inner shadows with spread, stroke alignment (Inside/Center/Outside), per-side borders, and Eyedropper (`I`).
+- **Figma workflow upgrades:** Drag layers out of / into clipped frames on canvas and in the Layers sidebar, Wrap in section (`⇧S`), Resize to fit (`⌥⇧⌘R`), Layout Grids, Canvas Rulers (`⇧R`), Canvas Comments (`C`), Version History snapshots, Style Presets, universal 18-format image paste/drop, 3D `.glb`/`.obj` drop support, and 80+ GPU/shader effects including Chrome, Liquid glass, and Aqua gel.
+- **Design agent & real photography:** Openverse local photo search with automatic fallback, rotated-frame compositing, Framer-style `+` / `−` inspector sections, and upgraded art-direction guides.
+
 ## [0.1.53] - 2026-12-31
 
 ### Added

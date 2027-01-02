@@ -791,6 +791,11 @@ pub fn delegate_tool(args: &Value, default_cwd: &str) -> Result<String, String> 
     if task.is_empty() {
         return Err("Provide a 'task' description to delegate to Crew.".into());
     }
+    let with_design = match args["design"].as_str().map(str::trim).filter(|d| !d.is_empty()) {
+        Some(id) => format!("{task}{}", crate::design::handoff::for_crew(id)?),
+        None => task.to_string(),
+    };
+    let task = with_design.as_str();
 
     let mut targets: Vec<BotProfile> = Vec::new();
     if let Some(arr) = args["agents"].as_array() {

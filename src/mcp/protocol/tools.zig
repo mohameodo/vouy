@@ -463,10 +463,16 @@ pub fn classifyCall(body: @FieldType(wire.Response, "body")) Call {
             var found: [3]?[]const u8 = undefined;
             wire.objectFields(result.raw, &.{ "content", "structuredContent", "isError" }, &found) catch return .invalid;
             const content = found[0] orelse return .invalid;
-            const is_error = found[2] orelse "false";
+            const is_error_raw = found[2] orelse "false";
             if (content[0] != '[') return .invalid;
-            if (!std.mem.eql(u8, is_error, "true") and !std.mem.eql(u8, is_error, "false")) return .invalid;
-            return .{ .result = .{ .content = content, .structured = found[1], .is_error = is_error[0] == 't' } };
+            const is_error = if (std.mem.eql(u8, is_error_raw, "true"))
+                true
+            else if (std.mem.eql(u8, is_error_raw, "false") or std.mem.eql(u8, is_error_raw, "null"))
+                false
+            else
+                return .invalid;
+            const structured = if (found[1]) |s| if (std.mem.eql(u8, s, "null")) null else s else null;
+            return .{ .result = .{ .content = content, .structured = structured, .is_error = is_error } };
         },
     }
 }
@@ -790,6 +796,10 @@ test "reads tool call answers" {
     const failed = classifyCall((try wire.decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[],\"structuredContent\":[1,2],\"isError\":true}}")).response.body);
     try testing.expect(failed.result.is_error);
     try testing.expectEqualStrings("[1,2]", failed.result.structured.?);
+
+    const null_fields = classifyCall((try wire.decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"structuredContent\":null,\"isError\":null}}")).response.body);
+    try testing.expect(!null_fields.result.is_error);
+    try testing.expectEqual(@as(?[]const u8, null), null_fields.result.structured);
 }
 
 test "what a list leaves out is counted by reason, and every reason has words vouy wrote" {

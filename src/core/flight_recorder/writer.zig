@@ -179,6 +179,8 @@ pub const Writer = struct {
     tick_count: std.atomic.Value(u64),
     recorder: ?std.Io.Future(void),
     last_sync_at: ?std.Io.Clock.Timestamp,
+    last_synced_segment: ?*segment.Segment,
+    last_synced_written: usize,
     open_segments: std.ArrayList(*segment.Segment),
 
     startup_mutex: std.Io.Mutex,
@@ -243,6 +245,8 @@ pub const Writer = struct {
             .tick_count = .init(0),
             .recorder = null,
             .last_sync_at = null,
+            .last_synced_segment = null,
+            .last_synced_written = 0,
             .open_segments = .empty,
             .startup_mutex = .init,
             .startup_buf = startup_buf,
@@ -525,13 +529,24 @@ pub const Writer = struct {
     }
 
     /// Syncs at most once per `sync_interval_ms`: a switch wakes the recorder, and a burst of wakes must not
-    /// queue behind fsync while producers fill the next segment. Stop still syncs, because sealing syncs.
+    /// queue behind fsync while producers fill the next segment. Skips redundant msync/fsync when no new
+    /// bytes were written to the active segment since the last sync, preventing idle SSD wear. Stop still
+    /// syncs, because sealing syncs.
     fn syncCurrent(self: *Writer, cur: *segment.Segment) !void {
         if (!self.syncDue()) return;
         const cursor = format.unpackCursor(cur.cursorPtr().load(.acquire));
         const written = @min(@as(usize, @intCast(cursor.offset)), cur.capacity);
+        if (self.last_sync_at != null and
+            self.last_synced_segment == cur and
+            self.last_synced_written == written)
+        {
+            self.last_sync_at = std.Io.Clock.Timestamp.now(self.io, .awake);
+            return;
+        }
         if (self.takeTestFault(.sync)) return error.InjectedFault;
         try cur.sync(written);
+        self.last_synced_segment = cur;
+        self.last_synced_written = written;
         self.last_sync_at = std.Io.Clock.Timestamp.now(self.io, .awake);
         if (self.on_sync_for_test) |hook| hook(self.test_ctx);
     }
@@ -974,4 +989,50 @@ test "eviction order is the same for every input order: instances by oldest segm
         try testing.expectEqual(@as(u64, 1), items[1].index);
         try testing.expectEqual(@as(u64, 1), items[2].instance);
     }
+}
+
+test "idle ticks skip redundant fsync while new writes sync on schedule" {
+    const SyncCounter = struct {
+        count: std.atomic.Value(u64) = .init(0),
+        fn onSync(ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = self.count.fetchAdd(1, .monotonic);
+        }
+    };
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var syncs: SyncCounter = .{};
+    var w: Writer = undefined;
+    try w.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x2223,
+        .segment_bytes = 4096,
+        .sync_interval_ms = 1,
+        .on_sync_for_test = SyncCounter.onSync,
+        .test_ctx = &syncs,
+    });
+    defer w.stop();
+
+    while (w.tick_count.load(.acquire) < 1) try std.Thread.yield();
+    try testing.expectEqual(@as(u64, 1), syncs.count.load(.monotonic));
+
+    // Multiple idle wakes past sync_interval_ms must not trigger additional fsyncs.
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        const before = w.tick_count.load(.acquire);
+        try testing.io.sleep(.fromMilliseconds(3), .awake);
+        w.wake();
+        while (w.tick_count.load(.acquire) == before) try std.Thread.yield();
+    }
+    try testing.expectEqual(@as(u64, 1), syncs.count.load(.monotonic));
+
+    // Writing new bytes triggers a sync on the next due tick.
+    w.emit(1, 1, "new-event");
+    const before_write_tick = w.tick_count.load(.acquire);
+    try testing.io.sleep(.fromMilliseconds(3), .awake);
+    w.wake();
+    while (w.tick_count.load(.acquire) == before_write_tick) try std.Thread.yield();
+    try testing.expectEqual(@as(u64, 2), syncs.count.load(.monotonic));
 }

@@ -85,6 +85,7 @@ fn main() {
 
 fn build_apple_preview(manifest: &PathBuf) {
     println!("cargo:rerun-if-changed=apple/preview.swift");
+    println!("cargo:rerun-if-changed=apple/cutout.swift");
     println!("cargo:rerun-if-changed=apple/glide_hud.swift");
     println!("cargo:rerun-if-changed=apple/glide_eyes.swift");
     println!("cargo:rerun-if-changed=apple/pet.swift");
@@ -123,6 +124,7 @@ fn build_apple_preview(manifest: &PathBuf) {
         .arg(manifest.join("apple/pet.swift"))
         .arg(manifest.join("apple/voice.swift"))
         .arg(manifest.join("apple/window_glass.swift"))
+        .arg(manifest.join("apple/cutout.swift"))
         .arg("-o")
         .arg(out.join("libvouypreview.a"))
         .status();

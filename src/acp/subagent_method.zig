@@ -54,7 +54,13 @@ pub fn handle(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const w = &out.writer;
-    const children = try host.liveChildren(a);
+    const children = host.liveChildren(a) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            debug_trace.logf("acp", "subagent list failed err={s}", .{@errorName(err)});
+            return refuse(state, alloc, msg, "Subagents could not be listed");
+        },
+    };
     if (params.action == .list) {
         try w.writeAll("{\"agents\":[");
         for (children, 0..) |child, index| {
@@ -82,10 +88,25 @@ pub fn handle(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     const open = child orelse return refuse(state, alloc, msg, "This subagent is closed");
     const taken = switch (params.action) {
         .list, .history => unreachable,
-        .stop => host.stopForUser(open.id),
-        .answer => try host.answerForUser(open.id, params.allow),
+        .stop => blk: {
+            const stopped = host.stopForUser(open.id);
+            if (stopped) announceChange(state, open.id, .none);
+            break :blk stopped;
+        },
+        .answer => blk: {
+            const answered = host.answerForUser(open.id, params.allow) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    debug_trace.logf("acp", "subagent approval answer failed child={s} err={s}", .{ open.id, @errorName(err) });
+                    return refuse(state, alloc, msg, "The approval could not be answered");
+                },
+            };
+            if (answered) announceChange(state, open.id, .none);
+            break :blk answered;
+        },
         .send => blk: {
             if (open.name.len == 0) return refuse(state, alloc, msg, "This subagent takes no messages");
+            if (std.mem.trim(u8, params.message, " \t\r\n").len == 0) return refuse(state, alloc, msg, "Message cannot be empty");
             break :blk send(state, active, host, a, open.name, params.message) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
@@ -214,6 +235,9 @@ fn send(
         // This is the thread that reads the client's requests.
         .waits_for_start = false,
     });
+    if (!result.success) {
+        debug_trace.logf("acp", "subagent message not taken agent={s} reason={s}", .{ agent, result.body });
+    }
     return result.success;
 }
 

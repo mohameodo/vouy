@@ -190,7 +190,9 @@ pub fn parseRegistration(a: Allocator, raw: []const u8) error{ OutOfMemory, Malf
     wire.objectFields(raw, &.{ "client_id", "client_secret", "token_endpoint_auth_method" }, &f) catch return error.Malformed;
     var r: Registration = .{ .client_id = (try wire.decodeString(a, f[0] orelse return error.Malformed)) orelse return error.Malformed };
     if (f[1]) |v| r.client_secret = try wire.decodeString(a, v);
-    if (f[2]) |v| r.method = std.meta.stringToEnum(Method, (try wire.decodeString(a, v)) orelse "") orelse return error.Malformed;
+    if (f[2]) |v| if (!std.mem.eql(u8, v, "null")) {
+        r.method = std.meta.stringToEnum(Method, (try wire.decodeString(a, v)) orelse "") orelse return error.Malformed;
+    };
     return r;
 }
 
@@ -301,9 +303,19 @@ pub fn parseToken(a: Allocator, raw: []const u8) error{ OutOfMemory, Malformed }
     if (!validToken(access) or unsendable(kind)) return error.Malformed;
     var t: Token = .{ .access = access };
     if (f[2]) |v| t.refresh = try wire.decodeString(a, v);
-    if (f[3]) |v| t.expires_in = std.fmt.parseInt(u64, v, 10) catch null;
+    if (f[3]) |v| t.expires_in = parseExpiresIn(v);
     if (f[4]) |v| t.scope = try wire.decodeString(a, v);
     return t;
+}
+
+/// Parses `expires_in` as a non-negative integer, a quoted integer string, or a
+/// non-negative decimal number (truncated to whole seconds).
+fn parseExpiresIn(raw: []const u8) ?u64 {
+    const text = if (wire.plainString(raw)) |plain| plain else raw;
+    if (std.fmt.parseInt(u64, text, 10)) |secs| return secs else |_| {}
+    const float = std.fmt.parseFloat(f64, text) catch return null;
+    if (!std.math.isFinite(float) or float < 0 or float >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return null;
+    return @intFromFloat(float);
 }
 
 /// Why a token endpoint's answer gave no token, to show the person signing
@@ -905,4 +917,22 @@ test "a token endpoint's refusal is said in its own words, and a token never" {
     try std.testing.expectEqualStrings("its token response has no access_token", try tokenFailure(a, 200, "{\"token_type\":\"bearer\"}"));
     try std.testing.expectEqualStrings("its token response has no access_token", try tokenFailure(a, 200, "{\"access_token\":\"\",\"token_type\":\"bearer\"}"));
     try std.testing.expectEqualStrings("its token has characters OAuth doesn't allow", try tokenFailure(a, 200, "{\"access_token\":\"secret\\r\\nX: 1\",\"token_type\":\"bearer\"}"));
+}
+
+test "registration accepts null auth method and token parses string or float expires_in" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const reg = try parseRegistration(a, "{\"client_id\":\"c1\",\"token_endpoint_auth_method\":null}");
+    try testing.expectEqualStrings("c1", reg.client_id);
+    try testing.expectEqual(@as(?Method, null), reg.method);
+
+    const str_exp = try parseToken(a, "{\"access_token\":\"at\",\"token_type\":\"Bearer\",\"expires_in\":\"3600\"}");
+    try testing.expectEqual(@as(?u64, 3600), str_exp.expires_in);
+    const float_exp = try parseToken(a, "{\"access_token\":\"at\",\"token_type\":\"Bearer\",\"expires_in\":3600.5}");
+    try testing.expectEqual(@as(?u64, 3600), float_exp.expires_in);
+    const neg_exp = try parseToken(a, "{\"access_token\":\"at\",\"token_type\":\"Bearer\",\"expires_in\":-10}");
+    try testing.expectEqual(@as(?u64, null), neg_exp.expires_in);
+    const overflow_exp = try parseToken(a, "{\"access_token\":\"at\",\"token_type\":\"Bearer\",\"expires_in\":18446744073709551616}");
+    try testing.expectEqual(@as(?u64, null), overflow_exp.expires_in);
 }

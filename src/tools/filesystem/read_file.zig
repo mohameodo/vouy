@@ -341,8 +341,8 @@ const LineSelectionState = struct {
             self.budget.bytes += self.records.items.len * (width - self.budget.width);
             self.budget.width = width;
         }
-        const clipped_len = @min(text.len, self.max_line_len);
-        const line_truncated = text.len > self.max_line_len;
+        const clipped_len = text_utils.utf8BackwardBoundary(text, self.max_line_len);
+        const line_truncated = clipped_len < text.len;
         const display_len = clipped_len + if (line_truncated) line_truncated_suffix.len else 0;
         const rendered_bytes = self.budget.bytes + renderedLineBytes(self.budget.width, display_len);
         if (rendered_bytes > max_model_output_bytes) {
@@ -1462,4 +1462,32 @@ test "read_file records empty and beyond-end successes" {
     const beyond_record = tracker.lookup(file_path).?;
     try std.testing.expect(!beyond_record.model_view_covers_full_file);
     try std.testing.expect(beyond_record.snapshot_covers_full_file);
+}
+
+test "read_file clips long UTF-8 lines on codepoint boundaries" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    // 9 ASCII bytes + 3-byte UTF-8 char '€' (0xE2 0x82 0xAC) + trailing bytes:
+    // clipping at 10 bytes must back up to 9, never split '€'.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "utf8.txt", .data = "123456789€tail\n" });
+
+    var input = Input{ .path = try alloc.dupe(u8, "utf8.txt") };
+    defer input.deinit(alloc);
+    const result = try call(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = workspace,
+        .max_read_file_line_len = 10,
+    }, .{ .ptr = &input, .deinit_fn = noopInputDeinit });
+    defer result.deinit(alloc);
+
+    const body = switch (result) {
+        .success => |text| text,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.unicode.utf8ValidateSlice(body));
+    try std.testing.expect(std.mem.find(u8, body, "1\t123456789... (line truncated)\n") != null);
 }

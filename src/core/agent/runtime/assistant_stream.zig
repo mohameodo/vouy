@@ -12,6 +12,7 @@ const io_mod = @import("../../shared/io.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const stream_provider = @import("../stream_provider.zig");
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../../builtins/tools.zig")
 else
@@ -22,6 +23,7 @@ const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_tool_presentation = @import("tool_presentation.zig");
 const response_language = @import("response_language.zig");
+const live_tool_input = @import("live_tool_input.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -92,6 +94,14 @@ pub const StreamedToolStarts = struct {
         @memcpy(start.name[0..kept_name.len], kept_name);
         self.starts[self.kept] = start;
         self.kept += 1;
+    }
+
+    pub fn nameOf(self: *const StreamedToolStarts, id: []const u8) ?[]const u8 {
+        const id_hash = hash(id);
+        for (self.starts[0..self.kept]) |*start| {
+            if (start.id_hash == id_hash) return start.name[0..start.name_len];
+        }
+        return null;
     }
 
     pub fn clear(self: *StreamedToolStarts) void {
@@ -176,6 +186,7 @@ pub const StreamChunkContext = struct {
     /// the first text after them decides the paragraph break it still needs.
     paragraph_break_pending: bool = false,
     tool_starts: StreamedToolStarts = .{},
+    live_input: live_tool_input.LiveToolInput = .{},
     saw_provider_tool_start: bool = false,
     /// A started tool may run at the provider and does more than read, so a
     /// failed attempt cannot run it again without checking.
@@ -259,6 +270,7 @@ pub const StreamChunkContext = struct {
         self.interrupted_source.deinit(self.alloc);
         self.initial_line_prefix.deinit(self.alloc);
         self.provisional_statuses.deinit(self.alloc);
+        self.live_input.deinit(self.alloc);
         self.resetStagedPresentation();
         deinitEventList(self.alloc, &self.sent_tail);
     }
@@ -330,6 +342,7 @@ pub const StreamChunkContext = struct {
         self.answer_after_tool_pending = false;
         self.paragraph_break_pending = false;
         self.tool_starts.clear();
+        self.live_input.clear(self.alloc);
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
         self.saw_visible_text_after_tool_start = false;
@@ -428,6 +441,7 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.markModelOutput();
     stream_ctx.streamed_output_bytes += chunk.len;
+    stream_ctx.live_input.flush(stream_ctx.hooks);
     publishTurnPhase(stream_ctx, .generating);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeContent(chunk)) catch |err| {
@@ -494,6 +508,9 @@ pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
 /// names its subagent as soon as they hold the name.
 pub fn onStreamToolInputProgress(ctx: *anyopaque, tool_id: []const u8, arguments: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    if (stream_ctx.hooks.push_tool_input != null) {
+        if (stream_ctx.tool_starts.nameOf(tool_id)) |name| onStreamToolArguments(ctx, .{ .id = tool_id, .name = name, .arguments = arguments });
+    }
     stream_ctx.provisional_statuses.observeArguments(
         stream_ctx.hooks,
         stream_ctx.alloc,
@@ -503,6 +520,11 @@ pub fn onStreamToolInputProgress(ctx: *anyopaque, tool_id: []const u8, arguments
     ) catch |err| {
         debug_trace.logf("ui_activity", "streamed tool row not named call_id={s} err={s}", .{ tool_id, @errorName(err) });
     };
+}
+
+pub fn onStreamToolArguments(ctx: *anyopaque, call: stream_provider.ToolArguments) void {
+    const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    stream_ctx.live_input.observe(stream_ctx.alloc, stream_ctx.hooks, io_mod.milliTimestamp(), call.id, call.name, call.arguments);
 }
 
 pub fn pushTokenProgressUpdate(stream_ctx: *StreamChunkContext, update: runtime_telemetry.TokenProgressUpdate) !void {
@@ -529,6 +551,7 @@ fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
+    stream_ctx.live_input.flush(stream_ctx.hooks);
     recordStreamToolStart(ctx, tool_id, tool_name);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
         if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
@@ -1647,6 +1670,33 @@ test "streamed tool starts emit lifecycle only for identified read-only tools" {
         "read_1",
         capture.lifecycle_events.items[1].progress.id.call_id,
     );
+}
+
+test "a gateway call's arguments so far reach the live tool input under the name its start gave" {
+    const alloc = std.testing.allocator;
+    const Live = struct {
+        var seen: std.ArrayList(u8) = .empty;
+        fn push(_: *anyopaque, id: []const u8, name: []const u8, arguments: []const u8) anyerror!void {
+            try seen.print(std.testing.allocator, "{s}:{s}:{s};", .{ id, name, arguments });
+        }
+    };
+    defer Live.seen.deinit(alloc);
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    var hook_set = capture.hooks();
+    var draw = test_builtin_tools.read_file;
+    draw.name = "draw";
+    draw.executor_kind = .host;
+    const tools = [_]tool_dispatch.Tool{draw};
+    hook_set.tool_registry = .{ .tools = &tools };
+    hook_set.push_tool_input = Live.push;
+    var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+    defer stream_ctx.deinit();
+    onStreamToolStart(&stream_ctx, "call_1", "draw", null, null);
+    onStreamToolInputProgress(&stream_ctx, "call_1", "{");
+    onStreamToolInputProgress(&stream_ctx, "call_1", "{}");
+    onStreamContentChunk(&stream_ctx, "done");
+    try std.testing.expectEqualStrings("call_1:draw:{;call_1:draw:{};", Live.seen.items);
 }
 
 test "streamed unknown tool start preserves the buffered stream boundary" {

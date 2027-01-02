@@ -396,6 +396,7 @@ pub fn completeFromStream(
         stream_provider.EventSink.onReasoningChunk,
         stream_provider.EventSink.onReasoningStart,
         stream_provider.EventSink.onToolInputChunk,
+        stream_provider.EventSink.onToolArguments,
         request.cancel_flag,
         request.content_capture_limit,
         .{},
@@ -427,6 +428,7 @@ fn consumeSse(
     on_reasoning_chunk: ?stream_provider.StreamCallback,
     on_reasoning_start: ?stream_provider.ReasoningStartCallback,
     on_tool_input_chunk: ?stream_provider.StreamCallback,
+    on_tool_arguments: ?stream_provider.ToolArgumentsCallback,
     cancel_flag: *std.atomic.Value(bool),
     content_capture_limit: ?usize,
     limits: CodexLimits,
@@ -447,6 +449,7 @@ fn consumeSse(
         .on_reasoning = on_reasoning_chunk,
         .on_reasoning_start = on_reasoning_start,
         .on_tool_input = on_tool_input_chunk,
+        .on_tool_arguments = on_tool_arguments,
     };
     const stream_limits = responses_protocol.StreamLimits{
         .aggregate_bytes = limits.aggregate_bytes,
@@ -586,6 +589,7 @@ fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.M
         null,
         null,
         null,
+        null,
         &cancelled,
         null,
         limits,
@@ -669,7 +673,7 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, .{}, null, .{}, &.{stream_fuzz.held_key});
+    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, null, &cancelled, null, .{}, null, .{}, &.{stream_fuzz.held_key});
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
         types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));
@@ -689,7 +693,7 @@ fn consumeCodexTestSseSending(reader: *std.Io.Reader, secrets: []const []const u
     const ignore = struct {
         fn chunk(_: *anyopaque, _: []const u8) void {}
     }.chunk;
-    return consumeSse(std.testing.allocator, reader, &callback_context, ignore, null, null, null, null, &cancelled, null, .{}, null, .{}, secrets);
+    return consumeSse(std.testing.allocator, reader, &callback_context, ignore, null, null, null, null, null, &cancelled, null, .{}, null, .{}, secrets);
 }
 
 fn freeCodexFailedCompletion(completion: types.ModelCompletion) void {
@@ -713,4 +717,3 @@ fn fuzzResponsesErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
     defer freeCodexFailedCompletion(completion);
     try stream_fuzz.expectNoPieceOf(completion.provider_failure_detail orelse "", stream_fuzz.held_key);
 }
-

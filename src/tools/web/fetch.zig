@@ -286,7 +286,7 @@ fn fetchResultFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Fai
 fn nonSuccessFailure(alloc: Allocator, url: []const u8, failure: http_fetch.Failure) tool_dispatch.DispatchError![]u8 {
     const display_url = try url_reader.displayAlloc(alloc, url);
     defer alloc.free(display_url);
-    const preview_len = @min(failure.body.len, max_failure_body_preview_bytes);
+    const preview_len = text_utils.utf8BackwardBoundary(failure.body, max_failure_body_preview_bytes);
     const preview = failure.body[0..preview_len];
     const safe_preview = if (text_utils.isModelSafeText(preview)) preview else "binary or non-utf8 response omitted";
     const details = [_]tool_result_errors.Detail{
@@ -1570,4 +1570,30 @@ test "web_fetch transport failure redacts signed urls without changing schema" {
     try std.testing.expect(std.mem.find(u8, body, "\"error\":\"TlsConnectionTruncated\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"field\":\"url\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"stage\"") == null);
+}
+
+test "web_fetch non-success preview clips UTF-8 bodies on codepoint boundaries" {
+    const alloc = std.testing.allocator;
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(alloc);
+    try payload.appendNTimes(alloc, 'a', max_failure_body_preview_bytes - 1);
+    // Place a 3-byte UTF-8 sequence '€' straddling max_failure_body_preview_bytes.
+    try payload.appendSlice(alloc, "€tail");
+
+    var transport = MockTransport{
+        .status = .not_found,
+        .body = payload.items,
+    };
+    defer transport.deinit(alloc);
+
+    var result = try callUrl(alloc, "https://example.com/missing", &transport);
+    defer result.deinit(alloc);
+    const body = switch (result) {
+        .failure => |value| value,
+        else => return error.TestUnexpectedResult,
+    };
+
+    try std.testing.expect(std.unicode.utf8ValidateSlice(body));
+    try std.testing.expect(std.mem.find(u8, body, "binary or non-utf8 response omitted") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"body_truncated\":true") != null);
 }

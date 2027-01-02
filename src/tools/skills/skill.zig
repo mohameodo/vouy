@@ -130,12 +130,30 @@ fn prepareInput(ctx: tool_dispatch.DispatchContext, input: *const Input) !skill_
     return skill_invocation.prepareIdentity(ctx.allocator, .{ .skills = discovery.skills, .diagnostics = discovery.diagnostics }, input.name, location, ctx.max_tool_result_bytes);
 }
 
+fn loadFailureText(alloc: std.mem.Allocator, err: anyerror) std.mem.Allocator.Error![]u8 {
+    return switch (err) {
+        error.WouldBlock => alloc.dupe(u8, "skill failed: this file is in iCloud and not downloaded to this Mac. Do not retry it. Continue without it, or ask the user to download the skill's folder in Finder."),
+        else => fmt_rt.allocPrint(alloc, "skill failed: {s}", .{@errorName(err)}),
+    };
+}
+
+test "a skill file that is only in iCloud says so instead of naming WouldBlock" {
+    const alloc = std.testing.allocator;
+    const cloud = try loadFailureText(alloc, error.WouldBlock);
+    defer alloc.free(cloud);
+    try std.testing.expect(std.mem.find(u8, cloud, "not downloaded to this Mac") != null);
+    try std.testing.expect(std.mem.find(u8, cloud, "WouldBlock") == null);
+    const other = try loadFailureText(alloc, error.FileNotFound);
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("skill failed: FileNotFound", other);
+}
+
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
     const result = loadInput(ctx, input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "skill failed: {s}", .{@errorName(err)}), err),
+        else => return tool_result_errors.failureForError(ctx, try loadFailureText(ctx.allocator, err), err),
     };
     errdefer skill_invocation.freeExecuteResult(ctx.allocator, result);
     if (result.contextNotice()) |notice| try tool_dispatch.reportContextNotice(ctx, notice);

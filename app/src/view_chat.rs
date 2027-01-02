@@ -148,13 +148,37 @@ pub(crate) fn answer_row(id: impl Into<gpui::ElementId>, i: usize, name: String,
         .when(!detail.is_empty(), |d| d.child(div().flex_none().max_w(gpui::relative(0.55)).truncate().text_size(px(12.)).text_color(t.muted).child(detail)))
 }
 
+/// Which chat a transcript belongs to. They look the same and answer differently.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Chat {
+    Main,
+    Sub,
+    Design,
+}
+
 impl VouyApp {
-    fn render_user(&self, idx: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// Sends words from a button under an answer to the chat they are in.
+    fn say_in(&mut self, chat: Chat, text: String, cx: &mut Context<Self>) {
+        if chat == Chat::Design { self.send_design_prompt(text, cx) } else { self.send(text, cx) }
+    }
+
+    fn render_user(&self, idx: usize, text: &str, chat: Chat, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let (body, media) = crate::media_viewer::split_message(text);
         let (copy, edit) = (body.clone(), text.to_string());
         let group = SharedString::from(format!("u-{idx}"));
+        let (said, whole) = (body.clone(), text.to_string());
+        let rows = move || {
+            use crate::right_menu::{copy_row, row};
+            let whole = whole.clone();
+            let mut all = vec![copy_row("Copy", said.clone())];
+            if chat == Chat::Main {
+                all.push(row("edit-msg", "Edit", move |this, window, cx| this.edit_message(whole.clone(), window, cx)));
+            }
+            all
+        };
         div()
+            .on_mouse_down(gpui::MouseButton::Right, Self::on_right_click(rows, cx))
             .group(group.clone())
             .flex()
             .flex_col()
@@ -169,7 +193,7 @@ impl VouyApp {
                     .pt(px(2.))
                     .invisible()
                     .group_hover(group, |s| s.visible())
-                    .when(!self.sub.is_open(), |d| d.child(icon_button(SharedString::from(format!("ue-{idx}")), "edit-msg", 14., cx, cx.listener(move |this, _, window, cx| this.edit_message(edit.clone(), window, cx))).size(px(24.))))
+                    .when(chat == Chat::Main, |d| d.child(icon_button(SharedString::from(format!("ue-{idx}")), "edit-msg", 14., cx, cx.listener(move |this, _, window, cx| this.edit_message(edit.clone(), window, cx))).size(px(24.))))
                     .child(icon_button(SharedString::from(format!("uc-{idx}")), "copy", 14., cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))).size(px(24.))),
             )
             .into_any_element()
@@ -178,23 +202,36 @@ impl VouyApp {
     /// The answer. Its last part ends the turn: `card` with what changed, then
     /// what can be done with the answer and how long it took.
     #[allow(clippy::too_many_arguments)]
-    fn render_agent(&self, idx: usize, text: &str, end: bool, retry: Option<String>, card: Option<AnyElement>, took: Option<u64>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_agent(&self, idx: usize, text: &str, end: bool, retry: Option<String>, card: Option<AnyElement>, took: Option<u64>, chat: Chat, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         // The newest answer shows what can be done with it. Older ones show it
         // under the pointer.
         let last = retry.is_some();
-        let retry = retry.filter(|_| !self.sub.is_open());
+        let retry = retry.filter(|_| chat != Chat::Sub);
         let (text, followups) = split_followups(text);
         let text = text.as_str();
         let copy = text.to_string();
         let group = SharedString::from(format!("a-{idx}"));
-        let show_followups = end && retry.is_some() && !followups.is_empty() && !self.session().is_some_and(|s| s.running);
+        let (said, again) = (text.to_string(), retry.clone());
+        let rows = move || {
+            use crate::right_menu::{copy_row, row};
+            let mut all = vec![copy_row("Copy", said.clone())];
+            if let Some(r) = again.clone() {
+                all.push(row("retry", "Try again", move |this, _, cx| this.say_in(chat, r.clone(), cx)));
+            }
+            if chat == Chat::Main {
+                all.push(row("fork", "Fork", |this, _, cx| if let Some(id) = this.active.clone() { this.fork_thread(id, cx) }));
+            }
+            all
+        };
+        let show_followups = end && retry.is_some() && !followups.is_empty() && !(if chat == Chat::Design { self.design.chat.busy() } else { self.session().is_some_and(|s| s.running) });
         div()
             .group(group.clone())
             .flex()
             .flex_col()
             .id(group.clone())
-            .child(markdown::render_reply(text, &t, 14., std::path::Path::new(&self.active_cwd())))
+            .on_mouse_down(gpui::MouseButton::Right, Self::on_right_click(rows, cx))
+            .child(markdown::render_reply(text, &t, 14., std::path::Path::new(&if chat == Chat::Design { self.design.chat.session.cwd.clone() } else { self.active_cwd() })))
             .children(card.map(|c| div().pt(px(14.)).child(c)))
             .when(end, |d| {
                 d.child(
@@ -206,7 +243,7 @@ impl VouyApp {
                         .pt(px(8.))
                         .when(!last, |d| d.invisible().group_hover(group, |s| s.visible()))
                         .child(icon_button(SharedString::from(format!("ac-{idx}")), "copy", 14., cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))).size(px(24.)))
-                        .children(retry.map(|r| icon_button(SharedString::from(format!("ar-{idx}")), "retry", 14., cx, cx.listener(move |this, _, _, cx| this.send(r.clone(), cx))).size(px(24.))))
+                        .children(retry.map(|r| icon_button(SharedString::from(format!("ar-{idx}")), "retry", 14., cx, cx.listener(move |this, _, _, cx| this.say_in(chat, r.clone(), cx))).size(px(24.))))
                         .children(took.map(|n| div().pl(px(6.)).child(crate::view_steps::detail_text(crate::view_steps::whole_span(n), &t)))),
                 )
             })
@@ -228,22 +265,22 @@ impl VouyApp {
                         .hover(|s| s.bg(t.selected).text_color(t.text))
                         .child(icon("reply", 13., t.muted))
                         .child(f)
-                        .on_click(cx.listener(move |this, _, _, cx| this.send(send.clone(), cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.say_in(chat, send.clone(), cx)))
                 })))
             })
             .into_any_element()
     }
 
-    fn render_permission(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_permission(&self, s: &crate::session::Session, answer: fn(&mut Self, Option<String>, &mut Context<Self>), cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *Theme::get(cx);
-        let p = self.session()?.permission.as_ref()?;
+        let p = s.permission.as_ref()?;
         if p.question {
             let mut rows = div().flex().flex_col().gap(px(2.));
             for (i, (id, name, _)) in p.options.iter().enumerate() {
                 let id2 = id.clone();
                 rows = rows.child(
                     answer_row(SharedString::from(format!("q-{id}")), i, name.clone(), String::new(), &t)
-                        .on_click(cx.listener(move |this, _, _, cx| this.answer(Some(id2.clone()), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| answer(this, Some(id2.clone()), cx))),
                 );
             }
             return Some(
@@ -258,12 +295,12 @@ impl VouyApp {
             );
         }
         let options = p.options.iter().map(|(id, name, _)| (id.clone(), name.clone())).collect();
-        Some(self.permission_card(&p.kind, if p.subject.is_empty() { &p.title } else { &p.subject }, options, |this, id, cx| this.answer(Some(id), cx), cx))
+        Some(self.permission_card(&p.kind, if p.subject.is_empty() { &p.title } else { &p.subject }, options, move |this, id, cx| answer(this, Some(id), cx), cx))
     }
 
     /// Asks whether to run something, naming exactly what. Every chat asks
     /// with this card.
-    pub(crate) fn permission_card(&self, kind: &str, subject: &str, options: Vec<(String, String)>, answer: fn(&mut Self, String, &mut Context<Self>), cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn permission_card(&self, kind: &str, subject: &str, options: Vec<(String, String)>, answer: impl Fn(&mut Self, String, &mut Context<Self>) + Copy + 'static, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let mut buttons = div().flex().gap(px(6.)).flex_wrap();
         for (i, (id, name)) in options.into_iter().enumerate() {
@@ -311,7 +348,7 @@ impl VouyApp {
 
     /// One block, with what it is: "user", "agent", "step" or "note".
     #[allow(clippy::too_many_arguments)]
-    fn render_block(&self, s: &crate::session::Session, blocks: &[Block], bi: usize, rail: bool, card: Option<AnyElement>, took: Option<u64>, last_user: &mut Option<String>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_block(&self, s: &crate::session::Session, blocks: &[Block], bi: usize, rail: bool, card: Option<AnyElement>, took: Option<u64>, last_user: &mut Option<String>, chat: Chat, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let calls = |v: &[usize]| -> Vec<&ToolCall> { v.iter().filter_map(|i| if let Item::Tool(c) = &s.items[*i] { Some(c) } else { None }).collect() };
         let i = match &blocks[bi] {
@@ -322,13 +359,15 @@ impl VouyApp {
         match &s.items[i] {
             Item::User { text, .. } => {
                 *last_user = Some(text.clone());
-                self.find_mark(i, self.render_user(i, text, cx), cx)
+                self.find_mark(i, self.render_user(i, text, chat, cx), cx)
             }
             Item::Agent { text, .. } => {
                 let newest = bi + 1 == blocks.len();
+                let shown = (chat == Chat::Design).then(|| crate::design::chat::without_fences(text));
+                let text = shown.as_ref().unwrap_or(text);
                 let next_user = blocks.get(bi + 1).is_none_or(|nb| matches!(nb, Block::One(j) if matches!(s.items[*j], Item::User { .. })));
                 let end = next_user && !(s.running && newest);
-                self.find_mark(i, self.render_agent(i, text, end, last_user.clone().filter(|_| newest), card, took, cx), cx)
+                self.find_mark(i, self.render_agent(i, text, end, last_user.clone().filter(|_| newest), card, took, chat, cx), cx)
             }
             Item::Thought { text, done, secs, started } => self.render_thought(s, i, text, *done, *secs, *started, rail, cx),
             Item::Tool(c) => self.render_steps(s, &[c], rail, cx),
@@ -364,8 +403,16 @@ impl VouyApp {
     }
 
     fn render_transcript(&self, cx: &mut Context<Self>) -> AnyElement {
+        match (self.sub_session(), self.session()) {
+            (Some(s), _) => self.render_talk(s, Chat::Sub, cx),
+            (None, Some(s)) => self.render_talk(s, Chat::Main, cx),
+            _ => div().flex_1().into_any_element(),
+        }
+    }
+
+    /// Everything said and done in a chat.
+    pub(crate) fn render_talk(&self, s: &crate::session::Session, chat: Chat, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
-        let Some(s) = self.sub_session().or_else(|| self.session()) else { return div().flex_1().into_any_element() };
         let running = s.running;
         if running {
             self.keep_ticking(cx);
@@ -443,7 +490,7 @@ impl VouyApp {
         let mut out: Vec<AnyElement> = vec![];
         let mut last_user: Option<String> = None;
         let mut prev = "";
-        if hidden == 0 && self.sub_earlier() {
+        if hidden == 0 && chat == Chat::Sub && self.sub_earlier() {
             out.push(div().pb(px(14.)).flex().justify_center().text_size(px(12.5)).text_color(t.faint).child(tr("Older messages are not shown")).into_any_element());
         }
         if hidden > 0 {
@@ -513,7 +560,7 @@ impl VouyApp {
                     }
                     let kind = kind_of(&blocks[b]);
                     let rail = open && b + 1 < until && is_step(&blocks[b]) && is_step(&blocks[b + 1]);
-                    let el = self.render_block(s, &blocks, b, rail, None, None, &mut last_user, cx);
+                    let el = self.render_block(s, &blocks, b, rail, None, None, &mut last_user, chat, cx);
                     let space = if prev == "worked" { 8. } else { gap(prev, kind) };
                     out.push(div().pt(px(space)).child(el).into_any_element());
                     prev = kind;
@@ -534,16 +581,22 @@ impl VouyApp {
                 worked = false;
             }
             let anchor = first_item(&blocks[bi]);
-            let el = self.render_block(s, &blocks, bi, rail, card, took, &mut last_user, cx);
+            let el = self.render_block(s, &blocks, bi, rail, card, took, &mut last_user, chat, cx);
             out.push(div().pt(px(gap(prev, kind))).child(crate::ui::appear(SharedString::from(format!("ap-{}-{anchor}", s.id)), div().child(el), 6.)).into_any_element());
             prev = kind;
             bi += 1;
         }
-        let perm = if self.sub.is_open() { self.render_sub_permission(cx) } else { self.render_permission(cx) };
+        let perm = match chat {
+            Chat::Sub => self.render_sub_permission(cx),
+            Chat::Main if self.sub.is_open() => self.render_sub_permission(cx),
+            Chat::Main => self.render_permission(s, Self::answer, cx),
+            Chat::Design => self.render_permission(s, Self::answer_design, cx),
+        };
+        let narrow = chat == Chat::Design;
         let empty = s.loaded && !running && s.items.is_empty() && self.sub.is_open();
-        self.smooth_scroll.attach(
+        if narrow { &self.design.chat.scroll } else { &self.smooth_scroll }.attach(
             div()
-                .id("transcript")
+                .id(if narrow { "design-transcript" } else { "transcript" })
                 .flex_1()
                 .overflow_y_scroll()
                 .child(
@@ -551,16 +604,16 @@ impl VouyApp {
                         .w_full()
                         .max_w(px(WIDTH))
                         .mx_auto()
-                        .px(px(28.))
-                        .pt(px(24.))
-                        .pb(px(36.))
+                        .px(px(if narrow { 16. } else { 28. }))
+                        .pt(px(if narrow { 12. } else { 24. }))
+                        .pb(px(if narrow { 24. } else { 36. }))
                         .flex()
                         .flex_col()
                         .children(out)
                         .when(empty, |d| d.children(self.render_sub_empty(cx)))
                         .when(!s.loaded && !matches!(s.items.last(), Some(Item::Error(_))), |d| d.child(crate::ui::working_indicator("load-task", tr("Opening task"), cx)))
                         .when(running && perm.is_none(), |d| d.child(div().pt(px(12.)).child(self.render_status(s, cx))))
-                        .when(!running && perm.is_none(), |d| d.children(self.render_continue(s, cx)))
+                        .when(!running && perm.is_none() && !narrow, |d| d.children(self.render_continue(s, cx)))
                         .when_some(s.recovery.clone().filter(|_| running), |d, msg| d.child(crate::ui::appear("recovery", div().pt(px(8.)).flex().items_center().gap(px(8.)).child(icon("alert", 13., t.danger)).child(div().text_size(px(12.5)).text_color(t.danger).child(msg)).child(div().text_size(px(12.5)).text_color(t.faint).child(tr("Press stop to cancel"))), 4.)))
                         .children(perm.map(|p| div().pt(px(16.)).child(p))),
                 ),
@@ -650,13 +703,18 @@ impl VouyApp {
 
     pub(crate) fn model_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *Theme::get(cx);
+        let in_design = self.design.open && self.design.editing;
 
-        let mut model = self.config("model")?.clone();
+        let mut model = if in_design {
+            self.design_model_config()?
+        } else {
+            self.config("model")?.clone()
+        };
         if self.crew.open && let Some(id) = self.crew.selected.as_ref()
             && let Some(name) = self.crew.bots.iter().find(|b| &b.id == id).and_then(|b| b.model.as_ref()) {
             model.current = name.clone();
         }
-        if !self.crew.open && !self.glide.open && let Some(next) = self.model_after_reload() {
+        if !self.crew.open && !self.glide.open && !in_design && let Some(next) = self.model_after_reload() {
             model.current = next;
         }
         let open = self.menu.as_deref() == Some("model");
@@ -667,7 +725,7 @@ impl VouyApp {
         let raw = model.options.iter().find(|o| o.value == model.current).map(|o| o.name.clone()).unwrap_or(current_id.clone());
         let name = crate::brand::model_name(&raw);
         let brand = crate::brand::provider_icon(&provider, &raw);
-        let effort = self.config("thought_level").filter(|e| !self.crew.open && !self.glide.open && e.options.len()>1
+        let effort = self.config("thought_level").filter(|e| !self.crew.open && !self.glide.open && !in_design && e.options.len()>1
             && model.options.iter().find(|c|c.value==model.current).and_then(|c|c.efforts.as_ref()).is_none_or(|levels|!levels.is_empty()));
         let menu = if open {
             let mut left: Vec<AnyElement> = vec![div().px(px(4.)).pt(px(2.)).pb(px(6.)).child(self.model_search.clone()).into_any_element()];
@@ -1204,20 +1262,34 @@ impl VouyApp {
 
     pub(crate) fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *Theme::get(cx);
+        let in_design = self.design.open && self.design.editing;
+        let ground = if in_design && self.design_agent_shown() { t.on_panel().composer } else { t.composer };
         let sub = self.sub.is_open();
         if let Some(why) = self.sub_read_only() {
             return div().px(px(15.)).py(px(13.)).text_size(px(12.5)).text_color(t.muted).child(tr(why));
         }
-        let input = if sub { self.sub.input.clone() } else { self.input.clone() };
+        let input = if sub {
+            self.sub.input.clone()
+        } else if in_design {
+            self.design.agent_input.clone()
+        } else {
+            self.input.clone()
+        };
         let focus = input.focus_handle(cx);
         let empty = input.read(cx).is_empty();
-        let has_attachments = !sub && !self.attachments.is_empty();
-        let running = if sub { self.sub_running() } else { self.session().is_some_and(|s| s.running) };
+        let has_attachments = !sub && !(if in_design { &self.design.chat.attachments } else { &self.attachments }).is_empty();
+        let running = if sub {
+            self.sub_running()
+        } else if in_design {
+            self.design.chat.busy()
+        } else {
+            self.session().is_some_and(|s| s.running)
+        };
         let send_on = !empty || has_attachments || running;
-        let has_tags = !sub && !self.composer_tags.is_empty();
+        let has_tags = !sub && !in_design && !self.composer_tags.is_empty();
         let compact = crate::config::compact_composer()
             && !has_attachments && !has_tags && input.read(cx).fits_compact_row();
-        let slash = if sub { None } else { self.composer_menu(cx) };
+        let slash = if sub || in_design { None } else { self.composer_menu(cx) };
         let tag_pills: Vec<AnyElement> = self
             .composer_tags
             .iter()
@@ -1259,22 +1331,25 @@ impl VouyApp {
                     .into_any_element()
             })
             .collect();
-        let progress = if sub { None } else { self.render_progress(cx) };
-        let queued = if sub { self.sub_queued() } else { self.session().and_then(|s| Some((s.queue.front()?.0.clone(), s.queue.len()))) };
+        let progress = if sub || in_design { None } else { self.render_progress(cx) };
+        let queued = if sub { self.sub_queued() } else { if in_design { Some(&self.design.chat.session) } else { self.session() }.and_then(|s| Some((s.queue.front()?.0.clone(), s.queue.len()))) };
         let is_img = |p: &str| {
             std::path::Path::new(p)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"))
         };
-        let extra_att = self.attachments.len().saturating_sub(4);
-        let mut files: Vec<AnyElement> = self
-            .attachments
+        let active_attachments = if in_design { &self.design.chat.attachments } else { &self.attachments };
+        let extra_att = active_attachments.len().saturating_sub(4);
+        let mut files: Vec<AnyElement> = active_attachments
             .iter()
             .take(4)
             .enumerate()
             .map(|(i, p)| {
                 let path = p.clone();
+                if let Some(card) = crate::design::handoff::card(std::path::Path::new(p)) {
+                    return self.design_card(i, p.clone(), card, cx);
+                }
                 let media_kind = crate::media_viewer::kind_of(std::path::Path::new(p));
                 if is_img(p) || media_kind.is_some() {
                     let video = media_kind == Some(crate::media_viewer::Kind::Video);
@@ -1310,7 +1385,11 @@ impl VouyApp {
                                 .group_hover(SharedString::from(format!("att-g-{i}")), |s| s.visible())
                                 .child(icon("close", 9., gpui::white()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.attachments.retain(|a| a != &path);
+                                    if in_design {
+                                        this.design.chat.attachments.retain(|a| a != &path);
+                                    } else {
+                                        this.attachments.retain(|a| a != &path);
+                                    }
                                     cx.notify();
                                 })),
                         )
@@ -1329,7 +1408,11 @@ impl VouyApp {
                         .child(icon("paperclip", 12., t.faint))
                         .child(crate::view_steps::shown_name(p))
                         .child(icon_button(("rm-att", i), "close", 10., cx, cx.listener(move |this, _, _, cx| {
-                            this.attachments.retain(|a| a != &path);
+                            if in_design {
+                                this.design.chat.attachments.retain(|a| a != &path);
+                            } else {
+                                this.attachments.retain(|a| a != &path);
+                            }
                             cx.notify();
                         })).size(px(16.)).rounded(px(5.)))
                         .into_any_element()
@@ -1345,8 +1428,8 @@ impl VouyApp {
                     .bg(t.selected)
                     .flex()
                     .items_center()
-                    .font_family("Geist Mono")
                     .text_size(px(12.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(t.soft)
                     .child(format!("+{extra_att}"))
                     .into_any_element(),
@@ -1354,8 +1437,8 @@ impl VouyApp {
         }
         let typed = input.read(cx).text().to_string();
         let tide = self.composing_tide(&typed).then(|| self.render_tide_sentence(cx));
-        let quick = if sub { None } else { self.quick_card(cx) };
-        let below = self.is_empty_thread();
+        let quick = if sub || in_design { None } else { self.quick_card(cx) };
+        let below = self.is_empty_thread() && !in_design;
         div()
             .w_full()
             .flex()
@@ -1380,7 +1463,9 @@ impl VouyApp {
                     .child(div().flex_1().truncate().child(text))
                     .child(pending_count(count))
                     .when(!sub, |d| d.child(icon_button("clear-queue", "close", 14., cx, cx.listener(|this, _, _, cx| {
-                        if let Some(s) = this.active.as_ref().and_then(|id| this.sessions.get_mut(id)) { s.queue.pop_front(); }
+                        if this.design.open && this.design.editing {
+                            this.design.chat.session.queue.pop_front();
+                        } else if let Some(s) = this.active.as_ref().and_then(|id| this.sessions.get_mut(id)) { s.queue.pop_front(); }
                         cx.notify();
                     }))))
             }))
@@ -1424,6 +1509,14 @@ impl VouyApp {
                     .on_action(cx.listener(|this, _: &crate::ui::text_input::PickDown, window, cx| if !this.handle_composer_popup_key("down", window, cx) { cx.propagate() }))
                     .on_action(cx.listener(|this, _: &crate::ui::text_input::PickEnter, window, cx| if !this.handle_composer_popup_key("enter", window, cx) { cx.propagate() }))
                     .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                        if this.design.open && this.design.editing && ev.keystroke.key == "escape" {
+                            this.design.workspace.update(cx, |w, cx| {
+                                w.set_ai_open(false, cx);
+                                window.focus(&w.focus, cx);
+                            });
+                            cx.stop_propagation();
+                            return;
+                        }
                         if (!ev.keystroke.modifiers.modified() && this.handle_composer_popup_key(&ev.keystroke.key, window, cx)) || (!this.sub.is_open() && this.focus_undo(ev, window, cx)) {
                             cx.stop_propagation();
                         }
@@ -1438,7 +1531,14 @@ impl VouyApp {
                     .pt(px(if compact { 8. } else { 12. }))
                     .pb(px(if compact { 8. } else { 7. }))
                     .rounded(px(24.))
-                    .bg(t.composer)
+                    .bg(ground)
+                    .on_mouse_down(gpui::MouseButton::Right, {
+                        let field = input.clone();
+                        move |e: &gpui::MouseDownEvent, window: &mut Window, cx: &mut gpui::App| {
+                            cx.stop_propagation();
+                            field.update(cx, |f, cx| f.open_menu(e.position, window, cx));
+                        }
+                    })
                     // Out of the flow, so nothing moves when the menu opens.
                     .children(slash.map(|menu| div().absolute().left_0().map(|d| if below { d.top(gpui::relative(1.)) } else { d.top_0() }).child(menu)))
                     .children(tide)
@@ -1450,9 +1550,23 @@ impl VouyApp {
                             .flex()
                             .items_center()
                             .gap(px(2.))
-                            .when(!sub, |d| d.ml(px(-8.)).child(icon_button("attach", "plus", 17., cx, cx.listener(|this, _, _, cx| this.pick_files(cx)))))
+                            .when(in_design && !sub, |d| {
+                                d.ml(px(-8.))
+                                    .when(!self.design_agent_shown(), |d| d.child(
+                                        icon_button("design-ai-close", "close", 15., cx, cx.listener(|this, _, window, cx| {
+                                            this.design.workspace.update(cx, |w, cx| {
+                                                w.set_ai_open(false, cx);
+                                                window.focus(&w.focus, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .rounded_full(),
+                                    ))
+                                    .child(icon_button("design-attach", "plus", 16., cx, cx.listener(|this, _, _, cx| this.pick_files(cx))).rounded_full())
+                            })
+                            .when(!sub && !in_design, |d| d.ml(px(-8.)).child(icon_button("attach", "plus", 17., cx, cx.listener(|this, _, _, cx| this.pick_files(cx)))))
                             .when(compact, |d| d.child(div().flex_1().min_w_0().child(input.clone())))
-                            .when(!compact, |d| d.when(!sub && !self.is_empty_thread(), |d| d.children(self.config_chip("mode", cx))).child(spacer()))
+                            .when(!compact, |d| d.when(!sub && !in_design && !self.is_empty_thread(), |d| d.children(self.config_chip("mode", cx))).child(spacer()))
                             .when(!sub, |d| d.children(self.model_selector(cx).or_else(|| {
                                 (self.needs_provider || !crate::config::has_connected_provider()).then(|| {
                                     div()
@@ -1473,8 +1587,8 @@ impl VouyApp {
                                         .on_click(cx.listener(|this, _, _, cx| this.show_settings(Section::Providers, cx)))
                                         .into_any_element()
                                 })
-                            })).children(self.context_usage(cx)))
-                            .when(!sub && (cfg!(any(windows, target_os = "linux")) || crate::preview::supported()), |d| {
+                            })).children((!in_design).then(|| self.context_usage(cx)).flatten()))
+                            .when(!sub && !in_design && (cfg!(any(windows, target_os = "linux")) || crate::preview::supported()), |d| {
                                 d.child(icon_button("dictate", "mic", 17., cx, cx.listener(|app, _, window, cx| {
                                     window.focus(&app.input.focus_handle(cx), cx);
                                     app.toggle_dictation(crate::i18n::code(), cx);
@@ -1501,6 +1615,17 @@ impl VouyApp {
                                         if this.sub.is_open() {
                                             return this.sub_submit(cx);
                                         }
+                                        if in_design {
+                                            let text = this.design.agent_input.read(cx).text().to_string();
+                                            if text.trim().is_empty() && this.design.chat.attachments.is_empty() {
+                                                if this.design.chat.busy() {
+                                                    this.cancel_design_prompt(cx);
+                                                }
+                                            } else {
+                                                this.submit_design_agent_prompt(text, cx);
+                                            }
+                                            return;
+                                        }
                                         let text = this.input.read(cx).text().to_string();
                                         if text.trim().is_empty() && this.attachments.is_empty() {
                                             if this.session().is_some_and(|s| s.running) {
@@ -1517,7 +1642,7 @@ impl VouyApp {
                             ),
                     ),
             ))
-            .when(self.is_empty_thread(), |d| {
+            .when(self.is_empty_thread() && !in_design, |d| {
                 let open_inst = self.menu.as_deref() == Some("instance");
                 let server = crate::remote_engine::split(&self.cwd).and_then(|(id, _)| crate::remote_engine::server(id));
                 let in_worktree = server.is_none() && self.worktree.on(&self.cwd);
@@ -1586,12 +1711,12 @@ impl Render for VouyApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sub_prune();
         let t = *Theme::get(cx);
-        if self.dictation.active && (self.settings_open || self.attention_open || self.crew.open || self.tides.open || self.glide.open || self.onboarding.is_some()) {
+        if self.dictation.active && (self.settings_open || self.attention_open || self.crew.open || self.tides.open || self.glide.open || self.design.open || self.onboarding.is_some()) {
             self.finish_dictation(false, cx);
         }
         self.pixel_active = window.is_window_active() && !cx.reduce_motion() && !crate::config::reduced_motion_enabled()
             && (self.onboarding.is_some()
-                || (!self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open
+                || (!self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open && !self.design.open
                     && self.menu.is_none() && self.media_viewer.is_none() && crate::theme::dither_backdrop() && crate::theme::idle_pixel()
                     && self.is_empty_thread()));
         if self.sky_ahead.is_some() && self.onboarding.is_none() && !self.is_empty_thread() {
@@ -1621,6 +1746,7 @@ impl Render for VouyApp {
             && !self.tides.open
             && !self.crew.open
             && !self.glide.open
+            && !self.design.open
             && self.media_viewer.is_none()
             && !self.extras.covers();
         if !preview_visible {
@@ -1633,6 +1759,7 @@ impl Render for VouyApp {
             || self.tides.open
             || self.crew.open
             || self.glide.open
+            || self.design.open
             || self.media_viewer.is_some()
             || self.extras.covers();
         if covered || !self.gallery_shown() {
@@ -1644,6 +1771,7 @@ impl Render for VouyApp {
         let secondary_input_active = self.searching
             || self.extras.focused(window, cx)
             || self.memory_ui.focused(window, cx)
+            || (self.design.open && self.design.any_input_focused(window, cx))
             || (self.right_panel && self.studio.focused(window, cx))
             || self.renaming.is_some()
             || (self.session().is_some_and(|s| s.permission.is_some())
@@ -1659,10 +1787,11 @@ impl Render for VouyApp {
                             || self.flock.member_brief_input.focus_handle(cx).is_focused(window)))));
         // A page that hides the composer also hides what had the keyboard, and
         // with it every shortcut.
-        let page = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open;
+        let page = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open || self.design.open;
         let full = self.right_full && self.right_panel && !page;
         let page = page || full;
-        if page && !self.extras.covers() && (self.input.focus_handle(cx).is_focused(window) || self.extras.had_focus(window, cx)) {
+        let ai_composer = self.design.open && self.design.editing && self.design.workspace.read(cx).ai_open;
+        if page && !ai_composer && !self.extras.covers() && (self.input.focus_handle(cx).is_focused(window) || self.extras.had_focus(window, cx)) {
             window.focus(&self.root_focus, cx);
         } else if !page && self.root_focus.is_focused(window) {
             self.pending_composer_focus = true;
@@ -1673,6 +1802,7 @@ impl Render for VouyApp {
             && !self.tides.open
             && !self.crew.open
             && !self.glide.open
+            && !self.design.open
             && self.menu.is_none()
             && !secondary_input_active
         {
@@ -1680,6 +1810,7 @@ impl Render for VouyApp {
             let input = if self.sub.is_open() { &self.sub.input } else { &self.input };
             window.focus(&input.focus_handle(cx), cx);
         }
+        self.design_make_room(window.viewport_size().width.into());
         let (width, right_width) = (self.sidebar_width(), self.right_panel_width());
         let (width, right_width) = if full { (None, Some(f32::from(window.viewport_size().width))) } else { (width, right_width) };
         if self.sidebar_anim.is_some() || self.right_anim.is_some() {
@@ -1699,6 +1830,8 @@ impl Render for VouyApp {
             self.render_crew(f32::from(window.viewport_size().width) - width.unwrap_or_default() - right_width.unwrap_or_default(), f32::from(window.viewport_size().height) - 52., window, cx)
         } else if self.glide.open {
             self.render_glide(cx)
+        } else if self.design.open {
+            self.render_design_center(window, cx)
         } else if empty {
             let welcome = self.render_welcome(f32::from(window.viewport_size().width) - width.unwrap_or_default() - right_width.unwrap_or_default() - 64., window.viewport_size().height.into(),cx).into_any_element();
             if cx.reduce_motion() || crate::config::reduced_motion_enabled() {
@@ -1709,23 +1842,11 @@ impl Render for VouyApp {
                         |d,p|d.opacity(0.4+0.6*p).relative().top(px(8.*(1.-p)))).into_any_element()
             }
         } else {
-            let mut clear = t.canvas;
-            clear.a = 0.;
-            // Two stops alone leave a visible edge, so a solid band runs into a
-            // steep part and then a long, faint tail.
-            let mut mid = t.canvas;
-            mid.a = 0.72;
-            let band = |angle, from, to| gpui::linear_gradient(angle, gpui::linear_color_stop(from, 0.), gpui::linear_color_stop(to, 1.));
             div().relative().flex_1().min_h_0().flex().flex_col()
                 .child(self.render_transcript(cx))
                 // Nothing is above the first message, so it stays clear there.
-                .when(self.scroll.offset().y < px(-2.), |d| d.child(div().absolute().top_0().left_0().right(px(10.)).flex().flex_col()
-                    .opacity((-f32::from(self.scroll.offset().y) / 40.).clamp(0., 1.))
-                    .child(div().h(px(18.)).bg(band(180., t.canvas, mid)))
-                    .child(div().h(px(38.)).bg(band(180., mid, clear)))))
-                .child(div().absolute().bottom_0().left_0().right(px(10.)).flex().flex_col()
-                    .child(div().h(px(52.)).bg(band(0., mid, clear)))
-                    .child(div().h(px(28.)).bg(band(0., t.canvas, mid))))
+                .when(self.scroll.offset().y < px(-2.), |d| d.child(crate::ui::fade(true, t.canvas, 18., 38.).right(px(10.)).opacity((-f32::from(self.scroll.offset().y) / 40.).clamp(0., 1.))))
+                .child(crate::ui::fade(false, t.canvas, 28., 52.).right(px(10.)))
                 .when(above_latest(self.scroll.max_offset().y, self.scroll.offset().y), |d| {
                     d.child(div().absolute().bottom(px(10.)).left_0().right_0().flex().justify_center()
                         .child(div().id("jump-to-latest").group("jump-to-latest").size(px(32.))
@@ -1799,7 +1920,7 @@ impl Render for VouyApp {
             .when(self.right_resizing, |d| {
                 let max_right = (win_w - 260.).clamp(760., 1600.);
                 d.on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
-                    this.right_width = (win_w - f32::from(e.position.x)).clamp(300., max_right);
+                    *this.right_width_mut() = (win_w - f32::from(e.position.x)).clamp(300., max_right);
                     cx.notify();
                 }))
                 .on_mouse_up(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -1824,6 +1945,7 @@ impl Render for VouyApp {
                 window.focus(&gpui::Focusable::focus_handle(this.input.read(cx), cx), cx);
                 cx.notify();
             }))
+            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, e: &gpui::MouseDownEvent, window, cx| this.open_page_menu(e.position, window, cx)))
             .on_action(cx.listener(|this, _: &ShowShortcuts, _, cx| {
                 this.shortcuts_open = !this.shortcuts_open;
                 cx.notify();
@@ -1868,13 +1990,13 @@ impl Render for VouyApp {
                         d.child(gpui::img(path).absolute().top_0().left_0().size_full().object_fit(gpui::ObjectFit::Cover).when(framed, |img| img.rounded_l(left).rounded_r(right)))
                             .child(div().absolute().top_0().left_0().size_full().bg(veil).when(framed, |d| d.rounded_l(left).rounded_r(right)))
                     })
-                    .when(empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open && crate::theme::dither_backdrop(), |d| {
+                    .when(empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open && !self.design.open && crate::theme::dither_backdrop(), |d| {
                         d.child(self.render_dither_backdrop(win_w - width.unwrap_or_default() - right_width.unwrap_or_default(), window.viewport_size().height.into(), (left, right), cx))
                     })
                     .child(self.render_topbar(cx))
                     .children(self.render_find(cx))
                     .child(main)
-                    .when(!empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open, |d| {
+                    .when(!empty && !self.settings_open && !self.attention_open && !self.tides.open && !self.crew.open && !self.glide.open && !self.design.open, |d| {
                         d.child(
                             div()
                                 .w_full()
@@ -1940,6 +2062,7 @@ impl Render for VouyApp {
             .when(!cfg!(target_os = "macos") && self.media_viewer.is_none(), |d| d.child(div().absolute().top(px(13.)).right(px(12.)).child(self.window_controls(window, cx))))
             .children(self.render_extras(cx))
             .children(self.render_side_dialog(cx))
+            .children(self.render_right_menu(cx))
             .children(media_viewer)
             .into_any_element()
     }

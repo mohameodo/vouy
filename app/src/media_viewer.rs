@@ -262,6 +262,9 @@ pub fn show_in_folder(path: &Path) {
 pub const FRAME_W: u32 = 960;
 pub const FRAME_H: u32 = 540;
 pub const FPS: u64 = 30;
+pub const INLINE_W: u32 = 640;
+pub const INLINE_H: u32 = 360;
+pub const INLINE_FPS: u64 = 24;
 
 /// A silent frame player fed by ffmpeg. Pausing stops reading, and the pipe's
 /// backpressure pauses ffmpeg with it.
@@ -271,6 +274,8 @@ pub struct FramePlayer {
     pub ended: bool,
     pub failed: bool,
     pub frames_shown: u64,
+    pub width: u32,
+    pub height: u32,
     stop: Arc<AtomicBool>,
     pub rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
     pub task: Option<Task<()>>,
@@ -282,13 +287,16 @@ impl Drop for FramePlayer {
 
 impl FramePlayer {
     pub fn start(path: &Path) -> Option<Self> {
+        Self::start_sized(&path.to_string_lossy(), FRAME_W, FRAME_H, FPS)
+    }
+
+    pub fn start_sized(input: &str, width: u32, height: u32, fps: u64) -> Option<Self> {
         let ff = ffmpeg()?;
         let filter = format!(
-            "fps={FPS},scale={FRAME_W}:{FRAME_H}:force_original_aspect_ratio=decrease,pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2:color=black"
+            "fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
         );
         let mut child = crate::engine::silent_cmd(ff)
-            .args(["-v", "error", "-nostdin", "-i"])
-            .arg(path)
+            .args(["-v", "error", "-nostdin", "-i", input])
             .args(["-an", "-vf", &filter, "-f", "rawvideo", "-pix_fmt", "bgra", "-"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -300,7 +308,7 @@ impl FramePlayer {
         let stop = Arc::new(AtomicBool::new(false));
         let halt = stop.clone();
         std::thread::spawn(move || {
-            let size = (FRAME_W * FRAME_H * 4) as usize;
+            let size = (width * height * 4) as usize;
             loop {
                 if halt.load(Ordering::SeqCst) { break; }
                 let mut buf = vec![0u8; size];
@@ -310,12 +318,16 @@ impl FramePlayer {
             let _ = child.kill();
             let _ = child.wait();
         });
-        Some(Self { frame: None, playing: true, ended: false, failed: false, frames_shown: 0, stop, rx: Some(rx), task: None })
+        Some(Self { frame: None, playing: true, ended: false, failed: false, frames_shown: 0, width, height, stop, rx: Some(rx), task: None })
     }
 }
 
 pub fn frame_image(bgra: Vec<u8>) -> Option<Arc<RenderImage>> {
-    let img = image::RgbaImage::from_raw(FRAME_W, FRAME_H, bgra)?;
+    frame_image_sized(bgra, FRAME_W, FRAME_H)
+}
+
+pub fn frame_image_sized(bgra: Vec<u8>, width: u32, height: u32) -> Option<Arc<RenderImage>> {
+    let img = image::RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(img)])))
 }
 

@@ -161,7 +161,7 @@ pub fn run_media_tool(args: &Value, cwd: &str) -> Result<String, String> {
         return Err("Provide a non-empty prompt for media_generate.".into());
     }
     match modality {
-        "image_search" => search_images(prompt),
+        "image_search" => search_images(prompt, cwd),
         "image" => generate_image(prompt, args, cwd),
         "audio" => generate_audio(prompt, args, cwd),
         "video" => generate_video(prompt, args),
@@ -169,23 +169,124 @@ pub fn run_media_tool(args: &Value, cwd: &str) -> Result<String, String> {
     }
 }
 
-fn search_images(query: &str) -> Result<String, String> {
-    let output = crate::engine::silent_cmd("curl")
+fn download_photo(url: &str, title: &str, out_dir: &Path, idx: usize) -> Option<String> {
+    let ext = if url.to_ascii_lowercase().contains(".png") {
+        "png"
+    } else if url.to_ascii_lowercase().contains(".webp") {
+        "webp"
+    } else {
+        "jpg"
+    };
+    let path = out_dir.join(safe_filename(&format!("photo-{idx}-{title}"), ext));
+    let out = crate::engine::silent_cmd("curl")
+        .args(["-q", "-fsSL", "--max-time", "10", "--max-filesize", "8388608",
+            "-A", concat!("Vouy/", env!("CARGO_PKG_VERSION"), " (https://github.com/mohameodo/vouywoo)"),
+            "-o", &path.display().to_string(), url])
+        .output()
+        .ok()?;
+    if out.status.success() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 2048) {
+        Some(path.display().to_string())
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
+fn search_openverse(query: &str, out_dir: &Path) -> Vec<Value> {
+    let Ok(output) = crate::engine::silent_cmd("curl")
+        .args(["-q", "-fsSG", "--max-time", "12", "--max-filesize", "524288",
+            "-A", concat!("Vouy/", env!("CARGO_PKG_VERSION"), " (https://github.com/mohameodo/vouywoo)"),
+            "--data-urlencode", &format!("q={}", query.chars().take(200).collect::<String>()),
+            "https://api.openverse.org/v1/images/?category=photograph&mature=false&page_size=6"])
+        .output()
+    else {
+        return vec![];
+    };
+    if !output.status.success() {
+        return vec![];
+    }
+    let Ok(data) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return vec![];
+    };
+    let mut results = vec![];
+    for (idx, item) in data["results"].as_array().into_iter().flatten().enumerate() {
+        let Some(url) = item["url"].as_str().filter(|u| u.starts_with("http")) else { continue };
+        let title = item["title"].as_str().unwrap_or("photo");
+        let thumb = item["thumbnail"].as_str().unwrap_or(url);
+        let local = if results.len() < 4 {
+            download_photo(url, title, out_dir, idx).or_else(|| download_photo(thumb, title, out_dir, idx))
+        } else {
+            None
+        };
+        if let Some(path) = local {
+            results.push(json!({
+                "title": title,
+                "path": path,
+                "image_src": path,
+                "width": item["width"],
+                "height": item["height"],
+                "creator": item["creator"],
+                "license": item["license"],
+                "url": url,
+            }));
+        }
+        if results.len() >= 4 {
+            break;
+        }
+    }
+    results
+}
+
+fn search_wikimedia(query: &str, out_dir: &Path) -> Vec<Value> {
+    let Ok(output) = crate::engine::silent_cmd("curl")
         .args(["-q", "-fsSG", "--max-time", "12", "--max-filesize", "262144",
             "-A", concat!("Vouy/", env!("CARGO_PKG_VERSION"), " (https://github.com/mohameodo/vouywoo)"),
             "--data-urlencode", &format!("gsrsearch={}", query.chars().take(250).collect::<String>()),
-            "https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=6&prop=imageinfo&iiprop=url%7Cmime&iiurlwidth=600"])
-        .output().map_err(|e| e.to_string())?;
-    if !output.status.success() { return Err("Could not reach Wikimedia Commons.".into()); }
-    let data: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
-    let results: Vec<Value> = data["query"]["pages"].as_object().into_iter().flat_map(|p| p.values())
-        .filter_map(|page| {
-            let info = &page["imageinfo"][0];
-            if !info["mime"].as_str()?.starts_with("image/") { return None; }
-            Some(json!({"title":page["title"], "preview":info["thumburl"].as_str()?,
-                "source_and_license":info["descriptionurl"], "original":info["url"]}))
-        }).collect();
-    Ok(json!({"images":results}).to_string())
+            "https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=6&prop=imageinfo&iiprop=url%7Cmime&iiurlwidth=1000"])
+        .output()
+    else {
+        return vec![];
+    };
+    if !output.status.success() {
+        return vec![];
+    }
+    let Ok(data) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return vec![];
+    };
+    let mut results = vec![];
+    for (idx, page) in data["query"]["pages"].as_object().into_iter().flat_map(|p| p.values()).enumerate() {
+        let info = &page["imageinfo"][0];
+        if !info["mime"].as_str().is_some_and(|m| m.starts_with("image/")) {
+            continue;
+        }
+        let Some(url) = info["thumburl"].as_str().or_else(|| info["url"].as_str()) else { continue };
+        let title = page["title"].as_str().unwrap_or("photo");
+        if let Some(path) = download_photo(url, title, out_dir, idx) {
+            results.push(json!({
+                "title": title,
+                "path": path,
+                "image_src": path,
+                "source_and_license": info["descriptionurl"],
+                "url": info["url"],
+            }));
+        }
+        if results.len() >= 4 {
+            break;
+        }
+    }
+    results
+}
+
+fn search_images(query: &str, cwd: &str) -> Result<String, String> {
+    let out_dir = media_out_dir(cwd);
+    let mut results = search_openverse(query, &out_dir);
+    if results.is_empty() {
+        results = search_wikimedia(query, &out_dir);
+    }
+    if results.is_empty() {
+        return Err(format!("No matching photos found for '{query}'. Try simpler, broader photo keywords (2-4 words)."));
+    }
+    Ok(json!({"images": results, "note": "Use the local `path` value directly in `image_src`."}).to_string())
 }
 
 fn generate_image(prompt: &str, args: &Value, cwd: &str) -> Result<String, String> {
@@ -196,8 +297,11 @@ fn generate_image(prompt: &str, args: &Value, cwd: &str) -> Result<String, Strin
         .unwrap_or_else(configured_image_model);
     let (provider, model) = model_spec.split_once('/').unwrap_or(("openai", model_spec.as_str()));
     let Some(api_key) = provider_api_key(provider) else {
+        if let Ok(found) = search_images(prompt, cwd) {
+            return Ok(found);
+        }
         return Err(format!(
-            "No connected image generator for {model_spec}. Use image_search for existing images if appropriate."
+            "No connected image generator for {model_spec}. Use image_search with 2-4 simple photo keywords."
         ));
     };
 

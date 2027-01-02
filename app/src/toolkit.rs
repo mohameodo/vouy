@@ -65,6 +65,11 @@ const MENU: &[(&str, &str, &str)] = &[
     ("hotspots", "path, file", "files that change most, or together with `file`"),
     ("json_diff", "path*, other*", "what differs between two JSON files"),
     ("folio", "action*=create|update|list|delete, id, title, kind=markdown|mdx|code|html|chart|table|spreadsheet|presentation|diagram|diff|3d|media|terminal, content", "a rich document beside the chat"),
+    ("canvas_guide", "topic*=commands|direction|match|styles|phone|vectors|build|website|app|poster|slides|brand|motion|effects|pictures|3d", "Vouy's design skills; read commands once before the first canvas_edit, direction for a new look, build before coding a design"),
+    ("canvas_edit", "design=new|id, note*, draw, commands[]", "design a page, poster, slides, logo, 3D or picture as live layers beside the chat; for designs, not for code"),
+    ("canvas_read", "ids[], depth, design, code", "layers of the design; code=true gives a short spec to build it from"),
+    ("canvas_view", "id, scale", "picture of the design; look before you are done"),
+    ("picture_cutout", "id*", "remove the background of a picture layer"),
     ("whiteboard", "action*=read|edit|new, path, title, add[], change[], remove[], image", "the user's whiteboard; the open one without path. add {id, kind=box|ellipse|text|note, x, y, w, h, text, color, fill}, arrow {from, to: [x,y] or an item id} or pen {points}; change {id, ...}; remove ids. Use it, not file tools: open boards update live"),
     ("attention", "action*=summary|list_tasks|add_task|update_task|toggle_task|delete_task|list_pages|create_page|update_page|delete_page|list_dbs|create_db|add_row|update_row|delete_row, id, db_id, page_id, parent_id, title, name, status, priority=low|medium|high|urgent, due_date, tags, notes, icon, content_md, pinned, view_mode=table|board, columns[], cells[]", "the user's My Attention tasks, pages and databases"),
 ];
@@ -118,16 +123,24 @@ pub fn unwrap(name: &str, input: &Value) -> Option<(String, Value)> {
             Value::Object(rest)
         }
     };
+    if tool == GATEWAY {
+        return unwrap(GATEWAY, &args);
+    }
     Some((tool, args))
 }
+
+const PAGE_TOOLS: [&str; 2] = ["browser_inspect", "browser_screenshot"];
 
 /// Whether the menu has it. A call to anything else must not reach a tool that
 /// needs its own approval.
 pub fn listed(name: &str) -> bool {
-    matches!(name, "ios_simulator" | "reference_search") || MENU.iter().any(|m| m.0 == name)
+    matches!(name, "ios_simulator" | "reference_search") || PAGE_TOOLS.contains(&name) || MENU.iter().any(|m| m.0 == name)
 }
 
 pub fn unknown(name: &str) -> String {
+    if ["media_generate", "document_create", "bg_task", "memory_manage", "tides", "computer_use", "email_send", "imessage_send", "voice_call", "team_ask", "crew_delegate"].contains(&name) {
+        return format!("{name} is a tool of its own. Call {name} directly with its arguments, not through app_tools.");
+    }
     format!("There is no tool '{name}' in app_tools. It has: {}.", MENU.iter().map(|m| m.0).collect::<Vec<_>>().join(", "))
 }
 
@@ -1444,6 +1457,8 @@ mod tests {
         assert_eq!(unwrap(GATEWAY, &json!({"tool": "port_check", "args": {"port": 80}})), same);
         assert_eq!(unwrap(GATEWAY, &json!({"tool": "port_check", "port": 80})), same);
         assert_eq!(unwrap(GATEWAY, &json!({"tool": "port_check", "args": "{\"port\":80}"})), same);
+        assert_eq!(unwrap(GATEWAY, &json!({"tool": GATEWAY, "args": {"tool": "port_check", "args": {"port": 80}}})), same);
+        assert!(listed("browser_inspect") && unknown("media_generate").contains("directly"));
         assert_eq!(unwrap("todo", &json!({"tool": "port_check"})), None);
         for own in ["email_send", "imessage_send", "voice_call", "computer_use", "tides", "media_generate", "crew_delegate", "document_create", "bg_task"] {
             assert!(!listed(own), "{own} needs its own approval");
@@ -1452,12 +1467,12 @@ mod tests {
 
     #[test]
     fn every_menu_line_has_a_tool_behind_it() {
-        let elsewhere = ["preview_audit", "design_clone", "font_pair_search", "motion_preset", "generate_icon_svg", "folio", "whiteboard", "attention", "notify"];
+        let elsewhere = ["preview_audit", "design_clone", "font_pair_search", "motion_preset", "generate_icon_svg", "folio", "whiteboard", "attention", "notify", "canvas_guide", "canvas_edit", "canvas_read", "canvas_view", "picture_cutout"];
         for (name, ..) in MENU.iter().filter(|m| !elsewhere.contains(&m.0)) {
             let r = run(name, &json!({"path": "/vouy-not-there"}), "/vouy-not-there");
             assert!(!r.as_ref().is_err_and(|e| e.contains("There is no tool")), "{name} is not wired");
         }
-        assert!(menu("/").len() < 6_200, "the menu is sent with every request");
+        assert!(menu("/").len() < 6_900, "the menu is sent with every request");
     }
 
     #[test]

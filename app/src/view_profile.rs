@@ -168,13 +168,14 @@ pub enum Nav {
     Tides,
     Crew,
     Glide,
+    Design,
     Extensions,
     Memory,
     Archive,
 }
 
 impl Nav {
-    pub const ALL: [Nav; 9] = [Nav::New, Nav::Search, Nav::Attention, Nav::Tides, Nav::Crew, Nav::Glide, Nav::Extensions, Nav::Memory, Nav::Archive];
+    pub const ALL: [Nav; 10] = [Nav::New, Nav::Search, Nav::Attention, Nav::Tides, Nav::Crew, Nav::Glide, Nav::Design, Nav::Extensions, Nav::Memory, Nav::Archive];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -184,6 +185,7 @@ impl Nav {
             Nav::Tides => "tides",
             Nav::Crew => "crew",
             Nav::Glide => "glide",
+            Nav::Design => "design",
             Nav::Extensions => "ext",
             Nav::Memory => "memory",
             Nav::Archive => "archive",
@@ -198,6 +200,7 @@ impl Nav {
             Nav::Tides => ("tides", "Tides"),
             Nav::Crew => ("crew", "Crew"),
             Nav::Glide => ("glide", "Glide"),
+            Nav::Design => ("design-pen", "Design"),
             Nav::Extensions => ("puzzle", "Extensions"),
             Nav::Memory => ("memory", "Memory"),
             Nav::Archive => ("archive", "Archive"),
@@ -492,6 +495,7 @@ impl VouyApp {
 
     pub fn go_nav(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        self.design.open = false;
         match nav {
             Nav::New => self.new_thread(cx),
             Nav::Search => self.start_search(window, cx),
@@ -510,6 +514,9 @@ impl VouyApp {
                 self.attention_open = false;
                 self.settings_open = false;
                 self.open_glide(cx);
+            }
+            Nav::Design => {
+                self.open_design(cx);
             }
             Nav::Extensions => {
                 self.attention_open = false;
@@ -555,7 +562,7 @@ impl VouyApp {
             .map(|(n, _)| {
                 let (ic, label) = n.look();
                 let mut e = Entry::new(ic, label, Act::Go(*n));
-                if matches!(n, Nav::Crew | Nav::Glide) {
+                if matches!(n, Nav::Crew | Nav::Glide | Nav::Design) {
                     e.badge = Some("Beta");
                 }
                 if *n == Nav::Archive && !self.archived.is_empty() {

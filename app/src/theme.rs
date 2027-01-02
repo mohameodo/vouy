@@ -117,11 +117,17 @@ fn legible(c: u32, text: u32, on: u32, min: f32) -> u32 {
     (0..=20).map(|i| mix(c, text, i as f32 / 20.)).find(|&c| contrast(c, on) >= min).unwrap_or(text)
 }
 
+impl Theme {
+    pub fn on_panel(self) -> Self {
+        if self.canvas.l < 0.5 { self } else { Self { composer: self.canvas, field: self.canvas, ..self } }
+    }
+}
+
 pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
     let on_accent = if luminance(accent) > 0.45 { 0x0a0a0a } else { 0xffffff };
     let toward = if dark { 0xffffff } else { 0x000000 };
     let step = |d: f32, l: f32| mix(bg, toward, if dark { d } else { l });
-    let menu = step(0.095, 0.065);
+    let menu = step(0.095, 0.1);
     // Every text color has to hold on the strongest surface it can sit on.
     let read = |c: u32, min: f32| hex(legible(c, text, menu, min));
     let tint = |d: u32, l: u32| read(if dark { d } else { l }, 4.5);
@@ -130,15 +136,15 @@ pub fn build(dark: bool, bg: u32, text: u32, accent: u32, blur: bool) -> Theme {
         sidebar: if blur { alpha(step(0.03, 0.), glass_tint(dark)) } else { hex(step(0.03, 0.035)) },
         hover: alpha(toward, if dark { 0.065 } else { 0.05 }),
         selected: alpha(toward, if dark { 0.115 } else { 0.09 }),
-        composer: hex(step(0.07, 0.045)),
-        field: hex(step(0.085, 0.055)),
+        composer: hex(step(0.07, 0.055)),
+        field: hex(step(0.085, 0.065)),
         line_strong: alpha(toward, if dark { 0.14 } else { 0.13 }),
         text: hex(text),
         soft: read(mix(text, bg, 0.12), 7.),
         muted: read(mix(text, bg, if dark { 0.30 } else { 0.32 }), 5.5),
         faint: read(mix(text, bg, if dark { 0.45 } else { 0.46 }), 4.5),
         selection: alpha(accent, if dark { 0.34 } else { 0.24 }),
-        bubble: hex(step(0.085, 0.05)),
+        bubble: hex(step(0.085, 0.055)),
         code_bg: hex(step(0.045, 0.035)),
         link: tint(0x6cb2ff, 0x1d63d8),
         accent: hex(accent),

@@ -654,6 +654,40 @@ pub fn prepareToolModelOutput(
     );
 }
 
+/// Tighter inline cap for unsized/high-volume tools when durable offloading
+/// (`session_child_capability` or `tool_result_dir`) is available:
+/// - `shell` and `mcp_*`: offload at 12 KiB (down from 16 KiB) with a clean
+///   UTF-8-safe head+tail preview + `read_tool_result` handle.
+/// - Search/listing/fetch tools (`grep_files`, `glob_files`, `regex_search`,
+///   `web_fetch`, `folder_tree`, `diff_files`): offload at 16 KiB (down from
+///   32 KiB) so large search/fetch dumps don't bloat every subsequent turn.
+/// - `read_file` and other model-sized tools keep `max_tool_result_bytes` and
+///   still offload with head+tail preview whenever they exceed it.
+pub const offloaded_unsized_inline_cap_bytes: usize = 12 * 1024;
+pub const offloaded_search_inline_cap_bytes: usize = 16 * 1024;
+
+pub fn effectiveRuntimeInlineCap(
+    tool_name: []const u8,
+    max_tool_result_bytes: usize,
+    can_offload: bool,
+) usize {
+    const base = tool_result_limits.effectiveInlineCapForTool(tool_name, max_tool_result_bytes);
+    if (!can_offload) return base;
+    if (std.mem.eql(u8, tool_name, "shell") or types.isMcpToolName(tool_name)) {
+        return @min(base, offloaded_unsized_inline_cap_bytes);
+    }
+    if (std.mem.eql(u8, tool_name, "grep_files") or
+        std.mem.eql(u8, tool_name, "glob_files") or
+        std.mem.eql(u8, tool_name, "regex_search") or
+        std.mem.eql(u8, tool_name, "web_fetch") or
+        std.mem.eql(u8, tool_name, "folder_tree") or
+        std.mem.eql(u8, tool_name, "diff_files"))
+    {
+        return @min(base, offloaded_search_inline_cap_bytes);
+    }
+    return base;
+}
+
 pub fn prepareCapturedToolModelOutput(
     arena: Allocator,
     config: Config,
@@ -663,40 +697,18 @@ pub fn prepareCapturedToolModelOutput(
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
     if (std.mem.eql(u8, tool_call.name, "read_tool_result")) {
-        const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
-            arena,
-            tool_call.name,
-            raw_output,
-            max_tool_result_bytes,
-        );
-        errdefer arena.free(prepared.model_output);
-        var memory: types.ToolResultMemory = .{
-            .output_bytes = raw_output.len,
-            .stored_output_bytes = prepared.model_output.len,
-            .truncated = prepared.truncated,
-        };
-        if (prepared.truncated and
-            (config.session_child_capability != null or config.tool_result_dir != null))
-        {
-            const complete_output = try text_utils.sanitizeModelText(arena, raw_output);
-            defer if (complete_output.ptr != raw_output.ptr) arena.free(complete_output);
-            memory.output_handle = if (config.session_child_capability) |capability|
-                try result_store.storeLargeResultManaged(arena, capability, tool_call.id, tool_call.name, complete_output)
-            else
-                try result_store.storeLargeResult(arena, config.tool_result_dir.?, tool_call.id, tool_call.name, complete_output);
-            memory.stored_output_bytes = complete_output.len;
+        const sanitized = try tool_result_limits.prepareSanitizedOutput(arena, raw_output);
+        if (sanitized.len <= max_tool_result_bytes) {
+            return .{
+                .model_output = sanitized,
+                .memory = .{
+                    .output_bytes = raw_output.len,
+                    .stored_output_bytes = sanitized.len,
+                    .truncated = false,
+                },
+            };
         }
-        return .{
-            .model_output = prepared.model_output,
-            .memory = memory,
-        };
-    }
-    const effective_cap = tool_result_limits.effectiveInlineCapForTool(tool_call.name, max_tool_result_bytes);
-    const required_command_replay = if (capture) |candidate|
-        candidate.policy() == .required
-    else
-        false;
-    if (!required_command_replay) {
+        defer arena.free(sanitized);
         if (config.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
@@ -704,8 +716,8 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
-                effective_cap,
+                sanitized,
+                max_tool_result_bytes,
             );
         }
         if (config.tool_result_dir) |dir| {
@@ -715,18 +727,66 @@ pub fn prepareCapturedToolModelOutput(
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                sanitized,
+                max_tool_result_bytes,
+            );
+        }
+        const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(
+            arena,
+            tool_call.name,
+            sanitized,
+            max_tool_result_bytes,
+        );
+        return .{
+            .model_output = prepared.model_output,
+            .memory = .{
+                .output_bytes = raw_output.len,
+                .stored_output_bytes = prepared.model_output.len,
+                .truncated = prepared.truncated,
+            },
+        };
+    }
+    const required_command_replay = if (capture) |candidate|
+        candidate.policy() == .required
+    else
+        false;
+    const can_offload = !required_command_replay and
+        (config.session_child_capability != null or config.tool_result_dir != null);
+    const effective_cap = effectiveRuntimeInlineCap(
+        tool_call.name,
+        max_tool_result_bytes,
+        can_offload,
+    );
+    if (!required_command_replay) {
+        if (config.session_child_capability) |capability| {
+            const sanitized = try tool_result_limits.prepareSanitizedOutput(arena, raw_output);
+            defer arena.free(sanitized);
+            return result_store.prepareManaged(
+                arena,
+                capability,
+                tool_call.id,
+                tool_call.name,
+                raw_output.len,
+                sanitized,
+                effective_cap,
+            );
+        }
+        if (config.tool_result_dir) |dir| {
+            const sanitized = try tool_result_limits.prepareSanitizedOutput(arena, raw_output);
+            defer arena.free(sanitized);
+            return result_store.prepare(
+                arena,
+                dir,
+                tool_call.id,
+                tool_call.name,
+                raw_output.len,
+                sanitized,
                 effective_cap,
             );
         }
     }
     const model_output_budget = if (required_command_replay)
         effective_cap -| command_replay_store.model_handle_notice_reserve_bytes
-    else if (types.isMcpToolName(tool_call.name))
-        // Unsaved MCP results are already JSON-enveloped and capped once by
-        // `mcp/tool_result.extract`; avoid cutting that JSON envelope a second
-        // time until PR 4 moves unsaved MCP capping to 16 KiB head+tail.
-        max_tool_result_bytes
     else
         effective_cap;
     const prepared = try tool_result_limits.prepareModelOutputHeadTailWithTruncation(
@@ -757,10 +817,12 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
     };
     memory.tool_image_handle = handle;
     const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
-    const limit = max_tool_result_bytes -| notice.len;
-    const keep = @import("../../config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
-    if (keep < prepared.model_output.len) memory.truncated = true;
-    prepared.model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
+    defer arena.free(notice);
+    const utf8_prefix_length = @import("../../config/context_limits.zig").utf8PrefixLength;
+    const notice_keep = utf8_prefix_length(notice, max_tool_result_bytes);
+    const keep = utf8_prefix_length(prepared.model_output, max_tool_result_bytes -| notice.len);
+    if (notice_keep < notice.len or keep < prepared.model_output.len) memory.truncated = true;
+    prepared.model_output = try std.mem.concat(arena, u8, &.{ notice[0..notice_keep], prepared.model_output[0..keep] });
 }
 
 fn needsImageMaterialization(messages: []const ChatMessage) bool {
@@ -1179,3 +1241,108 @@ fn contextNote(text: []const u8) ChatMessage {
 // built as the step loop builds them, marked as vouy's own steering: the notice
 // joins after the step's results and feedback, where its step held it, and the
 // next boundary's notes join before it.
+
+test "effectiveRuntimeInlineCap tightens shell, MCP, and search tools when offloading is enabled" {
+    const default_max = tool_result_limits.default_max_tool_result_bytes;
+    try std.testing.expectEqual(offloaded_unsized_inline_cap_bytes, effectiveRuntimeInlineCap("shell", default_max, true));
+    try std.testing.expectEqual(offloaded_unsized_inline_cap_bytes, effectiveRuntimeInlineCap("mcp_github_list_issues", default_max, true));
+    try std.testing.expectEqual(offloaded_search_inline_cap_bytes, effectiveRuntimeInlineCap("grep_files", default_max, true));
+    try std.testing.expectEqual(offloaded_search_inline_cap_bytes, effectiveRuntimeInlineCap("glob_files", default_max, true));
+    try std.testing.expectEqual(offloaded_search_inline_cap_bytes, effectiveRuntimeInlineCap("web_fetch", default_max, true));
+    try std.testing.expectEqual(default_max, effectiveRuntimeInlineCap("read_file", default_max, true));
+
+    // Without offloading, MCP and shell still respect the 16 KiB unsized cap.
+    try std.testing.expectEqual(tool_result_limits.unsized_tool_view_max_bytes, effectiveRuntimeInlineCap("shell", default_max, false));
+    try std.testing.expectEqual(tool_result_limits.unsized_tool_view_max_bytes, effectiveRuntimeInlineCap("mcp_github_list_issues", default_max, false));
+    try std.testing.expectEqual(default_max, effectiveRuntimeInlineCap("grep_files", default_max, false));
+
+    // User-configured smaller max_tool_result_bytes always wins.
+    try std.testing.expectEqual(@as(usize, 4096), effectiveRuntimeInlineCap("shell", 4096, true));
+    try std.testing.expectEqual(@as(usize, 4096), effectiveRuntimeInlineCap("grep_files", 4096, true));
+}
+
+test "unsaved MCP and oversized read_tool_result outputs use UTF-8-safe head+tail preview" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel = std.atomic.Value(bool).init(false);
+    const config = testImageConfig(&cancel);
+
+    const head_marker = "HEAD-START-界-";
+    const tail_marker = "-界-TAIL-END";
+    const middle = try arena.alloc(u8, 24 * 1024);
+    @memset(middle, 'x');
+    const big = try std.mem.concat(arena, u8, &.{ head_marker, middle, tail_marker });
+
+    // Unsaved MCP result is capped at 16 KiB with head+tail preserved.
+    const mcp_prepared = try prepareCapturedToolModelOutput(
+        arena,
+        config,
+        tool_result_limits.default_max_tool_result_bytes,
+        toolCall("c1", "mcp_docs_search", "{}"),
+        big,
+        null,
+    );
+    try std.testing.expect(mcp_prepared.memory.truncated);
+    try std.testing.expect(mcp_prepared.model_output.len <= tool_result_limits.unsized_tool_view_max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(mcp_prepared.model_output));
+    try std.testing.expect(std.mem.startsWith(u8, mcp_prepared.model_output, head_marker));
+    try std.testing.expect(std.mem.endsWith(u8, mcp_prepared.model_output, tail_marker));
+
+    // Oversized read_tool_result without storage uses head+tail preview and valid UTF-8.
+    const rtr_prepared = try prepareCapturedToolModelOutput(
+        arena,
+        config,
+        4096,
+        toolCall("c2", "read_tool_result", "{\"handle\":\"h1\"}"),
+        big,
+        null,
+    );
+    try std.testing.expect(rtr_prepared.memory.truncated);
+    try std.testing.expect(rtr_prepared.model_output.len <= 4096);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(rtr_prepared.model_output));
+    try std.testing.expect(std.mem.startsWith(u8, rtr_prepared.model_output, head_marker));
+    try std.testing.expect(std.mem.endsWith(u8, rtr_prepared.model_output, tail_marker));
+}
+
+test "oversized shell and search outputs offload to handle with head+tail preview without leaking" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = testImageConfig(&cancel);
+    config.tool_result_dir = dir;
+
+    const head_marker = "BUILD-START\n";
+    const tail_marker = "\nBUILD-SUMMARY: 0 failed";
+    const middle = try alloc.alloc(u8, 18 * 1024);
+    defer alloc.free(middle);
+    @memset(middle, 'a');
+    const raw = try std.mem.concat(alloc, u8, &.{ head_marker, middle, tail_marker });
+    defer alloc.free(raw);
+
+    // Use std.testing.allocator directly (not an arena) to prove zero leaks of
+    // intermediate sanitized buffers during offloading.
+    const prepared = try prepareCapturedToolModelOutput(
+        alloc,
+        config,
+        tool_result_limits.default_max_tool_result_bytes,
+        toolCall("sh-1", "shell", "{\"action\":\"run\"}"),
+        raw,
+        null,
+    );
+    defer {
+        alloc.free(prepared.model_output);
+        if (prepared.memory.output_handle) |h| alloc.free(h);
+        if (prepared.memory.preview) |p| alloc.free(p);
+    }
+
+    try std.testing.expect(prepared.memory.truncated);
+    try std.testing.expect(prepared.memory.output_handle != null);
+    try std.testing.expect(prepared.model_output.len <= offloaded_unsized_inline_cap_bytes);
+    try std.testing.expect(std.mem.find(u8, prepared.model_output, head_marker) != null);
+    try std.testing.expect(std.mem.find(u8, prepared.model_output, tail_marker) != null);
+    try std.testing.expect(std.mem.find(u8, prepared.model_output, prepared.memory.output_handle.?) != null);
+}

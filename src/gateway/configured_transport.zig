@@ -163,6 +163,7 @@ pub fn tokenOf(definition: *const definitions.Definition, request: streams.Model
     if (request.credential.credentialSource() != .configured) return error.ConfiguredProviderCredentialRequired;
     const token = request.credential.secret();
     if (token) |value| {
+        if (value.len == 0) return if (definition.auth == .bearer) error.MissingConfiguredProviderCredential else error.UnexpectedConfiguredProviderCredential;
         if (value.len > max_secret_bytes) return error.InvalidConfiguredProviderCredential;
         for (value) |byte| if (byte <= 0x20 or byte >= 0x7f) return error.InvalidConfiguredProviderCredential;
     }
@@ -260,8 +261,11 @@ fn post(
     defer if (authorization) |value| secret.zeroAndFree(alloc, value);
     var uri = try std.Uri.parse(url);
     uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) "http" else return error.UnsupportedUriScheme;
-    const extra = try std.mem.concat(alloc, std.http.Header, &.{ &.{.{ .name = "accept", .value = "text/event-stream" }}, headers.list });
-    defer alloc.free(extra);
+    const extra = if (headerNamed(headers.list, "accept"))
+        headers.list
+    else
+        try std.mem.concat(alloc, std.http.Header, &.{ &.{.{ .name = "accept", .value = "text/event-stream" }}, headers.list });
+    defer if (!headerNamed(headers.list, "accept")) alloc.free(extra);
     try request.admission.admit();
     const timeouts = definition.timeouts;
     var opened = try client_mod.openBoundedPost(request.cancel_flag, phaseDeadline(timeouts.connect_ms orelse default_connect_ms, request.deadline), .{
@@ -413,8 +417,11 @@ const ModelsOperation = struct {
         var response_writer = std.Io.Writer.fixed(body_buffer);
         // A refusal's body can quote the key; wipe what was written before the free.
         defer std.crypto.secureZero(u8, response_writer.buffered());
-        const extra = try std.mem.concat(self.alloc, std.http.Header, &.{ &.{.{ .name = "accept", .value = "application/json" }}, self.headers });
-        defer self.alloc.free(extra);
+        const extra = if (headerNamed(self.headers, "accept"))
+            self.headers
+        else
+            try std.mem.concat(self.alloc, std.http.Header, &.{ &.{.{ .name = "accept", .value = "application/json" }}, self.headers });
+        defer if (!headerNamed(self.headers, "accept")) self.alloc.free(extra);
         const result = client_mod.fetchWholeBodyOnOpenJob(.{
             .location = .{ .url = self.url },
             .method = if (self.payload == null) .GET else .POST,
@@ -555,7 +562,7 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
     defer parsed.deinit();
     const list = switch (parsed.value) {
         .array => |array| array,
-        .object => |object| switch (object.get("data") orelse return .{ .failure = .malformed }) {
+        .object => |object| switch (object.get("data") orelse object.get("models") orelse return .{ .failure = .malformed }) {
             .array => |array| array,
             else => return .{ .failure = .malformed },
         },
@@ -869,5 +876,14 @@ fn expectModelListSendsWipedBearer(alloc: Allocator, server: *CaptureServer, jso
     try std.testing.expect(listed);
     try std.testing.expect(std.mem.find(u8, server.headAt(0), "Bearer SECRET_MARK\r\n") != null);
     try scan.expectWiped();
+}
+
+test "parseModelIds also reads objects using the models array key" {
+    const alloc = std.testing.allocator;
+    var result = try parseModelIds(alloc, "{\"models\":[{\"id\":\"grok-3\"},{\"id\":\"grok-3-mini\"}]}");
+    defer freeIds(alloc, &result.ids);
+    try std.testing.expectEqual(@as(usize, 2), result.ids.items.len);
+    try std.testing.expectEqualStrings("grok-3", result.ids.items[0]);
+    try std.testing.expectEqualStrings("grok-3-mini", result.ids.items[1]);
 }
 

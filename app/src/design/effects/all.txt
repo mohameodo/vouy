@@ -1,0 +1,553 @@
+# Light rays | Light | 0
+amount 0 2 0.9; reach 0 1 0.7; cx 0 1 0.5; cy 0 1 0; tint #FFF1D6
+s = sum(i, 28, smoothstep(0.5, 1, L(mix(u, cx, i / 28 * reach), mix(v, cy, i / 28 * reach), 3)) * (1 - i / 28)) / 14;
+a = atan(v - cy, (u - cx) * w / h); s = s * (0.45 + 0.55 * noise(a * 14 + 40, t * 0.5)) * amount;
+r = 1 - (1 - r) * (1 - s * tint_r); g = 1 - (1 - g) * (1 - s * tint_g); b = 1 - (1 - b) * (1 - s * tint_b);
+# Bloom | Light | 0
+amount 0 2 0.8; size 2 120 36; from 0 1 0.45
+k = smoothstep(from, 1, L(u, v, size)) * amount;
+r = 1 - (1 - r) * (1 - R(u, v, size) * k);
+g = 1 - (1 - g) * (1 - G(u, v, size) * k);
+b = 1 - (1 - b) * (1 - B(u, v, size) * k);
+# Halo | Light | 40
+size 2 80 30; amount 0 3 1.4; tint #6EA8FF
+a = clamp(A(u, v, size) * amount, 0, 1);
+a = a * a;
+r = mix(tint_r, r, alpha); g = mix(tint_g, g, alpha); b = mix(tint_b, b, alpha);
+alpha = max(alpha, a);
+# Inner light | Light | 0
+size 2 100 32; amount 0 1 0.7; tint #FFFFFF
+d = min(min(x, w - x), min(y, h - y));
+k = (1 - smoothstep(0, size, d)) * amount;
+k = k * k;
+r = mix(r, tint_r, k); g = mix(g, tint_g, k); b = mix(b, tint_b, k);
+# Shine | Light | 0
+amount 0 1 0.5; width 0.02 0.6 0.16; slant -1 1 0.35; place 0 1 0.68; speed 0 2 0.4
+p = place + t * speed;
+p = (p % 1) * 1.8 - 0.4;
+k = 1 - smoothstep(0, width, abs(u + v * slant * h / w - p));
+k = k * amount;
+r = r + (1 - r) * k; g = g + (1 - g) * k; b = b + (1 - b) * k;
+# Spotlight | Light | 0
+cx 0 1 0.5; cy 0 1 0.35; size 0.05 1.5 0.6; dark 0 1 0.75
+d = length((u - cx) * w, (v - cy) * h) / max(w, h);
+k = mix(1 - dark, 1.15, 1 - smoothstep(0, size, d));
+r = r * k; g = g * k; b = b * k;
+# Vignette | Light | 0
+amount 0 1 0.55; size 0.1 1 0.55; tint #000000
+d = length(u - 0.5, v - 0.5) * 1.414;
+k = smoothstep(size, 1.25, d) * amount * 1.6;
+r = mix(r, tint_r, k); g = mix(g, tint_g, k); b = mix(b, tint_b, k);
+# Light leak | Light | 0
+amount 0 1 0.7; tint #FF6A2B; second #FFC94D; seed 0 50 3
+k = smoothstep(0.45, 0.95, fbm(u * 1.4 + seed + t * 0.05, v * 1.4) * 0.7 + u * 0.55) * amount;
+j = smoothstep(0.55, 1, fbm(u * 2 + seed + 9, v * 2)) * k;
+r = 1 - (1 - r) * (1 - k * mix(tint_r, second_r, j));
+g = 1 - (1 - g) * (1 - k * mix(tint_g, second_g, j));
+b = 1 - (1 - b) * (1 - k * mix(tint_b, second_b, j));
+# Soft blur | Blur | 20
+size 0 80 14
+r = sum(i, 9, R(u + cos(i * 2.4) * sqrt(i / 9) * size / w, v + sin(i * 2.4) * sqrt(i / 9) * size / h, size)) / 9;
+g = sum(i, 9, G(u + cos(i * 2.4) * sqrt(i / 9) * size / w, v + sin(i * 2.4) * sqrt(i / 9) * size / h, size)) / 9;
+b = sum(i, 9, B(u + cos(i * 2.4) * sqrt(i / 9) * size / w, v + sin(i * 2.4) * sqrt(i / 9) * size / h, size)) / 9;
+alpha = sum(i, 9, A(u + cos(i * 2.4) * sqrt(i / 9) * size / w, v + sin(i * 2.4) * sqrt(i / 9) * size / h, size)) / 9;
+# Bokeh blur | Blur | 0
+size 0 60 18; bright 0 8 4
+q = size / 7;
+s = sum(i, 32, 0.02 + pow(L(u + cos(i * 2.4) * sqrt(i / 32) * size / w, v + sin(i * 2.4) * sqrt(i / 32) * size / h, q), bright));
+r = sum(i, 32, R(u + cos(i * 2.4) * sqrt(i / 32) * size / w, v + sin(i * 2.4) * sqrt(i / 32) * size / h, q) * (0.02 + pow(L(u + cos(i * 2.4) * sqrt(i / 32) * size / w, v + sin(i * 2.4) * sqrt(i / 32) * size / h, q), bright))) / s;
+g = sum(i, 32, G(u + cos(i * 2.4) * sqrt(i / 32) * size / w, v + sin(i * 2.4) * sqrt(i / 32) * size / h, q) * (0.02 + pow(L(u + cos(i * 2.4) * sqrt(i / 32) * size / w, v + sin(i * 2.4) * sqrt(i / 32) * size / h, q), bright))) / s;
+b = sum(i, 32, B(u + cos(i * 2.4) * sqrt(i / 32) * size / w, v + sin(i * 2.4) * sqrt(i / 32) * size / h, q) * (0.02 + pow(L(u + cos(i * 2.4) * sqrt(i / 32) * size / w, v + sin(i * 2.4) * sqrt(i / 32) * size / h, q), bright))) / s;
+# Motion blur | Blur | 0
+size 0 200 60; angle -180 180 0
+dx = cos(angle * pi / 180) * size / w; dy = sin(angle * pi / 180) * size / h;
+r = sum(i, 32, R(u + dx * (i / 31 - 0.5), v + dy * (i / 31 - 0.5), size / 24)) / 32;
+g = sum(i, 32, G(u + dx * (i / 31 - 0.5), v + dy * (i / 31 - 0.5), size / 24)) / 32;
+b = sum(i, 32, B(u + dx * (i / 31 - 0.5), v + dy * (i / 31 - 0.5), size / 24)) / 32;
+alpha = sum(i, 32, A(u + dx * (i / 31 - 0.5), v + dy * (i / 31 - 0.5), size / 24)) / 32;
+# Zoom blur | Blur | 0
+amount 0 1 0.3; cx 0 1 0.5; cy 0 1 0.5
+r = sum(i, 32, R(mix(u, cx, i / 32 * amount), mix(v, cy, i / 32 * amount), 2)) / 32;
+g = sum(i, 32, G(mix(u, cx, i / 32 * amount), mix(v, cy, i / 32 * amount), 2)) / 32;
+b = sum(i, 32, B(mix(u, cx, i / 32 * amount), mix(v, cy, i / 32 * amount), 2)) / 32;
+# Tilt shift | Blur | 0
+place 0 1 0.5; clear 0 0.5 0.15; size 0 60 20
+q = smoothstep(clear, 0.6, abs(v - place)) * size;
+r = sum(i, 9, R(u + cos(i * 2.4) * sqrt(i / 9) * q / w, v + sin(i * 2.4) * sqrt(i / 9) * q / h, q)) / 9;
+g = sum(i, 9, G(u + cos(i * 2.4) * sqrt(i / 9) * q / w, v + sin(i * 2.4) * sqrt(i / 9) * q / h, q)) / 9;
+b = sum(i, 9, B(u + cos(i * 2.4) * sqrt(i / 9) * q / w, v + sin(i * 2.4) * sqrt(i / 9) * q / h, q)) / 9;
+# Fading blur | Blur | 0
+size 0 80 30; start 0 1 0.35; end 0 1 0.95
+q = smoothstep(start, end, v) * size;
+r = sum(i, 9, R(u + cos(i * 2.4) * sqrt(i / 9) * q / w, v + sin(i * 2.4) * sqrt(i / 9) * q / h, q)) / 9;
+g = sum(i, 9, G(u + cos(i * 2.4) * sqrt(i / 9) * q / w, v + sin(i * 2.4) * sqrt(i / 9) * q / h, q)) / 9;
+b = sum(i, 9, B(u + cos(i * 2.4) * sqrt(i / 9) * q / w, v + sin(i * 2.4) * sqrt(i / 9) * q / h, q)) / 9;
+# Ripple distort | Bend | 0
+amount 0 40 12; size 8 200 46; cx 0 1 0.5; cy 0 1 0.5; speed 0 3 1
+dx = (u - cx) * w; dy = (v - cy) * h; d = length(dx, dy);
+k = sin(d / size * 2 * pi - t * speed * 4) * amount;
+p = u + dx / max(d, 1) * k / w; q = v + dy / max(d, 1) * k / h;
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q);
+e = cos(d / size * 2 * pi - t * speed * 4) * amount / 120;
+r = r + e; g = g + e; b = b + e;
+# Waves | Bend | 0
+amount 0 60 14; size 20 400 120; angle -180 180 0; speed 0 3 1
+c = cos(angle * pi / 180); s = sin(angle * pi / 180);
+k = sin((x * s + y * c) / size * 2 * pi + t * speed * 3) * amount;
+p = u + k * c / w; q = v - k * s / h;
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q);
+# Swirl | Bend | 0
+amount -6 6 2.4; size 0.05 1 0.5; cx 0 1 0.5; cy 0 1 0.5
+m = min(w, h); dx = (u - cx) * w / m; dy = (v - cy) * h / m; d = length(dx, dy);
+k = 1 - smoothstep(0, size, d); a = k * k * amount;
+p = cx + (dx * cos(a) - dy * sin(a)) * m / w; q = cy + (dx * sin(a) + dy * cos(a)) * m / h;
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q);
+# Fisheye | Bend | 0
+amount -1 1 0.5; size 0.1 1.2 0.6; cx 0 1 0.5; cy 0 1 0.5
+m = min(w, h); dx = (u - cx) * w / m; dy = (v - cy) * h / m; d = length(dx, dy) / size;
+k = d < 1 ? mix(1, d * d * 0.6 + 0.4, amount) : 1;
+k = mix(k, 1, smoothstep(0.8, 1, d));
+p = cx + dx * k * m / w; q = cy + dy * k * m / h;
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q);
+# Slice shift | Bend | 0
+count 2 60 14; amount 0 200 48; angle 0 1 0; seed 0 50 4
+n = floor((angle > 0.5 ? u : v) * count);
+k = (rand(n, seed) - 0.5) * 2 * amount * (rand(n, seed + 7) > 0.35 ? 1 : 0);
+p = angle > 0.5 ? u : u + k / w; q = angle > 0.5 ? v + k / h : v;
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q);
+# Pixel stretch | Bend | 0
+place 0 1 0.55; angle 0 1 0; soft 0 40 0
+p = angle > 0.5 ? u : min(u, place); q = angle > 0.5 ? min(v, place) : v;
+r = R(p, q, soft); g = G(p, q, soft); b = B(p, q, soft); alpha = A(p, q);
+# Kaleidoscope | Bend | 0
+count 2 16 6; turn -180 180 0; zoom 0.3 3 1; speed 0 2 0
+m = min(w, h); dx = (u - 0.5) * w / m; dy = (v - 0.5) * h / m;
+a = atan(dy, dx) + turn * pi / 180 + t * speed; d = length(dx, dy) / zoom; s = pi / floor(count);
+a = abs(a % (2 * s) - s);
+p = 0.5 + cos(a) * d * m / w; q = 0.5 + sin(a) * d * m / h;
+p = 1 - abs(1 - abs(p) % 2); q = 1 - abs(1 - abs(q) % 2);
+r = R(p, q); g = G(p, q); b = B(p, q);
+# Mirror | Bend | 0
+place 0.1 0.9 0.5; down 0 1 0
+p = down > 0.5 ? u : (u < place ? u : 2 * place - u); q = down > 0.5 ? (v < place ? v : 2 * place - v) : v;
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q);
+# Ribbed glass | Bend | 0
+size 6 120 28; amount 0 2 1; soft 0 20 3; angle -90 90 0
+c = cos(angle * pi / 180); s = sin(angle * pi / 180);
+e = ((x * c + y * s) / size) % 1 - 0.5;
+k = e * abs(e) * size * 3 * amount;
+p = u + k * c / w; q = v + k * s / h;
+l = (0.5 - abs(e)) * 0.16 - 0.04 + (e > 0.4 ? 0.1 : 0);
+r = R(p, q, soft) + l * amount; g = G(p, q, soft) + l * amount; b = B(p, q, soft) + l * amount; alpha = A(p, q);
+# Pattern refraction | Bend | 0
+size 10 160 44; amount 0 2 1; split 0 12 3
+e = (x / size) % 1 - 0.5; f = (y / size) % 1 - 0.5; d = length(e, f);
+k = d < 0.48 ? (0.48 - d) * 2.2 * amount * size : 0;
+p = u - e / max(d, 0.01) * k * d * 2 / w; q = v - f / max(d, 0.01) * k * d * 2 / h;
+l = d < 0.48 ? (0 - e - f) * 0.3 * amount : 0;
+r = R(p + split / w, q) + l; g = G(p, q) + l; b = B(p - split / w, q) + l;
+# Liquid glass | Bend | 0
+edge 4 120 40; amount 0 2 1; soft 0 30 2; split 0 12 3; corner 0 200 32
+m = min(corner, min(w, h) / 2);
+ax = abs(x - w / 2) - w / 2 + m; ay = abs(y - h / 2) - h / 2 + m;
+d = m - length(max(ax, 0), max(ay, 0)) - min(max(ax, ay), 0);
+k = 1 - clamp(d / edge, 0, 1); k = k * k * amount;
+nx = max(ax, ay) < 0 ? (ax > ay ? sign(x - w / 2) : 0) : max(ax, 0) / max(length(max(ax, 0), max(ay, 0)), 0.01) * sign(x - w / 2);
+ny = max(ax, ay) < 0 ? (ax > ay ? 0 : sign(y - h / 2)) : max(ay, 0) / max(length(max(ax, 0), max(ay, 0)), 0.01) * sign(y - h / 2);
+p = u - nx * k * edge / w; q = v - ny * k * edge / h; c = split * k;
+l = (1 - smoothstep(0, 2.5, abs(d - 1.5))) * (0.25 + 0.5 * abs(nx + ny)) * 0.7 + k * 0.05;
+r = R(p + nx * c / w, q + ny * c / h, soft) + l; g = G(p, q, soft) + l; b = B(p - nx * c / w, q - ny * c / h, soft) + l;
+alpha = smoothstep(0, 1, d);
+# Melt | Bend | 0
+amount 0 300 90; size 6 80 20; seed 0 50 2; speed 0 2 0
+k = pow(noise(x / size + seed, seed + t * speed), 2) * amount * smoothstep(0, 1, v);
+q = v - k / h;
+r = R(u, q); g = G(u, q); b = B(u, q); alpha = A(u, q);
+# Heat | Bend | 0
+amount 0 40 10; size 8 160 40; speed 0 4 1
+p = u + (fbm(x / size, y / size + t * speed) - 0.5) * amount * 2 / w; q = v + (fbm(x / size + 40, y / size + t * speed) - 0.5) * amount * 2 / h;
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q);
+# Glass tiles | Bend | 0
+count 2 40 9; amount 0 80 26; seed 0 50 1
+m = min(w, h) / count; n = floor(x / m); o = floor(y / m);
+p = u + (rand(n + seed, o) - 0.5) * amount * 2 / w; q = v + (rand(n, o + seed + 9) - 0.5) * amount * 2 / h;
+e = min(min(x / m % 1, 1 - x / m % 1), min(y / m % 1, 1 - y / m % 1));
+l = (1 - smoothstep(0, 0.05, e)) * 0.16;
+r = R(p, q) + l; g = G(p, q) + l; b = B(p, q) + l;
+# Perspective | Bend | 0
+across -1 1 0.5; down -1 1 0
+k = 1 / (1 - across * (u - 0.5) * 0.9 - down * (v - 0.5) * 0.9);
+f = 1 / (1 - abs(across) * 0.45 - abs(down) * 0.45);
+p = 0.5 + (u - 0.5) * k * mix(1, f, 0.5); q = 0.5 + (v - 0.5) * k * mix(1, f, 0.5);
+r = R(p, q); g = G(p, q); b = B(p, q); alpha = A(p, q) * (p > 0 ? 1 : 0) * (p < 1 ? 1 : 0) * (q > 0 ? 1 : 0) * (q < 1 ? 1 : 0);
+# CRT screen | Screen | 0
+bend 0 1 0.35; size 2 16 5; lines 0 1 0.45; glow 0 1 0.5
+dx = u - 0.5; dy = v - 0.5; d = dx * dx + dy * dy;
+p = 0.5 + dx * (1 + d * bend); q = 0.5 + dy * (1 + d * bend);
+c = floor(x / size * 3) % 3; l = 1 - lines * (0.5 + 0.5 * cos(y / size * 2 * pi));
+i = p > 0 ? (p < 1 ? (q > 0 ? (q < 1 ? 1 : 0) : 0) : 0) : 0;
+r = (R(p + 1.2 / w, q) * (c == 0 ? 1.3 : 0.75) * l + R(p, q, 24) * glow * 0.5) * i;
+g = (G(p, q) * (c == 1 ? 1.3 : 0.75) * l + G(p, q, 24) * glow * 0.5) * i;
+b = (B(p - 1.2 / w, q) * (c == 2 ? 1.3 : 0.75) * l + B(p, q, 24) * glow * 0.5) * i;
+k = 1 - d * 0.9; r = r * k; g = g * k; b = b * k;
+# Pixelate | Screen | 0
+size 2 80 14
+p = (floor(x / size) + 0.5) * size / w; q = (floor(y / size) + 0.5) * size / h;
+r = R(p, q, size); g = G(p, q, size); b = B(p, q, size); alpha = A(p, q, size) > 0.5 ? 1 : 0;
+# Halftone | Screen | 0
+size 3 40 9; angle -90 90 30; ink #111111; paper #F6F1E7; own 0 1 0
+c = cos(angle * pi / 180); s = sin(angle * pi / 180);
+m = (x * c + y * s) / size; n = (y * c - x * s) / size;
+e = floor(m) + 0.5; f = floor(n) + 0.5;
+p = (e * c - f * s) * size / w; q = (f * c + e * s) * size / h;
+k = sqrt(1 - L(p, q, size)) * 0.74;
+d = smoothstep(k + 0.06, k - 0.06, length(m - e, n - f));
+r = mix(paper_r, own > 0.5 ? R(p, q, size) * 0.9 : ink_r, d); g = mix(paper_g, own > 0.5 ? G(p, q, size) * 0.9 : ink_g, d); b = mix(paper_b, own > 0.5 ? B(p, q, size) * 0.9 : ink_b, d);
+# Print dots | Screen | 0
+size 3 30 7; amount 0 1 1
+d1 = length((x * 0.966 + y * 0.259) / size % 1 - 0.5, (y * 0.966 - x * 0.259) / size % 1 - 0.5);
+d2 = length((x * 0.259 + y * 0.966) / size % 1 - 0.5, (y * 0.259 - x * 0.966) / size % 1 - 0.5);
+d3 = length(x / size % 1 - 0.5, y / size % 1 - 0.5);
+e = sqrt(1 - R(u, v, size)) * 0.72; f = sqrt(1 - G(u, v, size)) * 0.72; l = sqrt(1 - B(u, v, size)) * 0.72;
+r = mix(r, smoothstep(e - 0.07, e + 0.07, d1), amount);
+g = mix(g, smoothstep(f - 0.07, f + 0.07, d2), amount);
+b = mix(b, smoothstep(l - 0.07, l + 0.07, d3), amount);
+# Dither | Screen | 0
+size 1 12 3; levels 2 8 2; ink #14120F; paper #F4EBDD; own 0 1 0
+m = floor(x / size); n = floor(y / size);
+p = (m + 0.5) * size / w; q = (n + 0.5) * size / h;
+i2 = m % 2; j2 = n % 2; i4 = floor(m / 2) % 2; j4 = floor(n / 2) % 2; i8 = floor(m / 4) % 2; j8 = floor(n / 4) % 2;
+o = ((abs(i2 - j2) * 2 + j2) * 16 + (abs(i4 - j4) * 2 + j4) * 4 + abs(i8 - j8) * 2 + j8 + 0.5) / 64;
+c = floor(levels) - 1;
+k = clamp(floor(L(p, q, size) * c + o) / c, 0, 1);
+r = own > 0.5 ? clamp(floor(R(p, q, size) * c + o) / c, 0, 1) : mix(ink_r, paper_r, k);
+g = own > 0.5 ? clamp(floor(G(p, q, size) * c + o) / c, 0, 1) : mix(ink_g, paper_g, k);
+b = own > 0.5 ? clamp(floor(B(p, q, size) * c + o) / c, 0, 1) : mix(ink_b, paper_b, k);
+# LED wall | Screen | 0
+size 4 40 10; fill 0.2 1 0.72; glow 0 1 0.35
+p = (floor(x / size) + 0.5) * size / w; q = (floor(y / size) + 0.5) * size / h;
+d = length(x / size % 1 - 0.5, y / size % 1 - 0.5); k = smoothstep(fill / 2 + 0.05, fill / 2 - 0.05, d);
+r = R(p, q, size) * (k * 1.1 + 0.03) + R(u, v, size * 4) * glow * 0.4;
+g = G(p, q, size) * (k * 1.1 + 0.03) + G(u, v, size * 4) * glow * 0.4;
+b = B(p, q, size) * (k * 1.1 + 0.03) + B(u, v, size * 4) * glow * 0.4;
+# Scan lines | Screen | 0
+size 2 20 4; amount 0 1 0.35
+k = 1 - amount * (0.5 + 0.5 * cos(y / size * 2 * pi)); r = r * k; g = g * k; b = b * k;
+# Old tape | Screen | 0
+amount 0 1 0.6; split 0 20 6; speed 0 3 1; seed 0 50 2
+n = noise(y / 3, floor(t * 12 * speed) + seed) - 0.5; o = smoothstep(0.86, 1, noise(y / 40, floor(t * 6 * speed) + seed + 4));
+p = u + (n * 4 + o * 40) * amount / w;
+r = R(p + split * amount / w, v, 2); g = G(p, v, 2); b = B(p - split * amount / w, v, 2);
+e = (rand(x / 2, y / 2 + floor(t * 20) * 31) - 0.5) * 0.16 * amount - (0.5 + 0.5 * cos(y * pi)) * 0.08 * amount;
+r = r + e + o * 0.1; g = g + e + o * 0.1; b = b + e + o * 0.1;
+# Glitch | Screen | 0
+amount 0 1 0.6; size 4 80 22; seed 0 50 6; speed 0 4 0
+n = floor(y / size); f = floor(t * speed * 8) + seed;
+k = rand(n, f) > 0.72 ? (rand(n, f + 3) - 0.5) * 120 * amount : 0; c = 5 * amount + abs(k) * 0.15;
+r = R(u + (k + c) / w, v); g = G(u + k / w, v); b = B(u + (k - c) / w, v); alpha = max(A(u + (k + c) / w, v), A(u + (k - c) / w, v));
+# Color split | Screen | 0
+amount 0 40 8; angle -180 180 0; edges 0 1 0
+k = amount * mix(1, length(u - 0.5, v - 0.5) * 2, edges); dx = cos(angle * pi / 180) * k / w; dy = sin(angle * pi / 180) * k / h;
+r = R(u + dx, v + dy); b = B(u - dx, v - dy); alpha = max(alpha, max(A(u + dx, v + dy), A(u - dx, v - dy)));
+# Adjust | Color | 0
+light -100 100 0; contrast -100 100 0; color -100 100 0; hue -180 180 0; warmth -100 100 0; fade 0 100 0
+k = pow(2, light / 60); c = contrast > 0 ? 1 + contrast / 60 : 1 + contrast / 110;
+r = (r * k - 0.5) * c + 0.5 + warmth / 700; g = (g * k - 0.5) * c + 0.5; b = (b * k - 0.5) * c + 0.5 - warmth / 700;
+l = r * 0.299 + g * 0.587 + b * 0.114; s = 1 + color / 100;
+i = ((r - l) * 0.877 * cos(hue * pi / 180) - (b - l) * 0.492 * sin(hue * pi / 180)) * s;
+j = ((r - l) * 0.877 * sin(hue * pi / 180) + (b - l) * 0.492 * cos(hue * pi / 180)) * s;
+r = l + i * 1.14; g = l - i * 0.581 - j * 0.395; b = l + j * 2.033;
+f = fade / 100; r = mix(r, 0.18 + r * 0.72, f); g = mix(g, 0.18 + g * 0.72, f); b = mix(b, 0.2 + b * 0.7, f);
+# Two colors | Color | 0
+dark #1B1464; light #FFB86B; amount 0 1 1
+l = r * 0.299 + g * 0.587 + b * 0.114; l = smoothstep(0.02, 0.98, l);
+r = mix(r, mix(dark_r, light_r, l), amount); g = mix(g, mix(dark_g, light_g, l), amount); b = mix(b, mix(dark_b, light_b, l), amount);
+# Three colors | Color | 0
+dark #10002B; middle #E0447C; light #FFE29A; amount 0 1 1
+l = r * 0.299 + g * 0.587 + b * 0.114; j = clamp(l * 2, 0, 1); k = clamp(l * 2 - 1, 0, 1);
+r = mix(r, mix(mix(dark_r, middle_r, j), light_r, k), amount); g = mix(g, mix(mix(dark_g, middle_g, j), light_g, k), amount); b = mix(b, mix(mix(dark_b, middle_b, j), light_b, k), amount);
+# Black and white | Color | 0
+contrast 0 2 1.15; amount 0 1 1
+l = ((r * 0.35 + g * 0.5 + b * 0.15) - 0.5) * contrast + 0.5; r = mix(r, l, amount); g = mix(g, l, amount); b = mix(b, l, amount);
+# Warm film | Color | 0
+amount 0 1 0.8; grain 0 1 0.25
+l = r * 0.299 + g * 0.587 + b * 0.114; e = (rand(x, y) - 0.5) * grain * 0.3;
+r = mix(r, 0.05 + 0.95 * smoothstep(0 - 0.05, 1, r * 0.9 + l * 0.14), amount) + e; g = mix(g, 0.04 + 0.9 * smoothstep(0 - 0.05, 1.04, g * 0.95 + l * 0.05), amount) + e; b = mix(b, 0.1 + 0.74 * b, amount) + e;
+# Cold night | Color | 0
+amount 0 1 0.8
+l = r * 0.299 + g * 0.587 + b * 0.114;
+r = mix(r, mix(r, l, 0.5) * 0.7, amount); g = mix(g, mix(g, l, 0.3) * 0.84 + 0.01, amount); b = mix(b, mix(b, l, 0.2) * 0.98 + 0.07, amount);
+# Posterize | Color | 0
+levels 2 12 4; soft 0 10 2
+c = floor(levels) - 1; r = round(R(u, v, soft) * c) / c; g = round(G(u, v, soft) * c) / c; b = round(B(u, v, soft) * c) / c;
+# Stencil | Color | 0
+level 0 1 0.5; soft 0 0.3 0.02; ink #111111; paper #F2542D
+k = smoothstep(level - soft - 0.001, level + soft + 0.001, L(u, v, 2));
+r = mix(ink_r, paper_r, k); g = mix(ink_g, paper_g, k); b = mix(ink_b, paper_b, k);
+# Negative | Color | 0
+amount 0 1 1
+r = mix(r, 1 - r, amount); g = mix(g, 1 - g, amount); b = mix(b, 1 - b, amount);
+# Foil | Color | 0
+amount 0 1 0.7; size 40 600 220; speed 0 2 0.3
+k = (x + y * 0.6) / size + L(u, v, 12) * 1.4 + fbm(x / 160, y / 160) * 0.8 + t * speed;
+r = mix(r, 0.62 + 0.38 * cos(2 * pi * k), amount * (0.35 + 0.65 * L(u, v, 3))); g = mix(g, 0.62 + 0.38 * cos(2 * pi * (k + 0.33)), amount * (0.35 + 0.65 * L(u, v, 3))); b = mix(b, 0.7 + 0.3 * cos(2 * pi * (k + 0.67)), amount * (0.35 + 0.65 * L(u, v, 3)));
+# Grain | Texture | 0
+amount 0 1 0.35; size 1 6 1; color 0 1 0
+m = x / size + floor(t * 12) * 37; n = y / size; e = (rand(m, n) - 0.5) * amount * 0.6;
+r = r + e; g = g + mix(e, (rand(m + 91, n) - 0.5) * amount * 0.6, color); b = b + mix(e, (rand(m, n + 57) - 0.5) * amount * 0.6, color);
+# Paper | Texture | 0
+amount 0 1 0.4; size 0.4 4 1
+e = (fbm(x / 3 / size, y / 3 / size) - fbm(x / 3 / size + 0.5, y / 3 / size + 0.5)) * 0.9 + (fbm(x / 90 / size, y / 90 / size) - 0.5) * 0.12 + (noise(x / 14 / size, y / 1.3 / size) - 0.5) * 0.05;
+e = e * amount; r = r + e; g = g + e; b = b + e * 0.95;
+# Woven | Texture | 0
+amount 0 1 0.5; size 2 20 5
+m = x / size; n = y / size; o = (floor(m) + floor(n)) % 2;
+e = (o == 0 ? sin(n % 1 * pi) : sin(m % 1 * pi)) - 0.6 + (rand(m, n) - 0.5) * 0.25;
+e = e * amount * 0.35; r = r + e; g = g + e; b = b + e;
+# Engraving | Texture | 0
+size 3 20 6; angle -90 90 35; ink #1C1A17; paper #F3ECDD
+c = cos(angle * pi / 180); s = sin(angle * pi / 180); l = L(u, v, 3);
+d = abs(((x * c + y * s) / size + (noise(x / 60, y / 60) - 0.5) * 1.2) % 1 - 0.5) * 2; f = abs(((y * c - x * s) / size) % 1 - 0.5) * 2;
+k = smoothstep(1 - l - 0.12, 1 - l + 0.12, d); j = l < 0.42 ? smoothstep(0.55 - l - 0.12, 0.55 - l + 0.12, f) : 1;
+k = k * j; r = mix(ink_r, paper_r, k); g = mix(ink_g, paper_g, k); b = mix(ink_b, paper_b, k);
+# Oil paint | Texture | 0
+size 2 20 7
+d = least(i, 24, abs(L(u + cos(i * 2.4) * sqrt(i / 24) * size / w, v + sin(i * 2.4) * sqrt(i / 24) * size / h, 2) - L(u, v, size)));
+a = fbm(x / 40, y / 40) * 12; p = u + cos(a) * size / w * 0.6; q = v + sin(a) * size / h * 0.6;
+e = (L(p, q, 2) - L(p + 1.5 / w, q + 1.5 / h, 2)) * 1.4 + (noise(x * cos(a) / 2 + y * sin(a) / 2, a) - 0.5) * 0.06 - d * 0.2;
+r = round(R(p, q, size * 0.8) * 9) / 9 + e; g = round(G(p, q, size * 0.8) * 9) / 9 + e; b = round(B(p, q, size * 0.8) * 9) / 9 + e;
+# Outlines | Edge | 0
+size 0.5 8 1.5; amount 0 6 3; ink #111111; paper #FFFFFF; own 0 1 0
+dx = size / w; dy = size / h;
+e = length(L(u + dx, v, 1) - L(u - dx, v, 1), L(u, v + dy, 1) - L(u, v - dy, 1)); k = smoothstep(0.05, 0.35, e * amount);
+r = mix(own > 0.5 ? r : paper_r, ink_r, k); g = mix(own > 0.5 ? g : paper_g, ink_g, k); b = mix(own > 0.5 ? b : paper_b, ink_b, k);
+# Neon lines | Edge | 0
+size 0.5 8 2; amount 0 6 3; tint #35F2C2; dark 0 1 0.85
+dx = size / w; dy = size / h;
+e = length(L(u + dx, v, 1) - L(u - dx, v, 1), L(u, v + dy, 1) - L(u, v - dy, 1)) * amount;
+f = length(L(u + dx * 4, v, size * 4) - L(u - dx * 4, v, size * 4), L(u, v + dy * 4, size * 4) - L(u, v - dy * 4, size * 4)) * amount * 0.5;
+k = smoothstep(0.1, 0.8, e); f = clamp(f, 0, 1) * 0.6;
+r = r * (1 - dark) + tint_r * f + mix(tint_r, 1, 0.6) * k; g = g * (1 - dark) + tint_g * f + mix(tint_g, 1, 0.6) * k; b = b * (1 - dark) + tint_b * f + mix(tint_b, 1, 0.6) * k;
+# Sticker | Edge | 24
+size 1 20 9; tint #FFFFFF; shadow 0 1 0.35
+a = most(i, 32, A(u + cos(i * pi / 16) * size / w, v + sin(i * pi / 16) * size / h)); a = max(a, alpha);
+s = A(u - 2 / w, v - 6 / h, 14) * shadow;
+r = mix(tint_r * a, r, alpha) ; g = mix(tint_g * a, g, alpha); b = mix(tint_b * a, b, alpha);
+alpha = max(a, s * (1 - a));
+# Deep edge | Edge | 40
+depth 1 40 18; angle -180 180 45; tint #2B2B2B
+dx = cos(angle * pi / 180) / w; dy = sin(angle * pi / 180) / h;
+a = most(i, 40, i < depth ? A(u - dx * i, v - dy * i) : 0);
+n = sum(i, 40, i < depth ? 1 - A(u - dx * i, v - dy * i) : 0) / max(depth, 1);
+r = mix(tint_r * (1.15 - n * 0.5), r, alpha); g = mix(tint_g * (1.15 - n * 0.5), g, alpha); b = mix(tint_b * (1.15 - n * 0.5), b, alpha);
+alpha = max(alpha, a);
+# Torn edge | Edge | 0
+size 2 80 20; rough 4 80 18; seed 0 50 3
+d = min(min(x, w - x), min(y, h - y)) - fbm(x / rough + seed, y / rough) * size;
+e = smoothstep(4, 0, abs(d - 2)) * 0.2; r = mix(r, 1, e); g = mix(g, 1, e); b = mix(b, 1, e);
+alpha = alpha * smoothstep(0, 1.2, d);
+# Dissolve | Edge | 0
+amount 0 1 0.45; size 4 120 34; glow #FF7A18; side 0 1 0.6
+k = fbm(x / size, y / size) * 0.7 + mix(0.15, v, side) * 0.45 - amount * 1.1 + 0.1;
+e = smoothstep(0.09, 0, k) * 0.9; r = mix(r, glow_r, e); g = mix(g, glow_g, e); b = mix(b, glow_b, e);
+alpha = alpha * smoothstep(0, 0.015, k);
+# Soft edge | Edge | 0
+size 1 300 60
+d = min(min(x, w - x), min(y, h - y)); alpha = alpha * smoothstep(0, size, d);
+# Mesh gradient | Fill | 0
+one #FF5E7E; two #FFB84D; three #6A5BFF; four #31D2F2; amount 0 1 1; move 0 2 1; seed 0 50 1
+p = u + (fbm(u * 1.6 + seed, v * 1.6 + t * 0.1) - 0.5) * move; q = v + (fbm(u * 1.6 + seed + 20, v * 1.6 - t * 0.1) - 0.5) * move;
+m1 = exp(0 - 5 * length(p - 0.15, q - 0.1)); m2 = exp(0 - 5 * length(p - 0.85, q - 0.2)); m3 = exp(0 - 5 * length(p - 0.25, q - 0.9)); m4 = exp(0 - 5 * length(p - 0.9, q - 0.85)); s = m1 + m2 + m3 + m4;
+r = mix(r, (one_r * m1 + two_r * m2 + three_r * m3 + four_r * m4) / s, amount); g = mix(g, (one_g * m1 + two_g * m2 + three_g * m3 + four_g * m4) / s, amount); b = mix(b, (one_b * m1 + two_b * m2 + three_b * m3 + four_b * m4) / s, amount);
+# Aurora | Fill | 0
+one #0B1030; two #2EE6A6; three #7A5CFF; amount 0 1 1; seed 0 50 2
+n = fbm(u * 3 + seed + t * 0.08, t * 0.05); m = fbm(u * 5 + seed + 8 - t * 0.06, 3);
+k = exp(0 - pow(abs(v - 0.3 - n * 0.45) * 4, 1.4)) * (0.6 + 0.4 * noise(x / 9, 2)); j = exp(0 - pow(abs(v - 0.15 - m * 0.5) * 3.4, 1.4)) * 0.8;
+r = mix(r, one_r + two_r * k + three_r * j, amount); g = mix(g, one_g + two_g * k + three_g * j, amount); b = mix(b, one_b + two_b * k + three_b * j, amount);
+# Smoke | Fill | 0
+tint #FFFFFF; amount 0 1 0.6; size 40 600 220; seed 0 50 4
+p = x / size + seed; q = y / size; m = fbm(p + t * 0.06, q); n = fbm(p + 5.2, q + 1.3 - t * 0.05);
+k = smoothstep(0.35, 0.8, fbm(p + m * 2.4, q + n * 2.4)) * amount;
+r = mix(r, tint_r, k); g = mix(g, tint_g, k); b = mix(b, tint_b, k);
+# Marble | Fill | 0
+one #F4F1EC; two #2D2A32; size 60 800 320; amount 0 1 1; seed 0 50 6
+p = x / size + seed; q = y / size; m = fbm(p * 2, q * 2); n = fbm(p * 2 + 7, q * 2 + 3);
+k = pow(1 - abs(sin((p + q * 0.6 + m * 1.6 + n) * 5)), 5) * 0.75 + fbm(p * 3 + m, q * 3) * 0.16;
+r = mix(r, mix(one_r, two_r, k), amount); g = mix(g, mix(one_g, two_g, k), amount); b = mix(b, mix(one_b, two_b, k), amount);
+# Map lines | Fill | 0
+line #1F1F1F; size 40 600 200; count 2 30 11; width 0.5 4 1.2; seed 0 50 8
+e = fbm(x / size + seed, y / size + t * 0.03) * count; f = fbm((x + 1) / size + seed, y / size + t * 0.03) * count; o = fbm(x / size + seed, (y + 1) / size + t * 0.03) * count;
+d = (0.5 - abs(e % 1 - 0.5)) / max(length(f - e, o - e), 0.0005); k = 1 - smoothstep(width * 0.5, width * 0.5 + 1, d);
+r = mix(r, line_r, k); g = mix(g, line_g, k); b = mix(b, line_b, k);
+# Liquid metal | Fill | 0
+size 60 600 240; tint #E9EDF5; amount 0 1 1; seed 0 50 5; speed 0 2 0.5
+p = x / size + seed; q = y / size; m = fbm(p + t * speed * 0.2, q); n = fbm(p + 4 + m * 2, q + m * 2); k = fbm(p + n * 2.6, q + m * 2.2) * 6.5;
+l = pow(0.5 + 0.5 * sin(k * 2.2), 1.6) * 0.85 + pow(0.5 + 0.5 * sin(k * 5 + 1), 8) * 0.45;
+r = mix(r, tint_r * l + 0.03, amount); g = mix(g, tint_g * (l * 0.98) + 0.03, amount); b = mix(b, tint_b * (l * 0.97 + 0.04) + 0.04, amount);
+# Cells | Fill | 0
+size 20 300 90; line 0 0.3 0.06; tint #FFFFFF; amount 0 1 0.6; seed 0 50 2
+m = floor(x / size); n = floor(y / size); e = x / size - m; f = y / size - n;
+d = least(i, 9, length(i % 3 - 1 + rand(m + i % 3 - 1 + seed, n + floor(i / 3) - 1) - e, floor(i / 3) - 1 + rand(m + i % 3 - 1, n + floor(i / 3) - 1 + seed + 30) - f));
+s = 0 - log(sum(i, 9, exp(0 - 14 * length(i % 3 - 1 + rand(m + i % 3 - 1 + seed, n + floor(i / 3) - 1) - e, floor(i / 3) - 1 + rand(m + i % 3 - 1, n + floor(i / 3) - 1 + seed + 30) - f)))) / 14;
+k = clamp(smoothstep(0.045 - line * 0.5, 0.05, d - s) + d * d * 0.4, 0, 1) * amount; r = mix(r, tint_r, k); g = mix(g, tint_g, k); b = mix(b, tint_b, k);
+# Stars | Fill | 0
+size 8 120 34; amount 0 1 0.9; tint #FFFFFF; seed 0 50 3
+m = floor(x / size); n = floor(y / size); e = rand(m + seed, n); f = rand(m, n + seed + 11); o = rand(m + 5, n + seed);
+d = length(x / size - m - 0.2 - e * 0.6, y / size - n - 0.2 - f * 0.6) * size; k = exp(0 - d * d / (0.5 + o * o * o * 9)) * (o > 0.35 ? 1 : 0) * amount * (0.6 + 0.4 * sin(t * 3 + e * 20));
+r = mix(r, tint_r, k); g = mix(g, tint_g, k); b = mix(b, tint_b, k);
+# Grid | Fill | 0
+size 8 200 40; width 0.5 6 1; tint #808080; amount 0 1 0.5; dots 0 1 0
+e = min(x % size, size - x % size); f = min(y % size, size - y % size);
+k = dots > 0.5 ? 1 - smoothstep(width, width + 1, length(e, f)) : 1 - smoothstep(width / 2, width / 2 + 0.6, min(e, f));
+k = k * amount; r = mix(r, tint_r, k); g = mix(g, tint_g, k); b = mix(b, tint_b, k);
+# Water light | Fill | 0
+size 20 300 90; tint #D8FBFF; amount 0 1 0.7; speed 0 3 1
+p = x / size; q = y / size; m = noise(p + t * speed * 0.5, q) * 2; n = noise(p + 9, q - t * speed * 0.4) * 2;
+k = 1 - abs(noise(p * 1.4 + m, q * 1.4 + n) * 2 - 1); j = 1 - abs(noise(p * 2.2 - n + 3, q * 2.2 + m) * 2 - 1); k = pow(k * 0.6 + j * 0.4, 9) * amount;
+r = r + tint_r * k; g = g + tint_g * k; b = b + tint_b * k;
+# Glass | Glass | 0
+blur 0 60 4; bend 0 2 0.8; edge 2 120 26; split 0 24 4; light 0 2 0.8; turn -180 180 -45; color 0 2 1.15
+m = min(corner, min(w, h) / 2);
+ax = abs(x - w / 2) - w / 2 + m; ay = abs(y - h / 2) - h / 2 + m;
+far = max(length(max(ax, 0), max(ay, 0)), 0.01);
+d = m - length(max(ax, 0), max(ay, 0)) - min(max(ax, ay), 0);
+nx = (max(ax, ay) < 0 ? (ax > ay ? 1 : 0) : max(ax, 0) / far) * sign(x - w / 2);
+ny = (max(ax, ay) < 0 ? (ax > ay ? 0 : 1) : max(ay, 0) / far) * sign(y - h / 2);
+e = min(edge, min(w, h) / 2); k = 1 - clamp(d / e, 0, 1); k = k * k * k * bend * 1.3;
+p = u - nx * k * e / w; q = v - ny * k * e / h; c = split * k;
+n = nx * sin(turn * pi / 180) - ny * cos(turn * pi / 180);
+rim = (1 - smoothstep(0.4, 1.7, d)) * (0.16 + 0.84 * n * n) * 0.8 + (1 - smoothstep(0, e * 0.6, d)) * max(n, 0) * n * 0.14;
+dim = (1 - smoothstep(0, e * 0.8, d)) * max(0 - n, 0) * 0.1 * light;
+r = R(p + nx * c / w, q + ny * c / h, blur); g = G(p, q, blur); b = B(p - nx * c / w, q - ny * c / h, blur);
+l = r * 0.3 + g * 0.59 + b * 0.11;
+r = (l + (r - l) * color) * (1 - dim) + rim * light; g = (l + (g - l) * color) * (1 - dim) + rim * light; b = (l + (b - l) * color) * (1 - dim) + rim * light;
+alpha = max(A(p, q, blur), rim * light);
+# Frosted glass | Glass | 0
+blur 0 120 26; light -0.5 0.5 0.04; color 0 3 1.25; grain 0 0.3 0.03
+a = (rand(x * 2, y * 2) - 0.5) * grain;
+r = R(u, v, blur); g = G(u, v, blur); b = B(u, v, blur);
+k = r * 0.3 + g * 0.59 + b * 0.11;
+r = k + (r - k) * color + light + a; g = k + (g - k) * color + light + a; b = k + (b - k) * color + light + a;
+# Fading blur | Glass | 0
+blur 0 120 30; start 0 60 0; angle 0 360 180; curve 0.3 3 1
+s = sin(angle * pi / 180); c = -cos(angle * pi / 180);
+k = clamp(0.5 + ((u - 0.5) * s + (v - 0.5) * c) / (abs(s) + abs(c)), 0, 1) ^ curve;
+a = start + (blur - start) * k;
+r = R(u, v, a); g = G(u, v, a); b = B(u, v, a);
+# Lens glass | Glass | 0
+zoom 1 4 1.6; split 0 24 5; blur 0 20 0; light 0 1 0.4
+m = min(corner, min(w, h) / 2);
+ax = abs(x - w / 2) - w / 2 + m; ay = abs(y - h / 2) - h / 2 + m;
+far = max(length(max(ax, 0), max(ay, 0)), 0.01);
+d = m - length(max(ax, 0), max(ay, 0)) - min(max(ax, ay), 0);
+nx = (max(ax, ay) < 0 ? (ax > ay ? 1 : 0) : max(ax, 0) / far) * sign(x - w / 2);
+ny = (max(ax, ay) < 0 ? (ax > ay ? 0 : 1) : max(ay, 0) / far) * sign(y - h / 2);
+far = clamp(1 - d / max(min(w, h) / 2, 1), 0, 1);
+k = 1 / zoom + (1.15 - 1 / zoom) * far ^ 3;
+p = 0.5 + (u - 0.5) * k; q = 0.5 + (v - 0.5) * k; c = split * far ^ 2;
+l = (1 - smoothstep(0, 2, abs(d - 1))) * light * (0.4 + 0.6 * max(-ny, 0)) + far ^ 6 * 0.1 * light;
+r = R(p + nx * c / w, q + ny * c / h, blur) + l; g = G(p, q, blur) + l; b = B(p - nx * c / w, q - ny * c / h, blur) + l;
+# Prism glass | Glass | 0
+split 0 60 22; bend 0 2 1; edge 4 160 54; blur 0 30 1; rainbow 0 1 0.3
+m = min(corner, min(w, h) / 2);
+ax = abs(x - w / 2) - w / 2 + m; ay = abs(y - h / 2) - h / 2 + m;
+far = max(length(max(ax, 0), max(ay, 0)), 0.01);
+d = m - length(max(ax, 0), max(ay, 0)) - min(max(ax, ay), 0);
+nx = (max(ax, ay) < 0 ? (ax > ay ? 1 : 0) : max(ax, 0) / far) * sign(x - w / 2);
+ny = (max(ax, ay) < 0 ? (ax > ay ? 0 : 1) : max(ay, 0) / far) * sign(y - h / 2);
+k = 1 - clamp(d / edge, 0, 1); k = k * k * bend;
+f = u - nx * k * edge / w; q = v - ny * k * edge / h; c = split * k;
+r = sum(i, 6, R(f + nx * c * (0.2 + i / 6) / w, q + ny * c * (0.2 + i / 6) / h, blur)) / 6;
+g = sum(i, 6, G(f + nx * c * (i / 6 - 0.4) / w, q + ny * c * (i / 6 - 0.4) / h, blur)) / 6;
+b = sum(i, 6, B(f - nx * c * (0.2 + i / 6) / w, q - ny * c * (0.2 + i / 6) / h, blur)) / 6;
+z = atan(ny, nx) + d / edge * 5; l = k * rainbow;
+r = r + l * (0.5 + 0.5 * cos(z)); g = g + l * (0.5 + 0.5 * cos(z - 2.1)); b = b + l * (0.5 + 0.5 * cos(z + 2.1));
+rim = (1 - smoothstep(0, 1.5, abs(d - 0.9))) * 0.4; r = r + rim; g = g + rim; b = b + rim;
+# Ribbed pane | Glass | 0
+size 4 120 22; bend 0 3 1; blur 0 30 2; angle -90 90 0; light 0 1 0.35
+c = cos(angle * pi / 180); s = sin(angle * pi / 180);
+e = ((x * c + y * s) / size) % 1 - 0.5; k = e * abs(e) * size * 3.2 * bend;
+p = u + k * c / w; q = v + k * s / h; l = ((0.5 - abs(e)) * 0.3 - 0.07 + smoothstep(0.38, 0.5, e) * 0.18) * light;
+r = R(p, q, blur) + l; g = G(p, q, blur) + l; b = B(p, q, blur) + l;
+# Wet glass | Glass | 0
+size 8 80 26; amount 0 1 0.6; blur 0 40 9; light 0 1 0.5
+gx = floor(x / size); gy = floor(y / size); ox = rand(gx, gy) * 0.5 + 0.25; oy = rand(gx + 7, gy + 3) * 0.5 + 0.25;
+a = x / size - gx - ox; f = y / size - gy - oy; z = (rand(gx + 31, gy) < amount ? 1 : 0) * (0.1 + rand(gx, gy + 19) * 0.14);
+d = length(a, f * 0.85); on = z > 0.01 ? 1 - smoothstep(z * 0.86, z, d) : 0; k = d / max(z, 0.01);
+p = u - a * size * 2.4 * on / w; q = v - f * size * 2.4 * on / h; n = blur * (1 - on);
+l = on * ((1 - smoothstep(0.1, 0.35, length(a / max(z, 0.01) + 0.35, f / max(z, 0.01) + 0.45))) * 0.7 - k ^ 4 * 0.22) * light;
+r = R(p, q, n) + l; g = G(p, q, n) + l; b = B(p, q, n) + l;
+# Tinted glass | Glass | 0
+tint #5B7CFA; amount 0 1 0.35; blur 0 60 12; light 0 1 0.4
+m = min(corner, min(w, h) / 2);
+ax = abs(x - w / 2) - w / 2 + m; ay = abs(y - h / 2) - h / 2 + m;
+far = max(length(max(ax, 0), max(ay, 0)), 0.01);
+d = m - length(max(ax, 0), max(ay, 0)) - min(max(ax, ay), 0);
+nx = (max(ax, ay) < 0 ? (ax > ay ? 1 : 0) : max(ax, 0) / far) * sign(x - w / 2);
+ny = (max(ax, ay) < 0 ? (ax > ay ? 0 : 1) : max(ay, 0) / far) * sign(y - h / 2);
+k = R(u, v, blur) * 0.3 + G(u, v, blur) * 0.59 + B(u, v, blur) * 0.11; z = 0.35 + k * 0.9;
+r = mix(R(u, v, blur), tint_r * z, amount); g = mix(G(u, v, blur), tint_g * z, amount); b = mix(B(u, v, blur), tint_b * z, amount);
+l = (1 - smoothstep(0, 1.6, abs(d - 0.9))) * light * (0.35 + 0.65 * max(-ny, 0)); r = r + l; g = g + l; b = b + l;
+# Chrome | Fill | 30
+size 60 900 260; turn -180 180 28; edge 4 120 22; wave 0 3 0.8; split 0 0.15 0.03; grain 0 0.3 0.05; color 0 2 0.75; lines 0 1 0.9; shift 0 1 0.1; seed 0 50 3; speed 0 1 0
+m = size; d = clamp((A(u, v, edge) - 0.5) * 2, 0, 1); z = clamp((A(u, v, edge * 2.6) - 0.45) * 1.9, 0, 1);
+p = (y * cos(turn * pi / 180) + x * sin(turn * pi / 180)) / m + (fbm(x / m * 0.9 + seed, y / m * 0.9) - 0.5) * wave + (1 - z) * (1 - z) * 0.22 + shift + t * speed;
+p = p + (rand(x * 1.5, y * 1.5) - 0.5) * grain; i = (p - split) % 1; j = p % 1; k = (p + split) % 1;
+r = 1 - 0.55 * smoothstep(0.1, 0.4, k) * (1 - smoothstep(0.4, 0.54, k)) - 0.9 * smoothstep(0.5, 0.6, k) * (1 - smoothstep(0.63, 0.74, k));
+g = 1 - 0.42 * smoothstep(0.1, 0.4, j) * (1 - smoothstep(0.4, 0.54, j)) - 0.86 * smoothstep(0.5, 0.6, j) * (1 - smoothstep(0.63, 0.74, j));
+b = 1 - 0.28 * smoothstep(0.1, 0.4, i) * (1 - smoothstep(0.4, 0.54, i)) - 0.8 * smoothstep(0.5, 0.6, i) * (1 - smoothstep(0.63, 0.74, i));
+l = r * 0.3 + g * 0.59 + b * 0.11; q = (d - 0.3) / 0.07; n = (d - 0.62) / 0.07; e = exp(0 - q * q) * 0.55 + exp(0 - n * n) * 0.42; o = (1 - smoothstep(0.75, 1, d)) * lines;
+r = mix(l + (r - l) * color, mix(0.97, 0.42, e), o); g = mix(l + (g - l) * color, mix(0.985, 0.48, e), o); b = mix(l + (b - l) * color, mix(1, 0.57, e), o);
+# Aqua gel | Fill | 0
+top #6EE7FF; bot #0284C7; gloss 0 1 0.85; glow 0 1 0.5
+g = smoothstep(0, 1, v); r = mix(top_r, bot_r, g); g_c = mix(top_g, bot_g, g); b = mix(top_b, bot_b, g);
+hi = (1 - smoothstep(0.06, 0.5, v)) * (1 - smoothstep(0.35, 0.5, abs(u - 0.5))) * gloss;
+lo = smoothstep(0.65, 1, v) * (1 - abs(u - 0.5) * 1.4) * glow;
+r = clamp(r + hi * 0.72 + lo * 0.32, 0, 1); g = clamp(g_c + hi * 0.78 + lo * 0.42, 0, 1); b = clamp(b + hi * 0.82 + lo * 0.48, 0, 1);
+# Aero gloss | Finish | 0
+strength 0 1 0.65; split 0.25 0.75 0.48
+s = (1 - smoothstep(split - 0.02, split + 0.02, v)) * mix(0.85, 0.25, v / max(split, 0.01)) * strength;
+rim = smoothstep(0.82, 1, v) * 0.28 * strength;
+r = clamp(r + s * 0.65 + rim, 0, 1); g = clamp(g + s * 0.72 + rim, 0, 1); b = clamp(b + s * 0.78 + rim, 0, 1);
+# Scanlines | Texture | 0
+gap 2 16 4; amount 0 0.8 0.28; speed 0 2 0
+s = (0.5 + 0.5 * sin((y + t * speed * 40) * pi * 2 / gap)) * amount;
+r = r * (1 - s); g = g * (1 - s); b = b * (1 - s);
+# Y2K grid | Fill | 0
+bg #071226; line #38BDF8; size 12 96 32; glow 0 1 0.45
+gx = min(abs((x % size) / size), abs(1 - (x % size) / size)) * size;
+gy = min(abs((y % size) / size), abs(1 - (y % size) / size)) * size;
+m = 1 - smoothstep(0.6, 1.8, min(gx, gy));
+p = (1 - smoothstep(0, 1, abs(v - 0.5) * 1.6)) * glow;
+r = mix(bg_r, line_r, clamp(m + p * 0.35, 0, 1)); g = mix(bg_g, line_g, clamp(m + p * 0.35, 0, 1)); b = mix(bg_b, line_b, clamp(m + p * 0.35, 0, 1));
+# Sunburst | Fill | 0
+a #FFE066; b #FF6B35; rays 6 36 16; speed 0 2 0.2
+ang = atan(v - 0.5, u - 0.5) + t * speed;
+m = smoothstep(-0.15, 0.15, sin(ang * rays));
+r = mix(a_r, b_r, m); g = mix(a_g, b_g, m); b = mix(a_b, b_b, m);
+# Caustics | Fill | 0
+deep #0284C7; bright #BAE6FD; scale 2 14 6; speed 0 2 0.4
+p = fbm(u * scale + t * speed * 0.3, v * scale - t * speed * 0.2);
+q = fbm(u * scale * 1.4 - p * 1.8, v * scale * 1.4 + p * 1.6);
+m = pow(clamp(1 - abs(q - 0.5) * 3.4, 0, 1), 2);
+r = mix(deep_r, bright_r, m); g = mix(deep_g, bright_g, m); b = mix(deep_b, bright_b, m);
+# Holographic | Fill | 0
+shift 0 1 0.15; amount 0 1 0.85; speed 0 2 0.3
+p = (u * 0.7 + v * 0.5 + fbm(u * 3, v * 3) * 0.35 + shift + t * speed * 0.25) * 6.283;
+hr = 0.55 + 0.45 * sin(p); hg = 0.55 + 0.45 * sin(p + 2.09); hb = 0.55 + 0.45 * sin(p + 4.18);
+r = mix(r, hr, amount); g = mix(g, hg, amount); b = mix(b, hb, amount);
+# Checkerboard | Fill | 0
+a #FFFFFF; b #111111; size 8 96 24
+m = (floor(x / size) + floor(y / size)) % 2;
+r = mix(a_r, b_r, m); g = mix(a_g, b_g, m); b = mix(a_b, b_b, m);
+# Vignette | Finish | 0
+amount 0 1 0.45; soft 0.2 1 0.65
+d = length(u - 0.5, v - 0.5) * 1.42;
+m = smoothstep(1 - soft, 1, d) * amount;
+r = r * (1 - m); g = g * (1 - m); b = b * (1 - m);
+# Blueprint | Fill | 0
+bg #0B2A5B; ink #7DD3FC; size 16 96 32
+gx = min(abs((x % size) / size), abs(1 - (x % size) / size)) * size;
+gy = min(abs((y % size) / size), abs(1 - (y % size) / size)) * size;
+m = (1 - smoothstep(0.5, 1.5, min(gx, gy))) * 0.55;
+r = mix(bg_r, ink_r, m); g = mix(bg_g, ink_g, m); b = mix(bg_b, ink_b, m);

@@ -7,6 +7,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 
@@ -184,7 +185,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer out.deinit();
     const w = &out.writer;
-    w.print("[json] {s} {s} = {s}", .{ shown, walked.written(), typeName(current) }) catch return error.OutOfMemory;
+    w.print("[json] {f} {f} = {s}", .{ text_utils.terminalSafe(shown), text_utils.terminalSafe(walked.written()), typeName(current) }) catch return error.OutOfMemory;
     switch (current) {
         .object => |object| w.print(" with {d} keys", .{object.count()}) catch return error.OutOfMemory,
         .array => |array| w.print(" with {d} items", .{array.items.len}) catch return error.OutOfMemory,
@@ -196,9 +197,9 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         w.writeAll(rendered) catch return error.OutOfMemory;
         w.writeByte('\n') catch return error.OutOfMemory;
     } else {
-        const cut = @import("../../core/shared/text_utils.zig").utf8BackwardBoundary(rendered, max_value_bytes);
+        const cut = text_utils.utf8BackwardBoundary(rendered, max_value_bytes);
         w.writeAll(rendered[0..cut]) catch return error.OutOfMemory;
-        w.print("\n... cut at {d} KiB of {d} KiB; query a narrower path to see the rest.\n", .{ max_value_bytes / 1024, rendered.len / 1024 }) catch return error.OutOfMemory;
+        w.print("\n... cut at {d} KiB of {d} KiB; query a narrower path to see the rest.\n", .{ max_value_bytes / 1024, (rendered.len + 1023) / 1024 }) catch return error.OutOfMemory;
     }
     return .{ .success = try out.toOwnedSlice() };
 }
@@ -403,4 +404,18 @@ test "json_query returns values, reports missing keys, and locates syntax errors
     const bad_query = try common.testRun(workspace, decode, call, "{\"path\":\"package.json\",\"query\":\"a[\"}");
     defer bad_query.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, bad_query.failure, "json_query field \"query\" must be a path"));
+}
+
+test "json_query escapes control bytes in header paths" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try common.testWorkspace(alloc, &tmp);
+    defer alloc.free(workspace);
+    try common.testWriteFile(&tmp, "esc\x1b[31m.json", "{\"ok\":1}");
+
+    const res = try common.testRun(workspace, decode, call, "{\"path\":\"esc\\u001b[31m.json\",\"query\":\"ok\"}");
+    defer res.deinit(alloc);
+    try std.testing.expect(std.mem.findScalar(u8, res.success, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, res.success, "$.ok = a number") != null);
 }

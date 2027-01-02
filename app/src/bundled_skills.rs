@@ -3,7 +3,7 @@
 use std::path::Path;
 
 const MANAGED_VERSION_FILE: &str = ".vouy-managed-version";
-pub const PACK_VERSION: &str = "1.5.0";
+pub const PACK_VERSION: &str = "1.7.0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BundledSkill {
@@ -112,6 +112,38 @@ static CATALOG: &[BundledSkill] = &[
         version: PACK_VERSION,
         content: SKILL_UI_AUDIT,
     },
+    BundledSkill {
+        slug: "vouy-design-direction",
+        name: "vouy-design-direction",
+        description: "Invent the look of a new page, section or theme, or match a picture. The same skill Vouy's design canvas uses.",
+        category: "Design",
+        version: PACK_VERSION,
+        content: SKILL_DIRECTION,
+    },
+    BundledSkill {
+        slug: "vouy-design-parts",
+        name: "vouy-design-parts",
+        description: "Colors, type, components, phone sizes, icons and marks that stay consistent, on the canvas and in code.",
+        category: "Design",
+        version: PACK_VERSION,
+        content: SKILL_PARTS,
+    },
+    BundledSkill {
+        slug: "vouy-design-effects",
+        name: "vouy-design-effects",
+        description: "Glass, grain, light and other shader effects on Vouy's canvas and on the web, and how to write new ones.",
+        category: "Design",
+        version: PACK_VERSION,
+        content: SKILL_EFFECTS,
+    },
+    BundledSkill {
+        slug: "vouy-design-build",
+        name: "vouy-design-build",
+        description: "Turn a Vouy design into code with few tokens: read its spec, map layers to components, compare the result.",
+        category: "Design",
+        version: PACK_VERSION,
+        content: SKILL_BUILD,
+    },
 ];
 
 /// Return the built-in catalog of bundled cross-device skills for `$` autocomplete and Extensions UI.
@@ -156,6 +188,11 @@ pub fn ensure_bundled_skills_in(skills_root: &Path) {
         }
     }
 }
+
+const SKILL_DIRECTION: &str = concat!("---\nname: vouy-design-direction\ndescription: Invent the look of a new page, section or theme, or match a picture. The same skill Vouy's design canvas uses.\nversion: 1.6.0\n---\n\n", include_str!("design/guides/direction.md"), "\n", include_str!("design/guides/match.md"));
+const SKILL_PARTS: &str = concat!("---\nname: vouy-design-parts\ndescription: Colors, type, components, phone sizes, icons and marks that stay consistent, on the canvas and in code.\nversion: 1.6.0\n---\n\n", include_str!("design/guides/styles.md"), "\n", include_str!("design/guides/phone.md"), "\n", include_str!("design/guides/vectors.md"));
+const SKILL_EFFECTS: &str = concat!("---\nname: vouy-design-effects\ndescription: Glass, grain, light and other shader effects on Vouy's canvas and on the web, and how to write new ones.\nversion: 1.6.0\n---\n\n", include_str!("design/guides/effects-web.md"));
+const SKILL_BUILD: &str = concat!("---\nname: vouy-design-build\ndescription: Turn a Vouy design into code with few tokens: read its spec, map layers to components, compare the result.\nversion: 1.6.0\n---\n\n", include_str!("design/guides/build.md"));
 
 const SKILL_CROSS_DEVICE: &str = r#"---
 name: vouy-cross-device
@@ -425,9 +462,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_twelve_cross_device_and_design_skills() {
+    fn catalog_contains_cross_device_and_design_skills() {
         let items = catalog();
-        assert_eq!(items.len(), 12);
+        assert_eq!(items.len(), 16);
         for item in items {
             assert!(item.slug.starts_with("vouy-"));
             assert!(item.content.contains(&format!("name: {}", item.name)));

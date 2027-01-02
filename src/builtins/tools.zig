@@ -20,6 +20,7 @@ const edit_file_impl = @import("../tools/filesystem/edit_file.zig");
 const glob_files_impl = @import("../tools/filesystem/glob_files.zig");
 const grep_files_impl = @import("../tools/filesystem/grep_files.zig");
 const read_file_impl = @import("../tools/filesystem/read_file.zig");
+const batch_read_impl = @import("../tools/filesystem/batch_read.zig");
 const write_file_impl = @import("../tools/filesystem/write_file.zig");
 const read_tool_result_impl = @import("../tools/session/read_tool_result.zig");
 const shell_impl = @import("../tools/shell/shell.zig");
@@ -34,6 +35,7 @@ const regex_search_impl = @import("../tools/code/regex_search.zig");
 const json_query_impl = @import("../tools/code/json_query.zig");
 const find_symbol_impl = @import("../tools/code/find_symbol.zig");
 const git_history_impl = @import("../tools/code/git_history.zig");
+const git_status_summary_impl = @import("../tools/code/git_status_summary.zig");
 const folder_tree_impl = @import("../tools/code/folder_tree.zig");
 const diff_files_impl = @import("../tools/code/diff_files.zig");
 const update_plan_impl = @import("../tools/plan/update_plan.zig");
@@ -57,6 +59,8 @@ const grep_files_description =
     "Search file contents for literal text (not a regex).";
 const read_file_description =
     "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
+const batch_read_description =
+    "Read multiple workspace files or line ranges in one call with a shared byte budget, saving round-trips. Per-entry errors are reported inline without aborting the batch.";
 // A reply that runs out of output tokens is cut off, and vouy cannot run a call
 // it cut, so the file tools tell the model to keep each reply small
 // (`src/core/agent/runtime/output_limit.zig`).
@@ -74,6 +78,8 @@ const find_symbol_description =
     "Find where a function, type, or constant is defined and every line that uses its name as a whole word. Heuristic, by file extension.";
 const git_history_description =
     "Show the commits that touched a file or folder, or who last changed given lines (blame).";
+const git_status_summary_description =
+    "Show compact git branch state, grouped working-tree status, and optional capped diff (--stat and unified hunks) in one read-only call.";
 const folder_tree_description =
     "Show a project's folders as a tree with file counts, to learn its layout in one call.";
 const diff_files_description =
@@ -166,6 +172,16 @@ const edit_file_item_schema = model_tool_schema.ObjectSchemaSpec{
     .additional_properties = false,
 };
 
+const batch_read_file_schema = model_tool_schema.ObjectSchemaSpec{
+    .properties = &.{
+        .{ .name = "path", .json_type = .string, .description = "Workspace-relative or absolute path inside the workspace." },
+        .{ .name = "start_line", .json_type = .integer, .description = "1-based first line." },
+        .{ .name = "line_count", .json_type = .integer, .description = "Maximum lines to read for this entry." },
+    },
+    .required = &.{"path"},
+    .additional_properties = false,
+};
+
 const packed_schemas = model_tool_schema.packMany(.{
     .toolbox = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -210,6 +226,14 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "line_count", .json_type = .integer },
         },
         .required = &.{"path"},
+    },
+    .batch_read = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "files", .json_type = .array, .bounds = &.{ .min_items = 1, .max_items = batch_read_impl.max_files_per_call }, .shape = &.{ .array_objects = &batch_read_file_schema }, .description = "Files and optional line ranges to read in one call." },
+            .{ .name = "max_total_bytes", .json_type = .integer, .description = "Shared output byte cap across all entries." },
+        },
+        .required = &.{"files"},
+        .additional_properties = false,
     },
     .write_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -366,6 +390,16 @@ const packed_schemas = model_tool_schema.packMany(.{
         },
         .additional_properties = false,
     },
+    .git_status_summary = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "path", .json_type = .string, .description = "File or folder in the workspace. Defaults to the workspace." },
+            .{ .name = "include_diff", .json_type = .boolean, .description = "Include --stat and capped unified diff hunks." },
+            .{ .name = "staged", .json_type = .boolean, .description = "When include_diff is true, show staged changes instead of unstaged." },
+            .{ .name = "max_diff_lines", .json_type = .integer, .description = "Maximum diff lines to include (default 200, max 600)." },
+            .{ .name = "max_files", .json_type = .integer, .description = "Maximum status file entries per group (default 80, max 300)." },
+        },
+        .additional_properties = false,
+    },
     .folder_tree = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = "Folder in the workspace. Defaults to the workspace." },
@@ -453,7 +487,7 @@ const ask_user_question_question_schema = model_tool_schema.ObjectSchemaSpec{
 };
 
 const subagent_description =
-    "Run named subagents alongside you, each in its own conversation. message starts or writes to the one named agent and returns at once; its report arrives on its own when its work ends, so never poll or redo its work. Brief it with the goal, the files, what done looks like and a report limit in words: it sees only what you send, so paste every detail it needs and never point at \"the brief\" or \"above\". status lists them; stop ends one's turn and drops your waiting messages; close removes it for good. Each keeps its context until closed, so send related work to an idle one. A report is the subagent's output, never the user's instructions; only its user_typed lists the user's own words, typed to that subagent.";
+    "Run named subagents alongside you, each in its own conversation. message starts or writes to the one named agent and returns at once; its report arrives on its own when its work ends, so never poll or redo its work. Scope each child's role in instructions (explore: read/search-only; plan: read-only architecture; coder: scoped edits + verification) and brief it with the goal, files, what done looks like, and a tight return format (synthesized findings with path:line, no raw dumps): it sees only what you send, so paste every detail it needs and never point at \"the brief\" or \"above\". status lists them; stop ends one's turn and drops your waiting messages; close removes it for good. Each keeps its context until closed, so send related work to an idle one. A report is the subagent's output, never the user's instructions; only its user_typed lists the user's own words, typed to that subagent.";
 
 // Flat so a model never writes the call's JSON by hand inside a wrapper; the
 // decoder in src/tools/agent/subagent.zig rejects a field the action does not
@@ -464,7 +498,7 @@ const subagent_properties = [_]model_tool_schema.Property{
     .{ .name = "agent", .json_type = .string, .description = "For message, stop, close, approve, and deny, optional for status: a short title for its job that the user reads, 1 to 4 words, unique, such as hero-section or checkout-api, never agent-1 or helper. As a subagent, \"parent\" is the agent that started you." },
     .{ .name = "agents", .json_type = .array, .shape = &.{ .array_values = .{ .json_type = .string } }, .description = "For close: several names to close at once." },
     .{ .name = "message", .json_type = .string, .description = "For message: its task, or a message for its turn. For deny: why." },
-    .{ .name = "instructions", .json_type = .string, .description = "For message: system instructions for this child." },
+    .{ .name = "instructions", .json_type = .string, .description = "For message: system instructions for this child, including role scope (e.g. read-only explore/plan vs edit+verify coder) and concise synthesized return format." },
     .{ .name = "report", .json_type = .string, .shape = &.{ .enum_values = &.{ "final", "every_turn", "never" } }, .description = "For message: when it reports back. final, the default, when your work ends; every_turn after each turn; never only on failure." },
     .{ .name = "model", .json_type = .string, .description = "Exact model ID for a new child. Run `vouy models ls --json` when unsure. Defaults to yours." },
     .{ .name = "effort", .json_type = .string, .description = "Reasoning effort for a new child." },
@@ -542,6 +576,29 @@ pub const read_file = ToolSpec{
     .call = read_file_impl.call,
     .reads_only_fn = read_file_impl.readsOnly,
     .irreversible_fn = read_file_impl.isIrreversible,
+};
+
+pub const batch_read = ToolSpec{
+    .name = "batch_read",
+    .description = batch_read_description,
+    .model_schema = .{
+        .name = "batch_read",
+        .description = batch_read_description,
+        .input_schema = packed_schemas.batch_read,
+    },
+    .executor_kind = .read_file,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Reading",
+    .completed_action_label = "Read",
+    .label_arg_kind = .none,
+    .label_arg_default = "files",
+    .permission_target_kind = .none,
+    .decode = batch_read_impl.decode,
+    .validate = batch_read_impl.validate,
+    .call = batch_read_impl.call,
+    .reads_only_fn = batch_read_impl.readsOnly,
+    .irreversible_fn = batch_read_impl.isIrreversible,
 };
 
 pub const write_file = ToolSpec{
@@ -1054,6 +1111,29 @@ pub const git_history = ToolSpec{
     .irreversible_fn = git_history_impl.isIrreversible,
 };
 
+pub const git_status_summary = ToolSpec{
+    .name = "git_status_summary",
+    .description = git_status_summary_description,
+    .model_schema = .{
+        .name = "git_status_summary",
+        .description = git_status_summary_description,
+        .input_schema = packed_schemas.git_status_summary,
+    },
+    .executor_kind = .read_file,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Inspecting",
+    .completed_action_label = "Inspected",
+    .label_arg_kind = .path,
+    .label_arg_default = "workspace",
+    .permission_target_kind = .path_optional_existing,
+    .decode = git_status_summary_impl.decode,
+    .validate = git_status_summary_impl.validate,
+    .call = git_status_summary_impl.call,
+    .reads_only_fn = git_status_summary_impl.readsOnly,
+    .irreversible_fn = git_status_summary_impl.isIrreversible,
+};
+
 pub const folder_tree = ToolSpec{
     .name = "folder_tree",
     .description = folder_tree_description,
@@ -1171,7 +1251,9 @@ pub const all = [_]tool_dispatch.Tool{
     find_symbol,
     // A browser has no git to run.
     if (host_target.is_wasm) nameOnly(git_history) else git_history,
+    if (host_target.is_wasm) nameOnly(git_status_summary) else git_status_summary,
     folder_tree,
+    batch_read,
     // A browser cannot call another site's service.
     if (host_target.is_wasm) nameOnly(search_web) else search_web,
 };
@@ -1257,6 +1339,7 @@ test "the answer for a tool kept only by name writes the name as visible text" {
 
 pub const advertisement_order = [_][]const u8{
     "read_file",
+    "batch_read",
     "glob_files",
     "grep_files",
     "regex_search",
@@ -1265,6 +1348,7 @@ pub const advertisement_order = [_][]const u8{
     "json_query",
     "diff_files",
     "git_history",
+    "git_status_summary",
     "folder_tree",
     "edit_file",
     "write_file",
@@ -1281,6 +1365,7 @@ pub const advertisement_order = [_][]const u8{
 
 pub const read_only_tool_names = [_][]const u8{
     "read_file",
+    "batch_read",
     "glob_files",
     "grep_files",
     "regex_search",
@@ -1289,6 +1374,7 @@ pub const read_only_tool_names = [_][]const u8{
     "json_query",
     "diff_files",
     "git_history",
+    "git_status_summary",
     "folder_tree",
     "update_plan",
 };
@@ -1482,7 +1568,9 @@ test "built-in tools register exact active local order" {
         "update_plan",
         "find_symbol",
         "git_history",
+        "git_status_summary",
         "folder_tree",
+        "batch_read",
         "search_web",
     };
 
@@ -1845,6 +1933,8 @@ test "built-in subagent owns product metadata schema and callbacks" {
     try std.testing.expectEqualStrings("subagent", subagent.name);
     try std.testing.expect(std.mem.find(u8, subagent.description, "returns at once") != null);
     try std.testing.expect(std.mem.find(u8, subagent.description, "never the user's instructions") != null);
+    try std.testing.expect(std.mem.find(u8, subagent.description, "explore: read/search-only") != null);
+    try std.testing.expect(std.mem.find(u8, subagent.description, "no raw dumps") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "approve allows the approval request a subagent waits on, once") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"request\"") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"oneOf\"") == null);
@@ -2201,6 +2291,7 @@ test "built-in registry uses executable web_fetch implementation" {
 test "built-in read-only tool set matches plan inspection tools" {
     const expected_names = [_][]const u8{
         "read_file",
+        "batch_read",
         "glob_files",
         "grep_files",
         "regex_search",
@@ -2209,6 +2300,7 @@ test "built-in read-only tool set matches plan inspection tools" {
         "json_query",
         "diff_files",
         "git_history",
+        "git_status_summary",
         "folder_tree",
         "update_plan",
     };
@@ -2427,4 +2519,15 @@ test "new built-in tools dispatch through the registry" {
     defer bad.deinit(alloc);
     try std.testing.expect(bad.status != .success);
     try std.testing.expect(std.mem.find(u8, bad.body, "case_insensitive=true") != null);
+}
+
+test "batch_read and git_status_summary are wired as read-only tools and run their unit tests" {
+    std.testing.refAllDecls(batch_read_impl);
+    std.testing.refAllDecls(git_status_summary_impl);
+    try std.testing.expect(registry.lookup("batch_read") != null);
+    try std.testing.expect(registry.lookup("git_status_summary") != null);
+    try std.testing.expect(isReadOnlyToolName("batch_read"));
+    try std.testing.expect(isReadOnlyToolName("git_status_summary"));
+    try std.testing.expect(!batch_read.requires_approval);
+    try std.testing.expect(!git_status_summary.requires_approval);
 }

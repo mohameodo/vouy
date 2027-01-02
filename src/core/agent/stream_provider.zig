@@ -22,6 +22,12 @@ pub const ReasoningStartCallback = *const fn (ctx: *anyopaque) void;
 /// A streamed tool call's id and its arguments so far, which may stop
 /// anywhere. Both are borrowed for the call only.
 pub const ToolInputProgressCallback = *const fn (ctx: *anyopaque, id: []const u8, arguments: []const u8) void;
+pub const ToolArguments = struct {
+    id: []const u8,
+    name: []const u8,
+    arguments: []const u8,
+};
+pub const ToolArgumentsCallback = *const fn (ctx: *anyopaque, call: ToolArguments) void;
 pub const ToolStartCallback = *const fn (
     ctx: *anyopaque,
     tool_id: []const u8,
@@ -50,6 +56,7 @@ pub const Event = union(enum) {
         id: []const u8,
         arguments: []const u8,
     },
+    tool_arguments: ToolArguments,
     /// A call the provider ran whose final result streamed in, while the
     /// reply may still stream text after it. Borrowed only for synchronous
     /// event delivery.
@@ -88,6 +95,10 @@ pub const EventSink = struct {
 
     pub fn onToolInputProgress(context: *anyopaque, id: []const u8, arguments: []const u8) void {
         fromContext(context).emit(.{ .tool_input_progress = .{ .id = id, .arguments = arguments } });
+    }
+
+    pub fn onToolArguments(context: *anyopaque, call: ToolArguments) void {
+        fromContext(context).emit(.{ .tool_arguments = call });
     }
 
     pub fn onToolStart(

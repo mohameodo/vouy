@@ -110,16 +110,21 @@ pub fn decode(input: []const u8) DecodeError!Message {
 
     const is_2_0 = if (version) |v| std.mem.eql(u8, v, "\"2.0\"") else false;
     if (!is_2_0) return error.NotJsonRpc2;
-    if (params) |p| if (p[0] != '{') return error.InvalidParams;
 
     if (method) |m| {
         if (result != null or failure != null) return error.Ambiguous;
+        const effective_params = if (params) |p| blk: {
+            if (std.mem.eql(u8, p, "null")) break :blk null;
+            if (p[0] != '{') return error.InvalidParams;
+            break :blk p;
+        } else null;
         const name = plainString(m) orelse return error.InvalidMethod;
-        const raw_id = id orelse return .{ .notification = .{ .method = name, .params = params } };
+        const raw_id = id orelse return .{ .notification = .{ .method = name, .params = effective_params } };
         if (!isRequestId(raw_id)) return error.InvalidId;
-        return .{ .request = .{ .id = raw_id, .method = name, .params = params } };
+        return .{ .request = .{ .id = raw_id, .method = name, .params = effective_params } };
     }
 
+    if (params) |p| if (p[0] != '{') return error.InvalidParams;
     if (params != null or (result == null) == (failure == null)) return error.Ambiguous;
     const response_id = try ownId(id);
     if (result) |r| {
@@ -1200,6 +1205,14 @@ test "decodes notifications and 2025 server requests" {
     const ping = try decode("{\"jsonrpc\":\"2.0\",\"id\":\"srv-1\",\"method\":\"ping\"}");
     try testing.expectEqualStrings("\"srv-1\"", ping.request.id);
     try testing.expectEqual(@as(?[]const u8, null), ping.request.params);
+
+    const null_params_note = try decode("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":null}");
+    try testing.expectEqualStrings("notifications/tools/list_changed", null_params_note.notification.method);
+    try testing.expectEqual(@as(?[]const u8, null), null_params_note.notification.params);
+
+    const null_params_ping = try decode("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":null}");
+    try testing.expectEqualStrings("ping", null_params_ping.request.method);
+    try testing.expectEqual(@as(?[]const u8, null), null_params_ping.request.params);
 }
 
 test "rejects malformed and ambiguous messages" {

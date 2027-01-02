@@ -85,6 +85,7 @@ struct Builder<'a> {
     image: Option<(String, String)>,
     media_root: Option<&'a std::path::Path>,
     media_index: usize,
+    code_index: usize,
 }
 
 pub const REPLY_FONTS: [(&str, &str); 3] = [("geist", "Geist"), ("system", "System"), ("mono", "Mono")];
@@ -151,9 +152,9 @@ impl<'a> Builder<'a> {
         let st = self.cur();
         let heading = self.heading.is_some();
         let t = self.t;
-        let weight = if heading {
-            FontWeight::SEMIBOLD
-        } else if st.bold {
+        let weight = if matches!(self.heading, Some(HeadingLevel::H1)) {
+            FontWeight::BOLD
+        } else if heading || st.bold {
             FontWeight::SEMIBOLD
         } else {
             FontWeight::NORMAL
@@ -284,7 +285,7 @@ impl<'a> Builder<'a> {
         };
         let el = self.text_element(inline, size, line);
         let first = self.stack.last().is_some_and(|c| c.1.is_empty());
-        let el = if self.heading.is_some() && !first { div().pt(px(if matches!(self.heading, Some(HeadingLevel::H1 | HeadingLevel::H2)) { 12. } else { 8. })).child(el).into_any_element() } else { el };
+        let el = if self.heading.is_some() && !first { div().pt(px(if matches!(self.heading, Some(HeadingLevel::H1 | HeadingLevel::H2)) { 14. } else { 10. })).child(el).into_any_element() } else { el };
         self.stack.last_mut().unwrap().1.push(el);
     }
 
@@ -344,7 +345,7 @@ impl<'a> Builder<'a> {
                     if ri > 0 {
                         grid = grid.child(div().mx(px(14.)).h(px(1.)).bg(t.hover));
                     }
-                    grid = grid.child(div().flex().w_full().px(px(4.)).children(cells.into_iter().enumerate().map(|(ci, cell)| {
+                    grid = grid.child(div().flex().w_full().px(px(4.)).when(top, |d| d.bg(t.hover.opacity(0.45))).children(cells.into_iter().enumerate().map(|(ci, cell)| {
                         let el = cell.map(|mut cell| {
                             if top {
                                 for run in &mut cell.runs {
@@ -434,7 +435,7 @@ pub fn render_reply(src: &str, t: &Theme, size: f32, cwd: &std::path::Path) -> A
 }
 
 fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::Path>) -> AnyElement {
-    let mut b = Builder { t, size, stack: vec![(Container::Root, vec![])], inline: Inline::default(), style: vec![], heading: None, code: None, cell: None, row: vec![], link_url: None, image: None, media_root, media_index: 0 };
+    let mut b = Builder { t, size, stack: vec![(Container::Root, vec![])], inline: Inline::default(), style: vec![], heading: None, code: None, cell: None, row: vec![], link_url: None, image: None, media_root, media_index: 0, code_index: 0 };
     let parser = Parser::new_ext(src, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES | Options::ENABLE_MATH | Options::ENABLE_GFM | Options::ENABLE_DEFINITION_LIST | Options::ENABLE_SUPERSCRIPT | Options::ENABLE_SUBSCRIPT);
     for ev in parser {
         match ev {
@@ -541,7 +542,9 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
                 }
                 TagEnd::CodeBlock => {
                     if let Some((lang, code)) = b.code.take() {
-                        let el = code_block(&lang, code.trim_end_matches('\n'), t);
+                        let idx = b.code_index;
+                        b.code_index += 1;
+                        let el = code_block_with_id(&lang, code.trim_end_matches('\n'), t, Some(idx));
                         b.stack.last_mut().unwrap().1.push(el);
                     }
                 }
@@ -656,7 +659,7 @@ fn highlighted_code_runs(lang: &str, code: &str, t: &Theme) -> std::sync::Arc<Ve
     }
     let arc = std::sync::Arc::new(out);
     if let Ok(mut c) = code_runs_cache().lock() {
-        if c.len() >= 128 {
+        if c.len() >= 256 {
             c.clear();
         }
         c.insert(key, arc.clone());
@@ -665,10 +668,21 @@ fn highlighted_code_runs(lang: &str, code: &str, t: &Theme) -> std::sync::Arc<Ve
 }
 
 pub fn code_block(lang: &str, code: &str, t: &Theme) -> AnyElement {
+    code_block_with_id(lang, code, t, None)
+}
+
+fn code_block_with_id(lang: &str, code: &str, t: &Theme, index: Option<usize>) -> AnyElement {
     let copy = SharedString::from(code.to_string());
     let n = code.lines().count();
     let cut = (n > CODE_LINES + 8).then(|| code.match_indices('\n').nth(CODE_LINES - 1).map(|(i, _)| i)).flatten();
-    CodeBlock { id: chip_id("code", &format!("{lang}{code}")), lang: lang.to_string(), code: copy, cut, more: n.saturating_sub(CODE_LINES), t: *t }.into_any_element()
+    // Use a stable key anchored on block index + language + first line so
+    // streaming tokens never churn keyed state or reset wrap/copy toggles.
+    let first_line = code.lines().next().unwrap_or("");
+    let id = match index {
+        Some(i) => chip_id("code", &format!("{i}|{lang}|{first_line}")),
+        None => chip_id("code", &format!("{lang}{code}")),
+    };
+    CodeBlock { id, lang: lang.to_string(), code: copy, lines: n, cut, more: n.saturating_sub(CODE_LINES), t: *t }.into_any_element()
 }
 
 /// Longer code is cut here until all of it is asked for.
@@ -679,6 +693,7 @@ struct CodeBlock {
     id: SharedString,
     lang: String,
     code: SharedString,
+    lines: usize,
     cut: Option<usize>,
     more: usize,
     t: Theme,
@@ -751,11 +766,27 @@ impl gpui::RenderOnce for CodeBlock {
                     .items_center()
                     .gap(px(2.))
                     .child(crate::file_icons::mark(&format!("x.{ext}"), 16., &t))
-                    .child(div().flex_1().min_w_0().pl(px(6.)).truncate().text_size(px(12.5)).text_color(t.muted).child(lang_name(&self.lang)))
-                    .when(copied, |d| d.child(div().flex_none().pr(px(4.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::tr("Copied"))))
-                    .child(crate::ui::icon_button("wrap", "wrap", 14., cx, move |_, _, cx| wrap.update(cx, |v, cx| { v.straight = !v.straight; cx.notify(); })).size(px(24.)))
                     .child(
-                        crate::ui::icon_button("copy", "copy", 13., cx, move |_, _, cx| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pl(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().truncate().text_size(px(12.5)).text_color(t.muted).child(lang_name(&self.lang)))
+                            .when(self.lines > 1, |d| {
+                                d.child(div().flex_none().text_size(px(11.5)).text_color(t.faint).child(format!("{} lines", self.lines)))
+                            }),
+                    )
+                    .when(copied, |d| d.child(div().flex_none().pr(px(4.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::tr("Copied"))))
+                    .child(
+                        crate::ui::icon_button("wrap", "wrap", 14., cx, move |_, _, cx| wrap.update(cx, |v, cx| { v.straight = !v.straight; cx.notify(); }))
+                            .size(px(24.))
+                            .when(straight, |d| d.bg(t.selected)),
+                    )
+                    .child(
+                        crate::ui::icon_button("copy", if copied { "check" } else { "copy" }, 13., cx, move |_, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()));
                             copy.update(cx, |v, cx| {
                                 v.copied = true;

@@ -540,13 +540,17 @@ fn stroke(code: u16, flags: u64, units: []const u16) Failure!void {
 
 /// Shift, Control, Option and Command as keys of their own: games use them.
 fn modifier(text: []const u8) ?Found {
+    var buf: [16]u8 = undefined;
+    const trimmed = std.mem.trim(u8, text, " ");
+    if (trimmed.len == 0 or trimmed.len > buf.len) return null;
+    const lower = std.ascii.lowerString(&buf, trimmed);
     const keys = std.StaticStringMap(Found).initComptime(.{
         .{ "shift", Found{ .code = 56, .flags = shift_flag } },   .{ "ctrl", Found{ .code = 59, .flags = 1 << 18 } },
         .{ "control", Found{ .code = 59, .flags = 1 << 18 } },    .{ "alt", Found{ .code = 58, .flags = option_flag } },
         .{ "option", Found{ .code = 58, .flags = option_flag } }, .{ "cmd", Found{ .code = 55, .flags = 1 << 20 } },
         .{ "command", Found{ .code = 55, .flags = 1 << 20 } },
     });
-    return keys.get(text);
+    return keys.get(lower);
 }
 
 /// Lets the keys of a shortcut go as well. Without this macOS goes on thinking
@@ -634,7 +638,7 @@ fn pressKey(text: []const u8, ms: u32) Failure!void {
     if (modifier(text) != null) {
         try holdKey(text, true);
         defer holdKey(text, false) catch {};
-        _ = c.usleep(@max(ms, 12) * 1000);
+        _ = c.usleep(@as(c_uint, @min(@max(ms, 12), 400)) * 1000);
         return;
     }
     const key = try find(text);
@@ -646,6 +650,7 @@ fn pressKey(text: []const u8, ms: u32) Failure!void {
 }
 
 fn whole(v: f64) i32 {
+    if (!std.math.isFinite(v)) return 0;
     return @intFromFloat(std.math.clamp(v, -20000, 20000));
 }
 
@@ -765,4 +770,16 @@ test "shortcuts use the key of the layout in use" {
         checked += 1;
     }
     if (checked < 2) return error.SkipZigTest;
+}
+
+test "modifier lookup handles mixed case and outer spaces and whole guards non-finite values" {
+    try std.testing.expect(modifier("Shift") != null);
+    try std.testing.expect(modifier("  Cmd ") != null);
+    try std.testing.expect(modifier("CTRL") != null);
+    try std.testing.expect(modifier("Option") != null);
+    try std.testing.expect(modifier("unknown") == null);
+    try std.testing.expectEqual(@as(i32, 0), whole(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(i32, 0), whole(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(i32, 20000), whole(50000.0));
+    try std.testing.expectEqual(@as(i32, -20000), whole(-50000.0));
 }

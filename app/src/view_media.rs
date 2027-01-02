@@ -169,7 +169,7 @@ impl VouyApp {
             .child(
                 div().absolute().top_0().bottom_0().left(px(240.)).right(px(240.)).flex().items_center().justify_center().gap(px(10.))
                     .child(div().min_w_0().truncate().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(fg).child(name))
-                    .when(count > 1, |d| d.child(div().flex_none().text_size(px(12.5)).text_color(dim).font_family("Geist Mono").child(format!("{} / {}", index + 1, count)))),
+                    .when(count > 1, |d| d.child(div().flex_none().text_size(px(12.5)).text_color(dim).child(format!("{} / {}", index + 1, count)))),
             )
             .child(text_button("mv-open", tr("Open")).on_click(move |_, _, _| crate::media_viewer::open_external(&open_path)))
             .child(text_button("mv-reveal", tr("Show in folder")).on_click(move |_, _, _| crate::media_viewer::show_in_folder(&reveal_path)))
@@ -316,9 +316,55 @@ impl VouyApp {
     }
 
     /// Rounded, borderless thumbnails for the media a user message carries.
+    /// Single videos play directly inline inside the chat stream.
     pub fn render_message_media(&self, idx: usize, media: &[Attachment], cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let single = media.len() == 1;
+        if single && media[0].kind == Kind::Video {
+            let item = &media[0];
+            let all = media.to_vec();
+            let group = SharedString::from(format!("umv-{idx}"));
+            return div()
+                .group(group.clone())
+                .relative()
+                .flex()
+                .justify_end()
+                .max_w(px(520.))
+                .child(
+                    div()
+                        .relative()
+                        .child(crate::chat_media::inline_video(
+                            item.path.clone(),
+                            SharedString::from(format!("user-vid-{idx}-{}", item.path.display())),
+                            360.,
+                            220.,
+                            t,
+                        ))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("umv-exp-{idx}")))
+                                .absolute()
+                                .top(px(10.))
+                                .right(px(10.))
+                                .size(px(26.))
+                                .rounded_full()
+                                .bg(gpui::hsla(0., 0., 0., 0.56))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .invisible()
+                                .group_hover(group, |s| s.visible())
+                                .hover(|s| s.bg(gpui::hsla(0., 0., 0., 0.78)))
+                                .child(icon("expand", 13., gpui::white()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_media(all.clone(), 0, cx);
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
         let tiles = media.iter().enumerate().map(|(i, item)| {
             let (w, h) = if single {
                 let ar = if item.kind == Kind::Image { crate::media_viewer::aspect(&item.path) } else { 16. / 9. };
@@ -338,6 +384,10 @@ impl VouyApp {
                 .overflow_hidden()
                 .bg(t.hover)
                 .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Right, Self::on_right_click({
+                    let path = item.path.clone();
+                    move || crate::right_menu::file_rows(&path)
+                }, cx))
                 .on_click(open);
             match item.kind {
                 Kind::Image => tile

@@ -30,11 +30,13 @@ pub fn mapToolKind(tool_name: []const u8) acp_types.ToolCallKind {
     if (std.mem.eql(u8, tool_name, "glob_files")) return .read;
     if (std.mem.eql(u8, tool_name, "grep_files")) return .search;
     if (std.mem.eql(u8, tool_name, "read_file")) return .read;
+    if (std.mem.eql(u8, tool_name, "batch_read")) return .read;
     if (std.mem.eql(u8, tool_name, "regex_search")) return .search;
     if (std.mem.eql(u8, tool_name, "file_outline")) return .read;
     if (std.mem.eql(u8, tool_name, "json_query")) return .read;
     if (std.mem.eql(u8, tool_name, "find_symbol")) return .search;
     if (std.mem.eql(u8, tool_name, "git_history")) return .read;
+    if (std.mem.eql(u8, tool_name, "git_status_summary")) return .read;
     if (std.mem.eql(u8, tool_name, "folder_tree")) return .read;
     if (std.mem.eql(u8, tool_name, "diff_files")) return .read;
     if (std.mem.eql(u8, tool_name, "update_plan")) return .think;
@@ -146,7 +148,32 @@ fn describeTitleOrGeneric(registry: tool_dispatch.Registry, arena: Allocator, ca
 pub fn activeToolSet(state: *const server.ServerState) tool_set_contract.ToolSet {
     if (state.host_tools.tools.len > 0) return state.host_tools.toolSet();
     if (comptime host_target.is_wasm) return tool_set_contract.empty;
-    return if (state.cfg.allowsNativeTools()) builtin_tools.advertisement_set else tool_set_contract.empty;
+    return if (state.cfg.allowsNativeTools()) nativeToolSet(state) else tool_set_contract.empty;
+}
+
+pub fn nativeToolSet(state: *const server.ServerState) tool_set_contract.ToolSet {
+    return if (state.native_tools) |native| native.tools else builtin_tools.advertisement_set;
+}
+
+pub fn behindToolbox(state: *const server.ServerState) []const []const u8 {
+    if (state.native_tools) |*native| if (!native.has(toolbox.tool_name)) return &.{};
+    return state.toolbox_behind.slice();
+}
+
+pub fn listsSkills(state: *const server.ServerState) bool {
+    const native = if (state.native_tools) |*native| native else return true;
+    return native.has(toolbox.tool_name) or native.has("read_file");
+}
+
+pub fn systemPrompt(state: *const server.ServerState) []const u8 {
+    const policy = state.cfg.prompt_policy;
+    if (state.native_tools) |*native| if (policy.hosted_system_prompt) |hosted| {
+        const works_on_code = for ([_][]const u8{ "shell", "edit_file", "write_file" }) |name| {
+            if (native.has(name)) break true;
+        } else false;
+        if (!works_on_code) return hosted;
+    };
+    return policy.systemPromptFor(state.terminal_ui);
 }
 
 pub fn activeToolRegistry(state: *const server.ServerState) tool_dispatch.Registry {

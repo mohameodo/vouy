@@ -38,6 +38,7 @@ const gateway_system_prompt = @embedFile("system_prompt.md");
 const app_tools_prompt = @embedFile("system_prompt_app.md");
 /// The base prompt of `vouy ask --lean`: the rules a small coding task needs.
 const lean_system_prompt = @embedFile("system_prompt_lean.md");
+const hosted_system_prompt = @embedFile("system_prompt_hosted.md");
 
 const terminal_identity = "You are vouy, a local coding CLI assistant with tool access.";
 const embedded_identity = "You are vouy, a coding agent with tool access. A client application hosts this conversation and displays your replies; do not describe yourself as running in a terminal.";
@@ -131,6 +132,7 @@ fn modelPromptOverlay(model: []const u8) ?[]const u8 {
 pub const prompt_policy = prompt_policy_contract.Policy{
     .system_prompt = gateway_system_prompt,
     .lean_system_prompt = lean_system_prompt,
+    .hosted_system_prompt = hosted_system_prompt,
     .embedded_system_prompt_fn = embeddedSystemPrompt,
     .model_prompt_overlay_fn = modelPromptOverlay,
 };
@@ -4776,11 +4778,11 @@ test "gateway_system_prompt: local workspace authority" {
 
 test "gateway_system_prompt: evidence-led scoped execution" {
     try expectDefaultPromptContains("gather local evidence before answering");
-    try expectDefaultPromptContains("If the user names available skills, use every named skill for that query;");
+    try expectDefaultPromptContains("If the user names available skills, use every named skill for that query.");
     try expectDefaultPromptContains("Load each selected skill that is not already supplied as explicit skill content");
     try expectDefaultPromptContains("read its complete instructions and required resources, and follow its workflow");
     try expectDefaultPromptContains("If a selected skill cannot be followed, state the blocker before using a fallback.");
-    try expectDefaultPromptContains("otherwise use the ones that clearly match");
+    try expectDefaultPromptContains("Otherwise open a skill only when it is genuinely needed");
     try expectDefaultPromptContains("Do not ask for discoverable workspace facts. Inspect first");
     try expectDefaultPromptContains("When users ask to build or edit something, use tools to make the change.");
     try expectDefaultPromptContains("stay inside the requested scope");
@@ -4840,6 +4842,7 @@ test "gateway_system_prompt: safety and permission boundaries" {
 test "gateway_system_prompt: focused tools and live verification" {
     try expectDefaultPromptContains("Choose the smallest suitable available capability.");
     try expectDefaultPromptContains("When several tool calls do not depend on each other, make them together in one step");
+    try expectDefaultPromptContains("batch independent read-only searches and file reads in parallel");
     try expectDefaultPromptContains("verify the relevant behavior with direct checks");
     try expectDefaultPromptContains("Broaden when the touched surface is shared");
     try expectDefaultPromptContains("give the exact commands, pass or fail status, meaningful output");

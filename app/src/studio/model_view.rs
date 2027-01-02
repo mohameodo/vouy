@@ -259,7 +259,10 @@ impl gpui::Render for ModelView {
                         window.focus(&this.focus, cx);
                         this.drag = Some((e.position, e.modifiers.shift));
                     }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, _| this.drag = Some((e.position, true))))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.drag = Some((e.position, true));
+                    }))
                     .on_mouse_move(cx.listener(Self::moved))
                     .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                         this.drag = None;

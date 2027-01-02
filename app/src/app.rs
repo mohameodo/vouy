@@ -21,6 +21,7 @@ pub enum RightTab {
     Browser,
     /// Vouy's looks, parts and motion.
     Design,
+    Canvas,
     Simulator,
     Folios,
     Tasks,
@@ -199,6 +200,7 @@ pub struct VouyApp {
     pub crew: crate::view_crew::CrewState,
     pub flock: crate::view_flock::FlockUiState,
     pub glide: crate::view_glide::GlideState,
+    pub design: crate::design::DesignTab,
     /// Tasks whose engine is still reading them, and what to send once they are open.
     pub opening: HashMap<String, Option<String>>,
     /// The task as its new engine tells it, by engine. Shown in one go when complete.
@@ -206,6 +208,7 @@ pub struct VouyApp {
     pub dictation: crate::dictation::Dictation,
     pub composer_tags: Vec<String>,
     pub popup_index: usize,
+    pub(crate) right_menu: Option<crate::right_menu::RightMenu>,
     pub attachments: Vec<String>,
     pub media_viewer: Option<crate::media_viewer::MediaViewer>,
     pub media_focus: gpui::FocusHandle,
@@ -238,7 +241,7 @@ pub struct VouyApp {
     draft_writer: std::sync::mpsc::Sender<(String, String)>,
     pub(crate) inputs: HashMap<String, String>,
     pub(crate) composer_files: ComposerFiles,
-    tx: mpsc::UnboundedSender<(u64, Incoming)>,
+    pub(crate) tx: mpsc::UnboundedSender<(u64, Incoming)>,
     pub(crate) owners: HashMap<u64, String>,
     pub(crate) worktree: crate::view_worktrees::WorktreeUi,
     pub(crate) memory_ui: crate::view_memory::MemoryUi,
@@ -253,7 +256,7 @@ pub(crate) fn provider_of(model: &str) -> &str {
     model.split_once('/').map_or("", |(provider, _)| provider)
 }
 
-fn attachment_image_mime(path: &std::path::Path) -> Option<&'static str> {
+pub(crate) fn attachment_image_mime(path: &std::path::Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
         "jpg" | "jpeg" => Some("image/jpeg"),
@@ -264,7 +267,7 @@ fn attachment_image_mime(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-fn normalize_attachment_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn normalize_attachment_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?;
     let mut png = std::io::Cursor::new(Vec::new());
     image.write_to(&mut png, image::ImageFormat::Png).map_err(|error| error.to_string())?;
@@ -482,6 +485,7 @@ impl VouyApp {
         let (flock, flock_subs) = crate::view_flock::FlockUiState::new(cx);
         prefs_subs.extend(flock_subs);
         let (glide, glide_subs) = crate::view_glide::GlideState::new(cx);
+        let design = crate::design::DesignTab::new(cx);
         prefs_subs.extend(glide_subs);
         let (memory_ui, memory_subs) = crate::view_memory::MemoryUi::new(cx);
         prefs_subs.extend(memory_subs);
@@ -656,11 +660,13 @@ impl VouyApp {
             crew,
             flock,
             glide,
+            design,
             opening: HashMap::new(),
             replays: HashMap::new(),
             dictation: Default::default(),
             composer_tags: vec![],
             popup_index: 0,
+            right_menu: None,
             attachments: vec![],
             recent: vec![],
             sidebar_anim: None,
@@ -1016,6 +1022,7 @@ impl VouyApp {
         self.tides.open = false;
         self.crew.open = false;
         self.glide.open = false;
+        self.design.open = false;
         self.attention_open = true;
         self.attention.update(cx, |a, cx| a.refresh(cx));
         cx.notify();
@@ -1100,6 +1107,7 @@ impl VouyApp {
         self.tides.open = false;
         self.crew.open = false;
         self.glide.open = false;
+        self.design.open = false;
         if let Some(id) = self.sessions.iter().find(|(_, s)| s.draft && s.items.is_empty() && s.cwd == self.cwd).map(|(k, _)| k.clone()) {
             self.active = Some(id);
         } else {
@@ -1177,6 +1185,7 @@ impl VouyApp {
         self.tides.open = false;
         self.crew.open = false;
         self.glide.open = false;
+        self.design.open = false;
         self.cwd = crate::worktrees::project_of(&t.workspace);
         self.active = Some(t.id.clone());
         self.restore_files();
@@ -1431,6 +1440,12 @@ impl VouyApp {
                 prompt.push(json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(bytes)}));
                 if !shown.is_empty() { shown.push('\n'); }
                 shown.push_str(&format!("![Image]({})", local_file_uri(file)));
+            } else if let Some(card) = crate::design::handoff::card(file).filter(|_| !self.sessions.get(&id).is_some_and(|s| s.engine.remote())) {
+                prompt.push(json!({"type": "text", "text": format!("The design to build is \"{}\". Read {} first: it has every layer, color, size and font, and says how to read them.", card.name, file.display())}));
+                if let Some(p) = &card.picture {
+                    if !shown.is_empty() { shown.push('\n'); }
+                    shown.push_str(&format!("![Image]({})", local_file_uri(p)));
+                }
             } else if crate::media_viewer::kind_of(file) == Some(crate::media_viewer::Kind::Video) && !self.sessions.get(&id).is_some_and(|s| s.engine.remote()) {
                 prompt.push(json!({"type": "resource", "resource": {
                     "uri": local_file_uri(file),
@@ -1854,12 +1869,19 @@ impl VouyApp {
     }
 
     pub fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let design = self.design.open && self.design.editing;
         let crew = self.crew.open;
         let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some(crate::i18n::tr("Attach").into()) });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 let _ = this.update(cx, |app, cx| {
-                    let files = if crew { &mut app.crew.attachments } else { &mut app.attachments };
+                    let files = if design {
+                        &mut app.design.chat.attachments
+                    } else if crew {
+                        &mut app.crew.attachments
+                    } else {
+                        &mut app.attachments
+                    };
                     for p in paths {
                         let p = p.to_string_lossy().to_string();
                         if !files.contains(&p) {
@@ -1973,7 +1995,7 @@ impl VouyApp {
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar = !self.sidebar;
-        self.sidebar_anim = Some((Instant::now(), self.sidebar));
+        self.sidebar_anim = (!crate::config::reduced_motion_enabled()).then(|| (Instant::now(), self.sidebar));
         cx.notify();
     }
 
@@ -2020,14 +2042,16 @@ impl VouyApp {
     pub fn toggle_right_panel(&mut self, cx: &mut Context<Self>) {
         self.right_full = false;
         self.right_panel = !self.right_panel;
-        self.right_anim = Some((Instant::now(), self.right_panel));
+        self.right_anim = (!crate::config::reduced_motion_enabled()).then(|| (Instant::now(), self.right_panel));
         if self.right_panel {
-            self.refresh_git(cx);
-            if self.right_tab == RightTab::Files {
+            if self.open_tabs.contains(&RightTab::Review) {
+                self.refresh_git(cx);
+            }
+            if !self.open_tabs.is_empty() && self.right_tab == RightTab::Files {
                 let cwd = self.active_cwd();
                 self.load_dir(cwd, cx);
             }
-            if self.right_tab == RightTab::Browser && self.preview_loaded.is_empty()
+            if !self.open_tabs.is_empty() && self.right_tab == RightTab::Browser && self.preview_loaded.is_empty()
                 && let Some(u) = self.session().and_then(|s| s.detect_preview_url())
             {
                 self.load_preview_url(u, cx);
@@ -2036,11 +2060,20 @@ impl VouyApp {
         cx.notify();
     }
 
+    /// The Design panel holds small fields, so it keeps a width of its own.
+    pub fn right_width_mut(&mut self) -> &mut f32 {
+        if self.design.open && self.design.editing { &mut self.design.panel_width } else { &mut self.right_width }
+    }
+
     pub fn right_panel_width(&mut self) -> Option<f32> {
-        let full = self.right_width;
+        let full = *self.right_width_mut();
+        if crate::config::reduced_motion_enabled() {
+            self.right_anim = None;
+            return self.right_panel.then_some(full);
+        }
         match self.right_anim {
             Some((start, opening)) => {
-                let t = (start.elapsed().as_secs_f32() / 0.22).min(1.);
+                let t = (start.elapsed().as_secs_f32() / 0.18).min(1.);
                 let e = 1. - (1. - t).powi(3);
                 if t >= 1. {
                     self.right_anim = None;
@@ -2059,7 +2092,7 @@ impl VouyApp {
         self.right_tab = RightTab::Browser;
         if !self.right_panel {
             self.right_panel = true;
-            self.right_anim = Some((Instant::now(), true));
+            self.right_anim = (!crate::config::reduced_motion_enabled()).then(|| (Instant::now(), true));
         }
         let target = url.or_else(|| self.session().and_then(|s| s.detect_preview_url()));
         if let Some(u) = target {
@@ -2208,13 +2241,18 @@ impl VouyApp {
         self.right_tab = tab;
         if !self.right_panel {
             self.right_panel = true;
-            self.right_anim = Some((Instant::now(), true));
+            self.right_anim = (!crate::config::reduced_motion_enabled()).then(|| (Instant::now(), true));
         }
         match tab {
             RightTab::Review => self.refresh_git(cx),
             RightTab::Files => {
                 let cwd = self.active_cwd();
                 self.load_dir(cwd, cx);
+            }
+            RightTab::Canvas => {
+                if !self.design.editing {
+                    self.refresh_design_hub(cx);
+                }
             }
             RightTab::Simulator => self.refresh_simulators(cx),
             RightTab::Folios => {
@@ -2236,15 +2274,13 @@ impl VouyApp {
         if !self.studio_close(tab, cx) {
             return;
         }
-        if self.open_tabs.len() <= 1 {
-            self.toggle_right_panel(cx);
-            return;
-        }
         self.open_tabs.retain(|t| *t != tab);
         if tab == RightTab::Design {
             self.drop_gallery();
         }
-        if self.right_tab == tab {
+        if self.open_tabs.is_empty() {
+            self.right_full = false;
+        } else if self.right_tab == tab {
             self.right_tab = self.open_tabs[0];
         }
         cx.notify();
@@ -2547,9 +2583,13 @@ impl VouyApp {
 
     pub fn sidebar_width(&mut self) -> Option<f32> {
         let full = self.side.width;
+        if crate::config::reduced_motion_enabled() {
+            self.sidebar_anim = None;
+            return self.sidebar.then_some(full);
+        }
         match self.sidebar_anim {
             Some((start, opening)) => {
-                let t = (start.elapsed().as_secs_f32() / 0.22).min(1.);
+                let t = (start.elapsed().as_secs_f32() / 0.18).min(1.);
                 let e = 1. - (1. - t).powi(3);
                 if t >= 1. {
                     self.sidebar_anim = None;
@@ -2824,6 +2864,10 @@ impl VouyApp {
     pub fn set_model_effort(&mut self, model: String, effort: Option<String>, cx: &mut Context<Self>) {
         self.menu = None;
         self.hover_model = None;
+        if self.design.open && self.design.editing {
+            self.set_design_model(model, cx);
+            return;
+        }
         if self.crew.open {
             self.set_crew_model(Some(model), cx);
             return;
@@ -2954,10 +2998,20 @@ impl VouyApp {
     }
 
     fn incoming(&mut self, key: u64, msg: Incoming, cx: &mut Context<Self>) {
+        if self.design_incoming(key, &msg, cx) {
+            return;
+        }
         let owner = self.owners.get(&key).cloned();
         match msg {
             Incoming::Notification { method, params } => {
                 if self.sub_incoming(key, &method, &params, cx) {
+                    return;
+                }
+                if method == "libvouy/tool_input" {
+                    let sid = params["sessionId"].as_str().unwrap_or_default();
+                    if self.sessions.get(sid).is_some_and(|s| s.running && s.engine.key == key) {
+                        self.main_canvas_draft(sid, params["name"].as_str().unwrap_or_default(), params["arguments"].as_str().unwrap_or_default(), cx);
+                    }
                     return;
                 }
                 if method == "session/update" {
@@ -3320,6 +3374,9 @@ impl VouyApp {
                     let limit = params["input"]["limit"].as_u64().map(|v| v as usize);
                     let reply = crate::design_tools::reference_search(std::path::Path::new(&s.cwd), query, limit);
                     s.engine.respond(id, json!({"content": reply}));
+                } else if method == "libvouy/tool_call" && params["name"].as_str().is_some_and(|n| crate::design::chat::CANVAS_TOOLS.contains(&n)) {
+                    let (engine, sid) = (s.engine.clone(), s.id.clone());
+                    self.main_canvas_tool(&sid, engine, id, params["name"].as_str().unwrap_or_default(), &params["input"], cx);
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("folio") {
                     let engine = s.engine.clone();
                     let scope = s.id.clone();

@@ -10,7 +10,7 @@ const LINE_PX: f32 = 42.0;
 const DAMPING_TAU_SECS: f32 = 0.040; // ~95% settled in ~120ms
 const FRAME_MS: u64 = 12;
 const STOP_EPSILON: f32 = 0.45;
-const MAX_GLIDE_MS: u128 = 320;
+const MAX_GLIDE_MS: u128 = 260;
 
 #[derive(Default)]
 struct SmoothState {
@@ -72,6 +72,14 @@ impl SmoothScroll {
                 let max = self.handle.max_offset();
                 let min_x = -f32::from(max.x).max(0.0);
                 let min_y = -f32::from(max.y).max(0.0);
+
+                if crate::config::reduced_motion_enabled() {
+                    let target_x = (f32::from(cur.x) + dx).clamp(min_x, 0.0);
+                    let target_y = (f32::from(cur.y) + dy).clamp(min_y, 0.0);
+                    self.handle.set_offset(point(px(target_x), px(target_y)));
+                    cx.stop_propagation();
+                    return;
+                }
 
                 let (generation, should_spawn) = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

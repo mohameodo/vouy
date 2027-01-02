@@ -25,7 +25,7 @@ pub fn isReadOnlyCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
 
     const tool = registry.lookup(call.name) orelse return false;
     return switch (tool.executor_kind) {
-        .glob_files => tool.activity_kind == .list,
+        .glob_files => tool.activity_kind == .list or tool.activity_kind == .read,
         .read_file,
         .read_tool_result,
         .grep_files,
@@ -54,16 +54,28 @@ const SubagentTarget = union(enum) { none, named: []const u8, many: []const []co
 
 fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
     if (call.argument_integrity != .valid) return .unknown;
+    const Payload = struct {
+        agent: ?[]const u8 = null,
+        agents: ?[]const []const u8 = null,
+    };
     const Arguments = struct {
-        request: ?struct {
-            agent: ?[]const u8 = null,
-            agents: ?[]const []const u8 = null,
-        } = null,
+        request: ?Payload = null,
+        action: ?[]const u8 = null,
+        agent: ?[]const u8 = null,
+        agents: ?[]const []const u8 = null,
     };
     const parsed = json_decode.parseFromSliceLeaky(Arguments, arena, call.arguments_json, .{ .ignore_unknown_fields = true }) catch return .unknown;
-    const request = parsed.request orelse return .unknown;
-    if (request.agent != null and request.agents != null) return .unknown;
-    if (request.agents) |agents| {
+    // Support both the advertised flat schema (`{"action":...,"agent":...}`)
+    // and legacy wrapped calls (`{"request":{"action":...,"agent":...}}`).
+    const payload: Payload = if (parsed.request) |req| blk: {
+        if (parsed.action != null or parsed.agent != null or parsed.agents != null) return .unknown;
+        break :blk req;
+    } else if (parsed.action != null) .{
+        .agent = parsed.agent,
+        .agents = parsed.agents,
+    } else return .unknown;
+    if (payload.agent != null and payload.agents != null) return .unknown;
+    if (payload.agents) |agents| {
         if (agents.len == 0) return .unknown;
         for (agents) |name| {
             if (name.len == 0) return .unknown;
@@ -72,7 +84,7 @@ fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
     }
     // An empty name is no name. A status or a wait reads an empty `agent` as
     // none, and any other call with one is refused before it acts.
-    const agent = request.agent orelse return .none;
+    const agent = payload.agent orelse return .none;
     return if (agent.len == 0) .none else .{ .named = agent };
 }
 
@@ -1270,4 +1282,39 @@ test "a batch close prevents parallel execution with any call naming one of its 
     const g3 = leadingParallelGroup(std.testing.allocator, registry, &disjoint);
     try std.testing.expectEqual(GroupKind.subagent, g3.kind);
     try std.testing.expectEqual(@as(usize, 2), g3.len);
+}
+
+test "flat subagent schema calls run in parallel for distinct agents and serialize for same agent" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const tools = [_]tool_dispatch.Tool{ builtin_tools.subagent, builtin_tools.folder_tree, builtin_tools.read_file };
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+
+    const msg_a = toolCall("c1", "subagent", "{\"action\":\"message\",\"agent\":\"worker-a\",\"message\":\"inspect api\"}");
+    const msg_b = toolCall("c2", "subagent", "{\"action\":\"message\",\"agent\":\"worker-b\",\"message\":\"inspect ui\"}");
+    const stop_a = toolCall("c3", "subagent", "{\"action\":\"stop\",\"agent\":\"worker-a\"}");
+    const close_ab = toolCall("c4", "subagent", "{\"action\":\"close\",\"agents\":[\"worker-a\",\"worker-b\"]}");
+
+    const distinct = [_]ToolCall{ msg_a, msg_b };
+    const g_distinct = leadingParallelGroup(std.testing.allocator, registry, &distinct);
+    try std.testing.expectEqual(GroupKind.subagent, g_distinct.kind);
+    try std.testing.expectEqual(@as(usize, 2), g_distinct.len);
+
+    const same_agent = [_]ToolCall{ msg_a, stop_a };
+    const g_same = leadingParallelGroup(std.testing.allocator, registry, &same_agent);
+    try std.testing.expectEqual(GroupKind.subagent, g_same.kind);
+    try std.testing.expectEqual(@as(usize, 1), g_same.len);
+
+    const batch_overlap = [_]ToolCall{ close_ab, msg_b };
+    const g_overlap = leadingParallelGroup(std.testing.allocator, registry, &batch_overlap);
+    try std.testing.expectEqual(GroupKind.subagent, g_overlap.kind);
+    try std.testing.expectEqual(@as(usize, 1), g_overlap.len);
+
+    // folder_tree shares executor_kind=.glob_files with activity_kind=.read and must join parallel read groups.
+    const read_calls = [_]ToolCall{
+        toolCall("r1", "folder_tree", "{\"path\":\"src\"}"),
+        toolCall("r2", "read_file", "{\"path\":\"README.md\"}"),
+    };
+    const g_read = leadingParallelGroup(std.testing.allocator, registry, &read_calls);
+    try std.testing.expectEqual(GroupKind.read_only, g_read.kind);
+    try std.testing.expectEqual(@as(usize, 2), g_read.len);
 }

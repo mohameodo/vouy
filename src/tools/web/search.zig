@@ -116,27 +116,40 @@ pub fn formatOutput(alloc: Allocator, output: Output) ![]u8 {
 }
 
 fn appendMarkdownTitle(out: *std.ArrayList(u8), alloc: Allocator, title: []const u8, limit: usize) !void {
-    for (title) |char| {
-        switch (char) {
-            '\\', '[', ']' => {
-                try appendBounded(out, alloc, "\\", limit);
-                try appendBounded(out, alloc, &.{char}, limit);
-            },
-            '\r', '\n' => try appendBounded(out, alloc, " ", limit),
-            else => try appendBounded(out, alloc, &.{char}, limit),
+    var start: usize = 0;
+    for (title, 0..) |char, index| {
+        const replacement: ?[]const u8 = switch (char) {
+            '\\' => "\\\\",
+            '[' => "\\[",
+            ']' => "\\]",
+            '\r', '\n' => " ",
+            else => null,
+        };
+        if (replacement) |escaped| {
+            if (index > start) try appendBounded(out, alloc, title[start..index], limit);
+            try appendBounded(out, alloc, escaped, limit);
+            start = index + 1;
         }
     }
+    if (start < title.len) try appendBounded(out, alloc, title[start..], limit);
 }
 
 fn appendMarkdownUrl(out: *std.ArrayList(u8), alloc: Allocator, url: []const u8, limit: usize) !void {
-    for (url) |char| {
-        switch (char) {
-            '(' => try appendBounded(out, alloc, "%28", limit),
-            ')' => try appendBounded(out, alloc, "%29", limit),
-            '\\' => try appendBounded(out, alloc, "%5C", limit),
-            else => try appendBounded(out, alloc, &.{char}, limit),
+    var start: usize = 0;
+    for (url, 0..) |char, index| {
+        const replacement: ?[]const u8 = switch (char) {
+            '(' => "%28",
+            ')' => "%29",
+            '\\' => "%5C",
+            else => null,
+        };
+        if (replacement) |escaped| {
+            if (index > start) try appendBounded(out, alloc, url[start..index], limit);
+            try appendBounded(out, alloc, escaped, limit);
+            start = index + 1;
         }
     }
+    if (start < url.len) try appendBounded(out, alloc, url[start..], limit);
 }
 
 fn unavailableBackend(alloc: Allocator) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
@@ -458,4 +471,18 @@ test "bounded output keeps complete codepoints at the cap" {
         try std.testing.expect(body.len <= max_output_chars);
         try std.testing.expect(std.unicode.utf8ValidateSlice(body));
     }
+}
+
+test "markdown title and url truncation keeps complete UTF-8 codepoints at the cap" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendMarkdownTitle(&out, alloc, "ab€cd", 4);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+    try std.testing.expectEqualStrings("ab", out.items);
+
+    out.clearRetainingCapacity();
+    try appendMarkdownUrl(&out, alloc, "https://x/€", 11);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+    try std.testing.expectEqualStrings("https://x/", out.items);
 }

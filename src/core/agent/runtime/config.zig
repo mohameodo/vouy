@@ -22,6 +22,7 @@ pub const Config = struct {
     model_prompt_overlay: ?[]const u8 = null,
     host_instructions: []const u8 = "",
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
+    lists_skills: bool = true,
     /// The configured MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},
     /// Built-in tools the toolbox menu lists instead of vouy sending them.

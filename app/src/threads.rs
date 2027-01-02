@@ -323,6 +323,8 @@ fn keep_archived(mut projects: Vec<Project>, ids: &HashSet<String>) -> Vec<Proje
 }
 
 fn is_internal_thread(workspace: &str, title: &str) -> bool {
+    // The design agent works in the designs folder. Its chats live with each design.
+    if norm_path(workspace) == norm_path(&crate::config::dir().join("designs").to_string_lossy()) { return true }
     workspace.replace('\\', "/").contains("/.vouy/internal")
         || workspace.contains("\\.vouy\\internal")
         || title.starts_with("INSTANT ")
@@ -495,6 +497,7 @@ pub fn child_names(children: &[Thread]) -> Vec<String> {
 
 fn build(threads: Vec<Thread>) -> Vec<Project> {
     let hide: HashSet<String> = hidden().into_iter().map(|h| norm_path(&h)).collect();
+    let threads = threads.into_iter().filter(|t| !is_internal_thread(&t.workspace, &t.title)).collect();
     let mut projects = group(threads, &hide);
     let mut seen_keys: HashSet<String> = projects.iter().map(|p| norm_path(&p.path)).collect();
     for path in known() {

@@ -704,6 +704,7 @@ pub const StreamCallbacks = struct {
     on_reasoning: ?stream_provider.StreamCallback = null,
     on_reasoning_start: ?stream_provider.ReasoningStartCallback = null,
     on_tool_input: ?stream_provider.StreamCallback = null,
+    on_tool_arguments: ?stream_provider.ToolArgumentsCallback = null,
 };
 
 const ToolAccumulator = struct {
@@ -724,6 +725,12 @@ const ToolAccumulator = struct {
         if (self.item_id) |id| alloc.free(id);
         self.arguments.deinit(alloc);
         self.* = undefined;
+    }
+
+    fn announceArguments(self: *const ToolAccumulator, callbacks: StreamCallbacks) void {
+        if (self.arguments.items.len == 0) return;
+        const callback = callbacks.on_tool_arguments orelse return;
+        callback(callbacks.context, .{ .id = self.id, .name = self.name, .arguments = self.arguments.items });
     }
 
     fn reconcileIdentity(
@@ -763,10 +770,12 @@ const ToolAccumulator = struct {
             const suffix = arguments[previous_len..];
             try appendToolArguments(alloc, &self.arguments, suffix, limits.tool_arguments_bytes);
             if (suffix.len > 0) if (callbacks.on_tool_input) |callback| callback(callbacks.context, suffix);
+            if (suffix.len > 0) self.announceArguments(callbacks);
         } else {
             try self.arguments.ensureTotalCapacity(alloc, arguments.len);
             self.arguments.clearRetainingCapacity();
             self.arguments.appendSliceAssumeCapacity(arguments);
+            self.announceArguments(callbacks);
         }
         self.arguments_finalized = true;
     }
@@ -988,6 +997,7 @@ pub const Reducer = struct {
                     if (callbacks.on_tool_start) |callback| {
                         callback(callbacks.context, tool.id, name, null, null);
                     }
+                    tool.announceArguments(callbacks);
                 } else {
                     const index = findTool(self.tools.items, output_index).?;
                     try self.tools.items[index].reconcileIdentity(alloc, item.object, "id", limits);
@@ -1043,6 +1053,7 @@ pub const Reducer = struct {
             if (self.tools.items[index].arguments_finalized and delta.len > 0) return error.ResponsesToolCallConflict;
             try appendToolArguments(alloc, &self.tools.items[index].arguments, delta, limits.tool_arguments_bytes);
             if (callbacks.on_tool_input) |callback| callback(callbacks.context, delta);
+            self.tools.items[index].announceArguments(callbacks);
         } else if (std.mem.eql(u8, event_type, "response.function_call_arguments.done")) {
             const output_index = try optional_index(parsed.value.object, "output_index") orelse return false;
             try self.check_output_kind(output_index, .function_call);
@@ -2464,6 +2475,28 @@ test "Responses rejects conflicting completed tool records" {
         try stream.apply(ToolRecordTest.finalized);
         try std.testing.expectError(error.ResponsesToolCallConflict, stream.apply(event));
     }
+}
+
+test "Responses shows a call's arguments so far with its id and name" {
+    const Seen = struct {
+        out: std.ArrayList(u8) = .empty,
+        fn onArguments(raw: *anyopaque, call: stream_provider.ToolArguments) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.out.print(std.testing.allocator, "{s}:{s}:{s};", .{ call.id, call.name, call.arguments }) catch @panic("out of memory");
+        }
+    };
+    var seen: Seen = .{};
+    defer seen.out.deinit(std.testing.allocator);
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    const callbacks: StreamCallbacks = .{ .context = &seen, .on_content = ToolRecordTest.ignore, .on_tool_arguments = Seen.onArguments };
+    for ([_][]const u8{
+        ToolRecordTest.start,
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"a\\\":\"}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"1\"}",
+        "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":\"{\\\"a\\\":1}\"}",
+    }) |event| _ = try stream.reducer.applyJson(stream.alloc, event, callbacks, &stream.cancelled, null, ToolRecordTest.limits);
+    try std.testing.expectEqualStrings("call_1:write_file:{\"a\":;call_1:write_file:{\"a\":1;call_1:write_file:{\"a\":1};", seen.out.items);
 }
 
 test "Responses completed item replaces progressive arguments" {

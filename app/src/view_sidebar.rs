@@ -199,6 +199,7 @@ impl VouyApp {
         let t = crate::theme::sidebar_palette(cx);
         let query = if self.searching { self.search.read(cx).text().to_lowercase() } else { String::new() };
         let mut list = div().flex().flex_col().px(px(8.)).pb(px(16.));
+        let mut shown_projects = 0usize;
         for p in &self.projects {
             let content = if query.len() >= 3 && self.content_hits.0 == query.trim() { Some(&self.content_hits.1) } else { None };
             let mut matches: Vec<&threads::Thread> = p
@@ -220,6 +221,7 @@ impl VouyApp {
             if !query.is_empty() && matches.is_empty() {
                 continue;
             }
+            shown_projects += 1;
             let norm = threads::norm_path(&p.path);
             let open = !query.is_empty() || !self.collapsed.contains(&norm);
             let group = SharedString::from(format!("proj-{}", p.path));
@@ -324,6 +326,60 @@ impl VouyApp {
                 ));
             }
         }
+        if shown_projects == 0 {
+            if !query.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(12.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_size(px(12.5)).text_color(t.muted).child(tr("No matching tasks")))
+                        .child(
+                            div()
+                                .id("sb-clear-search")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .ml(px(-8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .text_size(px(12.))
+                                .text_color(t.faint)
+                                .hover(|s| s.bg(t.hover).text_color(t.text))
+                                .child(icon("close", 12., t.muted))
+                                .child(tr("Clear search"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.searching = false;
+                                    this.search.update(cx, |s, cx| s.clear(cx));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            } else {
+                list = list.child(
+                    div()
+                        .id("sb-open-proj-empty")
+                        .mt(px(8.))
+                        .h(px(30.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .text_color(t.muted)
+                        .hover(|s| s.bg(t.hover).text_color(t.text))
+                        .child(icon("folder-add", 16.5, t.muted))
+                        .child(tr("Open project"))
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
+                );
+            }
+        }
         list
     }
 
@@ -352,7 +408,7 @@ impl VouyApp {
                     .on_mouse_down_out(cx.listener(|this, _, _, cx| this.finish_chat_rename(cx))),
             ));
         }
-        let page = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open;
+        let page = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open || self.design.open;
         let sel = !page && self.active.as_deref() == Some(th.id.as_str()) && !self.sub.is_open();
         let running = self.sessions.get(&th.id).is_some_and(|s| s.running);
         let is_pinned = self.pinned_threads.contains(&th.id);
@@ -620,9 +676,11 @@ impl VouyApp {
     pub fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = crate::theme::sidebar_palette(cx);
         let body = if self.settings_open && !self.on_archive() {
-            div().flex_1().child(self.render_settings_nav(cx)).into_any_element()
+            div().id("settings-nav").flex_1().min_h_0().overflow_y_scroll().pb(px(16.)).child(self.render_settings_nav(cx)).into_any_element()
         } else if self.crew.open {
             div().flex_1().min_h_0().flex().flex_col().child(self.render_crew_sidebar(cx)).into_any_element()
+        } else if self.design.open && self.design.editing {
+            div().flex_1().min_h_0().flex().flex_col().child(self.render_design_sidebar(cx)).into_any_element()
         } else {
             div()
                 .flex_1()
@@ -689,7 +747,7 @@ impl VouyApp {
                                                 this.menu = None;
                                                 cx.notify();
                                             }))
-                                            .child(row("ap-open", "folder", tr("Open folder")).on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))))
+                                            .child(row("ap-open", "folder", tr("Open project")).on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))))
                                             .child(row("ap-new", "folder-add", tr("New project")).on_click(cx.listener(|this, _, _, cx| this.create_project(cx))))
                                             .child(row("ap-archive", "archive", tr("Archive")).on_click(cx.listener(|this, _, _, cx| {
                                                 this.menu = None;
@@ -748,6 +806,9 @@ impl VouyApp {
                             this.crew.inspector_open = false;
                             cx.notify();
                         })))
+                    })
+                    .when(self.design.open && self.design.editing, |d| {
+                        d.child(crate::ui::title_button("design-home", "home", 18.5, cx, cx.listener(|this, _, _, cx| this.design_back_to_hub(cx))))
                     })
                     .child(crate::ui::title_button("collapse", "sidebar", 20., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))),
             )
@@ -840,10 +901,19 @@ impl VouyApp {
                 Nav::Tides => self.tides.open,
                 Nav::Crew => self.crew.open,
                 Nav::Glide => self.glide.open || self.glide.hud_open,
+                Nav::Design => self.design.open,
                 Nav::Archive => self.on_archive(),
                 _ => false,
             };
-            out.push(self.nav_row(nav.key(), ic, tr(label), None, on, cx).when(nav == Nav::Crew && unread > 0, |d| d.child(badge(unread))).on_click(cx.listener(move |this, _, window, cx| this.go_nav(nav, window, cx))).into_any_element());
+            out.push(
+                self.nav_row(nav.key(), ic, tr(label), None, on, cx)
+                    .when(nav == Nav::Crew && unread > 0, |d| d.child(badge(unread)))
+                    .when(nav == Nav::Design, |d| {
+                        d.child(div().h(px(17.)).px(px(6.)).flex().flex_none().items_center().rounded_full().bg(t.hover).text_size(px(11.)).text_color(t.muted).child(tr("Beta")))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| this.go_nav(nav, window, cx)))
+                    .into_any_element(),
+            );
         }
         let open = matches!(self.menu.as_deref(), Some("nav-more" | "nav-edit"));
         out.push(
@@ -867,7 +937,7 @@ impl VouyApp {
     }
 
     fn nav_arrows(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let (back, fwd) = (!self.nav_back.is_empty() || self.settings_open || self.ext.open || self.attention_open, !self.nav_fwd.is_empty());
+        let (back, fwd) = (!self.nav_back.is_empty() || self.settings_open || self.ext.open || self.attention_open || self.design.open, !self.nav_fwd.is_empty());
         div()
             .flex()
             .items_center()
@@ -876,7 +946,7 @@ impl VouyApp {
             .child(crate::ui::title_button("nav-fwd", "arrow-right", 20., cx, cx.listener(|this, _, _, cx| this.go_forward(cx))).when(!fwd, |d| d.opacity(0.35)))
     }
 
-    fn clamp_context_pos(pos: gpui::Point<gpui::Pixels>, menu_w: f32, menu_h: f32, window: &Window) -> gpui::Point<gpui::Pixels> {
+    pub(crate) fn clamp_context_pos(pos: gpui::Point<gpui::Pixels>, menu_w: f32, menu_h: f32, window: &Window) -> gpui::Point<gpui::Pixels> {
         let vp = window.viewport_size();
         let margin = 8.0_f32;
         let max_x = (f32::from(vp.width) - menu_w - margin).max(margin);
@@ -1154,7 +1224,7 @@ impl VouyApp {
         let rounded = crate::theme::rounded_canvas();
         let gap = crate::theme::panel_gap();
         let top_h = if gap > 0. { 52. - 2. * gap } else if cfg!(any(target_os = "macos", windows)) { 52. } else if rounded { 38. } else { 50. };
-        let in_special_view = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open;
+        let in_special_view = self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open || self.design.open;
         let show_thread = !in_special_view && !self.is_empty_thread();
         div()
             .h(px(top_h))
@@ -1170,14 +1240,15 @@ impl VouyApp {
                     .gap(px(4.))
                     .when(cfg!(windows), |d| d.child(crate::ui::mark(28., t.text)))
                     .child(crate::ui::title_button("expand", "sidebar", 18., cx, cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))))
-                    .child(crate::ui::title_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| this.new_thread(cx))))
+                    .child(crate::ui::title_button("new2", "compose", 18., cx, cx.listener(|this, _, _, cx| if this.design.open { this.new_design(crate::design::model::Template::Blank, cx) } else { this.new_thread(cx) })).tooltip(crate::studio::ui::tip(tr(if self.design.open { "New design" } else { "New task" }))))
                     .child(self.nav_arrows(cx))
             })
             .when(show_thread, |d| {
                 d.child(self.render_crumbs(cx))
             })
-            .when(!show_thread && !self.crew.open, |d| d.child(div().flex_1().h_full().map(crate::ui::titlebar_space)))
+            .when(!show_thread && !self.crew.open && !(self.design.open && self.design.editing), |d| d.child(div().flex_1().h_full().map(crate::ui::titlebar_space)))
             .when(self.crew.open, |d| d.child(self.crew_topbar(cx)))
+            .when(self.design.open && self.design.editing, |d| d.child(self.design_topbar(cx)))
             .when(show_thread, |d| d.children(self.worktree_chip(cx)))
             .when(show_thread && !self.sub.is_open(), |d| {
                 let id = self.active.clone().unwrap_or_default();

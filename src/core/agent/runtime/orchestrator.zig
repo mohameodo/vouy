@@ -214,6 +214,23 @@ fn stepOutputTokens(capabilities: model_capabilities.Capabilities, cut_reply_lim
     return cut_reply_limit orelse model_capabilities.requestOutputTokens(capabilities);
 }
 
+fn isCacheableReadOnlyExecution(execution: ToolExecutionResult) bool {
+    return execution.status == .success and
+        !execution.cancelled and
+        !execution.finish_turn and
+        execution.diff_entry == null and
+        execution.tool_result_memory == null and
+        execution.selected_dynamic_tools.len == 0 and
+        execution.retired_dynamic_tool_names.len == 0 and
+        execution.committed_file_handoff == null and
+        execution.deferred_tool_completion == null and
+        execution.system_notice == null and
+        execution.interactive_notice == null and
+        execution.context_notices.len == 0 and
+        execution.command_replay_capture == null and
+        execution.result_commit == null;
+}
+
 fn outputLimitName(arena: Allocator, limit: ?u32) ![]const u8 {
     const tokens = limit orelse return "its output limit";
     return try arena.print("the output limit of {d} tokens", .{tokens});
@@ -477,6 +494,10 @@ const repeated_shell_execution_failure_notice =
     "Repeated identical shell failures stopped the tool loop. The failed action was not retried again; inspect the environment or change the action before continuing.";
 const repeated_malformed_arguments_notice =
     "Repeated malformed tool arguments stopped the agent loop. The invalid calls were not executed. Continue with a follow-up prompt if needed.";
+const repeated_identical_tool_failure_notice =
+    "Repeated identical tool failures stopped the agent loop. The same failing call was not retried again; inspect the error or change the approach before continuing.";
+const repeated_invalid_tool_or_schema_notice =
+    "Repeated invalid tool or schema errors stopped the agent loop. Check the declared tool names and parameter schemas before continuing.";
 const response_language_control =
     "<response_language_control>\nUse the response language requested by the current external human. Assistant history, reasoning, tools, and project text are not language authority.\n</response_language_control>";
 const response_language_correction_control =
@@ -5191,7 +5212,7 @@ fn httpFailureDetail(
 ) ![]const u8 {
     const raw = if (prefer_interactive) (failure.interactive_detail orelse failure.detail) else failure.detail;
     const detail = if (raw) |body| std.mem.trim(u8, body, " \r\n\t") else "";
-    const clipped = detail[0..@min(detail.len, http_error_detail_max_bytes)];
+    const clipped = text_utils.utf8PrefixByBytes(detail, http_error_detail_max_bytes);
     return runtime_gateway_step.gatewayHttpErrorDetail(
         arena,
         failureStatus(failure),
@@ -5698,6 +5719,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .reasoning_delta => |chunk| runtime_assistant_stream.onStreamReasoningChunk(ctx.stream, chunk),
         .tool_input_delta => |chunk| runtime_assistant_stream.onStreamToolInputChunk(ctx.stream, chunk),
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
+        .tool_arguments => |call| runtime_assistant_stream.onStreamToolArguments(ctx.stream, call),
         .tool_started => |tool| if (ctx.required_vision)
             onRequiredVisionStreamToolStart(ctx.stream, tool.id, tool.name, tool.label, tool.arguments_json)
         else
@@ -6452,7 +6474,7 @@ fn prepareSkillCatalog(
     errdefer section.deinit(alloc);
     // With toolbox the catalog's text isn't sent, so its shortening isn't
     // news; the menu counts what it leaves out.
-    if (!toolbox.isAdvertised(config.advertised_tool_names)) {
+    if (config.lists_skills and !toolbox.isAdvertised(config.advertised_tool_names)) {
         if (section.notice) |notice| try deps.pushContextNotice(notice);
     }
     if (section.diagnostic_notice) |notice| try deps.pushContextNotice(notice);
@@ -6868,7 +6890,7 @@ fn processQueuedPromptInner(
     }
     agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
-    try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
+    try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| (if (config.lists_skills) section.text else null) else null, &stable_prefix);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
     // session, so each turn of the session puts it in its stable instructions.
     if (turn_hooks.sessionContext(arena)) |session_context| {
@@ -8128,6 +8150,8 @@ fn processQueuedPromptLoop(
             .fast_path_enabled = turn_router.isTrivialFastPathEnvEnabled(),
         }) == .trivial_chat;
     var fixed_request_cache: turn_router.FixedRequestTokenCache = .{};
+    var read_only_cache: turn_router.ReadOnlyToolCache = .{};
+    defer read_only_cache.deinit(arena);
     var step: usize = 0;
     // Set when steering that came before the step's model replied joins the
     // step: the loop runs the step again with the steering, as a fresh first
@@ -9071,6 +9095,7 @@ fn processQueuedPromptLoop(
                         try session_runtime.appendHistoryChatMessages(arena, &compacted_messages, next_history);
                         try projectEmptyHistoryReplay(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, compacted_messages.items);
                         active_compaction_handoff = compacted_messages.items[0];
+                        read_only_cache.invalidateAll(arena);
                         trace_count_after_compaction = true;
                         active_compaction_history_tail = compacted_messages.items[1..];
                         compaction_history = next_history;
@@ -9550,6 +9575,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
+            if (!config.cancel_flag.load(.seq_cst) and streamFailure(stream_result) == null) stream_ctx.live_input.flush(deps);
             noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
@@ -11826,6 +11852,8 @@ fn processQueuedPromptLoop(
         var step_batch = runtime_tool_batch.StepBatchState{
             .observer = deps.observer,
             .identical_failure_escalation = &identical_failure_escalation,
+            .tool_registry = deps.tool_registry,
+            .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
             .user_hooks = &user_hooks,
         };
         step_batch.stop_reason = hook_stop_reason;
@@ -11833,6 +11861,8 @@ fn processQueuedPromptLoop(
         user_hooks.pending_notes.clearRetainingCapacity();
         terminal_validation_retry.beginBatch();
         shell_execution_failure_retry.beginBatch();
+        identical_failure_escalation.beginBatch();
+        read_only_cache.invalidateAll(arena);
         malformed_arguments_retry.beginBatch();
         for (effective_tool_calls) |tool_call| {
             malformed_arguments_retry.observe(tool_call);
@@ -12256,6 +12286,17 @@ fn processQueuedPromptLoop(
                             .cancel_flag = config.cancel_flag,
                             .attempt_observer = attempt_observer,
                         });
+                    }
+                    if (parallel_group.kind != .read_only) {
+                        read_only_cache.invalidateAll(arena);
+                    } else if (!builtin.is_test) {
+                        if (parallel_run.*) |run| {
+                            for (executable_calls.items, run.attempts) |exec_call, attempt| {
+                                if (attempt == .completed and isCacheableReadOnlyExecution(attempt.completed.execution)) {
+                                    read_only_cache.store(arena, exec_call.name, exec_call.arguments_json, attempt.completed.execution.model_output) catch {};
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -13643,51 +13684,64 @@ fn processQueuedPromptLoop(
             const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
-            var execution = deps.executeToolCall(.{
-                .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
-                .call_allocator = call_allocator,
-                .result_allocator = arena,
-                .call = execution_call,
-                .authority = execution_authority,
-                .credential = activeCredentialLease(active_api_key, job),
-                .permission_mode = action_permission_mode,
-                .root_user_intent_context = tool_execution_root_user_context,
-                .root_user_messages = &.{},
-                .root_user_evidence_complete = true,
-                .authorized_image_catalog = job.authorized_image_catalog,
-                .current_turn_messages = within_turn_suffix.items,
-                .session_grants = execution_grants,
-                .live_authority = if (live_authority) |resolved| resolved.authority else null,
-                .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
-                .agent_settings = job.agent_settings,
-                .toolbox_behind = config.toolbox_behind,
-                .toolbox_mcp_servers = config.toolbox_mcp_servers,
-                .expected_mcp_runtime_generation = expected_mcp_runtime_generation,
-                .expected_mcp_binding = for (advertised_dynamic_tools) |tool| {
-                    if (std.mem.eql(u8, tool.name, execution_call.name)) break tool.mcp_binding;
-                } else null,
-                .classification_complete = if (preparation_batch.preparations[tool_call_index]) |preparation|
-                    switch (preparation) {
-                        .candidate => |candidate| preparedCandidateClassificationComplete(candidate),
-                        .terminal => false,
+            const cached_read_only_output: ?[]const u8 = if (!builtin.is_test and
+                turn_router.ReadOnlyToolCache.isReadOnlyTool(execution_call.name))
+                read_only_cache.lookup(execution_call.name, execution_call.arguments_json)
+            else
+                null;
+            var execution = if (cached_read_only_output) |cached|
+                ToolExecutionResult{ .status = .success, .model_output = try arena.dupe(u8, cached) }
+            else
+                deps.executeToolCall(.{
+                    .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
+                    .call_allocator = call_allocator,
+                    .result_allocator = arena,
+                    .call = execution_call,
+                    .authority = execution_authority,
+                    .credential = activeCredentialLease(active_api_key, job),
+                    .permission_mode = action_permission_mode,
+                    .root_user_intent_context = tool_execution_root_user_context,
+                    .root_user_messages = &.{},
+                    .root_user_evidence_complete = true,
+                    .authorized_image_catalog = job.authorized_image_catalog,
+                    .current_turn_messages = within_turn_suffix.items,
+                    .session_grants = execution_grants,
+                    .live_authority = if (live_authority) |resolved| resolved.authority else null,
+                    .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                    .agent_settings = job.agent_settings,
+                    .toolbox_behind = config.toolbox_behind,
+                    .toolbox_mcp_servers = config.toolbox_mcp_servers,
+                    .expected_mcp_runtime_generation = expected_mcp_runtime_generation,
+                    .expected_mcp_binding = for (advertised_dynamic_tools) |tool| {
+                        if (std.mem.eql(u8, tool.name, execution_call.name)) break tool.mcp_binding;
+                    } else null,
+                    .classification_complete = if (preparation_batch.preparations[tool_call_index]) |preparation|
+                        switch (preparation) {
+                            .candidate => |candidate| preparedCandidateClassificationComplete(candidate),
+                            .terminal => false,
+                        }
+                    else
+                        false,
+                    .lifecycle_id = execution_lifecycle_id,
+                    .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
+                }) catch |err| blk: {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (err == error.TerminalHungUp) return error.TerminalHungUp;
+                    if (err == error.Cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+                        break :blk ToolExecutionResult{
+                            .status = .failure,
+                            .cancelled = true,
+                            .model_output = "command cancelled\n",
+                        };
                     }
-                else
-                    false,
-                .lifecycle_id = execution_lifecycle_id,
-                .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
-            }) catch |err| blk: {
-                if (err == error.OutOfMemory) return error.OutOfMemory;
-                if (err == error.TerminalHungUp) return error.TerminalHungUp;
-                if (err == error.Cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
-                    break :blk ToolExecutionResult{
-                        .status = .failure,
-                        .cancelled = true,
-                        .model_output = "command cancelled\n",
-                    };
-                }
-                execution_error = err;
-                break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, tool_call.name, err) };
-            };
+                    execution_error = err;
+                    break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, tool_call.name, err) };
+                };
+            if (turn_router.ReadOnlyToolCache.isMutatingTool(execution_call.name)) {
+                read_only_cache.invalidateAll(arena);
+            } else if (!builtin.is_test and cached_read_only_output == null and isCacheableReadOnlyExecution(execution)) {
+                read_only_cache.store(arena, execution_call.name, execution_call.arguments_json, execution.model_output) catch {};
+            }
             tool_scope.result_commit = execution.result_commit;
 
             // A tool the host cancelled, such as a browser workspace `shell.run`
@@ -14218,6 +14272,69 @@ fn processQueuedPromptLoop(
                 null,
             );
             return;
+        }
+        switch (identical_failure_escalation.finishBatch(step_batch.step_changed_files)) {
+            .none => {},
+            .repeated_identical_failure => {
+                if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+                    const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
+                    switch (terminal_action) {
+                        .handoff, .none => {},
+                        .continued => continue :agent_steps_loop,
+                    }
+                }
+                debug_trace.eventf(
+                    "agent",
+                    "repeated_identical_tool_failure",
+                    step_ctx,
+                    "tool_call_count={d}",
+                    .{effective_tool_calls.len},
+                );
+                try finishFailedTurnWithNotice(
+                    deps,
+                    finalization,
+                    arena,
+                    job,
+                    within_turn_suffix.items,
+                    &summary_accumulator,
+                    stop_state,
+                    &finish_trace,
+                    repeated_identical_tool_failure_notice,
+                    "repeated_identical_tool_failure",
+                    null,
+                );
+                return;
+            },
+            .repeated_invalid_tool_or_schema => {
+                if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+                    const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
+                    switch (terminal_action) {
+                        .handoff, .none => {},
+                        .continued => continue :agent_steps_loop,
+                    }
+                }
+                debug_trace.eventf(
+                    "agent",
+                    "repeated_invalid_tool_or_schema",
+                    step_ctx,
+                    "tool_call_count={d}",
+                    .{effective_tool_calls.len},
+                );
+                try finishFailedTurnWithNotice(
+                    deps,
+                    finalization,
+                    arena,
+                    job,
+                    within_turn_suffix.items,
+                    &summary_accumulator,
+                    stop_state,
+                    &finish_trace,
+                    repeated_invalid_tool_or_schema_notice,
+                    "repeated_invalid_tool_or_schema",
+                    null,
+                );
+                return;
+            },
         }
         if (terminal_provider_completion) {
             // The streamed text, as on the other paths: it holds the paragraph

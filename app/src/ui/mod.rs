@@ -25,12 +25,26 @@ pub fn mark(width: f32, color: Hsla) -> Svg {
 }
 
 pub fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla) -> impl IntoElement {
-    icon("loading", size, color).with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), |s, d| s.with_transformation(Transformation::rotate(percentage(d))))
+    if crate::config::reduced_motion_enabled() {
+        return icon("loading", size, color).into_any_element();
+    }
+    icon("loading", size, color)
+        .with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), |s, d| s.with_transformation(Transformation::rotate(percentage(d))))
+        .into_any_element()
+}
+
+pub fn fade(top: bool, ground: Hsla, solid: f32, tail: f32) -> gpui::Div {
+    let (clear, mut mid) = (ground.opacity(0.), ground);
+    mid.a *= 0.72;
+    let angle = if top { 180. } else { 0. };
+    let band = |from, to| gpui::linear_gradient(angle, gpui::linear_color_stop(from, 0.), gpui::linear_color_stop(to, 1.));
+    let (near, far) = (div().h(px(solid)).bg(band(ground, mid)), div().h(px(tail)).bg(band(mid, clear)));
+    let all = div().absolute().left_0().right_0().flex().flex_col();
+    if top { all.top_0().child(near).child(far) } else { all.bottom_0().child(far).child(near) }
 }
 
 pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f32, cx: &App) -> impl IntoElement {
     let t = *Theme::get(cx);
-    let text: SharedString = text.into();
     div()
         .h(px(size + 8.))
         .flex()
@@ -38,32 +52,138 @@ pub fn shimmer(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f3
         .flex_none()
         .text_size(px(size))
         .line_height(px(size + 8.))
-        .text_color(t.soft)
+        .child(shine(id, text, t.muted, t.text))
+}
+
+/// Words with a soft light gliding through them, for what is going on right now.
+/// The words stay as they are and the light is laid over them, so nothing moves
+/// or is measured again. One clock drives every light: it never starts over when
+/// the words change, and it is as fast on a short word as on a long line.
+pub fn shine(_: impl Into<ElementId>, text: impl Into<SharedString>, dim: gpui::Hsla, lit: gpui::Hsla) -> AnyElement {
+    let text: SharedString = text.into();
+    let text: SharedString = if text.contains('\n') { text.replace('\n', " ").into() } else { text };
+    if crate::config::reduced_motion_enabled() || text.is_empty() {
+        return div().text_color(mix(dim, lit, 0.35)).child(text).into_any_element();
+    }
+    let light = text.clone();
+    div()
+        .relative()
+        .text_color(dim)
         .child(text)
-        .with_animation(
-            id,
-            Animation::new(Duration::from_millis(1400)).repeat().with_easing(gpui::ease_in_out),
-            |el, p| el.opacity(0.42 + ((p * std::f32::consts::TAU).sin() * 0.5 + 0.5) * 0.58),
-        )
+        .child(gpui::canvas(|_, _, _| (), move |b, _, window, cx| paint_shine(b, light, lit, window, cx)).absolute().inset_0())
+        .into_any_element()
+}
+
+/// Half the width of the light, how fast it goes, and how far until the next one.
+const LIGHT: f32 = 78.0;
+const LIGHT_SPEED: f32 = 190.0;
+const LIGHT_GAP: f32 = 300.0;
+
+/// Where the middle of the light is after some seconds, on words this wide.
+fn light_at(seconds: f64, width: f32) -> f32 {
+    let turn = LIGHT_GAP * ((width + LIGHT * 2.0) / LIGHT_GAP).ceil().max(1.0);
+    (seconds * LIGHT_SPEED as f64 % turn as f64) as f32 - LIGHT
+}
+
+/// How strong the light is this far from its middle. Flat at both ends, so it has no edge.
+fn light_near(off: f32) -> f32 {
+    0.5 + 0.5 * ((off / LIGHT).abs().min(1.0) * std::f32::consts::PI).cos()
+}
+
+fn paint_shine(b: gpui::Bounds<gpui::Pixels>, text: SharedString, lit: gpui::Hsla, window: &mut gpui::Window, cx: &mut App) {
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    window.request_animation_frame();
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let line_h = style.line_height_in_pixels(window.rem_size());
+    let run = |color: gpui::Hsla| gpui::TextRun { len: text.len(), font: style.font(), color, background_color: None, underline: None, strikethrough: None };
+    let wraps = b.size.height > line_h * 1.6;
+    let wide = window.text_system().shape_line(text.clone(), size, &[run(lit)], None).width;
+    // Where the words are cut they end in dots, which the light leaves alone.
+    let end = f32::from(if wide > b.size.width + px(0.5) && !wraps { b.right() - size * 1.4 } else { b.right() });
+    let front = Theme::get(cx).info;
+    let scale = window.scale_factor();
+    let (left, step) = (f32::from(b.left()), 2.0);
+    let mid = left + light_at(START.elapsed().as_secs_f64(), f32::from(b.size.width.min(wide)));
+    // On whole pixels of the screen, so the strips meet without a seam.
+    let snap = |x: f32| (x * scale).round() / scale;
+    let mut x = (mid - LIGHT).max(left);
+    while x < (mid + LIGHT).min(end) {
+        let to = (x + step).min(end);
+        let near = light_near((x + to) * 0.5 - mid);
+        let strip = gpui::Bounds::from_corners(gpui::point(px(snap(x)), b.top() - px(4.0)), gpui::point(px(snap(to)), b.bottom() + px(4.0)));
+        x = to;
+        if near < 0.01 {
+            continue;
+        }
+        let ahead = (((x - mid) / LIGHT - 0.1) / 0.7).clamp(0.0, 1.0);
+        let run = run(mix(lit, front, ahead * ahead * (3.0 - 2.0 * ahead)).opacity(near));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: strip }), |window| {
+            if wraps {
+                let mut y = b.top();
+                for line in window.text_system().shape_text(text.clone(), size, &[run], Some(b.size.width), None).unwrap_or_default() {
+                    let _ = line.paint(gpui::point(b.left(), y), line_h, gpui::TextAlign::Left, None, window, cx);
+                    y += line.size(line_h).height;
+                }
+            } else {
+                let _ = window.text_system().shape_line(text.clone(), size, &[run], None).paint(b.origin, line_h, gpui::TextAlign::Left, None, window, cx);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod shine_tests {
+    use super::*;
+
+    #[test]
+    fn the_light_never_jumps() {
+        // A 120 Hz screen: each frame moves it the same small bit, and it only starts over out of sight.
+        for width in [20.0, 55.0, 237.0, 900.0] {
+            let mut last = light_at(0.0, width);
+            for i in 1..2400 {
+                let at = light_at(i as f64 / 120.0, width);
+                if at < last {
+                    assert!(last > width + LIGHT - 2.0, "starts over at {last} of {width}");
+                    assert!(at < -LIGHT + 2.0);
+                } else {
+                    assert!(at - last < LIGHT_SPEED / 120.0 + 0.01);
+                }
+                last = at;
+            }
+        }
+        // New words of about the same length do not move it.
+        assert_eq!(light_at(12.3, 40.0), light_at(12.3, 130.0));
+        assert!(light_near(0.0) > 0.99 && light_near(LIGHT) < 0.001 && light_near(1.0) - light_near(3.0) < 0.06);
+    }
+}
+
+fn mix(a: gpui::Hsla, b: gpui::Hsla, f: f32) -> gpui::Hsla {
+    let (a, b) = (gpui::Rgba::from(a), gpui::Rgba::from(b));
+    let on = |x: f32, y: f32| x + (y - x) * f;
+    gpui::Rgba { r: on(a.r, b.r), g: on(a.g, b.g), b: on(a.b, b.b), a: on(a.a, b.a) }.into()
 }
 
 pub fn working_indicator(id: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     let t = *Theme::get(cx);
     let id_s: SharedString = id.into();
     let ink = t.accent;
+    let reduced = cx.reduce_motion() || crate::config::reduced_motion_enabled();
     let grid = div().size(px(13.)).flex().flex_col().justify_between().children((0..4usize).map(|r| {
         let id_row = id_s.clone();
         div().flex().justify_between().children((0..4usize).map(move |c| {
+            let dot = div().size(px(2.2)).rounded_full().bg(ink);
+            if reduced {
+                let op = (0.24 + ((r + c) as f32 / 6.0) * 0.68).clamp(0.24, 0.92);
+                return dot.opacity(op).into_any_element();
+            }
             let dot_id = SharedString::from(format!("{id_row}-d{r}-{c}"));
             let diag = (r + c) as f32 * 0.16;
-            div()
-                .size(px(2.2))
-                .rounded_full()
-                .bg(ink)
-                .with_animation(dot_id, Animation::new(Duration::from_millis(1150)).repeat().with_easing(gpui::linear), move |d, p| {
-                    let w = (((p - diag) * std::f32::consts::TAU).sin() * 0.5 + 0.5).powf(1.6);
-                    d.opacity(0.16 + w * 0.84)
-                })
+            dot.with_animation(dot_id, Animation::new(Duration::from_millis(1150)).repeat().with_easing(gpui::linear), move |d, p| {
+                let w = (((p - diag) * std::f32::consts::TAU).sin() * 0.5 + 0.5).powf(1.6);
+                d.opacity(0.16 + w * 0.84)
+            })
+            .into_any_element()
         }))
     }));
     div()
@@ -250,7 +370,11 @@ pub fn spacer() -> impl IntoElement {
 }
 
 pub fn appear<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, el: E, rise: f32) -> impl IntoElement {
+    if crate::config::reduced_motion_enabled() {
+        return el.into_any_element();
+    }
     el.with_animation(id, Animation::new(Duration::from_millis(180)).with_easing(gpui::ease_out_quint()), move |d, p| d.opacity(p).relative().top(px((1. - p) * rise)))
+        .into_any_element()
 }
 
 static DRAG_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -335,7 +459,11 @@ pub fn creative_status(
             .chars()
             .take(28)
             .collect();
-        let phrase = if lower.contains("glob") || lower.contains("grep") || lower.contains("search") || lower.contains("find") {
+        let phrase = if lower == "canvas_edit" {
+            format!("{who} is designing...")
+        } else if lower.starts_with("canvas") {
+            format!("{who} is looking at the design...")
+        } else if lower.contains("glob") || lower.contains("grep") || lower.contains("search") || lower.contains("find") {
             format!("{who} is searching the project...")
         } else if lower.contains("read") || lower.contains("view") || lower.contains("inspect") {
             if !clean_detail.is_empty() && clean_detail.contains('.') {
@@ -351,7 +479,7 @@ pub fn creative_status(
             }
         } else if lower.contains("shell") || lower.contains("bash") || lower.contains("exec") || lower.contains("cmd") || lower.contains("term") {
             match step_count % 3 {
-                0 => format!("{who} is cooking — running checks..."),
+                0 => format!("{who} is running checks..."),
                 1 => format!("{who} is running a command..."),
                 _ => format!("{who} is grinding through commands..."),
             }

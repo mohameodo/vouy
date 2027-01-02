@@ -47,6 +47,7 @@ mod vault;
 mod core_engine;
 mod crew;
 mod db;
+mod design;
 mod design_clone;
 mod design_kit;
 #[cfg(test)]
@@ -111,6 +112,7 @@ mod view_glide;
 mod view_home;
 mod view_onboarding;
 mod view_pet;
+mod right_menu;
 mod view_right;
 mod view_servers;
 mod view_settings;
@@ -366,6 +368,7 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         // Every way of quitting ends here: menu, shortcut, tray, last window, update.
         cx.on_app_quit(|_| {
+            design::saver::flush();
             lifeline::shutdown();
             notices::gone();
             async {}

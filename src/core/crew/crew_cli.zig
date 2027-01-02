@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 
 const usage =
     \\usage: vouy crew list [--json]
-    \\       vouy crew create <name> [--role R] [--personality P] [--model M] [--workspace DIR] [--avatar N] [--pinned] [--json]
+    \\       vouy crew create <name> [--profile explore|plan|coder] [--role R] [--personality P] [--model M] [--workspace DIR] [--avatar N] [--pinned] [--json]
     \\       vouy crew rm <id-or-name> [--json]
     \\       vouy crew pin <id-or-name> [--json]
     \\       vouy crew history <id-or-name> [--json]
@@ -67,6 +67,7 @@ fn parse(alloc: Allocator, args: []const [:0]const u8, words: *std.ArrayList(u8)
             continue;
         }
         const takes_value = std.mem.eql(u8, arg, "--role") or
+            std.mem.eql(u8, arg, "--profile") or
             std.mem.eql(u8, arg, "--personality") or
             std.mem.eql(u8, arg, "--model") or
             std.mem.eql(u8, arg, "--workspace") or
@@ -77,12 +78,13 @@ fn parse(alloc: Allocator, args: []const [:0]const u8, words: *std.ArrayList(u8)
             if (index >= args.len) return null;
             const value = args[index];
             if (std.mem.eql(u8, arg, "--role")) parsed.request.role = value;
+            if (std.mem.eql(u8, arg, "--profile")) parsed.request.profile = value;
             if (std.mem.eql(u8, arg, "--personality")) parsed.request.personality = value;
             if (std.mem.eql(u8, arg, "--model")) parsed.request.model = value;
             if (std.mem.eql(u8, arg, "--workspace") or std.mem.eql(u8, arg, "--folder")) parsed.request.workspace = value;
             if (std.mem.eql(u8, arg, "--avatar")) {
                 const n = std.fmt.parseInt(u32, value, 10) catch return null;
-                parsed.request.avatar_idx = @intCast(n % 4);
+                parsed.request.avatar_idx = @intCast(n % crew.max_avatars);
             }
             continue;
         }

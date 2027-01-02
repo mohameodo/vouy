@@ -4,6 +4,7 @@ pub const Policy = struct {
     system_prompt: []const u8,
     /// A short base prompt for `vouy ask --lean`. Null uses `system_prompt`.
     lean_system_prompt: ?[]const u8 = null,
+    hosted_system_prompt: ?[]const u8 = null,
     /// Lazy builder for hosts that present vouy inside another application
     /// instead of a terminal, avoiding a duplicate 6 KiB static copy when only
     /// a few sentences differ from `system_prompt`. Falls back to

@@ -739,6 +739,9 @@ const Tool = struct {
     id: ?[]u8 = null,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
+    early_id: ?[]const u8 = null,
+    early_from_source: bool = false,
+    emitted_arguments: usize = 0,
 
     fn deinit(self: *Tool, alloc: Allocator) void {
         if (self.id) |id| alloc.free(id);
@@ -1008,12 +1011,21 @@ pub const Reducer = struct {
     fn assign_tool_ids(self: *Reducer) Error!void {
         for (self.tools.items) |*tool| {
             if (try self.call_ids.sameCallAgain(tool.id, tool.name.items, tool.arguments.items)) continue;
-            const id = try self.call_ids.assign(tool.id);
+            const early = if (tool.early_from_source == (tool.id != null)) tool.early_id else null;
+            const id = early orelse try self.call_ids.assign(tool.id);
             if (tool.id) |source| if (std.mem.eql(u8, source, id)) continue;
             const owned = try self.alloc.dupe(u8, id);
             if (tool.id) |source| self.alloc.free(source);
             tool.id = owned;
         }
+    }
+
+    fn early_tool_id(self: *Reducer, tool: *Tool) Error![]const u8 {
+        if (tool.early_id) |id| return id;
+        const id = try self.call_ids.assign(tool.id);
+        tool.early_from_source = tool.id != null;
+        tool.early_id = id;
+        return id;
     }
 
     fn accept_tools(self: *Reducer, value: std.json.Value) Error!void {
@@ -1281,6 +1293,13 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             if (deltas.content) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .content_delta = text });
+            }
+            for (reducer.tools.items) |*tool| {
+                if (tool.emitted_arguments == tool.arguments.items.len or tool.name.items.len == 0) continue;
+                const id = try reducer.early_tool_id(tool);
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                tool.emitted_arguments = tool.arguments.items.len;
+                sink.emit(.{ .tool_arguments = .{ .id = id, .name = tool.name.items, .arguments = tool.arguments.items } });
             }
         }
         if (reducer.phase == .done) return reducer.finish(cancel_flag.load(.seq_cst));
@@ -3337,6 +3356,62 @@ fn test_call_ids(alloc: Allocator, calls: []const types.ToolCall) ![]u8 {
     errdefer out.deinit(alloc);
     for (calls) |call| try out.print(alloc, "{s};", .{call.id});
     return out.toOwnedSlice(alloc);
+}
+
+const ArgumentsRecorder = struct {
+    seen: std.ArrayList(u8) = .empty,
+    failed: bool = false,
+
+    fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+        const self: *ArgumentsRecorder = @ptrCast(@alignCast(raw));
+        if (event != .tool_arguments) return;
+        const call = event.tool_arguments;
+        self.seen.print(std.testing.allocator, "{s} {s} {s}\n", .{ call.id, call.name, call.arguments }) catch {
+            self.failed = true;
+        };
+    }
+};
+
+test "chat completions shows each call's arguments so far under the id the call keeps" {
+    const alloc = std.testing.allocator;
+    const earlier = [_]types.ToolCall{.{ .id = "call_0", .name = "read_file", .arguments_json = "{\"path\":\"old\"}" }};
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .assistant, .tool_calls = &earlier },
+        .{ .role = .tool, .tool_call_id = "call_0", .tool_name = "read_file", .content = "read" },
+    };
+    const wire =
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_0","type":"function","function":{"name":"read_file","arguments":""}}]}}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"fresh","type":"function","function":{"name":"read_file","arguments":"{}"}}]}}]}
+        \\
+        \\data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    var source = std.Io.Reader.fixed(wire);
+    var cancelled = std.atomic.Value(bool).init(false);
+    var recorder: ArgumentsRecorder = .{};
+    defer recorder.seen.deinit(alloc);
+    var result = try consume_stream(alloc, &source, request, .{}, .{ .context = &recorder, .emit_fn = ArgumentsRecorder.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorder.failed);
+    try std.testing.expectEqualStrings(
+        \\vouy_call_1 read_file {"path":
+        \\vouy_call_1 read_file {"path":"x"}
+        \\fresh read_file {}
+        \\
+    , recorder.seen.items);
+    const ids = try test_call_ids(alloc, result.completed.completion.tool_calls);
+    defer alloc.free(ids);
+    try std.testing.expectEqualStrings("vouy_call_1;fresh;", ids);
 }
 
 test "chat completions gives a call the id an earlier step used an vouy id" {

@@ -240,6 +240,11 @@ impl Engine {
         Ok(engine)
     }
 
+    /// An engine that does nothing, for a chat that has not started yet.
+    pub fn idle() -> Arc<Self> {
+        Arc::new(Self { key: KEYS.fetch_add(1, Ordering::Relaxed), lines: Mutex::default(), child: Mutex::default(), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default(), providers: Mutex::default(), server: None })
+    }
+
     /// Whether it runs on a server. Such an engine never gets to use this
     /// computer: it is given none of the app's tools and any call is refused.
     pub fn remote(&self) -> bool {
@@ -401,8 +406,24 @@ impl Engine {
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "session": {"notices": {}}, "_meta": {"vouy": {"configOptionUpdates": true}}, "libvouy": {"tools": tools, "instructions": format!("{}{}{}{cloud}{}{memory}", host_instructions(), telegram_note(), if crate::config::persistent_mode_enabled() { PERSISTENT_INSTRUCTIONS } else { "" }, crate::toolkit::menu(cwd))}},
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "session": {"notices": {}}, "_meta": {"vouy": {"configOptionUpdates": true}}, "libvouy": {"toolInput": true, "tools": tools, "instructions": format!("{}{}{}{cloud}{}{memory}", host_instructions(), telegram_note(), if crate::config::persistent_mode_enabled() { PERSISTENT_INSTRUCTIONS } else { "" }, crate::toolkit::menu(cwd))}},
                 "clientInfo": {"name": "vouy-app", "title": "Vouy", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )
+        .await
+    }
+
+    /// Initializes an isolated Design Agent engine with the tools of the canvas and none of the app's others.
+    pub async fn initialize_design(&self, instructions: &str) -> Result<Value, String> {
+        let mut tools = crate::design::chat::tools();
+        tools.push(media_generate_tool());
+        *self.providers.lock().unwrap_or_else(|e| e.into_inner()) = crate::config::provider_entries();
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false, "session": {"notices": {}}, "_meta": {"vouy": {"configOptionUpdates": true}}, "libvouy": {"tools": tools, "instructions": instructions, "nativeTools": ["vision", "read_file", "web_search", "web_fetch"], "toolInput": true}},
+                "clientInfo": {"name": "vouy-app", "title": "Vouy Design", "version": env!("CARGO_PKG_VERSION")}
             }),
         )
         .await
@@ -558,7 +579,8 @@ fn crew_delegate_tool() -> Value {
                 "action": {"type": "string", "enum": ["list", "delegate"]},
                 "agent": {"type": "string"},
                 "agents": {"type": "array", "items": {"type": "string"}, "description": "Several at once."},
-                "task": {"type": "string", "description": "A self-contained brief with the expected result."}
+                "task": {"type": "string", "description": "A self-contained brief with the expected result."},
+                "design": {"type": "string", "description": "Id of a Vouy design to build from. Its spec goes along."}
             },
             "required": ["action"]
         }
