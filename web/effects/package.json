@@ -1,0 +1,8 @@
+{
+  "name": "vouy-effects",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./index.js", "./effects.wasm": "./dist/effects.wasm" },
+  "scripts": { "build": "sh build.sh" }
+}
